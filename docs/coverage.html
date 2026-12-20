@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Two voxels, one pixel · bevy_voxlets</title>
+<style>
+  * { box-sizing:border-box }
+  :root {
+    --ink:#183932; --dim:#4a615c; --line:#ccd9d1; --paper:#fffefa;
+    --near:#237451; --far:#d79041; --sky:#a9d6ef; --accent:#176345;
+    font:16px/1.48 system-ui,sans-serif; color:var(--ink); background:#f1f4ed;
+  }
+  body { margin:0 }
+  main { max-width:990px; margin:auto; padding:36px 24px }
+  h1,h2,p { margin:0 }
+  h1 { font:normal clamp(36px,5vw,54px)/1.18 Georgia,serif; letter-spacing:-.035em; margin:6px 0 8px }
+  h2 { font-size:17px; letter-spacing:-.02em; margin-bottom:10px }
+  p { color:var(--dim); max-width:82ch }
+  .kicker { font:bold 12px ui-monospace,monospace; letter-spacing:.11em; color:var(--accent) }
+  .intro { font-size:17px; margin-bottom:22px }
+  .box { padding:22px 24px; background:var(--paper); border:1px solid var(--line); border-radius:14px; margin:14px 0 }
+  .grid { display:grid; grid-template-columns:1fr 1.38fr; gap:34px; align-items:center }
+  .row, label, .flex { display:flex; align-items:center; gap:8px; justify-content:space-between }
+  .flex { flex-wrap:wrap }
+  .row { margin:9px 0; font-size:14px }
+  .row > span { flex:0 0 76px }
+  .strip { flex:1; height:25px; display:flex; overflow:hidden; background:#ecf0e9; border-radius:4px; outline:1px solid #18393218 }
+  .strip b { display:block; height:100% }
+  .near { background:var(--near) }
+  .far { background:var(--far) }
+  .sky { background:var(--sky) }
+  label { font-weight:600; font-size:14px }
+  output, .results { font-variant-numeric:tabular-nums }
+  output { font-weight:600; color:var(--accent) }
+  input { width:100%; margin:7px 0 10px; accent-color:var(--accent); cursor:pointer }
+  .presets { display:flex; flex-wrap:wrap; gap:6px }
+  button,select { font:600 13px system-ui; color:var(--ink); background:var(--paper); padding:7px 10px; border:1px solid #aabeb3; border-radius:7px; cursor:pointer }
+  button[aria-pressed=true] { background:var(--accent); color:white; border-color:var(--accent) }
+  button:hover,select:hover { border-color:var(--ink) }
+  .legend { display:flex; flex-wrap:wrap; gap:14px; font-size:13px; margin:8px 0 }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px }
+  .note, footer { font-size:13px; line-height:1.55; color:var(--dim) }
+  .results { display:grid; grid-template-columns: minmax(135px,1fr) 1.5fr repeat(3,68px); align-items:center; gap:13px 12px; text-align:right; font-size:15px; margin:17px 0 16px }
+  .results .name { text-align:left; font-weight:600 }
+  .results .head { color:var(--dim); font-size:13px }
+  .results .strip { height:19px }
+  .results strong { font-weight:700 }
+  .samples { display:flex; height:28px; overflow:hidden; margin:10px 0; border-radius:4px }
+  .samples i { flex:1 }
+  .controls { justify-content:flex-start }
+  .summary { padding:14px 16px; background:#e9f2e8; margin:16px 0; border-radius:7px; font-size:15px }
+  .summary p { color:var(--ink) }
+  footer { padding:2px 4px }
+  @media(max-width:720px) {
+    main { padding:24px 13px }
+    .grid { grid-template-columns:1fr; gap:19px }
+    .box { padding:17px 15px }
+    .results { grid-template-columns:1fr repeat(3,52px); gap:12px 5px; font-size:13px }
+    .results .strip,.results .empty { display:none }
+    .row > span { flex-basis:66px }
+    .intro { font-size:15px }
+    button { padding:8px }
+  }
+  @media(max-width:370px) {
+    .results { grid-template-columns:1fr repeat(3,45px); font-size:12px }
+  }
+</style>
+<main>
+  <header>
+    <div class="kicker">BEVY_VOXLETS &nbsp; / &nbsp; VISIBILITY</div>
+    <h1>Two voxels, one pixel</h1>
+    <p class="intro">Each voxel contains an opaque leaf. Slide one behind the other. How much sky can you see if the renderer only knows each leaf’s coverage?</p>
+  </header>
+  <section class="box grid">
+    <div>
+      <h2>Arrange the leaves</h2>
+      <label for="amount">Coverage per leaf <output id="amountVal"></output></label>
+      <input type="range" id="amount" min="0" max="100" step="1" value="50">
+      <label for="overlap">Overlap within the pixel <output id="overlapVal"></output></label>
+      <input type="range" id="overlap" min="0" max="10000" value="5000">
+      <div class="presets">
+        <button data-mode="aligned">Aligned</button>
+        <button data-mode="independent">Independent</button>
+        <button data-mode="spread">Spread apart</button>
+      </div>
+    </div>
+    <div>
+      <h2>One pixel, enlarged</h2>
+      <div class="row"><span>Near leaf</span><div class="strip" id="front"></div></div>
+      <div class="row"><span>Far leaf</span><div class="strip" id="back"></div></div>
+      <div class="row"><span>Visible</span><div class="strip" id="visible"></div></div>
+      <div class="legend"><span><i class="near"></i>Near leaf</span><span><i class="far"></i>Far leaf</span><span><i class="sky"></i>Sky</span></div>
+      <p class="note">Each horizontal position represents a ray through the pixel. The near leaf hides any part of the far leaf directly behind it.</p>
+    </div>
+  </section>
+  <section class="box">
+    <div class="flex">
+      <h2 style="margin:0">What reaches the camera?</h2>
+      <div class="flex controls">
+        <label for="n">Samples</label>
+        <select id="n"><option>1</option><option>4</option><option selected>16</option><option>64</option><option>256</option><option>1024</option><option>16384</option></select>
+        <button id="again">Resample</button>
+      </div>
+    </div>
+    <div class="results" id="results" aria-live="polite"></div>
+    <p class="note">Each row shows the fraction of the pixel assigned to each surface or the sky. A continuous resolve uses the weights directly. A sampled resolve chooses one opaque hit or sky per sample.</p>
+    <div class="summary" aria-live="polite"><p id="message"></p></div>
+    <label>Sampled hits <output id="count"></output></label>
+    <div class="samples" id="sequence" aria-hidden="true"></div>
+    <p class="note" id="error"></p>
+  </section>
+  <footer>For coverage <em>a</em> and overlap <em>o</em>, the exact sky fraction is 1 − 2<em>a</em> + <em>o</em>.
+    The independent model predicts (1 − <em>a</em>)². “Independent” sets <em>o</em> = <em>a</em>².
+    The samples use one uniform draw per ray from the model’s cumulative first-hit distribution.
+    This one-dimensional example isolates visibility. It omits shading, reconstruction filters, and motion.</footer>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const amount = byId('amount'), overlap = byId('overlap');
+const colors = ['near', 'far', 'sky'];
+const pct = value => Number((100 * value).toFixed(2)) + '%';
+let seed = 781, mode = 'aligned';
+
+function band(name, part) {
+  return '<b class="' + name + '" style="width:' + (100 * part) + '%"></b>';
+}
+function strip(parts) {
+  return parts.map((p, i) => band(colors[i], p)).join('');
+}
+function result(name, v) {
+  return '<span class="name">' + name + '</span><div class="strip" aria-hidden="true">' +
+    strip(v) + '</div>' + v.map((p,i) => i===2 ? '<strong>'+pct(p)+'</strong>' : '<span>'+pct(p)+'</span>').join('');
+}
+function update() {
+  const a = Number(amount.value) / 100;
+  const low = Math.max(0, 2*a - 1);
+  overlap.min = Math.round(10000*low);
+  overlap.max = Math.round(10000*a);
+  overlap.disabled = a === 0 || a === 1;
+  if (mode) overlap.value = Math.round(10000*({aligned:a, independent:a*a, spread:low})[mode]);
+  const o = Number(overlap.value) / 10000;
+  document.querySelectorAll('[data-mode]').forEach(button => button.setAttribute('aria-pressed', button.dataset.mode===mode));
+  byId('amountVal').textContent = pct(a);
+  byId('overlapVal').textContent = pct(o);
+  overlap.setAttribute('aria-valuetext', pct(o));
+  const exact = [a, a-o, Math.max(0, 1-2*a+o)];
+  const medium = [a, (1-a)*a, (1-a)**2];
+  byId('front').innerHTML = band('near', a);
+  byId('back').innerHTML = band('', a-o) + band('far', a);
+  byId('visible').innerHTML = strip(exact);
+
+  const n = Number(byId('n').value);
+  let state = seed, sequence = '';
+  const counts = [0, 0, 0];
+  for (let i=0; i<n; ++i) {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    const u = (state + 0.5) / 4294967296;
+    const first = u < a ? 0 : (u < 1-medium[2] ? 1 : 2);
+    counts[first]++;
+    if (i < 64) sequence += '<i class="' + colors[first] + '"></i>';
+  }
+  byId('results').innerHTML = '<span></span><span class="empty"></span>' +
+    ['Near','Far','Sky'].map(s => '<span class="head">'+s+'</span>').join('') +
+    result('Exact geometry',exact) + result('Continuous',medium) +
+    result('Sampled',counts.map(c => c/n));
+  byId('sequence').innerHTML = sequence;
+  byId('count').textContent = n>64 ? 'First 64 of '+n : n+' of '+n;
+  const diff = medium[2] - exact[2];
+  byId('message').textContent = Math.abs(diff)<1e-9 ?
+    'The overlap matches the independent model. Both voxel methods get the right sky fraction in expectation. Try a single sample, then 1,024.' :
+    'The model predicts '+pct(medium[2])+' sky. The actual gap is '+pct(exact[2])+'. More samples reduce noise around '+pct(medium[2])+', but the '+Number((100*Math.abs(diff)).toFixed(2))+' percentage point error remains.';
+  byId('error').textContent = 'With independent draws, the standard deviation of sampled sky coverage is ' +
+    (100*Math.sqrt(medium[2]*(1-medium[2])/n)).toFixed(2) + ' percentage points. Resampling changes the draws while keeping the leaves still.';
+}
+amount.oninput = update;
+overlap.oninput = () => { mode = null; update(); };
+byId('n').onchange = update;
+byId('again').onclick = () => { seed = (seed+374761393) >>> 0; update(); };
+document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => { mode=b.dataset.mode; update(); });
+update();
+</script>
+</html>

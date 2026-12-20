@@ -10,3 +10,6 @@
 .env
 .env.*
 !.env.example
+
+# Local reference repositories and papers
+/prior_art/

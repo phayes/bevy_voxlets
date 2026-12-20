@@ -8,6 +8,16 @@ individual leaves and needles. The goal is to preserve how much sky shows
 through the crown and how the foliage responds to light as the camera moves
 away.
 
+## Roadmap
+
+We will compare continuous volume integration, stochastic first hits and
+fixed binary occupancy against the same full-detail trees. Each experiment
+gets a review before we choose a production implementation.
+
+- [Roadmap and experiment reviews](docs/roadmap.md)
+- [Research notes and prior art](docs/ideas.md)
+- [Interactive coverage example](docs/coverage.html) (open locally in a browser)
+
 ## First experiment
 
 Render a tree at full detail and compare it with a voxel approximation from
