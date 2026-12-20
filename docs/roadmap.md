@@ -4,12 +4,13 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Build the shared visibility benchmark. The production design is
-open. We will implement and assess all three approaches before choosing it.
+**Next up.** Calibrate the visibility benchmark on simple shapes, then capture
+the [two reference trees](test-assets.md). We will implement and assess all
+three approaches before choosing a production design.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
-| [0. Reference scenes and bake](#0-reference-scenes-and-bake) | Next | — |
+| [0. Reference scenes and bake](#0-reference-scenes-and-bake) | In progress | [Reference trees](test-assets.md) |
 | [1. Continuous volume integration](#1-continuous-volume-integration) | Planned | — |
 | [2. Stochastic first hits](#2-stochastic-first-hits) | Planned | — |
 | [3. Fixed binary occupancy](#3-fixed-binary-occupancy) | Planned | — |
@@ -26,6 +27,26 @@ See the [research notes](ideas.md) for derivations, Nanite sources and
 implementation references. The [two-voxel example](coverage.html) illustrates
 the difference between sampling noise and missing visibility information.
 
+## Foliage inputs
+
+Start with individually modelled leaves and needles. **Every design must
+also accommodate [alpha-masked foliage cards](#foliage-card-validation).**
+Implement the card path later. A single card can contain a whole branch,
+and one leaf can use a crossed pair of cards, as in Procgena. Avoid
+assuming that a triangle or a mesh corresponds to one leaf.
+
+Treat a ray–triangle intersection as a possible hit. Let the source material
+decide whether it counts, with the same rules in the reference renderer
+and the baker. Opaque foliage accepts the hit. A card uses its UVs, texture
+filtering, sidedness and alpha cutoff. When the mask rejects a hit, continue
+the ray. A leaf behind the hole may still block the sky.
+
+Only accepted samples contribute depth, colour and normals. Estimate coverage
+as a fraction of all rays, including misses. Keep geometric normals separate
+from shading normals, which can vary across a card or be shared by crossed
+cards. All three experiments can then consume the same observations without
+requiring the runtime voxels to store card textures or UVs.
+
 ## 0. Reference scenes and bake
 
 **Question.** Can we tell when a change improves the canopy?
@@ -34,10 +55,10 @@ the difference between sampling noise and missing visibility information.
   half-covered layers. Aligned, independently overlapping and complementary
   layers should reveal 50%, 25% and 0% sky respectively in the geometry
   reference. Each layer covers half the pixel in all three cases.
-- [ ] Collect a broadleaf tree and a conifer with individually modelled
-  foliage. Record source, license, file hash, units and material assignments.
-  Keep wood separate so a trunk cannot hide missing foliage. Store local
-  assets in `assets/local/` and generated data in `bakes/`.
+- [x] Collect [a broadleaf tree and a conifer](test-assets.md) with individual
+  leaves and needles. Record provenance, licensing caveats, hashes, units and
+  material assignments. Keep wood separate so a trunk cannot hide missing
+  foliage. Keep source assets in `assets/local/` and bake output in `bakes/`.
 - [ ] Capture supersampled full-detail geometry from fixed viewpoints,
   distances and light directions. Include a camera orbit, a slow zoom and
   a moving branch. Reserve additional views and motion for evaluation.
@@ -159,12 +180,31 @@ affected baselines and keep the previous results for comparison.
 budget. Highlight the cases where the ranking changes. Agree on any
 remaining test that could change the decision before selecting a design.
 
+### Foliage card validation
+
+After the geometry experiments, test Procgena specimens covering a single
+card, a crossed pair and a textured branch. Use the original alpha-masked
+mesh as the near view and reference. Keep this path independent of
+[meshlet material restrictions](ideas.md#one-opaque-result-per-pixel).
+
+- [ ] Put a second leaf behind a transparent hole. Verify camera and shadow
+  rays reach it from either side. Check that transparent texels contribute
+  no colour and that authored vertex normals and normal maps affect shading
+  without filling holes.
+- [ ] Compare the voxel result with the masked reference at grazing angles,
+  across texture mip levels and through the near-to-far transition. Record
+  changes in sky fraction, depth, shadow gaps and backlighting. Check for
+  colour fringes and flicker as the camera moves.
+
 ## 5. Production decision
 
 - [ ] All three experiment reviews are linked above, including reproducible
   failures and unresolved questions.
 - [ ] All candidates have comparable held-out captures and cost measurements.
   Separate measured results from projections and mark missing data explicitly.
+- [ ] Explain how the candidate accepts masked foliage through the same
+  bake inputs. Flag assumptions that every triangle is opaque or that the
+  near renderer requires meshlets. Resolve these before fixing the format.
 - [ ] Choose the simplest approach meeting the agreed visual and performance
   targets. A different shadow path is worth considering if its benefit
   survives the combined cost. If none qualifies, record the next experiment
