@@ -1,0 +1,12 @@
+# Rust build output
+/target/
+
+# Local test models and bake output
+/assets/local/
+/bakes/
+
+# Machine-local files
+.DS_Store
+.env
+.env.*
+!.env.example

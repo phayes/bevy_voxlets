@@ -1,0 +1,22 @@
+# bevy_voxlets
+
+An experimental, standalone [Bevy](https://bevy.org/) plugin project for
+volumetric level of detail (LOD) in foliage.
+
+A tree can lose much of its silhouette when mesh simplification removes
+individual leaves and needles. The goal is to preserve how much sky shows
+through the crown and how the foliage responds to light as the camera moves
+away.
+
+## First experiment
+
+Render a tree at full detail and compare it with a voxel approximation from
+several angles and distances. Measure the difference in canopy coverage,
+then change the light direction to see which details matter for shading.
+
+The starting idea is to bake opacity and colour from the original geometry
+and capture the distribution of leaf and needle normals in each voxel.
+The representation, storage format, and integration with Bevy's renderer
+are open questions.
+
+This project is in the research stage. There is no runnable plugin yet.
