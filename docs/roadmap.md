@@ -4,10 +4,9 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Choose the first experiment from the [performance review](performance-review.md).
-It compares the [proposals](further-ideas.md#from-prior-art) with repeated
-GPU measurements and [visual results](visual-quality.md). The Stage 5
-quality and GPU targets remain open.
+**Next up.** Review the [local LOD, occlusion and splat results](performance-experiments.md).
+Test camera depth clipping in a mixed scene with terrain, nearby meshes
+and fading trees. The Stage 5 quality and GPU targets remain open.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
@@ -232,6 +231,9 @@ original alpha-masked mesh. This path stays independent of
   to both bakers. Exercise whole trees and mixed fits with one fit per cell.
 - [x] Switch using the projected finest baked voxel size. Keep explicit
   diameter settings for repeatable comparisons and test residency changes.
+- [x] Profile camera, cascades and depth refresh. Compare [error-based
+  cluster LOD, GPU occlusion and splats](performance-experiments.md) with
+  the same traversal control. Keep each path available for replay.
 - [ ] Repeat the camera and shadow comparison at target resolution with
   overlapping trees, rotated cards, filtered mips and the host's near LODs.
 - [ ] Validate sampled camera and shadow hits against the agreed targets.

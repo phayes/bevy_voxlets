@@ -122,6 +122,30 @@ cargo run --release --locked --example grove -- \
   bakes/production/maple.voxlets --count 3 --pixels 546 --spacing 0.9
 ```
 
+### Compare the rendering experiments
+
+The [measurements and tradeoffs](docs/performance-experiments.md) cover
+both the tree viewer and the 64-crown stand. `trace` is the default.
+Use `--method depth` for opaque depth clipping, `tiles` for GPU tile
+culling plus clipping, or `splat` for per-cell rasterization.
+
+```sh
+cargo run --release --locked --example grove -- \
+  bakes/production/linden.voxlets bakes/production/pine.voxlets --occluded --method depth
+cargo run --release --locked --example tree -- --method splat --midpoint --wind
+```
+
+For error-based LOD, bake a matching `.clusters` companion. Each
+8³ region chooses between its original cells and a coarser source-ray
+bake. `--cluster-error 0` holds every region at its original resolution.
+
+```sh
+cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \
+  bakes/methods/linden.voxlets --edges 0.1,0.2,0.4 --gpu --clusters
+cargo run --release --locked --example tree -- --bake bakes/methods/linden.voxlets \
+  --method clusters --cluster-error 0.05 --midpoint --wind
+```
+
 ### GPU check
 
 [`check`](examples/check/main.rs) tests the renderer on a native GPU
@@ -168,6 +192,7 @@ hits. The earlier comparisons and full-detail reference remain runnable.
 - [Voxel bake, coverage, storage and transition results](docs/experiments.md)
 - [Stage 4 results and remaining options](docs/stage4.md)
 - [Stage 5 production decisions and targets](docs/stage5.md)
+- [Local LOD, GPU occlusion and splatting](docs/performance-experiments.md)
 - [Lit Bevy lab, card fixtures and local viewer](tools/stage4/README.md)
 - [Unlit Bevy GPU measurements](docs/gpu.md)
 - [Interactive coverage example](docs/coverage.html) (open locally in a browser)

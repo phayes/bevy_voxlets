@@ -6,9 +6,9 @@ is the most promising experiment for visible trees. Test occlusion on a separate
 scene with solid foreground geometry. Defer changes to the asset format
 and paging until those experiments have a measured payoff.
 
-These are recommendations for discussion. The only changes under test
-are the tagged baker and projected handoff through `6deb1e4`. The renderer
-uses the existing stochastic first-hit traversal.
+This review records the control through `6deb1e4`. The [follow-up
+experiments](performance-experiments.md) measure cluster selection,
+occlusion and splatting against stochastic first-hit traversal.
 
 ## How much time do we need to save?
 
