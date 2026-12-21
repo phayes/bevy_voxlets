@@ -432,9 +432,12 @@ fn main() -> Result<()> {
     app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = sheets;
     app.update();
     let full = read()?;
+    let mut reference = None;
     for method in [
         VoxletExperiment::Clusters { tolerance: 0. },
         VoxletExperiment::Clusters { tolerance: 0.05 },
+        VoxletExperiment::CachedClusters { tolerance: 0.05 },
+        VoxletExperiment::ClusterTable { tolerance: 0.05 },
         VoxletExperiment::Splat,
     ] {
         app.insert_resource(method);
@@ -445,11 +448,24 @@ fn main() -> Result<()> {
             "{method:?} lost the two-layer gaps: {}",
             sky(&data)
         );
+        let mixed = match method {
+            VoxletExperiment::Clusters { tolerance } if tolerance > 0. => {
+                reference = Some(data.clone());
+                true
+            }
+            VoxletExperiment::CachedClusters { .. } | VoxletExperiment::ClusterTable { .. } => {
+                ensure!(
+                    Some(&data) == reference.as_ref(),
+                    "{method:?} changed a cluster sample"
+                );
+                true
+            }
+            _ => false,
+        };
         let mut red = 0;
         let mut green = 0;
         for (i, (p, b)) in data.iter().zip(&full).enumerate() {
-            let coarse = matches!(method,VoxletExperiment::Clusters{tolerance} if tolerance>0.)
-                && (i as u32 % SIDE) < SIDE / 2;
+            let coarse = mixed && (i as u32 % SIDE) < SIDE / 2;
             let front = p[6] > 0.9 || p[7] > 0.9;
             if front {
                 ensure!(
@@ -488,7 +504,7 @@ fn main() -> Result<()> {
             (7750..8650).contains(&(red + green)),
             "{method:?} wrong first-hit distribution {red}/{green}"
         );
-        if matches!(method,VoxletExperiment::Clusters{tolerance} if tolerance>0.) {
+        if mixed {
             ensure!((3800..4400).contains(&red), "coarse region never selected");
         }
         println!(

@@ -5,6 +5,7 @@
 //! handle, loaded from `.voxlets` or built with the separate `voxlets_bake` crate.
 #[cfg(feature = "bake")]
 pub mod bake;
+mod cluster_table;
 mod cull;
 mod experiment;
 pub use experiment::VoxletExperiment;

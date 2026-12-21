@@ -8,10 +8,19 @@ fn main() {
     resolver.add_package(&workgroup::workgroup::PACKAGE);
     let mut compiler = Compiler::new(Default::default()).with_resolver(resolver);
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for name in ["bake", "render", "cull", "counted"] {
-        let counted = name == "counted";
+    for name in [
+        "bake",
+        "render",
+        "cull",
+        "counted",
+        "table",
+        "table_counted",
+    ] {
+        let counted = name.ends_with("counted");
+        let table = name.starts_with("table");
+        compiler.options.features.set("voxlet_table", table);
         compiler.options.features.set("voxlet_counts", counted);
-        let root = if counted { "render" } else { name };
+        let root = if counted || table { "render" } else { name };
         let module = format!("package::{root}").parse().unwrap();
         let wgsl = compiler
             .compile_module(&module)

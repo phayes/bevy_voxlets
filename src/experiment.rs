@@ -16,6 +16,10 @@ pub enum VoxletExperiment {
     /// Test aligned local candidates against projected prediction error.
     /// Uncalibrated assets fall back to Trace.
     Clusters { tolerance: f32 },
+    /// Reuse each cluster decision until the ray crosses a region boundary.
+    CachedClusters { tolerance: f32 },
+    /// Precompute the selected headers once per view, instance and region.
+    ClusterTable { tolerance: f32 },
     /// Rasterize each occupied voxel with an exact ray segment test.
     Splat,
 }
@@ -31,6 +35,8 @@ impl VoxletExperiment {
     pub(crate) fn layout(self, asset: &VoxletAsset) -> Layout {
         match self {
             Self::Clusters { tolerance }
+            | Self::CachedClusters { tolerance }
+            | Self::ClusterTable { tolerance }
                 if asset.1.is_some() && tolerance.is_finite() && tolerance >= 0. =>
             {
                 Layout::Clusters(tolerance)

@@ -300,22 +300,7 @@ fn main() -> Result<()> {
                 let period = queue.get_timestamp_period();
                 samples.push(timer.time(device.wgpu_device(), period)?);
                 if let Some(p) = probe.as_ref().filter(|_| enabled) {
-                    let bytes = measure::read(device.wgpu_device(), p.readback())?;
-                    let t = bytes
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(u64::from_ne_bytes)
-                        .collect::<Vec<_>>();
-                    ensure!(
-                        t[0] > 0 && t[1] >= t[0],
-                        "no voxlet camera timestamps {t:?}"
-                    );
-                    let ms = |a: usize, b: usize| {
-                        t[b].saturating_sub(t[a]) as f64 * period as f64 * 1e-6
-                    };
-                    passes.push([ms(0, 1), ms(6, 7), ms(8, 9), ms(3, 4), ms(10, 11)]);
+                    passes.push(measure::pass_times(device.wgpu_device(), p, period)?);
                 }
             }
         }
@@ -358,10 +343,12 @@ fn main() -> Result<()> {
         app.sub_app_mut(RenderApp)
             .world_mut()
             .remove_resource::<VoxletWorkProbe>();
-        println!("pass,rays,intersections,steps,empty_jumps,coarse_steps,hits,splat_fragments");
+        println!(
+            "pass,rays,intersections,steps,empty_jumps,coarse_steps,hits,splat_fragments,selections"
+        );
         for (label, bytes) in ["camera", "shadows"]
             .into_iter()
-            .zip(data.as_chunks::<28>().0)
+            .zip(data.as_chunks::<32>().0)
         {
             let counts = bytes
                 .as_chunks::<4>()

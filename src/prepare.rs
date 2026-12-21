@@ -124,6 +124,7 @@ pub(crate) struct Batch {
     pub layout: Layout,
     pub occupied: u32,
     pub tile_capacity: u64,
+    pub cluster_count: u32,
 }
 struct Resident {
     asset: VoxletAsset,
@@ -520,6 +521,11 @@ pub(crate) fn prepare(
                 layout: resident.layout,
                 occupied,
                 tile_capacity,
+                cluster_count: if matches!(resident.layout, Layout::Clusters(_)) {
+                    resident.asset.1.as_ref().unwrap().layer(key.1).1.len() as u32
+                } else {
+                    0
+                },
             });
             stats.batches += 1;
         }

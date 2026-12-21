@@ -10,6 +10,8 @@ enum Method {
     Depth,
     Tiles,
     Clusters,
+    Cached,
+    Table,
     Splat,
 }
 #[derive(clap::Args, Clone, Copy, Default)]
@@ -17,7 +19,7 @@ pub struct Experiment {
     /// Compare regular traversal, depth clipping, GPU tiles, local LOD or splats.
     #[arg(long, value_enum, default_value = "trace")]
     method: Method,
-    /// Maximum projected excess prediction error for --method clusters.
+    /// Maximum projected excess prediction error for clusters, cached or table.
     #[arg(long, default_value_t = 0.05)]
     cluster_error: f32,
 }
@@ -34,12 +36,21 @@ impl Experiment {
             Method::Clusters => VoxletExperiment::Clusters {
                 tolerance: self.cluster_error,
             },
+            Method::Cached => VoxletExperiment::CachedClusters {
+                tolerance: self.cluster_error,
+            },
+            Method::Table => VoxletExperiment::ClusterTable {
+                tolerance: self.cluster_error,
+            },
             Method::Splat => VoxletExperiment::Splat,
         })
     }
     pub fn asset(self, path: &Path, field: Voxels) -> Result<VoxletAsset> {
         let asset = VoxletAsset::from(field);
-        if !matches!(self.method, Method::Clusters) {
+        if !matches!(
+            self.method,
+            Method::Clusters | Method::Cached | Method::Table
+        ) {
             return Ok(asset);
         }
         let path = path.with_extension("clusters");

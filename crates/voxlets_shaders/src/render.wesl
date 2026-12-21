@@ -7,6 +7,7 @@ import nibe_gpu::transforms::frame::orthonormal_basis;
 import package::scene::{View, Previous, Instance};
 
 @id(0) override LOCAL_LOD:bool=false;
+@id(1) override CACHE_REGION:bool=false;
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(1) var<uniform> previous:Previous;
 @group(0) @binding(2) var<storage,read> items:array<Instance>;
@@ -16,14 +17,15 @@ import package::scene::{View, Previous, Instance};
 @group(0) @binding(5) var<storage,read> tiles:array<vec2u>;
 
 // The timed and production shaders compile without the counter binding.
-@if(voxlet_counts) @group(0) @binding(6) var<storage,read_write> counts:array<atomic<u32>,7>;
-@if(voxlet_counts) var<private> visits:vec3u;
+@if(voxlet_counts) @group(0) @binding(6) var<storage,read_write> counts:array<atomic<u32>,8>;
+@if(voxlet_counts) var<private> visits:vec4u;
 @if(voxlet_counts) fn record(hit:Hit) {
     if visits.x>0u {
         atomicAdd(&counts[1],1u);
         atomicAdd(&counts[2],visits.x);
         atomicAdd(&counts[3],visits.y);
         atomicAdd(&counts[4],visits.z);
+        atomicAdd(&counts[7],visits.w);
     }
     if hit.offset!=EMPTY {atomicAdd(&counts[5],1u);}
 }
@@ -99,7 +101,39 @@ fn rate(i:u32,item:Instance,d:vec3f)->f32 {
     let rates=vec3f(unpack2x16float(blocks[i+4u]),unpack2x16float(blocks[i+5u]).x);
     return length(rates*d);
 }
-fn trace(item:Instance,pixel:vec2f,seed:u32,stop_z:f32)->Hit {
+// Zero chooses a fine block. Coarse headers start at word 1, after the
+// precomputed error limit. The last region may span only half a block.
+struct Projection { scale:f32, w:vec4f }
+fn projection(item:Instance)->Projection {
+    let t=transpose(view.clip*item.model);
+    let scale=0.5*item.edge*max(length(t[0].xyz)*view.viewport.z,length(t[1].xyz)*view.viewport.w);
+    return Projection(scale,t[3]);
+}
+fn selected_header(item:Instance,screen_size:Projection,region:vec3u,id:u32)->u32 {
+    let base=4u*id;
+    let limit=bitcast<f32>(blocks[base]);
+    let fine_start=region*8u;
+    let span=min(item.dims-fine_start,vec3u(8u));
+    let centre=item.lower+(vec3f(fine_start)+0.5*vec3f(span))*item.edge;
+    return select(0u,base+1u,screen_size.scale<=limit*dot(screen_size.w,vec4f(centre,1.)));
+}
+
+@if(voxlet_table) @group(0) @binding(7) var<storage,read_write> write_headers:array<u32>;
+@if(voxlet_table) @group(0) @binding(8) var<storage,read> read_headers:array<u32>;
+// One dispatch per resident batch. A view owns its table even when two
+// views share an immutable field. Shadow maps use their own projection.
+@if(voxlet_table) @compute @workgroup_size(64)
+fn select_regions(@builtin(global_invocation_id) tid:vec3u){
+    let item=items[tid.y];
+    let dims=(item.dims+7u)/8u;
+    let count=dims.x*dims.y*dims.z;
+    let id=tid.x;
+    if id>=count {return;}
+    let region=vec3u(id%dims.x,(id/dims.x)%dims.y,id/(dims.x*dims.y));
+    write_headers[tid.y*count+id]=selected_header(item,projection(item),region,id);
+    @if(voxlet_counts) if id==0u {atomicAdd(&counts[7],count);}
+}
+fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32)->Hit {
     @if(voxlet_counts) atomicAdd(&counts[0],1u);
     let miss=Hit(vec3f(0.),EMPTY,vec3f(0.));
     let ray=local_ray(item,pixel);
@@ -132,14 +166,10 @@ fn trace(item:Instance,pixel:vec2f,seed:u32,stop_z:f32)->Hit {
     let groups=(blocks_dim+1u)/2u;
     let prefix=select(0u,4u*groups.x*groups.y*groups.z,LOCAL_LOD);
     let payload=prefix+3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
-    var scale=0.;
-    var w=vec4f(0.);
-    if LOCAL_LOD {
-        let m=view.clip*item.model;
-        let t=transpose(m);
-        scale=0.5*h*max(length(t[0].xyz)*view.viewport.z,length(t[1].xyz)*view.viewport.w);
-        w=t[3];
-    }
+    @if(!voxlet_table) var metric:Projection;
+    @if(!voxlet_table) if LOCAL_LOD {metric=projection(item);}
+    @if(!voxlet_table) var last=EMPTY;
+    var choice=0u;
     let stride=5u+(item.flags & 1u);
     var budget=-log(1.-draw(seed));
     for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
@@ -149,19 +179,19 @@ fn trace(item:Instance,pixel:vec2f,seed:u32,stop_z:f32)->Hit {
         var coarse=false;
         if LOCAL_LOD {
             let region=q/2u;
-            let base=4u*(region.x+groups.x*(region.y+groups.y*region.z));
-            let limit=bitcast<f32>(blocks[base]);
-            let fine_start=region*8u;
-            let span=min(item.dims-fine_start,vec3u(8u));
-            let centre=item.lower+(vec3f(fine_start)+0.5*vec3f(span))*h;
-            if scale<=limit*dot(w,vec4f(centre,1.)) {
-                coarse=true;
-                header=base+1u;
+            let id=region.x+groups.x*(region.y+groups.y*region.z);
+            @if(voxlet_table) choice=read_headers[instance*(prefix/4u)+id];
+            @if(!voxlet_table) if !CACHE_REGION || last!=id {
+                last=id;
+                choice=selected_header(item,metric,region,id);
+                @if(voxlet_counts) visits.w+=1u;
             }
+            coarse=choice!=0u;
+            header=select(header,choice,coarse);
         }
         let mask=vec2u(blocks[header],blocks[header+1u]);
         let empty=(mask.x|mask.y)==0u;
-        @if(voxlet_counts) visits+=vec3u(1u,u32(empty),u32(coarse));
+        @if(voxlet_counts) visits+=vec4u(1u,u32(empty),u32(coarse),0u);
         let jump=select(1,2,coarse);
         let local=select(c,c/2u,coarse);
         // Each segment has exactly one owner. Coarse and fine steps end
@@ -244,19 +274,19 @@ fn shade(item:Instance,hit:Hit,seed:u32)->Output {
     let item=items[v.id];
     if !owns(item,v.p.xy,item.phase) {discard;}
     let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
-    return shade(item,trace(item,v.p.xy,seed,0.),seed);
+    return shade(item,trace(v.id,item,v.p.xy,seed,0.),seed);
 }
 @fragment fn clipped(v:Vertex)->Output {
     let item=items[v.id];
     if !owns(item,v.p.xy,item.phase) {discard;}
     let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
     let stop_z=textureLoad(previous_depth,vec2i(v.p.xy),0);
-    return shade(item,trace(item,v.p.xy,seed,stop_z),seed);
+    return shade(item,trace(v.id,item,v.p.xy,seed,stop_z),seed);
 }
 @fragment fn shadow(v:Vertex)->@builtin(frag_depth) f32 {
     let item=items[v.id];
     if !owns(item,v.p.xy,0u) {discard;}
-    let hit=trace(item,v.p.xy,pixel_key(v.p.xy,item.seed)^0x81798ba7u,0.);
+    let hit=trace(v.id,item,v.p.xy,pixel_key(v.p.xy,item.seed)^0x81798ba7u,0.);
     return light_depth(item,hit);
 }
 fn light_depth(item:Instance,hit:Hit)->f32 {
