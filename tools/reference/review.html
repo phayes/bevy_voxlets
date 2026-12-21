@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voxlets · Canopy visibility</title>
+<style>
+:root{--ink:#1c342d;--muted:#536a63;--accent:#09684e;--line:#ced9d3;--paper:#f4f6ef;--dark:#103e34}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main,header>div{width:min(1170px,94%);margin:auto}
+header{background:var(--dark);color:white;padding:25px 0 19px}
+header>div,.row,nav,.tags,.read{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+small,.tag,label{font-size:12px;font-weight:620;letter-spacing:.025em}
+.tag{letter-spacing:.16em;text-transform:uppercase;color:#a0dabb}
+h1{font-size:clamp(25px,3.6vw,38px);line-height:1.18;letter-spacing:-.045em;margin:5px 0}
+h2{margin:0;font-size:21px;letter-spacing:-.03em}p{margin:7px 0;color:var(--muted)}
+button,select{font:inherit;cursor:pointer;color:var(--ink);background:white;border:1px solid var(--line);border-radius:8px;padding:8px 11px;max-width:100%}
+button:hover,button:focus-visible,select:focus-visible{border-color:var(--accent);box-shadow:0 0 0 2px #66ba9945}
+button[aria-pressed=true]{background:var(--dark);color:white;border-color:var(--dark)}
+nav{justify-content:flex-start;gap:6px;padding:19px 0 17px}
+nav button{font-size:14px;font-weight:580}
+label{display:grid;gap:4px;color:var(--muted)}select{font-size:14px;letter-spacing:0;font-weight:500}
+header label{color:#b8e1d2}header select{min-width:190px}
+.box{background:white;border:1px solid var(--line);border-radius:15px;padding:19px;margin:0 0 16px}
+.controls{display:flex;flex-wrap:wrap;align-items:end;gap:14px;margin-bottom:18px}
+.gallery{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+figure{margin:0;min-width:0}figcaption{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;font-size:14px;font-weight:650;margin:0 0 6px;gap:4px}
+figcaption span{font-variant-numeric:tabular-nums;color:var(--muted);font-size:13px;font-weight:450}
+canvas,img{display:block;image-rendering:pixelated;width:100%;border-radius:7px}
+canvas{cursor:crosshair}figure div{position:relative}
+i{position:absolute;width:11px;height:11px;border:2px solid white;box-shadow:0 0 0 1px #102522;pointer-events:none;transform:translate(-50%,-50%);border-radius:50%}
+.legend{margin-top:12px;display:flex;flex-wrap:wrap;align-items:center;gap:12px;color:var(--muted);font-size:13px}
+.legend b:before{display:inline-block;width:10px;height:10px;background:var(--c);content:"";border-radius:2px;margin-right:5px}
+.legend b{font-weight:500}
+.read{font-variant-numeric:tabular-nums;margin-top:13px;background:#f1f5ef;border-radius:8px;padding:9px 12px;font-size:14px}
+.read button{padding:5px 8px;font-size:13px}
+.scroll{overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;margin:10px 0}
+th,td{padding:8px 9px;border-bottom:1px solid #e1e7e3}
+th{font-weight:530;color:var(--muted);font-size:12px}
+td:first-child,th:first-child{text-align:left}
+td button{background:transparent;padding:4px 8px;color:var(--accent);font-size:14px;font-weight:600}
+tr.selected{background:#edf6f0}
+input{accent-color:var(--accent);flex:1;min-width:100px}
+.play{display:flex;align-items:center;gap:10px;padding:14px 0;flex-wrap:wrap;font-size:14px}
+.play span{font-variant-numeric:tabular-nums}
+.note{max-width:90ch;font-size:14px}
+footer{border-top:1px solid var(--line);font-size:13px;color:var(--muted);padding:15px 0 40px}
+[hidden]{display:none!important}
+@media(max-width:720px){.gallery{grid-template-columns:1fr 1fr}.gallery figure:last-child{grid-column:1/-1;width:calc(50% - 6px);justify-self:center}
+.box{padding:12px}.controls{gap:8px}.controls label{flex:1 1 42%}nav button{font-size:13px;padding:6px 8px}
+header{padding:15px 0}header select{min-width:170px}
+h2{font-size:19px}figcaption{font-size:13px;display:grid;min-height:46px;gap:0}figcaption span{font-size:12px}
+select{width:100%;padding:7px 5px}th,td{padding:6px}p,.read{font-size:13px}.play{gap:7px}}
+</style>
+<header><div><div><div class="tag">Voxlets &nbsp; / &nbsp; CPU experiments</div><h1>Canopy visibility</h1></div>
+<label>Reference tree<select id="species"><option value="TICO5">Small-leaved linden</option><option value="PISY5">Scots pine</option></select></label></div></header>
+<main>
+<nav><button id="a">Equal grid</button><button id="b">Memory budget</button><button id="c">First hits</button><button id="d">Motion</button></nav>
+<section id="study">
+<div class="box">
+<div class="controls">
+<label>View<select id="view"><option value="orbit">Front</option><option value="side">40° orbit</option><option value="patch-40">Crown patch</option><option value="oblique">Oblique light</option><option value="overhead">Overhead light</option></select></label>
+<label id="cellLabel">Cell edge<select id="cell"></select></label>
+<label id="shiftLabel">Grid origin<select id="shift"><option value="0">Centred</option><option value="0.5">Half-cell shift</option></select></label>
+<label>Reconstruction<select id="method"></select></label>
+<label>Error saturation<select id="scale"><option value="5">±5 pp</option><option value="20" selected>±20 pp</option><option value="50">±50 pp</option><option value="100">±100 pp</option></select></label>
+</div>
+<div class="gallery">
+<figure><figcaption>Geometry <span id="refMean"></span></figcaption><div><canvas id="ref"></canvas><i></i></div></figure>
+<figure><figcaption id="title"></figcaption><div><canvas id="test"></canvas><i></i></div></figure>
+<figure><figcaption>Sky error <span id="bias"></span></figcaption><div><canvas id="error"></canvas><i></i></div></figure>
+</div>
+<div class="legend"><b style="--c:#214c3b">Foliage</b><b style="--c:#cbe6fa">Sky</b><b style="--c:#4086ea">Too little sky</b><b style="--c:#fc8848">Too much sky</b>Dark pixels in the error map agree.</div>
+<div class="read"><span id="inspect"></span><button id="worst">Jump to largest error</button></div>
+</div>
+<div class="box"><h2 id="caption"></h2><p id="context"></p>
+<div class="scroll"><table><thead><tr><th>Method</th><th>Cell</th><th>Field bytes</th><th>Sky bias</th><th>Mean abs.</th><th>RMS</th><th>Depth error</th><th>Steps / ray</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p class="note">Choose a row to inspect its pixels. Errors in sky fraction are in percentage points (pp). Depth error is the mean absolute difference in conditional mean depth, weighted by common hit coverage.</p><p class="note" id="sampling"></p></div>
+</section>
+<section id="still" hidden><div class="box"><h2>How quickly do first hits converge?</h2><p>Each frame takes one fresh draw per pixel at the same ray centre. The target is the continuous field along those exact rays.</p>
+<div class="play"><input type="range" min="0" max="8" value="4" id="samples" aria-label="Accumulation"><strong id="count"></strong></div>
+<div class="gallery"><figure><figcaption>One frame</figcaption><img id="one" alt="Single stochastic sample"></figure><figure><figcaption>Frame average</figcaption><img id="accum" alt="Accumulated stochastic samples"></figure><figure><figcaption>Integrated field</figcaption><img id="expect" alt="Expected appearance"></figure></div>
+<div class="read" id="uncertainty"></div></div>
+<div class="box"><h2>Two different sources of error</h2><p id="convergence"></p><p class="note">Accumulation reduces sampling noise. Missing gaps in the field persist. The geometry uses supersampling, so differences here also include the choice of one pixel-centre ray.</p></div>
+</section>
+<section id="motion" hidden><div class="box"><div class="row"><h2>History during a pan</h2><label>Random key<select id="sequence"><option value="varying">Fresh each frame</option><option value="anchored">Object-space hash</option></select></label></div>
+<p>After eight still frames, the camera pans behind a strip, then reverses as the strip disappears. Both filters give the current sample ⅛ of the weight. The middle one resets history when foreground visibility changes.</p>
+<div class="play"><button id="play">Play</button><input type="range" min="0" max="39" value="16" id="time" aria-label="Motion frame"><span id="frame"></span></div>
+<div class="gallery"><figure><figcaption>Raw sample</figcaption><img id="raw" alt="Raw first hits"></figure><figure><figcaption>With reset</figcaption><img id="filtered" alt="Filtered with rejection"></figure><figure><figcaption>Without reset</figcaption><img id="unchecked" alt="Filtered without rejection"></figure></div>
+<div class="read" id="change"></div></div>
+<div class="box"><h2>How to read this test</h2><p class="note">Reprojection is exact for integer pixel pans. Watch the centre after frame 15. A persistent random pattern can survive averaging unchanged. Fresh samples trade that pattern for flicker. The third panel visualizes the sky channel, so a solid foreground appears green there.</p><p class="note" id="history"></p></div>
+</section>
+<footer>RAMI-V · Järvselja &nbsp; / &nbsp; Foliage only &nbsp; / &nbsp; Flat colours, orthographic rays &nbsp; / &nbsp; Local review copy<br>Light views show the projected shadow footprint. All results here use the CPU reference tool.</footer>
+</main>
+<script>
+const db=__CAPTURES__;
+const $=id=>document.getElementById(id), species=()=>$('species').value, tree=()=>db[species()];
+const names={scalar:'Continuous',axial:'Three axes',random:'First hit',cutoff:'50% cutoff',hashed:'Frozen random',sparse:'Sparse continuous'};
+const pp=n=>(n>0?'+':'')+n.toFixed(2)+' pp',pct=n=>(n*100).toFixed(2)+'%',cm=n=>+(100*n).toFixed(2)+' cm';
+const option=(s,t,v)=>s.add(new Option(t,v)), decode=s=>{let a=Uint8Array.from(atob(s),c=>c.charCodeAt(0)),d=new DataView(a.buffer);return Array.from({length:a.length/2},(_,i)=>d.getUint16(2*i,true)/65535)};
+let tab='a',timer,point,active;
+function reset(){
+  const t=tree(),s=$('cell'),budget=tab==='b',prev=$('method').value;
+  s.replaceChildren();
+  Object.values(t.groups).filter(g=>g.shift===0&&t.groups[g.edge+'-0.5']).sort((a,b)=>b.edge-a.edge).forEach(g=>option(s,cm(g.edge),g.edge));
+  s.value=t.anchor;
+  $('cellLabel').hidden=$('shiftLabel').hidden=budget;
+  $('method').replaceChildren();
+  for(let k of (budget?['scalar','sparse','hashed','cutoff']:['scalar','axial','random','hashed','cutoff'])) option($('method'),names[k],k);
+  $('method').value=budget?'sparse':(prev&&prev!=='sparse'?prev:'scalar');
+  render();
+}
+function pixels(canvas,w,h,data){
+  canvas.width=w;canvas.height=h;let c=canvas.getContext('2d'),im=c.createImageData(w,h);
+  for(let i=0;i<w*h;i++)im.data.set([...data(i),255],4*i);
+  c.putImageData(im,0,0);
+}
+function inspect(i){
+  let {w,h,x,y}=active;
+  let a=i%w,b=Math.floor(i/w);
+  document.querySelectorAll('figure i').forEach(mark=>{mark.style.left=((a+.5)/w*100)+'%';mark.style.top=((b+.5)/h*100)+'%'});
+  $('inspect').textContent='Pixel ('+a+', '+b+')   ·   Geometry '+pct(x[i])+'   ·   Candidate '+pct(y[i])+'   ·   '+pp((y[i]-x[i])*100);
+}
+function study(){
+  let t=tree(),v=$('view').value,r=t.refs[v],key=$('method').value,limit=+$('scale').value,budget=tab==='b';
+  let {width:w,height:h}=r.grid;
+  let [coarse,fine,mask]=species()==='TICO5'?[.2,.09,.0555]:[.1,.035,.0275];
+  let group=k=>t.groups[budget?((k==='scalar'?coarse:k==='sparse'?fine:mask)+'-0'):$('cell').value+'-'+$('shift').value];
+  let entry=k=>group(k).views[v][k],m=entry(key);
+  let x=decode(r.sky),y=decode(m.sky||group(key).views[v].scalar.sky);
+  let flat=s=>[33+s*170,76+s*154,59+s*191];
+  pixels($('ref'),w,h,i=>flat(x[i]));pixels($('test'),w,h,i=>flat(y[i]));
+  pixels($('error'),w,h,i=>{let q=(y[i]-x[i])*100/limit,d=Math.min(1,Math.abs(q));return q<0?[19+45*d,31+103*d,37+197*d]:[19+233*d,31+105*d,37+35*d]});
+  $('refMean').textContent=pct(r.mean)+' sky';
+  $('title').innerHTML=names[key]+' <span>'+pct(m.mean)+' sky</span>';
+  $('bias').textContent=pp(m.metrics.signed_pp);
+  point=m.worst.y*w+m.worst.x;active={w,h,x,y};inspect(point);
+  $('caption').textContent=budget?'Within '+entry('scalar').size.toLocaleString()+' bytes':'Same grid, different reconstructions';
+  $('context').textContent=budget?'Each method has the same upper limit. Bytes include block masks, offsets and material records where used.':group(key).dims.join(' × ')+' cells at '+cm(group(key).edge)+' per side. All methods share the same geometry probes.';
+  $('rows').replaceChildren();
+  for(let o of $('method').options){
+     let k=o.value,d=entry(k),a=d.metrics,tr=$('rows').insertRow();
+     if(k===key)tr.className='selected';
+     let btn=document.createElement('button');btn.textContent=names[k];btn.onclick=()=>{$('method').value=k;study()};btn.setAttribute('aria-pressed',k===key);tr.insertCell().append(btn);
+     for(let value of [cm(group(k).edge),d.size.toLocaleString(),pp(a.signed_pp),a.mae_pp.toFixed(2),a.rms_pp.toFixed(2),a.depth_mae_m==null?'—':cm(a.depth_mae_m),d.steps.toFixed(1)]) tr.insertCell().textContent=value;
+  }
+  $('sampling').textContent=w+' × '+h+' pixels. Each output pixel averages '+(r.grid.samples_per_axis**2).toLocaleString()+' geometry rays and '+m.n**2+' candidate rays. The first-hit image here averages one draw per subpixel. See First hits for single frames.';
+}
+function png(id,data){$(id).src='data:image/png;base64,'+data}
+function still(){
+  const s=tree().still, v=s.snapshots[+$('samples').value];
+  png('one',s.snapshots[0].image);png('accum',v.image);png('expect',s.expected);
+  $('count').textContent=v.frames+' frame'+(v.frames===1?'':'s');
+  $('uncertainty').textContent='RMS against integral   ·   Measured '+v.vs_integral.rms_pp.toFixed(2)+' pp   ·   Predicted '+v.expected_rms_pp.toFixed(2)+' pp';
+  $('convergence').textContent='Mean absolute sky error against geometry is '+v.vs_geometry.mae_pp.toFixed(2)+' pp for this average and '+s.integral_vs_geometry.mae_pp.toFixed(2)+' pp for continuous integration.';
+}
+function motion(){
+  let a=tree().seq[$('sequence').value][+$('time').value];
+  ['raw','filtered','unchecked'].forEach((k,i)=>png(k,a.images[i]));
+  $('frame').textContent='Frame '+a.frame+' / 39   ·   Pan '+a.offset_pixels+' px';
+  $('change').textContent=(a.compared?'Mean reprojected change   ·   Raw '+a.reprojected_change_pp[0].toFixed(2)+' pp   ·   Filtered '+a.reprojected_change_pp[1].toFixed(2)+' pp':'First frame')+'   ·   '+a.revealed+' pixels revealed';
+  $('history').textContent='This frame’s mean difference between the two histories over visible pixels is '+a.unchecked_history_delta_pp.toFixed(2)+' pp. The largest difference is '+a.worst_unchecked_delta_pp.toFixed(2)+' pp.';
+}
+function render(){if(tab==='c')still();else if(tab==='d')motion();else study()}
+function stop(){clearInterval(timer);timer=null;$('play').textContent='Play'}
+for(let id of ['a','b','c','d'])$(id).onclick=()=>{
+  stop();tab=id;
+  document.querySelectorAll('nav button').forEach(btn=>btn.setAttribute('aria-pressed',btn.id===tab));
+  $('study').hidden=tab==='c'||tab==='d';$('motion').hidden=tab!=='d';$('still').hidden=tab!=='c';reset();
+};
+$('play').onclick=()=>{if(timer){stop();return}$('play').textContent='Pause';timer=setInterval(()=>{$('time').value=(+$('time').value+1)%40;motion()},150)};
+$('species').onchange=reset;
+for(let k of ['cell','method','shift','view','scale','samples','sequence','time'])$(k).oninput=render;
+for(let canvas of document.querySelectorAll('canvas'))canvas.onpointermove=canvas.onclick=e=>{
+ const r=canvas.getBoundingClientRect(),{w,h}=active;
+ const x=Math.min(w-1,Math.max(0,Math.floor((e.clientX-r.left)/r.width*w))),y=Math.min(h-1,Math.max(0,Math.floor((e.clientY-r.top)/r.height*h)));
+ inspect(y*w+x);
+};
+$('worst').onclick=()=>inspect(point);
+$('a').click();
+</script>
+</html>
