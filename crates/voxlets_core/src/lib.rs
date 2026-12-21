@@ -1,5 +1,6 @@
 //! Portable foliage fields. Distances and extinction are in specimen units.
 mod clusters;
+pub mod encoding;
 pub use clusters::cluster_grid;
 use glam::{UVec3, Vec3};
 use half::f16;
@@ -286,6 +287,23 @@ impl Voxels {
             .get(level)
             .map(|e| (&self.levels[level + 1], e.as_slice()))
     }
+    /// Capacity of the decoded CPU vectors, including level and score
+    /// descriptors. Excludes the inline Voxels value and allocator overhead.
+    pub fn heap_bytes(&self) -> usize {
+        self.levels.capacity() * size_of::<Level>()
+            + self.errors.capacity() * size_of::<Vec<f32>>()
+            + self
+                .levels
+                .iter()
+                .map(|l| l.words.capacity() * size_of::<u32>())
+                .sum::<usize>()
+            + self
+                .errors
+                .iter()
+                .map(|v| v.capacity() * size_of::<f32>())
+                .sum::<usize>()
+    }
+
     pub fn source_hash(&self) -> [u8; 32] {
         self.source
     }

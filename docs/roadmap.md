@@ -252,6 +252,12 @@ original alpha-masked mesh. This path stays independent of
 - [x] [Match visual quality](matched-cuts.md) for independent coarsest-first
   traversal, two-level cuts and whole mips. Check a held-out view, GPU time,
   steps and warm residency on trees and masked cards.
+- [x] Share storage between indexed and direct draws. Measure [GPU
+  compression](memory.md), moving image errors and streaming peaks.
+- [x] Compare [one level of static aggregates](aggregation.md) with
+  ordinary instances at equal pitch and across calibrated resolutions.
+- [ ] Measure full peak memory with in-flight uploads and acceleration
+  structures. Recheck aggregate decisions on irregular, low-reuse scenes.
 - [ ] Retest coarse alpha cards at the host's actual projected sizes and
   texture mips. Keep the five-pixel filtered branch as a stress case.
 - [ ] Test shared traversal on dedicated ray hardware, including instance

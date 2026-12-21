@@ -63,14 +63,15 @@ depth. No sampled hit persists as an occluder for the next frame.
   transforms that box for each visible placement and level. Reuse the
   allocation and rebuild it for a moving view. The shader reports the
   distance of a real event. Candidate order does not change the seed.
-- **Memory.** Both use a packed copy of resident fields, rebuilt when
-  the buffers change. It added 1,451,288 bytes in the dense stand and
+- **Memory.** The original study used a packed copy of resident fields.
+  It added 1,451,288 bytes in the dense stand and
   4,049,508 in the forest. Camera-only index buffers peaked at 20,564
   and 62,720 bytes for lists, 6,956 and 28,116 for queries. Driver BLAS,
   TLAS and scratch allocations are additional. They have not been sized.
 - **Limits.** A missing ray-query feature, device limits or an oversized
-  binding keeps the ordinary draws for the affected views. Packed and
-  index buffers each have a 64 MiB safety limit. Inspect
+  binding keeps the ordinary draws for the affected views. Today the
+  [shared field allocation](memory.md) uses the device binding and
+  residency limits. Index scratch retains a 64 MiB limit. Inspect
   `VoxletStats::index_fallback_views`. Headless indexed replays reject
   a fallback. The normal plugin does not require ray support.
 

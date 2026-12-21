@@ -76,7 +76,7 @@ impl ClusterTable {
                     },
                     w::BindGroupEntry {
                         binding: 3,
-                        resource: batch.field.as_entire_binding(),
+                        resource: batch.field.binding(),
                     },
                     w::BindGroupEntry {
                         binding: 7,

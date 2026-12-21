@@ -339,6 +339,29 @@ fn main() -> Result<()> {
             );
         }
     }
+    for m in indexed.iter().copied().chain([VoxletTraversal::Auto]) {
+        select(&mut app, m, true);
+        for sparse in [false, true] {
+            let mut settings = app.world_mut().resource_mut::<VoxletSettings>();
+            settings.encoding = VoxletEncoding::Lossless;
+            settings.sparse_directory = sparse;
+            app.update();
+            let state = *app.sub_app(RenderApp).world().resource::<VoxletStats>();
+            ensure!(state.packed_bytes == 0 && state.index_fallback_views == 0);
+            if m != VoxletTraversal::Auto {
+                ensure!(state.indexed_views > 0 && state.shared_bytes > 0);
+            }
+            ensure!(
+                read()? == both,
+                "lossless constant {m:?} changed a slab attachment"
+            );
+        }
+    }
+    {
+        let mut settings = app.world_mut().resource_mut::<VoxletSettings>();
+        settings.encoding = VoxletEncoding::Original;
+        settings.sparse_directory = false;
+    }
     app.world_mut().despawn(a);
     app.world_mut().despawn(b);
     let rear = spawn(app.world_mut(), 41, -1.4);
@@ -635,6 +658,52 @@ fn main() -> Result<()> {
             sky(&data)
         );
     }
+    app.insert_resource(VoxletExperiment::Off);
+    for mode in [VoxletTraversal::Cuts, VoxletTraversal::Auto] {
+        select(&mut app, mode, true);
+        let expected = if mode == VoxletTraversal::Cuts {
+            reference.as_ref().unwrap()
+        } else {
+            &full
+        };
+        for format in [
+            VoxletEncoding::Lossless,
+            VoxletEncoding::HalfRate,
+            VoxletEncoding::Normals8,
+            VoxletEncoding::Compact,
+        ] {
+            let mut flat = None;
+            for sparse in [false, true] {
+                let mut settings = app.world_mut().resource_mut::<VoxletSettings>();
+                settings.encoding = format;
+                settings.sparse_directory = sparse;
+                app.update();
+                let pixels = read()?;
+                if let Some(f) = &flat {
+                    ensure!(&pixels == f, "grouped {mode:?} {format:?} changed a hit");
+                }
+                let different = pixels
+                    .iter()
+                    .zip(expected)
+                    .filter(|(a, b)| (a[0] > 0.) != (b[0] > 0.))
+                    .count();
+                ensure!(
+                    different <= pixels.len() / 1000,
+                    "{format:?} changed {different} first hits"
+                );
+                if format == VoxletEncoding::Lossless {
+                    ensure!(&pixels == expected);
+                }
+                flat = Some(pixels);
+            }
+        }
+    }
+    {
+        let mut s = app.world_mut().resource_mut::<VoxletSettings>();
+        s.encoding = VoxletEncoding::Original;
+        s.sparse_directory = false;
+    }
+    println!("Compressed fields agree across directories, parent substitutions and indexed views.");
     app.insert_resource(VoxletExperiment::Off);
     select(&mut app, VoxletTraversal::Auto, true);
     #[cfg(feature = "cut-study")]

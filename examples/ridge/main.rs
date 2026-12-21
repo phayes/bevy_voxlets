@@ -2,6 +2,9 @@
 mod fields;
 mod hill;
 mod hud;
+#[path = "../common/packing.rs"]
+mod packing;
+mod pressure;
 #[path = "../common/rami.rs"]
 pub mod rami;
 mod sky;
@@ -41,6 +44,8 @@ const HEIGHT: u32 = 900;
     about = "Ridge trail · Space to pause, arrows to scrub, drag to look, WASD and QE to fly. V toggles voxel LOD. O shows the overlook, P visits the pines, H hides the panel, R returns to the trail."
 )]
 struct Args {
+    #[command(flatten)]
+    packing: packing::Packing,
     /// Repository containing assets/local/rami and the generated cache under bakes/.
     #[arg(long, default_value = ".")]
     root: PathBuf,
@@ -56,6 +61,9 @@ struct Args {
     /// Render this view into a PNG without opening a window.
     #[arg(long)]
     capture: Option<PathBuf>,
+    /// Replay cuts and evictions and write frame-by-frame allocation counts.
+    #[arg(long,conflicts_with_all=["capture","bake_only","pine","overlook","voxels"])]
+    stream_report: Option<PathBuf>,
     /// Start above the trail, looking across the slopes.
     #[arg(long)]
     overlook: bool,
@@ -248,7 +256,7 @@ fn main() -> Result<()> {
         (0.0..=1.).contains(&args.at),
         "--at must be between zero and one"
     );
-    let headless = args.capture.is_some() || args.bake_only;
+    let headless = args.capture.is_some() || args.bake_only || args.stream_report.is_some();
     let mut app = App::new();
     let mut plugins = DefaultPlugins.set(RenderPlugin {
         synchronous_pipeline_compilation: headless,
@@ -292,6 +300,7 @@ fn main() -> Result<()> {
     app.finish();
     app.cleanup();
     let w = app.world_mut();
+    args.packing.set(&mut w.resource_mut::<VoxletSettings>());
     let camera = trail::camera(w, headless);
     sky::add(w, camera);
     let mut fields = fields::Fields::new(w, &args.root)?;
@@ -323,6 +332,9 @@ fn main() -> Result<()> {
     });
     apply(w);
     hud::install(&mut app);
+    if let Some(path) = args.stream_report {
+        return pressure::run(&mut app, &path);
+    }
     if let Some(path) = args.capture {
         capture(&mut app, camera, path, args.voxels)?;
     } else {
@@ -393,6 +405,7 @@ fn capture(app: &mut App, camera: Entity, path: PathBuf, only_voxels: bool) -> R
         );
     }
     let stats = app.sub_app(RenderApp).world().resource::<VoxletStats>();
+    println!("{stats:?}");
     ensure!(
         stats.missing_instances == 0 && stats.batches > 0,
         "incomplete volume renderer output"

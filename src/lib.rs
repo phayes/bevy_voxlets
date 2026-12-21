@@ -29,13 +29,15 @@ pub use prepare::study::{CutPlan, CutPolicy, CutTrial};
 pub use probe::VoxletPassProbe;
 pub use render::VoxletWorkProbe;
 use std::sync::Arc;
+pub use voxlets_core::encoding::Encoding as VoxletEncoding;
 pub use voxlets_core::{Fit, Grid, Level, Voxels};
 
 #[derive(Asset, TypePath, Clone)]
-pub struct VoxletAsset(Arc<Voxels>);
+pub struct VoxletAsset(Arc<Voxels>, Arc<voxlets_core::encoding::Profile>);
 impl From<Voxels> for VoxletAsset {
     fn from(data: Voxels) -> Self {
-        Self(Arc::new(data))
+        let profile = voxlets_core::encoding::Profile::new(&data);
+        Self(Arc::new(data), Arc::new(profile))
     }
 }
 impl VoxletAsset {
@@ -270,6 +272,10 @@ pub struct VoxletSettings {
     /// Maximum projected error for coarse substitutions with Cuts.
     /// Zero keeps the original grid in every occupied region.
     pub cut_tolerance: f32,
+    /// Immutable fields are encoded at admission. Changing this invalidates GPU levels only.
+    pub encoding: VoxletEncoding,
+    /// Use grouped masks on mips where they save directory space.
+    pub sparse_directory: bool,
     pub upload_bytes_per_frame: usize,
     pub resident_bytes: usize,
     /// Freeze the stochastic sequence for debugging or cameras without TAA.
@@ -282,6 +288,8 @@ impl Default for VoxletSettings {
             shadow_traversal: VoxletTraversal::Auto,
             opaque_depth_clipping: true,
             cut_tolerance: 0.,
+            encoding: VoxletEncoding::Original,
+            sparse_directory: false,
             upload_bytes_per_frame: 4 << 20,
             resident_bytes: 128 << 20,
             temporal_sampling: true,

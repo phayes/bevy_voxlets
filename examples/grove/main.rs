@@ -92,6 +92,10 @@ struct Args {
     #[cfg(feature = "cut-study")]
     #[arg(long, requires = "match_cuts")]
     study_dir: Option<PathBuf>,
+    /// Replay upload encodings with the same jitter, motion and lights.
+    #[cfg(feature = "cut-study")]
+    #[arg(long,requires="pairs",conflicts_with_all=["match_cuts","profile","capture","work"])]
+    compression_dir: Option<PathBuf>,
     /// Count shader work on one extra untimed frame.
     #[arg(long)]
     work: bool,
@@ -356,6 +360,10 @@ fn main() -> Result<()> {
             .clone();
         return matched::run(&mut app, &a, camera, cuts::candidates(&asset, path)?);
     }
+    #[cfg(feature = "cut-study")]
+    if let Some(dir) = &a.compression_dir {
+        return compression::run(&mut app, &a, camera, &trees, dir);
+    }
     let timer = measure::Timer::install(&mut app, device.wgpu_device(), a.pairs > 0)?;
     let mut passes = vec![];
     let mut indices = vec![];
@@ -480,5 +488,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cut-study")]
+mod compression;
 #[cfg(feature = "cut-study")]
 mod matched;

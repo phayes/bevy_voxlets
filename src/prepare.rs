@@ -13,6 +13,8 @@ use bytemuck::{Pod, Zeroable};
 use std::collections::{HashMap, HashSet};
 use wgpu::{Buffer, BufferUsages, util::DeviceExt};
 mod index;
+mod storage;
+use storage::Field;
 #[cfg(feature = "cut-study")]
 pub(crate) mod study;
 
@@ -145,11 +147,12 @@ pub(crate) struct Batch {
     pub index: Option<index::ViewIndex>,
     pub cuts: Option<Buffer>,
     pub decisions: Option<Buffer>,
-    pub parent: Option<Buffer>,
+    pub parent: Option<Field>,
     pub instances: Buffer,
-    pub field: Buffer,
+    pub field: Field,
     pub count: u32,
     pub layout: Layout,
+    pub decoder: usize,
     pub occupied: u32,
     pub tile_capacity: u64,
     pub cluster_count: u32,
@@ -161,16 +164,32 @@ struct CutTable {
     // Union over all regions that can change the sampled field.
     active_bands: u32,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct Codec(VoxletEncoding, bool);
+impl Codec {
+    fn decoder(self) -> usize {
+        if self.1 {
+            2
+        } else {
+            usize::from(self.0 != VoxletEncoding::Original)
+        }
+    }
+    fn plan(self, a: &VoxletAsset, k: usize) -> voxlets_core::encoding::Plan {
+        a.1.plan(&a.data().levels()[k], k, self.0, self.1)
+    }
+}
 struct Resident {
+    codec: Codec,
     asset: VoxletAsset,
     layout: Layout,
-    buffer: Buffer,
+    buffer: Field,
     decisions: Option<CutTable>,
     used: u32,
 }
 #[derive(Resource, Default)]
 pub(crate) struct Cache {
     index: index::Storage,
+    arena: Option<storage::Arena>,
     pub method: VoxletExperiment,
     pub settings: VoxletSettings,
     pub draws: HashMap<Entity, Vec<Batch>>,
@@ -185,8 +204,18 @@ pub struct VoxletStats {
     pub indexed_views: usize,
     /// Requested views that had to use regular draws.
     pub index_fallback_views: usize,
-    /// Packed copy of resident fields for scene traversal, shared by all views.
+    /// Extra indexed field copies. Zero when indexed views share the resident ranges.
     pub packed_bytes: usize,
+    /// Physical field buffer bytes, including alignment, excluding decision tables.
+    pub field_bytes: usize,
+    /// Portion of field_bytes shared between indexed and ordinary views.
+    pub shared_bytes: usize,
+    /// GPU-to-GPU bytes copied when changing resident ranges.
+    pub moved_bytes: usize,
+    /// New field allocations in this frame.
+    pub new_field_bytes: usize,
+    /// Conservative old + new field bytes during replacement (one frame).
+    pub peak_field_bytes: usize,
     /// Tile headers, offsets and candidate lists across views, excluding driver memory.
     pub index_bytes: usize,
     /// Number of procedural boxes submitted across views.
@@ -207,6 +236,10 @@ pub struct VoxletStats {
     pub assets: usize,
     pub resident_levels: usize,
     pub resident_bytes: usize,
+    /// Original mip payloads for the same set of resident levels.
+    pub original_bytes: usize,
+    /// Largest temporary encoded array while admitting a level.
+    pub encode_scratch_bytes: usize,
     /// Bytes by which pinned coarse levels exceed the residency target.
     pub pinned_excess_bytes: usize,
     /// View-instance pairs dropped because no grid fits a GPU storage binding.
@@ -361,6 +394,7 @@ pub(crate) fn prepare(
         if trial.phase == 0 {
             cache.index = default();
             cache.buffers.clear();
+            cache.arena = None;
             cache.choices.clear();
             cache.cuts.clear();
         }
@@ -392,15 +426,21 @@ pub(crate) fn prepare(
         Layout::Cuts(_) => Layout::Regular,
         other => other,
     };
+    // Research layouts have their own lookup tables and retain v3 words.
+    let codec = if scene.method == VoxletExperiment::Off {
+        Codec(scene.settings.encoding, scene.settings.sparse_directory)
+    } else {
+        Codec::default()
+    };
     // An asset can be replaced under the same handle by hot reload.
     cache.buffers.retain(|(id, _), b| {
-        scene
-            .assets
-            .get(id)
-            .is_some_and(|a| Arc::ptr_eq(&b.asset.0, &a.0) && b.layout == field_layout)
+        scene.assets.get(id).is_some_and(|a| {
+            Arc::ptr_eq(&b.asset.0, &a.0) && b.layout == field_layout && b.codec == codec
+        })
     });
     let old = std::mem::take(&mut cache.choices);
     let old_cuts = std::mem::take(&mut cache.cuts);
+    let previous = stats.field_bytes;
     *stats = VoxletStats {
         instances: scene.instances.len(),
         assets: scene.assets.len(),
@@ -487,7 +527,11 @@ pub(crate) fn prepare(
     let mut order: Vec<_> = wanted.difference(&pins).copied().collect();
     let cost = |(id, k): Key| {
         let asset = &scene.assets[&id];
-        asset.bytes(k, field_layout)
+        if codec.decoder() != 0 {
+            codec.plan(asset, k).byte_len()
+        } else {
+            asset.bytes(k, field_layout)
+        }
     };
     order.sort_by_key(|&key| (cost(key), key));
     let mut extra: Vec<_> = parents
@@ -499,6 +543,20 @@ pub(crate) fn prepare(
     order.extend(extra);
     let limit = dev.limits().max_storage_buffer_binding_size as usize;
     let capacity = scene.settings.resident_bytes;
+    // Account for binding alignment independently of actual transfer bytes.
+    // A small streaming reserve limits repacking when a nearly full scene
+    // cycles through many differently sized levels.
+    let indexed = storage::wants_index(cache, dev);
+    let align = if indexed {
+        dev.limits().min_storage_buffer_offset_alignment as usize
+    } else {
+        1
+    };
+    let quota = if indexed && pins.len() > 64 {
+        capacity - capacity / 20
+    } else {
+        capacity
+    };
     let mut reserved = pins
         .iter()
         .copied()
@@ -506,6 +564,16 @@ pub(crate) fn prepare(
         .map(cost)
         .sum::<usize>();
     stats.pinned_excess_bytes = reserved.saturating_sub(capacity);
+    let mut padded = if indexed {
+        pins.iter()
+            .copied()
+            .map(cost)
+            .filter(|&n| n <= limit)
+            .map(|n| n.next_multiple_of(align))
+            .sum()
+    } else {
+        reserved
+    };
     // Reserve the active coarse grids before any refinement. This also
     // handles a budget reduction while all requests are already resident.
     let mut admitted = Vec::new();
@@ -517,7 +585,7 @@ pub(crate) fn prepare(
         let coarse = pins.contains(&key);
         let upload = scene.settings.upload_bytes_per_frame;
         if !coarse
-            && (reserved + n > capacity
+            && (padded + n.next_multiple_of(align) > quota
                 || (!cache.buffers.contains_key(&key)
                     && (upload == 0
                         || (stats.uploaded_bytes != 0 && stats.uploaded_bytes + n > upload))))
@@ -526,6 +594,7 @@ pub(crate) fn prepare(
         }
         if !coarse {
             reserved += n;
+            padded += n.next_multiple_of(align);
         }
         if !cache.buffers.contains_key(&key) {
             stats.uploaded_bytes += n;
@@ -548,7 +617,7 @@ pub(crate) fn prepare(
                 continue;
             };
             let bytes = std::mem::size_of_val(errors);
-            if bytes > limit || reserved + bytes > capacity {
+            if bytes > limit || padded + bytes > quota {
                 continue;
             }
             let old = cache
@@ -574,6 +643,7 @@ pub(crate) fn prepare(
                 }
             };
             reserved += bytes;
+            padded += bytes;
             stats.cut_table_bytes += bytes;
             tables.insert(key, table);
         }
@@ -588,20 +658,37 @@ pub(crate) fn prepare(
     for (age, key) in cold {
         let n = cost(key);
         cache.buffers.get_mut(&key).unwrap().decisions = None;
-        if age >= 120 || reserved + n > capacity {
+        if age >= 120 || padded + n.next_multiple_of(align) > quota {
             cache.buffers.remove(&key);
         } else {
             reserved += n;
+            padded += n.next_multiple_of(align);
         }
     }
+    let mut ranges = storage::arrange(cache, &admitted, cost, &mut stats, dev, &queue);
     for key in admitted {
         let resident = cache.buffers.entry(key).or_insert_with(|| {
             let asset = scene.assets[&key.0].clone();
-            let gpu = buffer(
-                dev,
-                bytemuck::cast_slice(&asset.gpu_words(key.1, field_layout)),
-            );
+            let words = if codec.decoder() != 0 {
+                codec
+                    .plan(&asset, key.1)
+                    .encode(&asset.data().levels()[key.1])
+            } else {
+                asset.gpu_words(key.1, field_layout)
+            };
+            if let std::borrow::Cow::Owned(ref temp) = words {
+                stats.encode_scratch_bytes = stats.encode_scratch_bytes.max(temp.capacity() * 4);
+            }
+            let data = bytemuck::cast_slice(&words);
+            let gpu = if let Some(field) = ranges.remove(&key) {
+                queue.write_buffer(&field.buffer, field.offset, data);
+                field
+            } else {
+                stats.new_field_bytes += data.len();
+                buffer(dev, data).into()
+            };
             Resident {
+                codec,
                 asset,
                 layout: field_layout,
                 buffer: gpu,
@@ -773,6 +860,7 @@ pub(crate) fn prepare(
                 field,
                 count: group.len() as u32,
                 layout: draw_layout,
+                decoder: codec.decoder(),
                 occupied,
                 tile_capacity,
                 cluster_count: if matches!(draw_layout, Layout::Clusters(_)) {
@@ -785,7 +873,14 @@ pub(crate) fn prepare(
         }
     }
     stats.resident_bytes = reserved;
+    stats.field_bytes = stats.shared_bytes.max(reserved - stats.cut_table_bytes);
+    stats.peak_field_bytes = previous + stats.new_field_bytes;
     stats.resident_levels = cache.buffers.len();
+    stats.original_bytes = cache
+        .buffers
+        .iter()
+        .map(|((_, k), r)| r.asset.data().levels()[*k].byte_len())
+        .sum();
 }
 
 #[cfg(test)]

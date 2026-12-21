@@ -1,4 +1,5 @@
 //! Shared controls for production traversal and research comparisons.
+mod packing;
 use anyhow::{Result, ensure};
 use bevy::prelude::App;
 use bevy_voxlets::{VoxletExperiment, VoxletSettings, VoxletStats, VoxletTraversal};
@@ -22,6 +23,8 @@ enum Method {
 
 #[derive(clap::Args, Clone, Copy, Default)]
 pub struct Experiment {
+    #[command(flatten)]
+    packing: packing::Packing,
     /// Traversal policy or a research control. Trace disables clipping.
     #[arg(long, value_enum, default_value = "auto")]
     method: Method,
@@ -91,6 +94,7 @@ impl Experiment {
         );
         app.insert_resource(control);
         let mut settings = app.world_mut().resource_mut::<VoxletSettings>();
+        self.packing.set(&mut settings);
         settings.traversal = method;
         settings.shadow_traversal = if self.scene_shadows {
             method

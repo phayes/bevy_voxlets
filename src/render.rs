@@ -50,7 +50,7 @@ enum Selection {
 #[derive(Resource)]
 struct Pipelines {
     shader: w::ShaderModule,
-    render: [OnceLock<w::RenderPipeline>; 21 + 3 * cfg!(feature = "cut-study") as usize],
+    render: [[OnceLock<w::RenderPipeline>; 21 + 3 * cfg!(feature = "cut-study") as usize]; 3],
     #[cfg(feature = "cut-study")]
     hierarchy: OnceLock<w::ShaderModule>,
     cuts: OnceLock<w::ShaderModule>,
@@ -83,7 +83,7 @@ fn init(mut commands: Commands, d: Res<RenderDevice>) {
         pipelines.get(
             dev,
             camera,
-            Layout::Regular,
+            (Layout::Regular, 0),
             false,
             false,
             Selection::PerStep,
@@ -101,7 +101,7 @@ impl Pipelines {
         &self,
         dev: &w::Device,
         camera: bool,
-        layout: Layout,
+        (layout, decoder): (Layout, usize),
         clip: bool,
         tiles: bool,
         selection: Selection,
@@ -152,7 +152,7 @@ impl Pipelines {
             (Layout::Cuts(_), true) => (16, "bounds", "clipped"),
             (Layout::Cuts(_), false) => (17, "bounds", "shadow"),
         };
-        self.render[index].get_or_init(|| {
+        self.render[decoder][index].get_or_init(|| {
             let cut_shader = match layout {
                 Layout::Cuts(_) => Some((
                     &self.cuts,
@@ -243,7 +243,11 @@ impl Pipelines {
                     module: shader,
                     entry_point: Some(name),
                     compilation_options: w::PipelineCompilationOptions {
-                        constants: if selection == Selection::PerRegion {
+                        constants: if decoder == 2 {
+                            &[("2", 1.), ("3", 1.)]
+                        } else if decoder == 1 {
+                            &[("2", 1.)]
+                        } else if selection == Selection::PerRegion {
                             &[("0", 1.), ("1", 1.)]
                         } else if matches!(layout, Layout::Clusters(_)) {
                             &[("0", 1.)]
@@ -350,7 +354,7 @@ impl Draw<'_> {
             let pipeline = self.pipelines.get(
                 self.device,
                 camera.is_some(),
-                item.layout,
+                (item.layout, item.decoder),
                 depth.is_some(),
                 tile.is_some(),
                 selection,
@@ -368,7 +372,7 @@ impl Draw<'_> {
                 },
                 w::BindGroupEntry {
                     binding: 3,
-                    resource: item.field.as_entire_binding(),
+                    resource: item.field.binding(),
                 },
             ];
             if let Some(c) = &camera {
@@ -410,7 +414,7 @@ impl Draw<'_> {
             if let Some(parent) = &item.parent {
                 entries.push(w::BindGroupEntry {
                     binding: 11,
-                    resource: parent.as_entire_binding(),
+                    resource: parent.binding(),
                 });
             }
             if let Some(decisions) = &item.decisions {

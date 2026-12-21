@@ -12,15 +12,8 @@ pub(crate) struct ViewIndex {
     pub tlas: Option<w::Tlas>,
 }
 
-struct Arena {
-    sources: Vec<(Key, Buffer)>,
-    offsets: HashMap<Key, u32>,
-    packed: Buffer,
-}
-
 #[derive(Default)]
 pub(super) struct Storage {
-    arena: Option<Arena>,
     cube: Option<w::Blas>,
     recycled: HashMap<Entity, w::Tlas>,
 }
@@ -41,54 +34,6 @@ impl Storage {
         }
         draws.clear();
     }
-}
-
-// One storage binding across assets and levels, including simultaneous
-// fade partners. Repack on eviction, admission or replacement, never on
-// mere transform changes. Buffer identity distinguishes hot reloads.
-fn pack(
-    storage: &mut Option<Arena>,
-    resident: &HashMap<Key, Resident>,
-    dev: &w::Device,
-    queue: &w::Queue,
-    limit: usize,
-) -> bool {
-    if storage.as_ref().is_some_and(|a| {
-        a.sources.len() == resident.len()
-            && a.sources
-                .iter()
-                .all(|(k, b)| resident.get(k).is_some_and(|r| r.buffer == *b))
-    }) {
-        return true;
-    }
-    *storage = None;
-    let size: u64 = resident.values().map(|r| r.buffer.size()).sum();
-    if size == 0 || size > limit as u64 {
-        return false;
-    }
-    let packed = dev.create_buffer(&w::BufferDescriptor {
-        label: Some("Voxlets packed scene fields"),
-        size,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut sources = Vec::with_capacity(resident.len());
-    let mut offsets = HashMap::new();
-    let mut encoder = dev.create_command_encoder(&default());
-    let mut cursor = 0;
-    for (&k, r) in resident {
-        offsets.insert(k, (cursor / 4) as u32);
-        sources.push((k, r.buffer.clone()));
-        encoder.copy_buffer_to_buffer(&r.buffer, 0, &packed, cursor, r.buffer.size());
-        cursor += r.buffer.size();
-    }
-    queue.submit([encoder.finish()]);
-    *storage = Some(Arena {
-        sources,
-        offsets,
-        packed,
-    });
-    true
 }
 
 // A single unit box BLAS fits every asset. Expand the broad phase slightly
@@ -269,19 +214,14 @@ pub(super) fn prepare(
         .min(limits.max_buffer_size) as usize)
         .min(SCRATCH_LIMIT);
     let supported = dev.features().contains(w::Features::EXPERIMENTAL_RAY_QUERY);
-    let can_pack = [false, true].into_iter().any(|s| {
-        indexed(s) && (supported || cache.settings.for_view(s) != VoxletTraversal::RayQuery)
-    });
-    if !can_pack || !pack(&mut cache.index.arena, &cache.buffers, dev, queue, limit) {
+    let Some(arena) = cache.arena.as_ref() else {
         stats.index_fallback_views = views
             .iter()
             .filter(|(v, _, s)| indexed(*s) && batches.keys().any(|(id, _)| id == v))
             .count();
         cache.index = default();
         return;
-    }
-    let arena = cache.index.arena.as_ref().unwrap();
-    stats.packed_bytes = arena.packed.size() as usize;
+    };
     for (view_id, view, shadow) in views {
         if !indexed(shadow) {
             continue;
@@ -290,7 +230,7 @@ pub(super) fn prepare(
         let mut data = Vec::new();
         for (&(v, key), entries) in batches.iter() {
             if v == view_id {
-                let base = arena.offsets[&key];
+                let base = (cache.buffers[&key].buffer.offset / 4) as u32;
                 data.extend(entries.iter().map(|i| (base, *i)));
             }
         }
@@ -341,9 +281,10 @@ pub(super) fn prepare(
                 decisions: None,
                 parent: None,
                 instances,
-                field: arena.packed.clone(),
+                field: arena.buffer.clone().into(),
                 count: count as u32,
                 layout: Layout::Regular,
+                decoder: Codec(cache.settings.encoding, cache.settings.sparse_directory).decoder(),
                 occupied: 0,
                 tile_capacity: 0,
                 cluster_count: 0,

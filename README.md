@@ -222,6 +222,30 @@ cut. Ordinary per-view selection remains the default.
 The [earlier experiments](docs/performance-experiments.md) remain
 available as `trace`, `depth`, `tiles`, `clusters`, `cached`, `table` and `splat`.
 
+### GPU memory
+
+Indexed views now share field storage with ordinary draws. The default keeps
+the original record precision. For tighter budgets, try `--encoding compact`
+in `ridge`, `tree`, `grove` or `forest`. The optional `--sparse-directory`
+saves additional bytes at a larger GPU cost. All settings read the same
+bakes. See [resident bytes, quality and streaming peaks](docs/memory.md).
+
+```sh
+cargo run --release --locked --features gpu-bake --example ridge -- --encoding compact
+```
+
+### Static groups experiment
+
+[One generation of aggregate LOD](docs/aggregation.md) compares individual
+fields with groups up to 256. This opt-in study uses the production
+renderer. The pipe and grating control needs no downloaded assets.
+`--quality` runs the field comparison on the CPU. Omit it to time Metal
+or another timestamp-capable GPU on AC power.
+
+```sh
+cargo run --release --locked --features aggregate-study --example groups -- --kind industry --stack --quality
+```
+
 ### GPU check
 
 [`check`](examples/check/main.rs) tests the renderer on a native GPU

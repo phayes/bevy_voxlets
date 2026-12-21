@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
+aggregate-study = []
 default = ["gpu"]
 cut-study = []
 serde = ["dep:serde", "voxlets_core/serde"]

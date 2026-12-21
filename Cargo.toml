@@ -21,6 +21,7 @@ description = "Deferred voxel foliage LOD for Bevy"
 publish = false
 
 [features]
+aggregate-study = ["bake", "cut-study", "voxlets_bake/aggregate-study"]
 default = []
 cut-study = ["dep:anyhow", "voxlets_shaders/cut-study"]
 bake = ["dep:voxlets_bake", "dep:anyhow"]
@@ -74,3 +75,7 @@ version = "0.10"
 [[example]]
 name = "ridge"
 required-features = ["gpu-bake"]
+
+[[example]]
+name = "groups"
+required-features = ["aggregate-study"]

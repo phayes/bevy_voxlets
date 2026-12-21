@@ -8,6 +8,8 @@ import package::scene::{View, Previous, Instance};
 
 @id(0) override LOCAL_LOD:bool=false;
 @id(1) override CACHE_REGION:bool=false;
+@id(2) override PACKED:bool=false;
+@id(3) override GROUPED:bool=false;
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(1) var<uniform> previous:Previous;
 @group(0) @binding(2) var<storage,read> items:array<Instance>;
@@ -109,6 +111,35 @@ fn rate(i:u32,item:Instance,d:vec3f)->f32 {
     let rates=vec3f(unpack2x16float(word(i+4u)),unpack2x16float(word(i+5u)).x);
     return length(rates*d);
 }
+// A mip descriptor contains flags + word stride, constant RGB, the
+// record base and the start of the optional separate half-rate plane.
+// The parent occupies another binding. Offsets keep the binding tag.
+fn descriptor(base:u32)->vec4u {
+    return vec4u(word(base),word(base+1u),word(base+2u),word(base+3u));
+}
+fn compact_rate(i:u32,rank:u32,base:u32,desc:vec4u,item:Instance,d:vec3f)->f32 {
+    if (desc.x&2u)!=0u {
+        if (item.flags&1u)!=0u {
+            let k=vec3f(unpack2x16float(word(i+3u)),unpack2x16float(word(i+2u)).y);
+            return length(k*d);
+        }
+        if (desc.x&4u)!=0u {return unpack2x16float(word(i+2u)).y;}
+        return bitcast<f32>(word(i+3u));
+    }
+    if (desc.x&4u)!=0u {
+        return unpack2x16float(word(base+desc.w+rank/2u))[rank&1u];
+    }
+    return rate(i,item,d);
+}
+fn directory(base:u32,dim:vec3u,q:vec3u)->u32 {
+    let groups=(dim+3u)/4u;
+    let p=q/4u;
+    let h=base+4u+3u*(p.x+groups.x*(p.y+groups.y*p.z));
+    let b=q%4u;
+    let rank=mask_rank_u64(U64(vec2u(word(h),word(h+1u))),b.x+4u*b.y+16u*b.z);
+    if !rank.present {return EMPTY;}
+    return base+word(h+2u)+3u*rank.rank;
+}
 // Zero chooses a fine block. The last region can span half a block.
 struct Projection { scale:f32, w:vec4f }
 fn projection(item:Instance)->Projection {
@@ -188,6 +219,12 @@ fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->
     @if(voxlet_hierarchy) var span=0u;
     @if(voxlet_hierarchy) var first=vec3u(0u);
     let stride=5u+(item.flags & 1u);
+    var fine_info=vec4u(0u);
+    var coarse_info=vec4u(0u);
+    if PACKED {
+        fine_info=descriptor(field);
+        @if(voxlet_cuts) coarse_info=descriptor(PARENT);
+    }
     var budget=-log(1.-draw(seed));
     for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
         let c=vec3u(cell);
@@ -233,7 +270,16 @@ fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->
             header=owner&0x3fffffffu;
             coarse=(owner>>30u)!=0u;
         }
-        let mask=vec2u(word(header),word(header+1u));
+        let info=select(fine_info,coarse_info,coarse);
+        let base=select(field,PARENT,coarse);
+        if PACKED {
+            header+=4u;
+            if GROUPED && (info.x&8u)!=0u {
+                header=directory(base,select(blocks_dim,groups,coarse),select(q,q/2u,coarse));
+            }
+        }
+        var mask=vec2u(0u);
+        if !GROUPED || header!=EMPTY {mask=vec2u(word(header),word(header+1u));}
         let empty=(mask.x|mask.y)==0u;
         @if(voxlet_counts) visits+=vec4u(1u,u32(empty),u32(coarse),0u);
         @if(voxlet_cuts) let jump=select(1,2,coarse||(membership&(band<<8u))==0u);
@@ -251,9 +297,18 @@ fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->
         let bit=sub.x+4u*sub.y+16u*sub.z;
         let found=mask_rank_u64(U64(mask),bit);
         if found.present && exit>entry {
-            @if(!voxlet_hierarchy) let i=select(payload,PARENT+3u*count,coarse)+stride*(word(header+2u)+found.rank);
-            @if(voxlet_hierarchy) let i=word(header+2u)+stride*found.rank;
-            let k=rate(i,item,d);
+            let rank=word(header+2u)+found.rank;
+            var i=0u;
+            var k=0.;
+            if PACKED {
+                // Use a virtual colour word just before a constant-colour record.
+                i=base+info.z+(info.x>>8u)*rank-(info.x&1u);
+                k=compact_rate(i,rank,base,info,item,d);
+            } else {
+                @if(!voxlet_hierarchy) i=select(payload,PARENT+3u*count,coarse)+stride*rank;
+                @if(voxlet_hierarchy) i=word(header+2u)+stride*found.rank;
+                k=rate(i,item,d);
+            }
             let tau=k*(exit-entry);
             if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}
             budget-=tau;
@@ -274,12 +329,20 @@ fn oct(n:vec3f)->u32{
     let v=vec2u(round((select(a,b,n.z<0.)*0.5+0.5)*4095.));
     return v.x|(v.y<<12u);
 }
-fn normal(hit:Hit,item:Instance,seed:u32)->vec3f {
-    let i=hit.offset;
+fn factor(i:u32,flags:u32)->mat3x3f {
+    if PACKED && (flags&2u)!=0u {
+        let first=word(i+1u);
+        let diag=unpack4x8unorm(first).xyz*(255./254.);
+        let off=vec3f(unpack4x8snorm(first).w,unpack4x8snorm(word(i+2u)).xy);
+        return mat3x3f(vec3f(diag.x,off.xy),vec3f(0.,diag.y,off.z),vec3f(0.,0.,diag.z));
+    }
     let a=unpack2x16float(word(i+1u));
     let b=unpack2x16float(word(i+2u));
     let c=unpack2x16float(word(i+3u));
-    let l=mat3x3f(vec3f(a,b.x),vec3f(0.,b.y,c.x),vec3f(0.,0.,c.y));
+    return mat3x3f(vec3f(a,b.x),vec3f(0.,b.y,c.x),vec3f(0.,0.,c.y));
+}
+fn normal(hit:Hit,item:Instance,seed:u32,flags:u32)->vec3f {
+    let l=factor(hit.offset,flags);
     // Nibe's SGGX visible-normal construction with a pre-factored matrix.
     let basis=orthonormal_basis(normalize((-hit.dir)*l));
     let u=vec2f(draw(seed^0x723de134u),draw(seed^0xe729ab11u));
@@ -305,15 +368,18 @@ struct Output {
     @builtin(frag_depth) z:f32, @location(0) g:vec4u,
     @location(1) route:u32, @location(2) n:vec4f, @location(3) motion:vec2f,
 }
-fn shade(item:Instance,hit:Hit,seed:u32)->Output {
+fn shade(item:Instance,hit:Hit,seed:u32,field:u32)->Output {
     @if(voxlet_counts && !voxlet_index) record(hit);
     if hit.offset==EMPTY {discard;}
     let pos=item.model*vec4f(hit.pos,1.);
     let clip=view.clip*pos;
     if clip.z<0. || clip.z>clip.w {discard;}
     let velocity=screen(view.stable*pos)-screen(previous.stable*item.old*vec4f(hit.pos,1.));
-    let n=normal(hit,item,seed);
-    let base=unpack4x8unorm(word(hit.offset)).xyz;
+    var flags=0u;
+    if PACKED { flags=word(field); }
+    let n=normal(hit,item,seed,flags);
+    let color=select(hit.offset,field+1u,PACKED&&(flags&1u)!=0u);
+    let base=unpack4x8unorm(word(color)).xyz;
     let g=vec4u(pack4x8unorm(vec4f(pow(base,vec3f(1./2.2)),0.82)),item.material.x,
         item.material.y,oct(n)|(6u<<24u));
     return Output(clip.z/clip.w,g,1u,vec4f(n*0.5+0.5,1.),velocity);
@@ -322,14 +388,14 @@ fn shade(item:Instance,hit:Hit,seed:u32)->Output {
     let item=items[v.id];
     if !owns(item,v.p.xy,item.phase) {discard;}
     let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
-    return shade(item,trace(v.id,item,v.p.xy,seed,0.,0u),seed);
+    return shade(item,trace(v.id,item,v.p.xy,seed,0.,0u),seed,0u);
 }
 @fragment fn clipped(v:Vertex)->Output {
     let item=items[v.id];
     if !owns(item,v.p.xy,item.phase) {discard;}
     let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
     let stop_z=textureLoad(previous_depth,vec2i(v.p.xy),0);
-    return shade(item,trace(v.id,item,v.p.xy,seed,stop_z,0u),seed);
+    return shade(item,trace(v.id,item,v.p.xy,seed,stop_z,0u),seed,0u);
 }
 @fragment fn shadow(v:Vertex)->@builtin(frag_depth) f32 {
     let item=items[v.id];
@@ -375,7 +441,7 @@ fn splat(v:Vertex,item:Instance,seed:u32)->Hit {
     let item=items[v.id];
     if !owns(item,v.p.xy,item.phase){discard;}
     let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
-    return shade(item,splat(v,item,seed),seed);
+    return shade(item,splat(v,item,seed),seed,0u);
 }
 @fragment fn splat_shadow(v:Vertex)->@builtin(frag_depth) f32 {
     let item=items[v.id];
@@ -467,7 +533,7 @@ fn nearest(v:Vertex,light:bool,stop:f32)->Winner {
 @if(voxlet_index) @fragment fn scene_camera(v:Vertex)->Output {
     let winner=nearest(v,false,textureLoad(previous_depth,vec2i(v.p.xy),0));
     if winner.id==EMPTY {discard;}
-    return shade(items[winner.id],winner.hit,winner.seed);
+    return shade(items[winner.id],winner.hit,winner.seed,index_words[1u+winner.id]);
 }
 @if(voxlet_index) @fragment fn scene_shadow(v:Vertex)->@builtin(frag_depth) f32 {
     let winner=nearest(v,true,0.);
@@ -478,5 +544,5 @@ fn nearest(v:Vertex,light:bool,stop:f32)->Winner {
 @if(voxlet_index) @fragment fn unclipped_scene_camera(v:Vertex)->Output {
     let winner=nearest(v,false,0.);
     if winner.id==EMPTY {discard;}
-    return shade(items[winner.id],winner.hit,winner.seed);
+    return shade(items[winner.id],winner.hit,winner.seed,index_words[1u+winner.id]);
 }

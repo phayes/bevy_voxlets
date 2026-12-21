@@ -1,6 +1,8 @@
 //! Bake reusable, object-space foliage LODs from indexed geometry.
 //! Both backends use the same input, candidate cells, sampling sequence and asset format.
 mod accel;
+#[cfg(feature = "aggregate-study")]
+pub mod aggregate;
 mod cpu;
 mod options;
 pub use options::{BakeOptions, BakePlan, BakeTags, TagOptions};
