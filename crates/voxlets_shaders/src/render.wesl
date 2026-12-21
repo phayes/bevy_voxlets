@@ -178,6 +178,11 @@ fn select_regions(@builtin(global_invocation_id) tid:vec3u){
 
 // Each lane keeps its own first event. A scalar pass uses the exact same
 // intervals and decoding, with only lane zero live after specialization.
+// Online proxy fitting needs exact segment attenuation and an entry
+// material even when all four stochastic lanes miss a translucent cell.
+// This state is stripped from all renderer builds.
+@if(voxlet_proxy) struct Transfer { tau:f32, first:f32, offset:u32 }
+@if(voxlet_proxy) var<private> transfer:Transfer;
 struct Events { offsets:vec4u, distances:vec4f }
 // A local ray has unit direction. Bounds are relative to item.lower.
 // stop is a distance from ray.o in those same units, including for shear.
@@ -208,7 +213,8 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
     let up=max(a,b);
     var entry=max(0.,max(lo.x,max(lo.y,lo.z)));
     // The caller still tests exact depth for ties and sub-cell contacts.
-    let limit=region_bounds.stop+max(h*0.001,abs(region_bounds.stop)*0.00002);
+    @if(voxlet_proxy) let limit=region_bounds.stop;
+    @if(!voxlet_proxy) let limit=region_bounds.stop+max(h*0.001,abs(region_bounds.stop)*0.00002);
     let end=min(limit,min(up.x,min(up.y,up.z)));
     if entry>=end {return miss;}
     let dims=vec3i(item.dims);
@@ -220,7 +226,7 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
     let prefix=field;
     let payload=prefix+3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
     @if(!voxlet_table) var metric:Projection;
-    @if(!voxlet_table) if LOCAL_LOD {metric=projection(item);}
+    @if(!voxlet_table && !voxlet_proxy) if LOCAL_LOD {metric=projection(item);}
     @if(!voxlet_table) var last=EMPTY;
     var choice=0u;
     @if(voxlet_cuts) let band=instance_cuts[instance];
@@ -235,7 +241,7 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
         fine_info=descriptor(field);
         @if(voxlet_cuts) coarse_info=descriptor(PARENT);
     }
-    var budget=-log(1.-draw(seed));
+    @if(!voxlet_proxy) var budget=-log(1.-draw(seed));
     var lanes=vec4f(0.);
     if multi {lanes=-log(1.-fract(draw(seed)+vec4f(0.,0.25,0.5,0.75)));}
     for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
@@ -243,7 +249,7 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
         let q=c/4u;
         var header=prefix+3u*(q.x+blocks_dim.x*(q.y+blocks_dim.y*q.z));
         var coarse=false;
-        if LOCAL_LOD {
+        @if(!voxlet_proxy) if LOCAL_LOD {
             let region=q/2u;
             let id=region.x+groups.x*(region.y+groups.y*region.z);
             @if(voxlet_table) choice=read_headers[instance*count+id];
@@ -335,6 +341,10 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
                 k=rate(i,item,d);
             }
             let tau=k*(exit-entry);
+            @if(voxlet_proxy) if tau>0. {
+                transfer.tau+=tau;
+                if transfer.offset==EMPTY {transfer.offset=i; transfer.first=entry;}
+            }
             if multi {
                 // A zero rate cannot win. Keep division finite even for
                 // lanes whose tentative distance will be discarded.
@@ -342,11 +352,12 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
                 (*events).offsets=select((*events).offsets,vec4u(i),won);
                 let distance=entry+lanes/select(1.,k,k>0.);
                 (*events).distances=select((*events).distances,distance,won);
-                if all((*events).offsets!=vec4u(EMPTY)) {break;}
+                @if(!voxlet_proxy) if all((*events).offsets!=vec4u(EMPTY)) {break;}
                 lanes-=vec4f(tau);
             } else {
-                if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}
-                budget-=tau;
+                // Support-only proxy probes need no material samples.
+                @if(!voxlet_proxy) if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}
+                @if(!voxlet_proxy) budget-=tau;
             }
         }
         if exit>=end {break;}

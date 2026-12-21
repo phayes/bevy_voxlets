@@ -118,7 +118,7 @@ fn split_sah(items: &mut [(Bounds, u32)]) -> Option<usize> {
     Some(n)
 }
 
-fn tree(nodes: &mut Vec<Node>, mut items: Items, sah: bool) -> (u32, u32, Bounds) {
+pub(crate) fn tree(nodes: &mut Vec<Node>, mut items: Items, sah: bool) -> (u32, u32, Bounds) {
     fn emit(
         nodes: &mut Vec<Node>,
         base: u32,

@@ -452,6 +452,7 @@ type Views<'w, 's> = Query<
 pub(crate) fn prepare(
     scene: Res<Scene>,
     frame: Res<bevy::diagnostic::FrameCount>,
+    #[cfg(feature = "far-mesh")] handoff: Option<Res<crate::ProxyHandoff>>,
     mut cache: ResMut<Cache>,
     mut stats: ResMut<VoxletStats>,
     (device, queue): (Res<RenderDevice>, Res<bevy::render::renderer::RenderQueue>),
@@ -531,6 +532,15 @@ pub(crate) fn prepare(
             .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse());
         for (index, item) in scene.instances.iter().enumerate() {
             if shadow && !item.shadows {
+                continue;
+            }
+            #[cfg(feature = "far-mesh")]
+            if !shadow
+                && handoff
+                    .as_ref()
+                    .and_then(|h| h.tags.get(&item.entity))
+                    .is_some_and(|&tag| tag >> 16 == 0)
+            {
                 continue;
             }
             let clip = vp * item.model;
@@ -868,10 +878,23 @@ pub(crate) fn prepare(
                 &mut stats.camera_level
             };
             *level = Some(level.map_or(k, |old| old.min(k)));
+            let instance = item.gpu(l, proxy, mix, r.phase, r.shift);
+            #[cfg(feature = "far-mesh")]
+            let instance = if !r.shadow
+                && let Some(&tag) = handoff.as_ref().and_then(|h| h.tags.get(&item.entity))
+            {
+                GpuInstance {
+                    flags: (instance.flags & 65535) | (tag & 0xffff0000),
+                    seed: crate::ProxyHandoff::seed(instance.seed, tag),
+                    ..instance
+                }
+            } else {
+                instance
+            };
             batches
                 .entry((r.view, (item.id, k)))
                 .or_default()
-                .push(item.gpu(l, proxy, mix, r.phase, r.shift));
+                .push(instance);
         }
     }
     cache

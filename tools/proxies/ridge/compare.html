@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wooded Ridge · Voxlets</title>
+<style>
+:root{font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#eaf2ef;background:#10201f;color-scheme:dark;--line:#354b48;--accent:#99e8bc;--dim:#adc0bc}
+*{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:0 auto;padding:35px 24px 58px}
+header,.row,.bar,.tabs,figcaption,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.bar,footer,figcaption{justify-content:space-between}header{border-bottom:1px solid var(--line);padding-bottom:18px}
+.brand{letter-spacing:.18em;color:var(--accent);font-size:12px;font-weight:700}
+small,.muted,footer{font-size:13px;color:var(--dim)}h1{font-size:clamp(27px,4.1vw,47px);line-height:1.1;letter-spacing:-.035em;margin:23px 0 10px;font-weight:620}
+h2{font-weight:580;font-size:21px;margin:0}p{margin:8px 0 16px;color:var(--dim)}
+button,select{cursor:pointer;color:#ecf1ed;background:#1d3431;border:1px solid #3a5350;padding:8px 13px;font:inherit;font-size:14px;border-radius:7px}
+button:hover,select:hover{border-color:var(--accent)}button[aria-pressed=true]{color:#0b2b21;background:var(--accent);border-color:var(--accent);font-weight:600}
+.bar{margin:22px 0 14px}.tabs{gap:5px}#sheet{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(325px,100%),1fr));gap:16px 12px}
+figure{margin:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#192e2c}
+figcaption{padding:11px 13px;gap:4px;font-size:14px}figcaption strong{font-weight:580}figcaption span{font-size:13px;font-variant-numeric:tabular-nums;color:var(--dim)}
+figure button{display:flex;align-items:center;justify-content:center;background:#e5ebec;border-radius:0;border:0;padding:0;width:100%;overflow:hidden}
+figure button:focus-visible{outline:3px solid var(--accent);outline-offset:-3px}figure button img{width:min(320px,100%);height:auto;display:block}
+figure[data-active=true]{outline:2px solid var(--accent);outline-offset:1px}figure[data-active=true] strong{color:var(--accent)}
+#detail{padding-top:15px;scroll-margin-top:8px}#wipe{width:100%;height:clamp(265px,50vw,583px);position:relative;overflow:hidden;border-radius:10px;background:#e5ebec;touch-action:none;cursor:ew-resize;--cut:50%}
+#left,#right{position:absolute;inset:0;overflow:hidden}#left{clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+#wipe img{display:block;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);image-rendering:pixelated;pointer-events:none;user-select:none;max-width:none}
+#split{position:absolute;inset:0;opacity:0;width:100%;height:100%;margin:0;cursor:ew-resize}
+#divider{position:absolute;top:0;height:100%;width:2px;background:#0d2e25;box-shadow:0 0 0 1px #fff8;left:var(--cut);pointer-events:none}
+#divider::after{content:"↔";font-size:20px;position:absolute;top:50%;left:1px;transform:translate(-50%,-50%);background:#153e33;color:white;line-height:32px;width:34px;text-align:center;border-radius:18px}
+#wipe:focus-within{outline:3px solid var(--accent);outline-offset:3px}
+#score{padding-top:23px}.table{overflow:auto;margin:14px 0}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px;font-variant-numeric:tabular-nums}td,th{text-align:right;font-weight:420;padding:10px 11px;border-bottom:1px solid var(--line)}
+td:first-child,th:first-child{text-align:left}tr[data-active=true]{background:#25433d;color:var(--accent)}th{color:var(--dim);font-size:12px}details{color:var(--dim);font-size:14px;max-width:820px}summary{cursor:pointer;color:var(--accent)}
+footer{border-top:1px solid var(--line);margin-top:32px;padding-top:18px}
+@media(max-width:740px){main{padding:20px 14px}#sheet{grid-template-columns:repeat(2,minmax(0,1fr))}figcaption{padding:8px;font-size:13px}figcaption span{font-size:12px}button,select{font-size:13px;padding:7px 9px}#left-select,#right-select{max-width:40vw}}
+</style>
+</head>
+<body><main>
+<header><span class="brand">VOXLETS &nbsp; / &nbsp; WOODED RIDGE</span><small>Visual study &nbsp;·&nbsp; Metal &nbsp;·&nbsp; Untimed</small></header>
+<h1>How much shape do we need?</h1>
+<p>4,219 trees in 70 groups at 0.6 px/m. Each net uses seven projections spaced 0.5 m apart and a quadratic coverage fit.</p>
+<div class="bar"><nav class="tabs" id="angles" aria-label="View"></nav><small id="note"></small></div>
+<div id="sheet"></div>
+<section id="detail">
+<div class="bar"><h2>Compare the same pixels</h2><div class="tabs" id="zooms"></div></div>
+<div class="bar"><div class="row"><select id="left-select" aria-label="Left image"></select><button id="swap" title="Swap sides" aria-label="Swap sides">⇄</button><select id="right-select" aria-label="Right image"></select></div><small>Drag the divider or use the arrow keys.</small></div>
+<div id="wipe"><div id="right"><img alt=""></div><div id="left"><img alt=""></div><div id="divider"></div><input id="split" type="range" min="0" max="100" value="50" aria-label="Comparison divider"></div>
+<div class="bar"><div class="row" id="crops"></div><small id="status"></small></div>
+</section>
+<section id="score"><h2 id="heading">Image checks</h2>
+<div class="table"><table><thead><tr><th>Grid · chart</th><th>Triangles</th><th>Texels</th><th>Coverage error</th><th>Bias</th><th>Depth error</th><th>RGB error</th><th>Unpublished</th></tr></thead><tbody id="numbers"></tbody></table></div>
+<details><summary>How to read the comparison</summary>
+<p>Each isolated view uses the same coarsest tree fields, orthographic projection and light for every method. The resolved images average eight phases with four samples per pixel. The overhead view aligns with the 32 m group grid. Low sun changes the lighting of the oblique view. The two pan views move the camera to the right in half-pixel steps.</p>
+<p>Coverage error sums the absolute difference in blocked fraction at each pixel and divides by total reference coverage. Bias measures the signed difference in total coverage. Depth error averages absolute differences in expected first-hit depth, weighted by shared coverage. Gaps can expose distant trees. This error includes those visibility changes. RGB error is the mean absolute difference in linear foreground radiance per channel, divided by reference coverage. An unpublished group keeps its individual Voxlets. Captures require every net to be ready.</p>
+<p>Triangle and texel counts come from published GPU draws. A texel is a fitted material sample, separate from the finer source projections. Magnification enlarges captured pixels. The optional scene view uses the perspective Bevy camera with terrain, ground cover and temporal antialiasing. The table applies to the isolated views.</p>
+</details></section>
+<footer><span>Wooded Ridge &nbsp; · &nbsp; TICO5 linden and PISY5 Scots pine</span><span>Tree models adapted from JRC RAMI data</span></footer>
+</main>
+<script>
+const data=/*CAPTURES*/[];
+const $=s=>document.querySelector(s);
+const fmt=n=>Number(n).toLocaleString('en-US');
+const names={oblique:'Oblique 48°',low:'Low 7°',top:'Overhead',relit:'Low sun',pan:'Pan ½ px',step:'Pan 1 px'};
+if(data[0].images.deferred)names.deferred='Bevy scene';
+let view='oblique',a=0,b=3,zoom=3,region=0;
+const has=i=>Boolean(data[i].images[view]);
+function tabs(root,choices,selected,set){
+ const el=$(root);el.replaceChildren();
+ for(const [key,text] of choices){const button=document.createElement('button');button.textContent=text;
+ button.setAttribute('aria-pressed',key===selected);button.onclick=()=>set(key);el.appendChild(button)}
+}
+function update(){
+ if(!has(a))a=0;if(!has(b))b=3;
+ const scene=view==='deferred';
+ tabs('#angles',Object.entries(names),view,v=>{view=v;region=0;update()});
+ $('#note').textContent=scene?'Perspective · 1,600 × 900':'Tree layer · 320 × 256';
+ $('#sheet').replaceChildren();
+ for(const [i,it] of data.entries()){
+  if(!has(i))continue;
+  const card=document.createElement('figure');card.dataset.active=i===b;
+  const img=new Image();img.src=it.images[view];img.alt=names[view]+' · '+it.label;
+  const open=document.createElement('button');open.setAttribute('aria-label','Compare '+it.label);
+  open.onclick=()=>{if(i===a)a=b;b=i;update();$('#detail').scrollIntoView({block:'start'})};
+  open.appendChild(img);
+  const count=i?fmt(it.triangles)+' triangles':'Reference';
+  card.innerHTML='<figcaption><strong>'+it.label+'</strong><span>'+count+'</span></figcaption>';
+  card.appendChild(open);$('#sheet').appendChild(card)
+ }
+ for(const side of ['left','right']){
+  const n=side==='left'?a:b;
+  const select=$('#'+side+'-select');select.replaceChildren();
+  data.forEach((it,i)=>{if(has(i))select.add(new Option(it.label,i,false,i===n))});
+  select.onchange=()=>{if(side==='left')a=+select.value;else b=+select.value;update()};
+  const img=$('#'+side+' img');img.src=data[n].images[view];img.alt=data[n].label;
+  img.style.width=((scene?1600:320)*zoom)+'px';
+  const offset=view==='low'?17:60;
+  img.style.top='calc(50% + '+(region===1?offset*zoom:region===2?-offset*zoom:0)+'px)';
+ }
+ tabs('#zooms',[1,2,3,5,8].map(v=>[v,v+'×']),zoom,v=>{zoom=v;update()});
+ tabs('#crops',[[0,'Centre'],[1,'Upper ridge'],[2,'Lower slope']],region,v=>{region=v;update()});
+ $('#status').textContent=names[view]+' · '+zoom+'× magnification';
+ $('#score').hidden=scene;
+ if(!scene){
+  $('#heading').textContent='Compared with individual Voxlets · '+names[view];
+  $('#numbers').innerHTML=data.slice(1).map((n,j)=>{
+   const v=n.views[view];
+   const row=[n.label,fmt(n.triangles),fmt(n.texels),v.coverage.toFixed(2)+'%',(v.bias>0?'+':'')+v.bias.toFixed(2)+'%',v.depth.toFixed(2)+' m',v.rgb.toFixed(2)+'%',n.unpublished??0];
+   return '<tr data-active="'+(j+1===b)+'"><td>'+row.join('</td><td>')+'</td></tr>'}).join('');
+ }
+}
+$('#swap').onclick=()=>{[a,b]=[b,a];update()};
+$('#split').oninput=e=>$('#wipe').style.setProperty('--cut',e.target.value+'%');
+if(data.length)update();
+</script></body></html>

@@ -1,0 +1,915 @@
+use super::*;
+#[test]
+fn proxy_shaders_validate() {
+    for text in [
+        BAKE,
+        DRAW,
+        DEFERRED_DRAW,
+        paint::PAINT,
+        include_str!(concat!(env!("OUT_DIR"), "/reserve.wgsl")),
+        include_str!(concat!(env!("OUT_DIR"), "/reserve_subgroups.wgsl")),
+        include_str!(concat!(env!("OUT_DIR"), "/paint_reference.wgsl")),
+    ] {
+        let m = naga::front::wgsl::parse_str(text)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(text)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::MULTISAMPLED_SHADING
+                | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+                | naga::valid::Capabilities::SUBGROUP,
+        )
+        .validate(&m)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(text)));
+    }
+    assert_eq!(size_of::<Grid>(), 208);
+    assert_eq!(size_of::<Camera>(), 192);
+}
+
+use voxlets_core::{
+    Fit, Level, Voxels,
+    encoding::{Encoding, Profile},
+};
+const SIZE: u32 = 16;
+fn snapshot(
+    d: &w::Device,
+    mesh: &Mesh,
+    samples: u32,
+    e: &mut w::CommandEncoder,
+    depth_clear: f32,
+) -> w::Buffer {
+    let extent = w::Extent3d {
+        width: SIZE,
+        height: SIZE,
+        depth_or_array_layers: 1,
+    };
+    let texture = |format, usage, sample_count| {
+        d.create_texture(&w::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count,
+            dimension: w::TextureDimension::D2,
+            format,
+            usage: w::TextureUsages::RENDER_ATTACHMENT | usage,
+            view_formats: &[],
+        })
+    };
+    let output = texture(w::TextureFormat::Rgba8Unorm, w::TextureUsages::COPY_SRC, 1);
+    let final_view = output.create_view(&Default::default());
+    let msaa = (samples > 1).then(|| {
+        texture(
+            w::TextureFormat::Rgba8Unorm,
+            w::TextureUsages::empty(),
+            samples,
+        )
+        .create_view(&Default::default())
+    });
+    let depth = texture(
+        w::TextureFormat::Depth32Float,
+        w::TextureUsages::empty(),
+        samples,
+    );
+    {
+        let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: msaa.as_ref().unwrap_or(&final_view),
+                depth_slice: None,
+                resolve_target: msaa.as_ref().map(|_| &final_view),
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                view: &depth.create_view(&Default::default()),
+                depth_ops: Some(w::Operations {
+                    load: w::LoadOp::Clear(depth_clear),
+                    store: w::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        mesh.draw(&mut pass);
+    }
+    let read = d.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: 256 * u64::from(SIZE + 1),
+        mapped_at_creation: false,
+        usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
+    });
+    e.copy_buffer_to_buffer(&mesh.control, 0, &read, 0, 64);
+    e.copy_texture_to_buffer(
+        output.as_image_copy(),
+        w::TexelCopyBufferInfo {
+            buffer: &read,
+            layout: w::TexelCopyBufferLayout {
+                offset: 256,
+                bytes_per_row: Some(256),
+                rows_per_image: None,
+            },
+        },
+        extent,
+    );
+    read
+}
+fn readback(
+    d: &w::Device,
+    q: &w::Queue,
+    e: w::CommandEncoder,
+    read: w::Buffer,
+) -> Result<([u32; 16], Vec<[u8; 4]>)> {
+    q.submit([e.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    read.slice(..)
+        .map_async(w::MapMode::Read, move |r| tx.send(r).unwrap());
+    d.poll(w::PollType::wait_indefinitely())?;
+    rx.recv()??;
+    let mapped = read.slice(..).get_mapped_range()?;
+    let counts = bytemuck::pod_read_unaligned(&mapped[..64]);
+    let rgba = mapped[256..]
+        .as_chunks::<256>()
+        .0
+        .iter()
+        .flat_map(|row| row[..SIZE as usize * 4].as_chunks::<4>().0.iter().copied())
+        .collect();
+    Ok((counts, rgba))
+}
+
+fn resident(d: &w::Device, packed: bool, gap: bool) -> Result<[w::Buffer; 3]> {
+    let level = |size: u32, edge: f32, rgb: u32, cut: bool| {
+        let grid = voxlets_core::Grid {
+            lower: Vec3::ZERO,
+            edge,
+            dims: UVec3::splat(size),
+        };
+        Level::pack(
+            grid,
+            Fit::Scalar,
+            (0..grid.cells())
+                .filter(|&i| !cut || matches!(grid.coords(i).z, 0 | 3))
+                .map(|i| (i, [rgb, 0x3c00, 0x3c000000, 0x3c000000, 32f32.to_bits(), 0])),
+        )
+    };
+    let fine = level(8, 0.5, 0xff00, false)?;
+    let coarse = level(4, 1., 0xff, gap)?;
+    let asset = Voxels::exact([0; 32], vec![fine, coarse])?;
+    let mut words = Vec::new();
+    let mut levels = vec![1u32, 2];
+    let profile = Profile::new(&asset);
+    for (i, l) in asset.levels().iter().enumerate() {
+        levels.extend([words.len() as u32, i as u32]);
+        if packed {
+            words.extend_from_slice(&profile.plan(l, i, Encoding::Compact, true).encode(l));
+        } else {
+            words.extend_from_slice(l.words());
+        }
+    }
+    let mut item = [0u32; 64];
+    item[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array().map(f32::to_bits));
+    item.copy_within(..16, 16);
+    item[55] = 0.5f32.to_bits();
+    item[56..59].fill(8);
+    item[60] = 23;
+    let upload = |bytes: &[u32]| {
+        d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            usage: w::BufferUsages::STORAGE,
+            contents: bytemuck::cast_slice(bytes),
+        })
+    };
+    Ok([upload(&item), upload(&words), upload(&levels)])
+}
+
+#[test]
+#[ignore = "native GPU correctness only"]
+fn resident_pipeline() -> Result<()> {
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let tile = Tile {
+        world_from_tile: Mat4::IDENTITY,
+        extent: Vec3::splat(4.),
+        cells: UVec3::splat(4),
+        first: 0,
+        count: 1,
+        seed: 73,
+        fade: 0xffff0000,
+    };
+    let settings = Quality {
+        chart_side: 2,
+        bin_capacity: 1,
+        quad_budget: 256,
+        threshold: 0.01,
+        pixels_per_unit: 4.,
+        max_patch_error: 0.01,
+    };
+    let view = View {
+        clip_from_world: Mat4::from_cols(
+            Vec4::X * 0.5,
+            Vec4::Y * 0.5,
+            Vec4::Z * (-0.2),
+            Vec4::new(-1., -1., 0.9, 1.),
+        ),
+        viewport: Vec4::new(0., 0., SIZE as f32, SIZE as f32),
+        toward_sun: Vec3::Z,
+        ambient: 1.,
+        phase: 0,
+        pixel_shift: 0,
+    };
+    let target = Target {
+        color: w::TextureFormat::Rgba8Unorm,
+        depth: w::TextureFormat::Depth32Float,
+        reverse_z: false,
+        samples: 1,
+    };
+    for packed in [false, true] {
+        let renderer = Renderer::new(&d, target, packed, view)?;
+        // A generation with a missing child must suppress the indirect draw.
+        let [instances, blocks, levels] = resident(&d, packed, false)?;
+        let missing = d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            usage: w::BufferUsages::STORAGE,
+            contents: bytemuck::cast_slice(&[0u32; 2]),
+        });
+        for absent in [false, true] {
+            let input = Resident {
+                instances: &instances,
+                blocks: &blocks,
+                levels: if absent { &missing } else { &levels },
+            };
+            // This off-centre box has curved dual cells. Only unchanged
+            // patches may simplify at an extremely close projected size.
+            let mut job = renderer.start(
+                &d,
+                input,
+                Tile {
+                    cells: UVec3::splat(8),
+                    extent: Vec3::splat(8.),
+                    ..tile
+                },
+                Quality {
+                    pixels_per_unit: 128.,
+                    max_patch_error: 0.,
+                    ..settings
+                },
+            )?;
+            let mut e = d.create_command_encoder(&Default::default());
+            while job.advance(&mut e) != Stage::Simplified {}
+            let mesh = job.finish();
+            let read = snapshot(&d, &mesh, 1, &mut e, 1.);
+            let (c, p) = readback(&d, &q, e, read)?;
+            if absent {
+                assert_eq!((c[1], c[6]), (0, 2));
+                assert!(p.iter().all(|p| p[3] == 0));
+            } else {
+                assert_eq!(c[1], 1);
+                assert!(
+                    c[7] < 6 && c[0] > 288,
+                    "curved patches need their original triangles: {c:?}"
+                );
+            }
+        }
+        for (gap, overflow) in [(false, false), (true, false), (false, true)] {
+            renderer.set_view(&q, view)?;
+            let [instances, blocks, levels] = resident(&d, packed, gap)?;
+            let input = Resident {
+                instances: &instances,
+                blocks: &blocks,
+                levels: &levels,
+            };
+            let mut job = renderer.start(
+                &d,
+                input,
+                tile,
+                Quality {
+                    quad_budget: if overflow { 1 } else { 256 },
+                    ..settings
+                },
+            )?;
+            for stage in [
+                Stage::Binned,
+                Stage::Support,
+                Stage::Charts,
+                Stage::Nets,
+                Stage::Simplified,
+            ] {
+                let mut e = d.create_command_encoder(&Default::default());
+                assert_eq!(job.advance(&mut e), stage);
+                let read = snapshot(&d, job.mesh(), 1, &mut e, 1.);
+                let (counts, pixels) = readback(&d, &q, e, read)?;
+                let net = matches!(stage, Stage::Nets | Stage::Simplified) && !overflow;
+                assert_eq!(counts[1], u32::from(net), "{counts:?}");
+                if !net {
+                    assert_eq!(counts[0], 0);
+                    assert!(pixels.iter().all(|p| p[3] == 0));
+                    if overflow && stage == Stage::Simplified {
+                        assert_eq!(counts[6], 1);
+                    }
+                    continue;
+                }
+                if !gap {
+                    assert_eq!(counts[5], 96);
+                    assert_eq!(
+                        counts[0],
+                        if stage == Stage::Nets { 576 } else { 288 },
+                        "{counts:?}"
+                    );
+                }
+                for (i, pixel) in pixels.iter().enumerate() {
+                    assert_eq!(
+                        *pixel,
+                        [255, 0, 0, 255],
+                        "green would indicate a fine mip read. {packed} {gap} {overflow} {stage:?} pixel {i} {counts:?}"
+                    );
+                }
+            }
+            if gap {
+                let side = View {
+                    clip_from_world: view.clip_from_world
+                        * Mat4::from_cols(Vec4::Z, Vec4::X, Vec4::Y, Vec4::W),
+                    ..view
+                };
+                renderer.set_view(&q, side)?;
+                let mut e = d.create_command_encoder(&Default::default());
+                let read = snapshot(&d, job.mesh(), 1, &mut e, 1.);
+                let (_, pixels) = readback(&d, &q, e, read)?;
+                for (i, p) in pixels.iter().enumerate() {
+                    assert_eq!(
+                        p[3],
+                        if (4..12).contains(&(i / 16)) { 0 } else { 255 },
+                        "side gap pixel {i}"
+                    );
+                }
+            }
+            job.mesh().set_fade(&q, 0);
+            let mut e = d.create_command_encoder(&Default::default());
+            let read = snapshot(&d, job.mesh(), 1, &mut e, 1.);
+            assert!(readback(&d, &q, e, read)?.1.iter().all(|p| p[3] == 0));
+        }
+    }
+    Ok(())
+}
+
+// Two nonuniformly stretched placements have a combined optical depth
+// ln(2) through the tile. Force column overflow and use the mirrored frame.
+#[test]
+#[ignore = "native GPU correctness only"]
+fn scaled_coverage_and_opaque_reverse_depth() -> Result<()> {
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let grid = voxlets_core::Grid {
+        lower: Vec3::ZERO,
+        edge: 1.,
+        dims: UVec3::splat(4),
+    };
+    let k = std::f32::consts::LN_2 * 0.25;
+    let level = Level::pack(
+        grid,
+        Fit::Scalar,
+        (0..64).map(|i| (i, [0xff, 0x3c00, 0x3c000000, 0x3c000000, k.to_bits(), 0])),
+    )?;
+    let asset = Voxels::exact([1; 32], vec![level])?;
+    let level = &asset.levels()[0];
+    let data = Profile::new(&asset)
+        .plan(level, 0, Encoding::Compact, true)
+        .encode(level);
+    let upload = |s: &[u32]| {
+        d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(s),
+            usage: w::BufferUsages::STORAGE,
+        })
+    };
+    let model = Mat4::from_scale(Vec3::new(1., 1., 2.));
+    let mut records = [0u32; 128];
+    for (i, record) in records.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+        record[..16].copy_from_slice(&model.to_cols_array().map(f32::to_bits));
+        record[16..32].copy_from_slice(&model.inverse().to_cols_array().map(f32::to_bits));
+        record[55] = 1f32.to_bits();
+        record[56..59].fill(4);
+        record[60] = 13 + i as u32;
+    }
+    let input = Resident {
+        instances: &upload(&records),
+        blocks: &upload(&data),
+        levels: &upload(&[2, 1, 2, 1, 0, 0]),
+    };
+    let tile = Tile {
+        world_from_tile: Mat4::from_cols(-Vec4::X, Vec4::Y, Vec4::Z, Vec4::W + 4. * Vec4::X),
+        extent: Vec3::splat(4.),
+        cells: UVec3::splat(4),
+        first: 0,
+        count: 2,
+        seed: 101,
+        fade: 0xffff0000,
+    };
+    let config = Quality {
+        chart_side: 2,
+        bin_capacity: 1,
+        quad_budget: 256,
+        threshold: 0.01,
+        pixels_per_unit: 4.,
+        max_patch_error: 0.01,
+    };
+    let view = View {
+        clip_from_world: Mat4::from_cols(
+            Vec4::X * 0.5,
+            Vec4::Y * 0.5,
+            Vec4::Z * 0.2,
+            Vec4::new(-1., -1., 0.1, 1.),
+        ),
+        viewport: Vec4::new(0., 0., SIZE as f32, SIZE as f32),
+        toward_sun: Vec3::Z,
+        ambient: 1.,
+        phase: 0,
+        pixel_shift: 0,
+    };
+    let target = Target {
+        color: w::TextureFormat::Rgba8Unorm,
+        depth: w::TextureFormat::Depth32Float,
+        reverse_z: true,
+        samples: 4,
+    };
+    let renderer = Renderer::new(&d, target, true, view)?;
+    let mut job = renderer.start(&d, input, tile, config)?;
+    // Record and release all setup and scratch before the first submission.
+    let mut e = d.create_command_encoder(&Default::default());
+    while job.advance(&mut e) != Stage::Simplified {}
+    let mesh = job.finish();
+    let read = snapshot(&d, &mesh, 4, &mut e, 0.);
+    let (counts, pixels) = readback(&d, &q, e, read)?;
+    assert_eq!(counts[1], 1);
+    assert!(
+        pixels
+            .iter()
+            .all(|p| p[0] == p[3] && p[1] == 0 && p[2] == 0)
+    );
+    assert!(
+        pixels.iter().filter(|p| p[3].abs_diff(128) <= 1).count() > 240,
+        "{:?}",
+        &pixels[..16]
+    );
+    let mut e = d.create_command_encoder(&Default::default());
+    let read = snapshot(&d, &mesh, 4, &mut e, 0.95);
+    assert!(readback(&d, &q, e, read)?.1.iter().all(|p| p[3] == 0));
+    Ok(())
+}
+
+// Optional integration fixture using the existing local specimens. The
+// resident buffer holds *only* the coarsest levels while the placement
+// descriptors deliberately keep the original dimensions and edge.
+#[test]
+#[ignore = "native GPU and local bakes/forest files"]
+fn coarsest_specimens_match_direct_child_rays() -> Result<()> {
+    use voxlets_bake::aggregate::{Child, Scene};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bakes/forest");
+    let mut assets = Vec::new();
+    for name in ["linden", "pine"] {
+        assets.push(Voxels::decode(&std::fs::read(
+            root.join(format!("{name}.voxlets")),
+        )?)?);
+    }
+    let mut records = vec![0u32; 128];
+    let mut fields = vec![2u32, 1, 3, 1];
+    let mut words = Vec::new();
+    let mut children = Vec::new();
+    for (i, asset) in assets.iter().enumerate() {
+        let fine = asset.levels()[0].grid();
+        let level = asset.levels().last().unwrap();
+        let centre = (fine.lower + fine.upper()) * 0.5;
+        let model = Mat4::from_translation(Vec3::new(5.21 + 5.3 * i as f32, 7.89, 5.83))
+            * Mat4::from_rotation_y(0.42 + i as f32)
+            * Mat4::from_rotation_z(0.16)
+            * Mat4::from_scale(Vec3::new(1.06, 0.94, 1.3))
+            * Mat4::from_translation(-centre);
+        children.push(Child {
+            level,
+            transform: model,
+        });
+        let row = &mut records[i * 64..(i + 1) * 64];
+        row[..16].copy_from_slice(&model.to_cols_array().map(f32::to_bits));
+        row[16..32].copy_from_slice(&model.inverse().to_cols_array().map(f32::to_bits));
+        row[52..55].copy_from_slice(&fine.lower.to_array().map(f32::to_bits));
+        row[55] = fine.edge.to_bits();
+        row[56..59].copy_from_slice(&fine.dims.to_array());
+        row[59] = level.fit() as u32;
+        row[60] = 17 + i as u32;
+        fields.extend([words.len() as u32, asset.levels().len() as u32 - 1]);
+        words.extend_from_slice(level.words());
+    }
+    let scene = Scene::new(&children)?;
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let upload = |s: &[u32]| {
+        d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(s),
+            usage: w::BufferUsages::STORAGE,
+        })
+    };
+    let input = Resident {
+        instances: &upload(&records),
+        blocks: &upload(&words),
+        levels: &upload(&fields),
+    };
+    let tile = Tile {
+        world_from_tile: Mat4::IDENTITY,
+        extent: Vec3::new(16., 16., 12.),
+        cells: UVec3::splat(8),
+        first: 0,
+        count: 2,
+        seed: 79,
+        fade: 0xffff0000,
+    };
+    let config = Quality {
+        chart_side: 2,
+        bin_capacity: 4,
+        quad_budget: 3072,
+        threshold: 0.005,
+        pixels_per_unit: 1.,
+        max_patch_error: 0.02,
+    };
+    let view = View {
+        clip_from_world: Mat4::from_cols(
+            Vec4::X / 8.,
+            Vec4::Y / 8.,
+            Vec4::Z * (-1. / 16.),
+            Vec4::new(-1., -1., 0.9, 1.),
+        ),
+        viewport: Vec4::new(0., 0., SIZE as f32, SIZE as f32),
+        toward_sun: Vec3::Z,
+        ambient: 1.,
+        phase: 0,
+        pixel_shift: 0,
+    };
+    let target = Target {
+        color: w::TextureFormat::Rgba8Unorm,
+        depth: w::TextureFormat::Depth32Float,
+        reverse_z: false,
+        samples: 1,
+    };
+    let renderer = Renderer::new(&d, target, false, view)?;
+    let painter = paint::Painter::new(&d, false);
+    let mut e = d.create_command_encoder(&Default::default());
+    let mut job = painter.unpainted(
+        &d,
+        &renderer,
+        &mut e,
+        tile,
+        config,
+        input,
+        paint::Source::Queue,
+        paint::Settings {
+            spacing: 1.,
+            batch: 4,
+            ..Default::default()
+        },
+    )?;
+    // Axis Z has an 18² projection including its one sample border.
+    job.advance(&mut e)?;
+    let audit = job.audit(&mut e)?;
+    let read = d.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: audit.size(),
+        mapped_at_creation: false,
+        usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
+    });
+    e.copy_buffer_to_buffer(&audit, 0, &read, 0, audit.size());
+    while job.completed_views() < 7 {
+        job.advance_batch(&mut e, 4)?;
+    }
+    let mesh = job.snapshot(&mut e, paint::Fit::Quadratic, false)?;
+    let frame = snapshot(&d, &mesh, 1, &mut e, 1.);
+    let (counts, rgba) = readback(&d, &q, e, frame)?;
+    assert_eq!((counts[1], counts[6]), (1, 0));
+    assert!(rgba.iter().any(|p| p[3] > 0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    read.slice(..)
+        .map_async(w::MapMode::Read, move |r| tx.send(r).unwrap());
+    d.poll(w::PollType::wait_indefinitely())?;
+    rx.recv()??;
+    let pixels = read.slice(..).get_mapped_range()?;
+    let measurements: &[[f32; 4]] = bytemuck::cast_slice(&pixels);
+    assert_eq!(measurements.len(), 18 * 18);
+    let mut hits = 0;
+    for y in 0..16 {
+        for x in 0..16 {
+            let [full, _, _, err] = measurements[x + 1 + 18 * (y + 1)];
+            let expected = scene.observe(
+                Vec3::new(x as f32 + 0.5, y as f32 + 0.5, 12.),
+                -Vec3::Z,
+                12.,
+            );
+            assert!(
+                (full - expected.opacity).abs() < 0.001,
+                "{x},{y} {full} vs {}",
+                expected.opacity
+            );
+            assert!(err < 0.001, "interval error at {x},{y} {err}");
+            if full > 0. {
+                hits += 1;
+            }
+        }
+    }
+    assert!(hits > 0);
+    Ok(())
+}
+
+// A green finer mip is deliberately present. The only legal paint is
+// red from the coarsest level, including the overflow repair path.
+#[test]
+#[ignore = "native GPU correctness only"]
+fn projection_producers_and_progressive_publication() -> Result<()> {
+    use paint::{Fit as PaintFit, Painter, Settings, Source};
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let subgroups = adapter.features() & w::Features::SUBGROUP;
+    let (d, q) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+        required_features: subgroups,
+        ..Default::default()
+    }))?;
+    let tile = Tile {
+        world_from_tile: Mat4::IDENTITY,
+        extent: Vec3::splat(4.),
+        cells: UVec3::splat(4),
+        first: 0,
+        count: 1,
+        seed: 73,
+        fade: 0xffff0000,
+    };
+    let view = View {
+        clip_from_world: Mat4::from_cols(
+            Vec4::X * 0.5,
+            Vec4::Y * 0.5,
+            Vec4::Z * (-0.2),
+            Vec4::new(-1., -1., 0.9, 1.),
+        ),
+        viewport: Vec4::new(0., 0., SIZE as f32, SIZE as f32),
+        toward_sun: Vec3::Z,
+        ambient: 1.,
+        phase: 0,
+        pixel_shift: 0,
+    };
+    let target = Target {
+        color: w::TextureFormat::Rgba8Unorm,
+        depth: w::TextureFormat::Depth32Float,
+        reverse_z: false,
+        samples: 1,
+    };
+    for packed in [false, true] {
+        let renderer = Renderer::new(&d, target, packed, view)?;
+        let [instances, blocks, levels] = resident(&d, packed, true)?;
+        let input = Resident {
+            instances: &instances,
+            blocks: &blocks,
+            levels: &levels,
+        };
+        use paint::Reservation::*;
+        let mut cases = vec![
+            (Source::Trace, 64, 1, Atomic),
+            (Source::Queue, 64, 1, Atomic),
+            (Source::Queue, 1, 1, Atomic),
+            (Source::Queue, 64, 1, Workgroup),
+            (Source::Queue, 64, 1, Reduce),
+            (Source::Bricks, 64, 2, Atomic),
+            (Source::Cells, 64, 2, Atomic),
+            (Source::Cells, 1, 1, Atomic),
+        ];
+        if !subgroups.is_empty() {
+            cases.extend([
+                (Source::Queue, 64, 1, Subgroups),
+                (Source::Queue, 64, 1, ReduceSubgroups),
+            ]);
+        }
+        for (source, cap, side, allocation) in cases {
+            let painter = Painter::with_reservation(&d, packed, allocation).serial();
+            let retry = source == Source::Queue && cap == 1;
+            let quality = Quality {
+                chart_side: side,
+                bin_capacity: 1,
+                quad_budget: 256,
+                threshold: 0.01,
+                pixels_per_unit: 4.,
+                max_patch_error: 0.01,
+            };
+            let mut e = d.create_command_encoder(&Default::default());
+            let mut paint = painter.unpainted(
+                &d,
+                &renderer,
+                &mut e,
+                tile,
+                quality,
+                input,
+                source,
+                Settings {
+                    cell_budget: cap,
+                    ray_budget: if retry { 1 } else { u32::MAX },
+                    batch: 4,
+                    bricks_per_bin: 2,
+                    ..Default::default()
+                },
+            )?;
+            assert!(paint.snapshot(&mut e, PaintFit::Axes, false).is_err());
+            assert!(paint.advance_batch(&mut e, 0).is_err());
+            while paint.completed_views() < 3 {
+                paint.advance_batch(&mut e, 3 - paint.completed_views())?;
+            }
+            assert_eq!(paint.completed_views(), 3);
+            let preview = paint.snapshot(&mut e, PaintFit::Axes, false)?;
+            assert!(paint.snapshot(&mut e, PaintFit::Quadratic, false).is_err());
+            assert!(paint.snapshot(&mut e, PaintFit::Axes, true).is_err());
+            q.submit([e.finish()]);
+            let mut e = d.create_command_encoder(&Default::default());
+            while paint.completed_views() < 7 {
+                paint.advance_batch(&mut e, 4)?;
+            }
+            assert_eq!(paint.completed_views(), 7);
+            assert!(paint.advance(&mut e).is_err());
+            let final_mesh = paint.snapshot(&mut e, PaintFit::Quadratic, false)?;
+            assert_eq!(preview.commands(), final_mesh.commands());
+            assert_ne!(preview.geometry().material, final_mesh.geometry().material);
+            let counters = d.create_buffer(&w::BufferDescriptor {
+                label: None,
+                size: 256,
+                usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            e.copy_buffer_to_buffer(paint.counters(), 0, &counters, 0, 256);
+            q.submit([e.finish()]);
+            drop(paint);
+            for m in [preview, final_mesh] {
+                let mut e = d.create_command_encoder(&Default::default());
+                let read = snapshot(&d, &m, 1, &mut e, 1.);
+                let (cmd, pixels) = readback(&d, &q, e, read)?;
+                assert_eq!((cmd[1], cmd[6]), (1, 0));
+                assert!(pixels.iter().all(|p| p[1] == 0 && p[2] == 0));
+                assert!(pixels.iter().filter(|p| p[0] == 255).count() > 200);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            counters
+                .slice(..)
+                .map_async(w::MapMode::Read, move |r| tx.send(r).unwrap());
+            d.poll(w::PollType::wait_indefinitely())?;
+            rx.recv()??;
+            let raw = counters.slice(..).get_mapped_range()?;
+            let counts: &[u32] = bytemuck::cast_slice(&raw);
+            assert_eq!(counts[2] > 0, retry);
+            assert_eq!(counts[5], u32::from(source == Source::Cells && cap == 1));
+            assert_eq!(counts[6], 0);
+            // Looking down Z, each line crosses two non-adjacent sheets.
+            assert_eq!(counts[8], 64);
+            assert_eq!(counts[11], 128);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "native GPU correctness only"]
+fn projected_half_transmission_and_empty_lines() -> Result<()> {
+    use paint::{Painter, Settings, Source};
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let tile = Tile {
+        world_from_tile: Mat4::IDENTITY,
+        extent: Vec3::splat(4.),
+        cells: UVec3::splat(4),
+        first: 0,
+        count: 2,
+        seed: 73,
+        fade: 0xffff0000,
+    };
+    let view = View {
+        clip_from_world: Mat4::IDENTITY,
+        viewport: Vec4::new(0., 0., 16., 16.),
+        toward_sun: Vec3::Z,
+        ambient: 1.,
+        phase: 0,
+        pixel_shift: 0,
+    };
+    let target = Target {
+        color: w::TextureFormat::Rgba8Unorm,
+        depth: w::TextureFormat::Depth32Float,
+        reverse_z: false,
+        samples: 1,
+    };
+    let renderer = Renderer::new(&d, target, false, view)?;
+    let painter = Painter::new(&d, false);
+    let grid = voxlets_core::Grid {
+        lower: Vec3::ZERO,
+        edge: 1.,
+        dims: UVec3::splat(4),
+    };
+    let layer = Level::pack(
+        grid,
+        Fit::Scalar,
+        (0..grid.cells())
+            .filter(|&j| {
+                let p = grid.coords(j);
+                p.x < 2 && p.z == 1
+            })
+            .map(|j| {
+                (
+                    j,
+                    [
+                        0xff,
+                        0x3c00,
+                        0x3c000000,
+                        0x3c000000,
+                        std::f32::consts::LN_2.to_bits(),
+                        0,
+                    ],
+                )
+            }),
+    )?;
+    let mut row = [0u32; 64];
+    row[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array().map(f32::to_bits));
+    row.copy_within(..16, 16);
+    row[55] = 1f32.to_bits();
+    row[56..59].fill(4);
+    let upload = |data: &[u32]| {
+        d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            usage: w::BufferUsages::STORAGE,
+            contents: bytemuck::cast_slice(data),
+        })
+    };
+    let instances = upload(&row.repeat(2));
+    let levels = upload(&[2, 1, 2, 1, 0, 0]);
+    let blocks = upload(layer.words());
+    let input = Resident {
+        instances: &instances,
+        blocks: &blocks,
+        levels: &levels,
+    };
+    let quality = Quality {
+        chart_side: 2,
+        bin_capacity: 2,
+        quad_budget: 128,
+        threshold: 0.01,
+        pixels_per_unit: 4.,
+        max_patch_error: 0.01,
+    };
+    for (source, cap) in [
+        (Source::Trace, 8),
+        (Source::Queue, 8),
+        (Source::Cells, 8),
+        (Source::Bricks, 8),
+        (Source::Bricks, 1),
+    ] {
+        let mut e = d.create_command_encoder(&Default::default());
+        let mut p = painter.unpainted(
+            &d,
+            &renderer,
+            &mut e,
+            tile,
+            quality,
+            input,
+            source,
+            Settings {
+                cell_budget: 32,
+                bricks_per_bin: cap,
+                ..Default::default()
+            },
+        )?;
+        p.advance(&mut e)?;
+        let audit = p.audit(&mut e)?;
+        let buf = d.create_buffer(&w::BufferDescriptor {
+            label: None,
+            size: audit.size() + 256,
+            usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        e.copy_buffer_to_buffer(p.counters(), 0, &buf, 0, 256);
+        e.copy_buffer_to_buffer(&audit, 0, &buf, 256, audit.size());
+        q.submit([e.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buf.slice(..)
+            .map_async(w::MapMode::Read, move |r| tx.send(r).unwrap());
+        d.poll(w::PollType::wait_indefinitely())?;
+        rx.recv()??;
+        let data = buf.slice(..).get_mapped_range()?;
+        let stats: &[u32] = bytemuck::cast_slice(&data[..256]);
+        assert_eq!(stats[12] > 0, cap == 1);
+        let sample: &[[f32; 4]] = bytemuck::cast_slice(&data[256..]);
+        // Two coincident half-opaque layers on half the footprint block
+        // 0.75 per covered ray and 0.375 on average, excluding the apron.
+        let mut blocked = 0.;
+        let mut observed = 0;
+        for [full, owned, _, peak] in sample {
+            assert!(*full == 0. || (full - 0.75).abs() < 1e-5);
+            assert!(*peak < 0.0001, "{source:?} error {peak}");
+            if *owned > 0. {
+                observed += 1;
+            }
+            blocked += full;
+        }
+        assert!(observed > 20);
+        assert!((blocked / 64. - 0.375).abs() < 1e-5);
+    }
+    Ok(())
+}

@@ -1,7 +1,7 @@
 # GPU baker performance
 
 **Reuse the device across assets.** Keep a `GpuBaker` in the host application
-or chain CLI jobs with [`--next`](../README.md#bake-the-trees). A batch
+or chain CLI jobs with [`--next`](implementation.md#bake-the-trees). A batch
 shares the device and pipelines. Each job gets its own source, recipe,
 buffers and output file. The CPU and GPU produce the same v3 layout.
 The runtime and traversal methods still consume the same asset.

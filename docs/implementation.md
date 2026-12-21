@@ -16,19 +16,36 @@ synthetic field in memory and uses a native GPU with no window.
 cargo run --release --locked --example check
 ```
 
-With the [two RAMI trees](test-assets.md) available, build the assets and
-open the viewer. The `--compare` option measures differences against CPU
-baking at each level and checks the file round trip. Omit `--gpu --compare`
-to write an asset using only CPU ray tracing.
+### Bake the trees
+
+The [tree viewer](../README.md#interactive-tree-viewer) needs a separate
+copy of the foliage for distant views. After [preparing the two RAMI
+models](test-assets.md#source-and-reuse), run this once from the project root.
 
 ```sh
 cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \
-  bakes/production/linden.voxlets --gpu --compare --edges 0.1,0.2,0.4
-cargo run --release --locked -p voxlets_cli -- assets/local/rami/PISY5.glb \
-  bakes/production/pine.voxlets --gpu --compare --edges 0.05,0.1,0.2
+  bakes/production/linden.voxlets --gpu --edges 0.1,0.2,0.4 \
+  --next assets/local/rami/PISY5.glb \
+  bakes/production/pine.voxlets --gpu --edges 0.05,0.1,0.2
+```
+
+You can now [open the tree viewer](../README.md#interactive-tree-viewer).
+To see both trees together, run
+
+```sh
 cargo run --release --locked --example grove -- \
   bakes/production/linden.voxlets bakes/production/pine.voxlets
 ```
+
+`--next` lets the two jobs share one GPU device and its pipelines.
+Omit both `--gpu` flags to bake on the CPU. Add `--compare` to a GPU job
+to check each level against a CPU bake and verify the file round trip.
+
+To include the trunk and branches, add `--include-wood` to the job for
+that tree. Use a separate output file and pass `--whole-tree --bake PATH`
+to the viewer.
+
+### Procgena cards
 
 For Procgena, prepare the [Stage 4 card fixtures](../tools/stage4/README.md)
 first. The CLI understands the exported `single`, `cross` and `branch`
@@ -100,7 +117,7 @@ done
 
 The near path shares the RAMI shoot meshes and preserves both transform
 nodes for each pine shoot. By default wood remains in a separate Bevy
-hierarchy. Use `--whole-tree --bake PATH` with a [matching whole-tree bake](../README.md#bake-the-trees)
+hierarchy. Use `--whole-tree --bake PATH` with a [matching whole-tree bake](#bake-the-trees)
 to include wood in the fade. In this mode **B** is disabled and
 `--isolated` hides only the ground. The file carries no tag names, so
 the host must pair the correct near geometry with each bake.

@@ -33,10 +33,10 @@ summer stands for the Radiation Transfer Model Intercomparison (RAMI-V).
 
 - The [birch stand](https://rami-benchmark.jrc.ec.europa.eu/_www/phase/phase_exp.php?strNext=filter_testcases&strPhase=RAMI5&strTag=level3&strTagValue=ACT_HET09_JBS_SUM) contains several species. We use
   linden `TICO5`, its [leaf definition](https://rami-benchmark.jrc.ec.europa.eu/_www/RAMI5/images/HET09_JBS_SUM/TICO_leaf.def)
-  and the wood and foliage files in the [birch archive](https://rami-benchmark.jrc.ec.europa.eu/_www/RAMI5/images/HET09_JBS_SUM/jarvselja_birchstand_architecture.zip).
+  and the wood and foliage files in the [birch archive].
 - The [pine stand](https://rami-benchmark.jrc.ec.europa.eu/_www/phase/phase_exp.php?strNext=filter_testcases&strPhase=RAMI5&strTag=level3&strTagValue=ACT_HET07_JPS_SUM) supplies
   `PISY5`, its [shoot definition](https://rami-benchmark.jrc.ec.europa.eu/_www/RAMI5/images/HET07_JPS_SUM/PISY_shoot.def)
-  and the stem, branch and foliage files in the [pine archive](https://rami-benchmark.jrc.ec.europa.eu/_www/RAMI5/images/HET07_JPS_SUM/jarvselja_pinestand_architecture.zip).
+  and the stem, branch and foliage files in the [pine archive].
 
 The [Commission reuse notice](https://commission.europa.eu/legal-notice_en)
 sets CC BY 4.0 as the default for EU-owned content, subject to exceptions
@@ -44,11 +44,17 @@ and third-party rights. Neither archive includes a model-specific licence.
 Keep the downloads and derived models local until redistribution rights
 are clear. Credit the JRC and identify the conversion if sharing is cleared.
 
+[birch archive]: https://rami-benchmark.jrc.ec.europa.eu/_www/RAMI5/images/HET09_JBS_SUM/jarvselja_birchstand_architecture.zip
+
+[pine archive]: https://rami-benchmark.jrc.ec.europa.eu/_www/RAMI5/images/HET07_JPS_SUM/jarvselja_pinestand_architecture.zip
+
 ## Rebuild the pair
 
-Save both ZIPs under their original names in `assets/local/rami/`.
-From the repository root, run the converter with Python 3, NumPy and SciPy.
-It verifies the source hashes and writes both GLBs beside the archives.
+Download the [birch archive] and [pine archive]. Save both ZIPs in
+`assets/local/rami/` under their original names. Leave them zipped.
+
+From the project root, run the converter with Python 3, NumPy and SciPy.
+It checks both downloads and writes the two tree models beside the ZIPs.
 
 ```sh
 python3 tools/prepare_rami.py

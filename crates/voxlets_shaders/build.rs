@@ -7,6 +7,7 @@ fn main() {
     resolver.add_package(&nibe_gpu::nibe_gpu::PACKAGE);
     resolver.add_package(&workgroup::workgroup::PACKAGE);
     let mut compiler = Compiler::new(Default::default()).with_resolver(resolver);
+    compiler.options.features.set("voxlet_proxy", false);
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for name in [
         "bake",

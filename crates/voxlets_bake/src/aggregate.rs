@@ -1,6 +1,8 @@
 //! Research-only, one generation of static field aggregation. Every ray is
 //! integrated through the selected child levels, never through a mesh or a
 //! previous parent mip. Distances below are in the common parent frame.
+pub mod proxy;
+
 use anyhow::{Result, ensure};
 use glam::{IVec3, Mat3};
 pub use glam::{Mat4, UVec3, Vec3};
@@ -167,6 +169,19 @@ impl Scratch {
     // Partition at every entry and exit, including simultaneous and nested
     // intervals. Independent exponential clocks compete in proportion to k.
     fn trace(&mut self, children: &[&Placed<'_>], o: Vec3, d: Vec3, end: f32) -> Observation {
+        self.trace_segments(children, o, d, end, |_, _, _, _| {})
+    }
+
+    // The mesh reference needs the distribution along each ray, including
+    // the gaps. Keep the integration and weighting identical to the 3D bake.
+    fn trace_segments(
+        &mut self,
+        children: &[&Placed<'_>],
+        o: Vec3,
+        d: Vec3,
+        end: f32,
+        mut segment: impl FnMut(f32, f32, f32, f32),
+    ) -> Observation {
         self.spans.clear();
         for child in children {
             child.spans(o, d, end, &mut self.spans);
@@ -197,6 +212,7 @@ impl Scratch {
             }
             let len = w[1] - w[0];
             let tau = total * len;
+            segment(w[0], w[1], total, 1. - obs.opacity);
             let hit = (1. - obs.opacity) * -(-tau).exp_m1();
             // Conditional mean of a truncated exponential, stable near zero.
             let offset = if tau < 0.001 {

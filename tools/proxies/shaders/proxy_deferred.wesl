@@ -1,0 +1,53 @@
+// Independently sized, unmerged projection charts in Bevy's deferred prepass.
+// The net shares a tile mask and opaque depth with individual Voxlets.
+import package::proxy_common::{Grid,axis,index_of,tangents,lattice,chart_coord,fitted_alpha};
+import package::render::{view,previous,screen,oct,key,draw};
+import package::proxy_sampling::visible_normal;
+import package::fade::volume_pixel;
+
+@group(0) @binding(2) var<storage,read> masks:array<vec4u>;
+@group(0) @binding(3) var<uniform> g:Grid;
+@group(0) @binding(4) var<storage,read> points:array<vec4f>;
+@group(0) @binding(5) var<storage,read> quads:array<vec4u>;
+@group(0) @binding(6) var image:texture_2d<u32>;
+
+struct Vertex {
+    @builtin(position) pos:vec4f,
+    @location(0) world:vec3f,
+    @location(1) uv:vec2f,
+    @location(2) @interpolate(flat) page:u32,
+    @location(3) @interpolate(flat) salt:u32,
+}
+
+@vertex fn net_vertex(@builtin(vertex_index) id:u32)->Vertex{
+    let face=id/4u;
+    let q=quads[face];
+    let uv=tangents((q.w>>1u)&3u);
+    let st=vec2u(id&1u,(id>>1u)&1u);
+    let p=lattice(q)+st.x*axis(uv.x)+st.y*axis(uv.y);
+    let pos=g.world*points[index_of(p,g.dims+1u)];
+    let salt=g.seed+index_of(q.xyz,g.dims)*31337u+(q.w&7u)*61u;
+    return Vertex(view.clip*pos,pos.xyz,vec2f(st),face,salt);
+}
+
+struct Surface {
+    @location(0) gbuffer:vec4u, @location(1) route:u32,
+    @location(2) normal:vec4f, @location(3) motion:vec2f,
+}
+@fragment fn display(in:Vertex,@builtin(front_facing) front:bool)->Surface {
+    if (front!=(g.reserved.x>0.)){discard;}
+    let px=floor(in.pos.xy)+0.5;
+    let mask=masks[g.seed];
+    if volume_pixel(px,mask.x,mask.y){discard;}
+    let coord=chart_coord(in.page,clamp(in.uv,vec2f(),vec2f(0.999999)),g.side,g.width);
+    let pair=textureLoad(image,coord,0);
+    let eye=(g.local*vec4f(normalize(view.camera-in.world),0.)).xyz;
+    let seed=key(px,0u,in.salt)^(mask.y*0x9e3779b9u);
+    if draw(seed)>=fitted_alpha(pair,eye,true){discard;}
+    let n=(g.world*vec4f(visible_normal(pair.y>>16u,eye,seed,0u),0.)).xyz;
+    let base=unpack4x8unorm(pair.x).xyz;
+    let gb=vec4u(pack4x8unorm(vec4f(pow(base,vec3f(1./2.2)),0.82)),mask.z,mask.w,oct(n)|(6u<<24u));
+    let world=vec4f(in.world,1.);
+    let motion=screen(view.stable*world)-screen(previous.stable*world);
+    return Surface(gb,1u,vec4f(n*0.5+0.5,1.),motion);
+}

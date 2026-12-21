@@ -164,11 +164,12 @@ pub fn spawn(
     camera: Entity,
     root: &Path,
     fields: &mut fields::Fields,
+    layout: Vec<stand::Placement>,
 ) -> Result<Vec<Entity>> {
     let linden = model(w, root, fields, false)?;
     let pine = model(w, root, fields, true)?;
     let mut joints = Vec::new();
-    for point in stand::layout() {
+    for (index, point) in layout.into_iter().enumerate() {
         let (model, kind) = if point.pine {
             (&pine, Kind::Pine)
         } else {
@@ -181,8 +182,11 @@ pub fn spawn(
             .spawn((Transform::IDENTITY, Visibility::Inherited, ChildOf(tip)))
             .id();
         let id = fields::pair(w, camera, kind, near, model.field.clone());
-        w.entity_mut(id)
-            .insert((ChildOf(tip), TreeBase(placement.translation)));
+        w.entity_mut(id).insert((
+            ChildOf(tip),
+            TreeBase(placement.translation),
+            super::PlacedTree { index, placement },
+        ));
         if point.pine {
             w.entity_mut(id).insert(Pine { resident: false });
             w.get_mut::<NearFoliage>(id).unwrap().mode = FoliageMode::Voxels;

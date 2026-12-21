@@ -1,8 +1,10 @@
 # Voxlets roadmap
 
-**Goal.** Preserve the gaps, silhouette, lighting and shadows of a tree as
-leaves and needles become subpixel detail. Use voxels for distant foliage
-in a standalone Bevy plugin.
+**Goal.** Preserve gaps, silhouette, lighting and shadows as detail
+becomes subpixel. Draw original meshes nearby, individual Voxlets at
+intermediate distances and [projection-painted Surface Nets](proxy-meshes.md)
+at long range. The far mesh bakes directly from coarsest resident fields.
+It needs no intermediate 3D aggregate. Applications own group boundaries.
 
 **Next up.** Repeat the [scene traversal comparison](scene-traversal.md)
 on a target GPU with dedicated ray hardware.
@@ -256,6 +258,16 @@ original alpha-masked mesh. This path stays independent of
   compression](memory.md), moving image errors and streaming peaks.
 - [x] Compare [one level of static aggregates](aggregation.md) with
   ordinary instances at equal pitch and across calibrated resolutions.
+- [x] Choose a far representation. [Wooded Ridge](wooded-ridge.md)
+  demonstrates the direct GPU mesh bake, deferred handoff, seven-view
+  projection painting, progressive refinement and workgroup comparisons.
+- [x] Keep source fields visible when a far mesh is empty, incomplete
+  or over its face budget. Remove the separate height and thickness paths.
+- [ ] Repeat the [scheduling measurements](wooded-ridge.md#faster-projection-baking)
+  after removing the extra draw, including residency and moving cameras.
+  Test invalidation and reuse across client groups and overlapping views.
+- [ ] Evaluate meshlet clustering of the finished textured meshes for
+  longer ranges. Preserve coverage, chart addresses and client ownership.
 - [ ] Measure full peak memory with in-flight uploads and acceleration
   structures. Recheck aggregate decisions on irregular, low-reuse scenes.
 - [ ] Retest coarse alpha cards at the host's actual projected sizes and

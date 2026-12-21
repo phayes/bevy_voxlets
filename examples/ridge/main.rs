@@ -8,8 +8,10 @@ mod pressure;
 #[path = "../common/rami.rs"]
 pub mod rami;
 mod sky;
+pub mod survey;
+pub use survey::{FarStatus, Survey};
 #[path = "../common/stand.rs"]
-mod stand;
+pub mod stand;
 #[path = "../common/sway.rs"]
 mod sway;
 #[path = "../forest/terrain.rs"]
@@ -21,7 +23,7 @@ mod trees;
 use anyhow::{Result, ensure};
 use bevy::{
     app::PluginsState,
-    input::mouse::AccumulatedMouseMotion,
+    input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
     pbr::DefaultOpaqueRendererMethod,
     prelude::*,
     render::{
@@ -41,9 +43,9 @@ const HEIGHT: u32 = 900;
 
 #[derive(Parser)]
 #[command(
-    about = "Ridge trail · Space to pause, arrows to scrub, drag to look, WASD and QE to fly. V toggles voxel LOD. O shows the overlook, P visits the pines, H hides the panel, R returns to the trail."
+    about = "Ridge trail · Space to pause, arrows to scrub, drag to look, WASD and QE to fly. V toggles voxel LOD. O shows the overlook, P visits the pines, F orbits the whole ridge, H hides the panel, R returns to the trail."
 )]
-struct Args {
+pub struct Args {
     #[command(flatten)]
     packing: packing::Packing,
     /// Repository containing assets/local/rami and the generated cache under bakes/.
@@ -54,16 +56,28 @@ struct Args {
     at: f32,
     /// Start with all near meshes hidden.
     #[arg(long)]
-    voxels: bool,
+    pub voxels: bool,
     /// Precompute the local tree and cover fields without opening a window.
     #[arg(long, conflicts_with = "capture")]
-    bake_only: bool,
+    pub bake_only: bool,
     /// Render this view into a PNG without opening a window.
     #[arg(long)]
-    capture: Option<PathBuf>,
+    pub capture: Option<PathBuf>,
     /// Replay cuts and evictions and write frame-by-frame allocation counts.
     #[arg(long,conflicts_with_all=["capture","bake_only","pine","overlook","voxels"])]
     stream_report: Option<PathBuf>,
+    /// Orbit the whole ridge at a specified screen scale.
+    #[arg(long, conflicts_with_all=["overlook","pine","stream_report","bake_only"])]
+    pub far: bool,
+    /// Physical pixels per metre at the centre of the ridge in orbit mode.
+    #[arg(long, default_value_t = 0.6)]
+    ppm: f32,
+    /// Orbit elevation in degrees above the horizon.
+    #[arg(long, default_value_t = 48.)]
+    elevation: f32,
+    /// Orbit azimuth in degrees, measured from world +Z.
+    #[arg(long,default_value_t=-53.,allow_hyphen_values=true)]
+    azimuth: f32,
     /// Start above the trail, looking across the slopes.
     #[arg(long)]
     overlook: bool,
@@ -124,14 +138,25 @@ struct Item {
     grid: Grid,
 }
 
+/// Rest transform and stable index for repeatable comparisons.
+#[derive(Component)]
+pub struct PlacedTree {
+    pub index: usize,
+    pub placement: Transform,
+}
+
 #[derive(Resource)]
-struct Walk {
-    camera: Entity,
+pub struct Walk {
+    banner: &'static str,
+    pub camera: Entity,
+    pub survey: Option<Survey>,
+    preset: Survey,
+    pub height: f32,
     joints: Vec<Entity>,
     phase: f32,
     time: f32,
     paused: bool,
-    voxels: bool,
+    pub voxels: bool,
     show_ui: bool,
     factor: f32,
     flight: Option<Transform>,
@@ -141,7 +166,11 @@ impl Walk {
         1. - (self.phase - 1.).abs()
     }
     fn pose(&self) -> Transform {
-        self.flight.unwrap_or_else(|| trail::view(self.u()))
+        if let Some(v) = self.survey {
+            v.pose(self.height)
+        } else {
+            self.flight.unwrap_or_else(|| trail::view(self.u()))
+        }
     }
 }
 
@@ -158,13 +187,50 @@ fn pine_view() -> Transform {
 }
 
 fn apply(w: &mut World) {
+    let camera = w.resource::<Walk>().camera;
+    if let Some(height) = w
+        .get::<Camera>(camera)
+        .and_then(Camera::physical_viewport_size)
+        .map(|v| v.y)
+        .filter(|&h| h > 0)
+    {
+        w.resource_mut::<Walk>().height = height as f32;
+    }
     let walk = w.resource::<Walk>();
-    let (camera, pose, only, factor) = (walk.camera, walk.pose(), walk.voxels, walk.factor);
-    *w.get_mut::<Transform>(camera).unwrap() = pose;
+    let distant = walk.survey.is_some();
+    let (pose, only, factor) = (walk.pose(), walk.voxels || distant, walk.factor);
+    // Keep the original walk settings when we leave the survey. At
+    // 0.6 px/m the eye is over a kilometre from the focal point.
+    let far = if distant {
+        pose.translation.length() + 512.
+    } else {
+        240.
+    };
+    if let Some(mut projection) = w.get_mut::<Projection>(camera)
+        && matches!(&*projection,Projection::Perspective(p) if p.far!=far)
+        && let Projection::Perspective(p) = &mut *projection
+    {
+        p.far = far;
+    }
+    let density = if distant { 0.00012 } else { 0.0044 };
+    if let Some(mut fog) = w.get_mut::<DistanceFog>(camera)
+        && !matches!(fog.falloff,FogFalloff::ExponentialSquared{density:d} if d==density)
+    {
+        fog.falloff = FogFalloff::ExponentialSquared { density };
+    }
+    w.get_mut::<Transform>(camera).unwrap().set_if_neq(pose);
     trees::nearby(w, pose.translation, only);
     w.resource_scope(|w, walk: Mut<Walk>| {
         for (i, &joint) in walk.joints.iter().enumerate() {
-            w.get_mut::<sway::Sway>(joint).unwrap().0 = 0.012 * (walk.time + 0.92 * i as f32).sin();
+            let amount = if distant {
+                0.
+            } else {
+                0.012 * (walk.time + 0.92 * i as f32).sin()
+            };
+            let mut joint = w.get_mut::<sway::Sway>(joint).unwrap();
+            if joint.0 != amount {
+                joint.0 = amount;
+            }
         }
     });
     for (item, mut pair) in w.query::<(&Item, &mut NearFoliage)>().iter_mut(w) {
@@ -182,6 +248,12 @@ fn apply(w: &mut World) {
 fn live(w: &mut World) {
     let dt = w.resource::<Time>().delta_secs().min(0.1);
     let keys = w.resource::<ButtonInput<KeyCode>>().clone();
+    let wheel = w
+        .get_resource::<AccumulatedMouseScroll>()
+        .map_or(0., |s| match s.unit {
+            bevy::input::mouse::MouseScrollUnit::Line => s.delta.y,
+            bevy::input::mouse::MouseScrollUnit::Pixel => s.delta.y * 0.025,
+        });
     use KeyCode::*;
     if keys.just_pressed(Escape) {
         w.write_message(AppExit::Success);
@@ -216,7 +288,23 @@ fn live(w: &mut World) {
         let forward = axis(KeyW, KeyS);
         let side = axis(KeyD, KeyA);
         let lift = axis(KeyE, KeyQ);
-        if keys.just_pressed(KeyR) {
+        if keys.any_just_pressed([KeyR, KeyP, KeyO, ArrowLeft, ArrowRight]) {
+            walk.survey = None;
+        }
+        if keys.just_pressed(KeyF) {
+            walk.survey = Some(walk.preset);
+        } else if let Some(survey) = walk.survey.as_mut() {
+            if keys.just_pressed(KeyT) {
+                survey.elevation = 90.;
+            }
+            if keys.just_pressed(KeyL) {
+                survey.elevation = 7.;
+            }
+            if keys.just_pressed(KeyG) {
+                survey.ppm = 2.5;
+            }
+            survey.navigate(Vec3::new(side, lift, forward), delta, wheel, dt);
+        } else if keys.just_pressed(KeyR) {
             walk.flight = None;
             walk.factor = 1.;
             walk.paused = false;
@@ -247,16 +335,52 @@ fn live(w: &mut World) {
             walk.phase = (walk.phase + dt / 23.) % 2.;
         }
     }
+    if keys.any_just_pressed([
+        KeyR, KeyP, KeyO, KeyF, KeyL, KeyG, KeyT, KeyV, Digit1, Digit2, Digit3,
+    ]) {
+        let camera = w.resource::<Walk>().camera;
+        if let Some(mut taa) = w.get_mut::<bevy::anti_alias::taa::TemporalAntiAliasing>(camera) {
+            taa.reset = true;
+        }
+    }
     apply(w);
 }
 
-fn main() -> Result<()> {
+pub fn main() -> Result<()> {
+    run("Ridge", "R I D G E", stand::layout)
+}
+
+pub fn run(
+    name: &'static str,
+    banner: &'static str,
+    layout: fn() -> Vec<stand::Placement>,
+) -> Result<()> {
     let args = Args::parse();
+    let app = scene(name, banner, layout, &args, args.headless(), |_| {})?;
+    show(app, args)
+}
+
+impl Args {
+    pub fn headless(&self) -> bool {
+        self.capture.is_some() || self.bake_only || self.stream_report.is_some()
+    }
+}
+
+// An external study can attach render passes to exactly the same scene
+// without making the standard demo depend on any research packages.
+pub fn scene(
+    name: &'static str,
+    banner: &'static str,
+    layout: fn() -> Vec<stand::Placement>,
+    args: &Args,
+    headless: bool,
+    install: impl FnOnce(&mut App),
+) -> Result<App> {
+    let preset = Survey::new(args.ppm, args.elevation, args.azimuth)?;
     ensure!(
         (0.0..=1.).contains(&args.at),
         "--at must be between zero and one"
     );
-    let headless = args.capture.is_some() || args.bake_only || args.stream_report.is_some();
     let mut app = App::new();
     let mut plugins = DefaultPlugins.set(RenderPlugin {
         synchronous_pipeline_compilation: headless,
@@ -274,7 +398,7 @@ fn main() -> Result<()> {
     } else {
         plugins = plugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Voxlets   ·   Ridge trail".into(),
+                title: format!("Voxlets   ·   {name} trail"),
                 resolution: bevy::window::WindowResolution::new(WIDTH, HEIGHT)
                     .with_scale_factor_override(1.),
                 ..default()
@@ -294,6 +418,7 @@ fn main() -> Result<()> {
             PostUpdate,
             sway::apply.before(bevy::transform::TransformSystems::Propagate),
         );
+    install(&mut app);
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
@@ -304,20 +429,21 @@ fn main() -> Result<()> {
     let camera = trail::camera(w, headless);
     sky::add(w, camera);
     let mut fields = fields::Fields::new(w, &args.root)?;
-    let joints = trees::spawn(w, camera, &args.root, &mut fields)?;
+    let joints = trees::spawn(w, camera, &args.root, &mut fields, layout())?;
     fields::scenery(w, camera, &mut fields)?;
     println!(
-        "Ridge · {} baked, {} cached, {} placements",
+        "{name} · {} baked, {} cached, {} placements",
         fields.built,
         fields.reused,
         w.query::<&Item>().iter(w).count()
     );
     drop(fields);
-    if args.bake_only {
-        return Ok(());
-    }
     w.insert_resource(Walk {
+        banner,
         camera,
+        preset,
+        survey: args.far.then_some(preset),
+        height: HEIGHT as f32,
         joints,
         phase: args.at,
         time: 0.,
@@ -331,12 +457,20 @@ fn main() -> Result<()> {
             .or_else(|| args.pine.then(pine_view)),
     });
     apply(w);
+    Ok(app)
+}
+
+pub fn show(mut app: App, args: Args) -> Result<()> {
+    if args.bake_only {
+        return Ok(());
+    }
+    let camera = app.world().resource::<Walk>().camera;
     hud::install(&mut app);
     if let Some(path) = args.stream_report {
         return pressure::run(&mut app, &path);
     }
     if let Some(path) = args.capture {
-        capture(&mut app, camera, path, args.voxels)?;
+        capture(&mut app, camera, path, args.voxels || args.far)?;
     } else {
         app.add_systems(Update, live);
         app.run();
@@ -383,18 +517,30 @@ fn capture(app: &mut App, camera: Entity, path: PathBuf, only_voxels: bool) -> R
         .to_rgb8()
         .save_with_format(path, image::ImageFormat::Png)?;
     let w = app.world_mut();
+    let mut objects = w.query::<(Entity, &Item, &NearFoliage)>();
+    let study = w.get_resource::<FarStatus>();
+    if let Some(s) = study {
+        ensure!(s.error.is_none(), "proxy error: {:?}", s.error);
+        println!(
+            "{} groups active, {} fading, {} source placements covered",
+            s.active,
+            s.transitioning,
+            s.shares.len()
+        );
+    }
     for kind in Kind::ALL {
-        let mut count = [0; 3];
-        for (item, pair) in w.query::<(&Item, &NearFoliage)>().iter(w) {
+        let mut count = [0; 4];
+        for (id, item, pair) in objects.iter(w) {
             if item.kind == kind {
-                count[hud::column(pair.voxel_share())] += 1;
+                ensure!(
+                    !only_voxels || pair.voxel_share() == 1.,
+                    "source mesh owns {kind:?}"
+                );
+                count[hud::ownership(pair, id, study)] += 1;
             }
         }
-        println!("{kind:?}: {count:?}");
-        ensure!(
-            count.iter().sum::<usize>() > 0 && (!only_voxels || count[0] + count[1] == 0),
-            "incorrect ownership for {kind:?}"
-        );
+        println!("{kind:?} [mesh, fade, voxels, proxy] {count:?}");
+        ensure!(count.iter().sum::<usize>() > 0, "missing {kind:?}");
     }
     if only_voxels {
         ensure!(
@@ -431,6 +577,10 @@ mod tests {
         w.insert_resource(ButtonInput::<MouseButton>::default());
         let camera = w.spawn(Transform::IDENTITY).id();
         w.insert_resource(Walk {
+            banner: "R I D G E",
+            preset: Survey::new(0.6, 48., -53.).unwrap(),
+            survey: None,
+            height: 900.,
             camera,
             joints: vec![],
             phase: 0.5,
@@ -449,7 +599,20 @@ mod tests {
             w.insert_resource(buttons);
             live(w);
         };
+        press(&mut w, &[KeyCode::KeyF]);
+        assert_eq!(
+            *w.get::<Transform>(camera).unwrap(),
+            w.resource::<Walk>().preset.pose(900.)
+        );
+        press(&mut w, &[KeyCode::KeyW]);
+        assert!(w.resource::<Walk>().survey.unwrap().ppm > 0.6);
+        press(&mut w, &[KeyCode::KeyL]);
+        assert_eq!(w.resource::<Walk>().survey.unwrap().elevation, 7.);
+        press(&mut w, &[KeyCode::KeyT, KeyCode::KeyG]);
+        let v = w.resource::<Walk>().survey.unwrap();
+        assert_eq!((v.elevation, v.ppm), (90., 2.5));
         press(&mut w, &[KeyCode::KeyO, KeyCode::KeyV]);
+        assert!(w.resource::<Walk>().survey.is_none());
         assert_eq!(*w.get::<Transform>(camera).unwrap(), overlook());
         assert!(w.resource::<Walk>().voxels);
         press(&mut w, &[KeyCode::KeyW]);

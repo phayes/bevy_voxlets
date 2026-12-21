@@ -8,7 +8,11 @@ pub mod bake;
 mod cluster_table;
 mod cull;
 mod experiment;
+#[cfg(feature = "far-mesh")]
+mod far;
 pub use experiment::{VoxletExperiment, VoxletPassExperiment};
+#[cfg(feature = "far-mesh")]
+pub use far::ProxyHandoff;
 mod near;
 pub use near::{FoliageFade, FoliageMaterial};
 mod prepare;

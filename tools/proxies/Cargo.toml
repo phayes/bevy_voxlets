@@ -1,0 +1,30 @@
+[package]
+name = "voxlets_proxies"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+pollster = "0.4"
+png = "0.18"
+half = "2"
+voxlets_core = { path = "../../crates/voxlets_core" }
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+glam = { version = "0.33", features = ["bytemuck"] }
+wgpu = { version = "30", default-features = false, features = ["std", "metal", "dx12", "vulkan", "wgsl"] }
+
+[build-dependencies]
+pecania = { path = "../../../pecania" }
+nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "7f15e0dc098c0e19a126f5e4e6bc375d1d24fccc" }
+workgroup = "0.1"
+wesl = { version = "=0.6.0", features = ["naga-ext"] }
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
+voxlets_bake = { path = "../../crates/voxlets_bake", default-features = false, features = ["aggregate-study"] }
+
+[profile.dev]
+debug = 0
