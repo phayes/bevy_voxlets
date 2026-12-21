@@ -5,9 +5,13 @@
 //! handle, loaded from `.voxlets` or built with the separate `voxlets_bake` crate.
 #[cfg(feature = "bake")]
 pub mod bake;
+mod cull;
+mod experiment;
+pub use experiment::VoxletExperiment;
 mod near;
 pub use near::{FoliageFade, FoliageMaterial};
 mod prepare;
+mod probe;
 mod render;
 use bevy::{
     asset::{AssetLoader, LoadContext, io::Reader},
@@ -19,14 +23,16 @@ use bevy::{
     transform::TransformSystems,
 };
 pub use prepare::VoxletStats;
+pub use probe::VoxletPassProbe;
+pub use render::VoxletWorkProbe;
 use std::sync::Arc;
-pub use voxlets_core::{Fit, Grid, Level, Voxels};
+pub use voxlets_core::{ClusterData, Fit, Grid, Level, Voxels};
 
 #[derive(Asset, TypePath, Clone)]
-pub struct VoxletAsset(Arc<Voxels>);
+pub struct VoxletAsset(Arc<Voxels>, Option<Arc<ClusterData>>);
 impl From<Voxels> for VoxletAsset {
     fn from(data: Voxels) -> Self {
-        Self(Arc::new(data))
+        Self(Arc::new(data), None)
     }
 }
 impl VoxletAsset {
@@ -255,6 +261,7 @@ impl Plugin for VoxletsPlugin {
         app.init_asset::<VoxletAsset>()
             .init_asset_loader::<Loader>()
             .init_resource::<VoxletSettings>()
+            .init_resource::<VoxletExperiment>()
             .add_systems(
                 PostUpdate,
                 handoff

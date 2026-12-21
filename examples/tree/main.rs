@@ -2,6 +2,8 @@
 mod hud;
 #[path = "../common/measure.rs"]
 pub mod measure;
+#[path = "../common/method.rs"]
+mod method;
 mod review;
 mod specimen;
 #[path = "../common/sway.rs"]
@@ -56,6 +58,8 @@ impl From<Mode> for FoliageMode {
 #[derive(Parser)]
 #[command(about = "Inspect the production mesh and voxel handoff. H toggles the controls.")]
 struct Options {
+    #[command(flatten)]
+    experiment: method::Experiment,
     #[arg(long, value_enum, default_value = "TICO5", ignore_case = true)]
     specimen: Specimen,
     #[arg(long, default_value = ".")]
@@ -591,6 +595,7 @@ fn main() -> Result<()> {
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
+    app.insert_resource(args.experiment.setting()?);
     app.finish();
     let rig = setup(app.world_mut(), &args, headless)?;
     println!(

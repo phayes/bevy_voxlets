@@ -139,6 +139,53 @@ fn slab() -> VoxletAsset {
     let l = Level::pack(g, Fit::Scalar, [(0, packed)]).unwrap();
     Voxels::new([0; 32], vec![l]).unwrap().into()
 }
+// Two 50% sheets. The near sheet changes from green to red only in
+// cheap clusters. The rear sheet stays fine and uses a separate colour.
+// Calibrated and fine hits spend the same total optical depth per layer.
+fn stacked() -> Result<VoxletAsset> {
+    let grid = Grid {
+        lower: Vec3::splat(-0.5),
+        edge: 1. / 128.,
+        dims: UVec3::new(128, 128, 16),
+    };
+    let coarse = voxlets_core::cluster_grid(grid);
+    let field = |g: Grid, far, near, colour| {
+        let cells = (0..g.cells()).filter_map(|i| {
+            let z = g.coords(i).z;
+            if z != far && z != near {
+                return None;
+            }
+            let rgb = if z == near { colour } else { 0xff0000 };
+            Some((
+                i,
+                [
+                    rgb,
+                    0x3c00,
+                    0x3c000000,
+                    0x3c000000,
+                    (std::f32::consts::LN_2 / g.edge).to_bits(),
+                    0,
+                ],
+            ))
+        });
+        Level::pack(g, Fit::Scalar, cells)
+    };
+    let data = Voxels::new([1; 32], vec![field(grid, 5, 13, 0x00ff00)?])?;
+    let costs = (0..coarse.cells() / 64)
+        .map(|i| {
+            let c = coarse.coords(i * 64);
+            // A zero-cost cluster must also stay fine at zero tolerance.
+            if c.z == 4 && c.x < 32 {
+                if c.y < 32 { 0.02 } else { 0. }
+            } else {
+                f32::MAX
+            }
+        })
+        .collect();
+    let side = ClusterData::new(&data, vec![field(coarse, 2, 6, 0x0000ff)?], vec![costs])?;
+    Ok(VoxletAsset::from(data).with_clusters(side)?)
+}
+
 fn main() -> Result<()> {
     let mut app = App::new();
     app.insert_resource(DefaultOpaqueRendererMethod::deferred())
@@ -350,9 +397,108 @@ fn main() -> Result<()> {
             );
         }
     }
+    // Slide a narrow foreground pole in front of, through, and behind
+    // the field. Settle its velocity before comparing all attachments.
+    for (x, z) in [(0., 4.), (-0.037, 0.1), (0.28, -1.)] {
+        app.world_mut()
+            .get_mut::<Transform>(pole)
+            .unwrap()
+            .translation = Vec3::new(x, 0., z);
+        app.update();
+        app.update();
+        let expected = read()?;
+        for method in [VoxletExperiment::Depth, VoxletExperiment::Tiles] {
+            app.insert_resource(method);
+            app.update();
+            let actual = read()?;
+            ensure!(
+                actual == expected,
+                "{method:?} changed foreground or shadow at {x}, {z}"
+            );
+        }
+        app.insert_resource(VoxletExperiment::Trace);
+    }
+    app.world_mut()
+        .get_mut::<Transform>(pole)
+        .unwrap()
+        .translation = Vec3::new(0., 0., 2.);
+    println!("Depth clipping and compacted tiles match all foreground and shadow samples.");
     // Match every pixel to its actual endpoint, including through holes.
-    // An opaque red mesh in front of the 50% slab makes stale depth visible.
     app.world_mut().entity_mut(pole).insert(Visibility::Hidden);
+    let sheets = app
+        .world_mut()
+        .resource_mut::<Assets<VoxletAsset>>()
+        .add(stacked()?);
+    app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = sheets;
+    app.update();
+    let full = read()?;
+    for method in [
+        VoxletExperiment::Clusters { tolerance: 0. },
+        VoxletExperiment::Clusters { tolerance: 0.05 },
+        VoxletExperiment::Splat,
+    ] {
+        app.insert_resource(method);
+        app.update();
+        let data = read()?;
+        ensure!(
+            (sky(&data) - 0.25).abs() < 0.025,
+            "{method:?} lost the two-layer gaps: {}",
+            sky(&data)
+        );
+        let mut red = 0;
+        let mut green = 0;
+        for (i, (p, b)) in data.iter().zip(&full).enumerate() {
+            let coarse = matches!(method,VoxletExperiment::Clusters{tolerance} if tolerance>0.)
+                && (i as u32 % SIDE) < SIDE / 2;
+            let front = p[6] > 0.9 || p[7] > 0.9;
+            if front {
+                ensure!(
+                    (p[6] > 0.9) == coarse,
+                    "{method:?} incorrect cluster or splat payload at {i}"
+                );
+                if coarse {
+                    red += 1;
+                } else {
+                    green += 1;
+                }
+            }
+            if !matches!(method, VoxletExperiment::Splat) {
+                ensure!(
+                    (p[0] > 0.) == (b[0] > 0.) && (coarse || p[0] == b[0]),
+                    "local LOD seam at {i}"
+                );
+            }
+            if p[0] > 0. {
+                let z = 5. - (12. - p[0] * (12. - 0.01));
+                let local = (z + 0.5) * 128.;
+                let (lo, hi) = if coarse && front {
+                    (12., 14.)
+                } else if front {
+                    (13., 14.)
+                } else {
+                    (5., 6.)
+                };
+                ensure!(
+                    (lo - 0.001..=hi + 0.001).contains(&local),
+                    "{method:?} hit outside the accepted cell {local}"
+                );
+            }
+        }
+        ensure!(
+            (7750..8650).contains(&(red + green)),
+            "{method:?} wrong first-hit distribution {red}/{green}"
+        );
+        if matches!(method,VoxletExperiment::Clusters{tolerance} if tolerance>0.) {
+            ensure!((3800..4400).contains(&red), "coarse region never selected");
+        }
+        println!(
+            "{method:?} leaves {:.4} sky, {green} fine and {red} coarse foreground hits.",
+            sky(&data)
+        );
+    }
+    app.insert_resource(VoxletExperiment::Trace);
+    app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = asset.clone();
+    app.update();
     let original = *app.world().get::<Transform>(c).unwrap();
     *app.world_mut().get_mut::<Transform>(c).unwrap() = Transform::IDENTITY;
     let near = app

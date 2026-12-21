@@ -1,0 +1,12 @@
+// Prefixes of Bevy 0.20.1 ViewUniform and PreviousViewData.
+struct View {
+    clip:mat4x4f, stable:mat4x4f, world:mat4x4f, pose:mat4x4f,
+    eye:mat4x4f, projection:mat4x4f, unproject:mat4x4f,
+    camera:vec3f, exposure:f32, viewport:vec4f,
+}
+struct Previous { eye:mat4x4f, clip:mat4x4f, stable:mat4x4f }
+struct Instance {
+    model:mat4x4f, inv:mat4x4f, old:mat4x4f,
+    rect:vec4f, lower:vec3f, edge:f32, dims:vec3u, flags:u32,
+    seed:u32, phase:u32, material:vec2u,
+}

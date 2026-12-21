@@ -3,7 +3,7 @@ pub const BAKE: &str = include_str!(concat!(env!("OUT_DIR"), "/bake.wgsl"));
 
 #[test]
 fn shaders_validate() {
-    for source in [BAKE, RENDER] {
+    for source in [BAKE, RENDER, CULL, COUNTED] {
         let shader = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         naga::valid::Validator::new(
@@ -18,3 +18,7 @@ pub const RENDER: &str = include_str!(concat!(env!("OUT_DIR"), "/render.wgsl"));
 
 /// Shared integer coverage test for the matching Bevy material.
 pub const FADE: &str = include_str!("fade.wesl");
+
+pub const CULL: &str = include_str!(concat!(env!("OUT_DIR"), "/cull.wgsl"));
+
+pub const COUNTED: &str = include_str!(concat!(env!("OUT_DIR"), "/counted.wgsl"));

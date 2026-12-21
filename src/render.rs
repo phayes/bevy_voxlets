@@ -1,5 +1,10 @@
 //! Attachment formats, schedule and view layouts are specific to Bevy 0.20.
-use crate::prepare::{Batch, Cache};
+use crate::{
+    VoxletExperiment,
+    cull::{Culling, Tiles},
+    experiment::Layout,
+    prepare::{Batch, Cache},
+};
 use bevy::{
     app::SubApp,
     core_pipeline::{
@@ -22,6 +27,7 @@ use bevy::{
         view::{ExtractedView, ViewDepthStencilTexture, ViewUniformOffset, ViewUniforms},
     },
 };
+use std::sync::OnceLock;
 use wgpu::{self as w, TextureFormat as F};
 
 pub(crate) fn install(app: &mut SubApp) {
@@ -34,67 +40,113 @@ pub(crate) fn install(app: &mut SubApp) {
 }
 #[derive(Resource)]
 struct Pipelines {
-    camera: w::RenderPipeline,
-    shadow: w::RenderPipeline,
+    shader: w::ShaderModule,
+    render: [OnceLock<w::RenderPipeline>; 8],
+    cull: OnceLock<Culling>,
 }
 fn init(mut commands: Commands, d: Res<RenderDevice>) {
     let dev = d.wgpu_device();
-    let shader = dev.create_shader_module(w::ShaderModuleDescriptor {
-        label: Some("Voxlets"),
-        source: w::ShaderSource::Wgsl(voxlets_shaders::RENDER.into()),
-    });
-    let pipeline = |name: &str, depth: F, formats: &[F]| {
-        let targets: Vec<_> = formats
-            .iter()
-            .map(|&format| {
-                Some(w::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: w::ColorWrites::ALL,
-                })
-            })
-            .collect();
-        dev.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some(name),
-            layout: None,
-            vertex: w::VertexState {
-                module: &shader,
-                entry_point: Some("bounds"),
-                compilation_options: default(),
-                buffers: &[],
-            },
-            fragment: Some(w::FragmentState {
-                module: &shader,
-                entry_point: Some(name),
-                compilation_options: default(),
-                targets: &targets,
-            }),
-            primitive: default(),
-            depth_stencil: Some(w::DepthStencilState {
-                format: depth,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(w::CompareFunction::GreaterEqual),
-                stencil: default(),
-                bias: default(),
-            }),
-            multisample: default(),
-            multiview_mask: None,
-            cache: None,
-        })
+    let pipelines = Pipelines {
+        shader: dev.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("Voxlets"),
+            source: w::ShaderSource::Wgsl(voxlets_shaders::RENDER.into()),
+        }),
+        render: default(),
+        cull: default(),
     };
-    commands.insert_resource(Pipelines {
-        camera: pipeline(
-            "camera",
-            CORE_3D_DEPTH_FORMAT,
-            &[
-                DEFERRED_PREPASS_FORMAT,
-                DEFERRED_LIGHTING_PASS_ID_FORMAT,
-                NORMAL_PREPASS_FORMAT,
-                MOTION_VECTOR_PREPASS_FORMAT,
-            ],
-        ),
-        shadow: pipeline("shadow", F::Depth32Float, &[]),
-    });
+    for camera in [true, false] {
+        pipelines.get(dev, camera, Layout::Regular, false, false);
+    }
+    commands.insert_resource(pipelines);
+}
+
+impl Pipelines {
+    fn get(
+        &self,
+        dev: &w::Device,
+        camera: bool,
+        layout: Layout,
+        clip: bool,
+        tiles: bool,
+    ) -> &w::RenderPipeline {
+        let (index, vertex, name) = match (layout, camera) {
+            (Layout::Regular, true) if tiles => (0, "tile_bounds", "clipped"),
+            (Layout::Regular, true) if clip => (1, "bounds", "clipped"),
+            (Layout::Regular, true) => (2, "bounds", "camera"),
+            (Layout::Regular, false) => (3, "bounds", "shadow"),
+            (Layout::Clusters(_), true) => (4, "bounds", "camera"),
+            (Layout::Clusters(_), false) => (5, "bounds", "shadow"),
+            (Layout::Splat, true) => (6, "splat_bounds", "splat_camera"),
+            (Layout::Splat, false) => (7, "splat_bounds", "splat_shadow"),
+        };
+        self.render[index].get_or_init(|| {
+            let shader = &self.shader;
+            let (depth, formats): (F, &[F]) = if camera {
+                (
+                    CORE_3D_DEPTH_FORMAT,
+                    &[
+                        DEFERRED_PREPASS_FORMAT,
+                        DEFERRED_LIGHTING_PASS_ID_FORMAT,
+                        NORMAL_PREPASS_FORMAT,
+                        MOTION_VECTOR_PREPASS_FORMAT,
+                    ],
+                )
+            } else {
+                (F::Depth32Float, &[])
+            };
+            let targets: Vec<_> = formats
+                .iter()
+                .map(|&format| {
+                    Some(w::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: w::ColorWrites::ALL,
+                    })
+                })
+                .collect();
+            dev.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some(name),
+                layout: None,
+                vertex: w::VertexState {
+                    module: shader,
+                    entry_point: Some(vertex),
+                    compilation_options: default(),
+                    buffers: &[],
+                },
+                fragment: Some(w::FragmentState {
+                    module: shader,
+                    entry_point: Some(name),
+                    compilation_options: w::PipelineCompilationOptions {
+                        constants: if matches!(layout, Layout::Clusters(_)) {
+                            &[("0", 1.)]
+                        } else {
+                            &[]
+                        },
+                        ..default()
+                    },
+                    targets: &targets,
+                }),
+                primitive: default(),
+                depth_stencil: Some(w::DepthStencilState {
+                    format: depth,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(w::CompareFunction::GreaterEqual),
+                    stencil: default(),
+                    bias: default(),
+                }),
+                multisample: default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+}
+
+struct CameraBindings<'a> {
+    previous: &'a w::Buffer,
+    offset: u32,
+    depth: Option<&'a w::TextureView>,
+    tiles: Option<&'a [Tiles]>,
 }
 fn uniform(b: &w::Buffer, offset: u32, size: u64) -> w::BindingResource<'_> {
     w::BindingResource::Buffer(w::BufferBinding {
@@ -107,6 +159,7 @@ struct Draw<'a> {
     device: &'a w::Device,
     views: &'a w::Buffer,
     pipelines: &'a Pipelines,
+    counters: Option<&'a VoxletWorkProbe>,
 }
 impl Draw<'_> {
     fn batches(
@@ -115,18 +168,22 @@ impl Draw<'_> {
         items: &[Batch],
         view: &ExtractedView,
         offset: u32,
-        prev: Option<(&w::Buffer, u32)>,
+        camera: Option<CameraBindings>,
     ) {
-        let pipeline = if prev.is_some() {
-            &self.pipelines.camera
-        } else {
-            &self.pipelines.shadow
-        };
-        let layout = pipeline.get_bind_group_layout(0);
         let [x, y, width, height] = view.viewport.to_array().map(|v| v as f32);
         pass.set_viewport(x, y, width, height, 0., 1.);
-        pass.set_pipeline(pipeline);
-        for item in items {
+        for (i, item) in items.iter().enumerate() {
+            let depth = camera.as_ref().and_then(|c| c.depth);
+            let tile = camera.as_ref().and_then(|c| c.tiles).map(|v| &v[i]);
+            let pipeline = self.pipelines.get(
+                self.device,
+                camera.is_some(),
+                item.layout,
+                depth.is_some(),
+                tile.is_some(),
+            );
+            let layout = pipeline.get_bind_group_layout(0);
+            pass.set_pipeline(pipeline);
             let mut entries = vec![
                 w::BindGroupEntry {
                     binding: 0,
@@ -141,10 +198,33 @@ impl Draw<'_> {
                     resource: item.field.as_entire_binding(),
                 },
             ];
-            if let Some((buf, off)) = prev {
+            if let Some(c) = &camera {
                 entries.push(w::BindGroupEntry {
                     binding: 1,
-                    resource: uniform(buf, off, 192),
+                    resource: uniform(c.previous, c.offset, 192),
+                });
+            }
+            if let Some(d) = depth {
+                entries.push(w::BindGroupEntry {
+                    binding: 4,
+                    resource: w::BindingResource::TextureView(d),
+                });
+            }
+            if let Some(t) = tile {
+                entries.push(w::BindGroupEntry {
+                    binding: 5,
+                    resource: t.list.as_entire_binding(),
+                });
+            }
+            if let Some(c) = self.counters {
+                let buf = if camera.is_some() {
+                    &c.camera
+                } else {
+                    &c.light
+                };
+                entries.push(w::BindGroupEntry {
+                    binding: 6,
+                    resource: buf.as_entire_binding(),
                 });
             }
             let group = self.device.create_bind_group(&w::BindGroupDescriptor {
@@ -153,7 +233,16 @@ impl Draw<'_> {
                 entries: &entries,
             });
             pass.set_bind_group(0, &group, &[]);
-            pass.draw(0..6, 0..item.count);
+            if let Some(t) = tile {
+                pass.draw_indirect(&t.args, 0);
+            } else {
+                let quads = if item.layout == Layout::Splat {
+                    item.occupied
+                } else {
+                    1
+                };
+                pass.draw(0..6 * quads, 0..item.count);
+            }
         }
     }
 }
@@ -164,6 +253,8 @@ struct Resources<'w> {
     pipelines: Res<'w, Pipelines>,
     device: Res<'w, RenderDevice>,
     cache: Res<'w, Cache>,
+    probe: Option<Res<'w, crate::VoxletPassProbe>>,
+    counters: Option<Res<'w, VoxletWorkProbe>>,
 }
 type CameraData = (
     &'static ExtractedView,
@@ -206,10 +297,20 @@ fn draw(
     let state = Draw {
         device: resources.device.wgpu_device(),
         views,
-        pipelines: &resources.pipelines,
+        pipelines: resources
+            .counters
+            .as_deref()
+            .map_or(&*resources.pipelines, |c| &c.pipelines),
+        counters: resources.counters.as_deref(),
     };
     let cache = &resources.cache;
     let e = ctx.command_encoder();
+    if let Some(c) = state.counters {
+        e.clear_buffer(&c.camera, 0, None);
+        e.clear_buffer(&c.light, 0, None);
+    }
+    let probe = resources.probe.as_deref();
+    let mut shadow_pairs = 0;
     // Shadow visibility is independent of camera visibility.
     for &light in lights.into_iter().flat_map(|l| &l.lights) {
         let Some(items) = cache.draws.get(&light) else {
@@ -220,15 +321,46 @@ fn draw(
         };
         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("Voxlets shadow"),
+            timestamp_writes: probe
+                .filter(|_| shadow_pairs < 2)
+                .map(|p| p.stamp(2 * shadow_pairs)),
             color_attachments: &[],
             depth_stencil_attachment: Some(sv.depth_attachment.get_attachment(w::StoreOp::Store)),
             ..default()
         });
+        shadow_pairs = (shadow_pairs + 1).min(2);
         state.batches(&mut pass, items, light_view, offset.offset, None);
     }
     let Some(items) = cache.draws.get(&id) else {
         return;
     };
+    let stop = if matches!(
+        cache.method,
+        VoxletExperiment::Depth | VoxletExperiment::Tiles
+    ) {
+        pre.depth_only_view().map(|d| &**d)
+    } else {
+        None
+    };
+    let tiles = stop
+        .filter(|_| cache.method == VoxletExperiment::Tiles)
+        .and_then(|depth| {
+            let cull = state
+                .pipelines
+                .cull
+                .get_or_init(|| Culling::new(state.device));
+            cull.run(
+                state.device,
+                e,
+                uniform(views, off.offset, 496),
+                depth,
+                (
+                    [view.viewport.z, view.viewport.w],
+                    probe.map(|p| p.tile_stamp()),
+                ),
+                items,
+            )
+        });
     let colors = [
         Some(deferred.get_attachment()),
         Some(route.get_attachment()),
@@ -238,11 +370,26 @@ fn draw(
     {
         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("Voxlets camera"),
+            timestamp_writes: probe.map(|p| p.stamp(4)),
             color_attachments: &colors,
             depth_stencil_attachment: Some(depth.get_attachment(w::StoreOp::Store)),
             ..default()
         });
-        state.batches(&mut pass, items, view, off.offset, Some((old, prev.offset)));
+        state.batches(
+            &mut pass,
+            items,
+            view,
+            off.offset,
+            Some(CameraBindings {
+                previous: old,
+                offset: prev.offset,
+                depth: stop,
+                tiles: tiles.as_deref(),
+            }),
+        );
+    }
+    if let Some(p) = probe {
+        p.boundary(state.device, e, pre, 6);
     }
     // Further passes sample this copy, not the live attachment.
     e.copy_texture_to_texture(
@@ -250,4 +397,58 @@ fn draw(
         snapshot.texture.texture.as_image_copy(),
         pre.size,
     );
+    if let Some(p) = probe {
+        p.boundary(state.device, e, pre, 8);
+        p.finish(e, shadow_pairs, tiles.is_some());
+    }
+    if let Some(c) = state.counters {
+        let n = VoxletWorkProbe::SIZE;
+        e.copy_buffer_to_buffer(&c.camera, 0, &c.read, 0, n);
+        e.copy_buffer_to_buffer(&c.light, 0, &c.read, n, n);
+    }
+}
+
+/// One diagnostic frame with separate camera and aggregate shadow counters.
+/// Install in the render world. Never use this instrumented variant for timings.
+#[derive(Resource)]
+pub struct VoxletWorkProbe {
+    pipelines: Pipelines,
+    camera: w::Buffer,
+    light: w::Buffer,
+    read: w::Buffer,
+}
+
+impl VoxletWorkProbe {
+    const SIZE: u64 = 7 * 4;
+    pub fn new(d: &w::Device) -> Self {
+        use w::BufferUsages as U;
+        let buffer = |size, usage| {
+            d.create_buffer(&w::BufferDescriptor {
+                label: Some("Voxlets work counters"),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let counters = || buffer(Self::SIZE, U::STORAGE | U::COPY_SRC | U::COPY_DST);
+        Self {
+            pipelines: Pipelines {
+                shader: d.create_shader_module(w::ShaderModuleDescriptor {
+                    label: Some("Voxlets counted"),
+                    source: w::ShaderSource::Wgsl(voxlets_shaders::COUNTED.into()),
+                }),
+                render: default(),
+                cull: default(),
+            },
+            camera: counters(),
+            light: counters(),
+            read: buffer(Self::SIZE * 2, U::COPY_DST | U::MAP_READ),
+        }
+    }
+    /// Two groups of seven u32 counters, camera then shadows. The columns
+    /// are rays, grid or cell intersections, steps, empty skips, steps on
+    /// the coarse grid, candidate hits, and rasterized splat fragments.
+    pub fn readback(&self) -> &w::Buffer {
+        &self.read
+    }
 }

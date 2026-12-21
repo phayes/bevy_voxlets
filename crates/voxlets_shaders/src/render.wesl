@@ -4,31 +4,75 @@ import nibe_gpu::math::integer::wide::U64;
 import nibe_gpu::rand::sample::cosine_hemisphere_direction;
 import nibe_gpu::transforms::frame::orthonormal_basis;
 
-// Prefixes of Bevy 0.20.1 ViewUniform and PreviousViewData.
-struct View {
-    clip:mat4x4f, stable:mat4x4f, world:mat4x4f, pose:mat4x4f,
-    eye:mat4x4f, projection:mat4x4f, unproject:mat4x4f,
-    camera:vec3f, exposure:f32, viewport:vec4f,
-}
-struct Previous { eye:mat4x4f, clip:mat4x4f, stable:mat4x4f }
-struct Instance {
-    model:mat4x4f, inv:mat4x4f, old:mat4x4f,
-    rect:vec4f, lower:vec3f, edge:f32, dims:vec3u, flags:u32,
-    seed:u32, phase:u32, material:vec2u,
-}
+import package::scene::{View, Previous, Instance};
+
+@id(0) override LOCAL_LOD:bool=false;
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(1) var<uniform> previous:Previous;
 @group(0) @binding(2) var<storage,read> items:array<Instance>;
 @group(0) @binding(3) var<storage,read> blocks:array<u32>;
 
+@group(0) @binding(4) var previous_depth:texture_depth_2d;
+@group(0) @binding(5) var<storage,read> tiles:array<vec2u>;
+
+// The timed and production shaders compile without the counter binding.
+@if(voxlet_counts) @group(0) @binding(6) var<storage,read_write> counts:array<atomic<u32>,7>;
+@if(voxlet_counts) var<private> visits:vec3u;
+@if(voxlet_counts) fn record(hit:Hit) {
+    if visits.x>0u {
+        atomicAdd(&counts[1],1u);
+        atomicAdd(&counts[2],visits.x);
+        atomicAdd(&counts[3],visits.y);
+        atomicAdd(&counts[4],visits.z);
+    }
+    if hit.offset!=EMPTY {atomicAdd(&counts[5],1u);}
+}
+
 struct Vertex {
     @builtin(position) p:vec4f,
     @location(0) @interpolate(flat) id:u32,
+    @location(1) @interpolate(flat) index:u32,
+}
+fn quad(r:vec4f,i:u32)->vec4f {
+    let corner=array<vec2f,6>(vec2f(0.,0.),vec2f(1.,0.),vec2f(0.,1.),vec2f(0.,1.),vec2f(1.,0.),vec2f(1.,1.));
+    return vec4f(mix(r.xy,r.zw,corner[i]),0.,1.);
 }
 @vertex fn bounds(@builtin(vertex_index) i:u32,@builtin(instance_index) id:u32)->Vertex {
-    let r=items[id].rect;
-    let corner=array<vec2f,6>(vec2f(0.,0.),vec2f(1.,0.),vec2f(0.,1.),vec2f(0.,1.),vec2f(1.,0.),vec2f(1.,1.));
-    return Vertex(vec4f(mix(r.xy,r.zw,corner[i]),0.,1.),id);
+    return Vertex(quad(items[id].rect,i),id,0u);
+}
+@vertex fn tile_bounds(@builtin(vertex_index) i:u32,@builtin(instance_index) slot:u32)->Vertex {
+    let record=tiles[slot];
+    let t=vec2u(record.y&65535u,record.y>>16u);
+    let top=(vec2f(t)*8.)/view.viewport.zw;
+    let bottom=top+8./view.viewport.zw;
+    let r=vec4f(top.x,1.-bottom.y,bottom.x,1.-top.y)*2.-1.;
+    return Vertex(quad(r,i),record.x,0u);
+}
+fn cell_coord(item:Instance,idx:u32)->vec3u{
+    let dims=item.dims/4u;
+    let b=idx/64u;
+    let block=vec3u(b%dims.x,(b/dims.x)%dims.y,b/(dims.x*dims.y));
+    return block*4u+vec3u(idx%4u,(idx/4u)%4u,(idx/16u)%4u);
+}
+// Project a conservative screen rectangle for each occupied cell. Crossing
+// the eye plane needs a larger proxy, never a negative projected size.
+@vertex fn splat_bounds(@builtin(vertex_index) v:u32,@builtin(instance_index) id:u32)->Vertex {
+    let item=items[id];
+    let idx=v/6u;
+    let centre=item.lower+(vec3f(cell_coord(item,blocks[1u+idx]))+0.5)*item.edge;
+    let m=view.clip*item.model;
+    let p=m*vec4f(centre,1.);
+    let e=(abs(m[0])+abs(m[1])+abs(m[2]))*(0.5*item.edge);
+    var r=item.rect;
+    if p.w>e.w {
+        let a=vec4f(p.xy-e.xy,p.xy+e.xy);
+        let lo=a/(p.w+e.w);
+        let hi=a/(p.w-e.w);
+        // Include subpixel rasterisation rounding at quad edges.
+        let pad=0.04/view.viewport.zw;
+        r=vec4f(min(lo.xy,hi.xy)-pad,max(lo.zw,hi.zw)+pad);
+    }else if p.w+e.w<=0. { r=vec4f(2.); }
+    return Vertex(quad(r,v%6u),id,idx);
 }
 const EMPTY=0xffffffffu;
 fn draw(key:u32)->f32 {
@@ -42,12 +86,25 @@ fn world(pixel:vec2f,z:f32)->vec3f {
     return q.xyz/q.w;
 }
 struct Hit { pos:vec3f, offset:u32, dir:vec3f }
-fn trace(item:Instance,pixel:vec2f,seed:u32)->Hit {
-    let miss=Hit(vec3f(0.),EMPTY,vec3f(0.));
+struct Ray { o:vec3f, d:vec3f }
+fn local_ray(item:Instance,pixel:vec2f)->Ray {
     let near=world(pixel,1.);
     let o=(item.inv*vec4f(near,1.)).xyz;
     // Unit length in the bake's coordinate system, including nonuniform scale.
     let d=normalize((item.inv*vec4f(world(pixel,0.25)-near,0.)).xyz);
+    return Ray(o,d);
+}
+fn rate(i:u32,item:Instance,d:vec3f)->f32 {
+    if (item.flags&1u)==0u { return bitcast<f32>(blocks[i+4u]); }
+    let rates=vec3f(unpack2x16float(blocks[i+4u]),unpack2x16float(blocks[i+5u]).x);
+    return length(rates*d);
+}
+fn trace(item:Instance,pixel:vec2f,seed:u32,stop_z:f32)->Hit {
+    @if(voxlet_counts) atomicAdd(&counts[0],1u);
+    let miss=Hit(vec3f(0.),EMPTY,vec3f(0.));
+    let ray=local_ray(item,pixel);
+    let o=ray.o;
+    let d=ray.d;
     let origin=o-item.lower;
     let h=item.edge;
     let hi=vec3f(item.dims)*h;
@@ -59,45 +116,74 @@ fn trace(item:Instance,pixel:vec2f,seed:u32)->Hit {
     let lo=min(a,b);
     let up=max(a,b);
     var entry=max(0.,max(lo.x,max(lo.y,lo.z)));
-    let end=min(up.x,min(up.y,up.z));
+    var end=min(up.x,min(up.y,up.z));
+    if stop_z>0. {
+        let stop=(item.inv*vec4f(world(pixel,stop_z),1.)).xyz;
+        let dist=dot(stop-o,d);
+        // Only avoid work safely beyond the foreground. The hardware depth
+        // test still decides ties and sub-cell contacts.
+        end=min(end,dist+max(h*0.001,abs(dist)*0.00002));
+    }
     if entry>=end {return miss;}
     let dims=vec3i(item.dims);
     var cell=clamp(vec3i(floor((origin+d*entry)/h)),vec3i(0),dims-1);
     let forward=select(vec3i(0),vec3i(1),d>vec3f(0.));
-    let step=vec3i(sign(d));
     let blocks_dim=item.dims/4u;
-    let payload=3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
+    let groups=(blocks_dim+1u)/2u;
+    let prefix=select(0u,4u*groups.x*groups.y*groups.z,LOCAL_LOD);
+    let payload=prefix+3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
+    var scale=0.;
+    var w=vec4f(0.);
+    if LOCAL_LOD {
+        let m=view.clip*item.model;
+        let t=transpose(m);
+        scale=0.5*h*max(length(t[0].xyz)*view.viewport.z,length(t[1].xyz)*view.viewport.w);
+        w=t[3];
+    }
     let stride=5u+(item.flags & 1u);
     var budget=-log(1.-draw(seed));
     for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
         let c=vec3u(cell);
         let q=c/4u;
-        let header=3u*(q.x+blocks_dim.x*(q.y+blocks_dim.y*q.z));
+        var header=prefix+3u*(q.x+blocks_dim.x*(q.y+blocks_dim.y*q.z));
+        var coarse=false;
+        if LOCAL_LOD {
+            let region=q/2u;
+            let base=4u*(region.x+groups.x*(region.y+groups.y*region.z));
+            let limit=bitcast<f32>(blocks[base]);
+            let fine_start=region*8u;
+            let span=min(item.dims-fine_start,vec3u(8u));
+            let centre=item.lower+(vec3f(fine_start)+0.5*vec3f(span))*h;
+            if scale<=limit*dot(w,vec4f(centre,1.)) {
+                coarse=true;
+                header=base+1u;
+            }
+        }
         let mask=vec2u(blocks[header],blocks[header+1u]);
-        // Jump across an empty 4³ block in a single step. Use the exact
-        // integer exit plane on crossed axes, including simultaneous ties.
         let empty=(mask.x|mask.y)==0u;
-        let block_min=vec3i(q*4u);
-        let boundary=select(cell+forward,block_min+4*forward,empty);
+        @if(voxlet_counts) visits+=vec3u(1u,u32(empty),u32(coarse));
+        let jump=select(1,2,coarse);
+        let local=select(c,c/2u,coarse);
+        // Each segment has exactly one owner. Coarse and fine steps end
+        // on integer planes in the fine grid and consume a shared budget.
+        let block_min=vec3i(local/4u)*(4*jump);
+        let boundary=select((vec3i(local)+forward)*jump,block_min+(4*jump)*forward,empty);
         let next=select((vec3f(boundary)*h-origin)*inv,vec3f(1e30),parallel);
         let exit=min(end,min(next.x,min(next.y,next.z)));
-        let bit=c.x%4u+4u*(c.y%4u)+16u*(c.z%4u);
+        let sub=local%4u;
+        let bit=sub.x+4u*sub.y+16u*sub.z;
         let found=mask_rank_u64(U64(mask),bit);
         if found.present && exit>entry {
             let i=payload+stride*(blocks[header+2u]+found.rank);
-            var k=bitcast<f32>(blocks[i+4u]);
-            if (item.flags & 1u)!=0u {
-                let rates=vec3f(unpack2x16float(blocks[i+4u]),unpack2x16float(blocks[i+5u]).x);
-                k=length(rates*d);
-            }
+            let k=rate(i,item,d);
             let tau=k*(exit-entry);
             if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}
             budget-=tau;
         }
         if exit>=end {break;}
         let crossed=next<=vec3f(exit);
-        let along=clamp(vec3i(floor((origin+d*exit)/h)),block_min,block_min+3);
-        cell=select(select(cell,along,empty),boundary+forward-1,crossed);
+        let along=clamp(vec3i(floor((origin+d*exit)/h)),block_min,block_min+4*jump-1);
+        cell=select(select(cell,along,empty||coarse),boundary+forward-1,crossed);
         if any(cell<vec3i(0))||any(cell>=dims){break;}
         entry=max(entry,exit);
     }
@@ -141,11 +227,8 @@ struct Output {
     @builtin(frag_depth) z:f32, @location(0) g:vec4u,
     @location(1) route:u32, @location(2) n:vec4f, @location(3) motion:vec2f,
 }
-@fragment fn camera(v:Vertex)->Output {
-    let item=items[v.id];
-    if !owns(item,v.p.xy,item.phase) {discard;}
-    let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
-    let hit=trace(item,v.p.xy,seed);
+fn shade(item:Instance,hit:Hit,seed:u32)->Output {
+    @if(voxlet_counts) record(hit);
     if hit.offset==EMPTY {discard;}
     let pos=item.model*vec4f(hit.pos,1.);
     let clip=view.clip*pos;
@@ -157,12 +240,67 @@ struct Output {
         item.material.y,oct(n)|(6u<<24u));
     return Output(clip.z/clip.w,g,1u,vec4f(n*0.5+0.5,1.),velocity);
 }
+@fragment fn camera(v:Vertex)->Output {
+    let item=items[v.id];
+    if !owns(item,v.p.xy,item.phase) {discard;}
+    let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
+    return shade(item,trace(item,v.p.xy,seed,0.),seed);
+}
+@fragment fn clipped(v:Vertex)->Output {
+    let item=items[v.id];
+    if !owns(item,v.p.xy,item.phase) {discard;}
+    let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
+    let stop_z=textureLoad(previous_depth,vec2i(v.p.xy),0);
+    return shade(item,trace(item,v.p.xy,seed,stop_z),seed);
+}
 @fragment fn shadow(v:Vertex)->@builtin(frag_depth) f32 {
     let item=items[v.id];
     if !owns(item,v.p.xy,0u) {discard;}
-    let hit=trace(item,v.p.xy,pixel_key(v.p.xy,item.seed)^0x81798ba7u);
+    let hit=trace(item,v.p.xy,pixel_key(v.p.xy,item.seed)^0x81798ba7u,0.);
+    return light_depth(item,hit);
+}
+fn light_depth(item:Instance,hit:Hit)->f32 {
+    @if(voxlet_counts) record(hit);
     if hit.offset==EMPTY {discard;}
     let clip=view.clip*item.model*vec4f(hit.pos,1.);
     if clip.z<0. || clip.z>clip.w {discard;}
     return clip.z/clip.w;
+}
+
+// Each splat samples its own exponential clock. The depth buffer takes
+// the earliest event. Independent clocks preserve exp(-sum(tau)) even
+// when fragments arrive out of order or several instances overlap.
+fn splat(v:Vertex,item:Instance,seed:u32)->Hit {
+    @if(voxlet_counts) atomicAdd(&counts[6],1u);
+    let ray=local_ray(item,v.p.xy);
+    let c=cell_coord(item,blocks[1u+v.index]);
+    let origin=ray.o-item.lower-vec3f(c)*item.edge;
+    let parallel=abs(ray.d)<vec3f(1e-8);
+    if any(parallel&((origin<vec3f(0.))|(origin>=vec3f(item.edge)))){discard;}
+    let inv=1./select(ray.d,vec3f(1.),parallel);
+    let a=select(-origin*inv,vec3f(-1e20),parallel);
+    let b=select((item.edge-origin)*inv,vec3f(1e20),parallel);
+    let lo=min(a,b);
+    let hi=max(a,b);
+    let enter=max(0.,max(lo.x,max(lo.y,lo.z)));
+    let exit=min(hi.x,min(hi.y,hi.z));
+    if exit<=enter {discard;}
+    @if(voxlet_counts) atomicAdd(&counts[1],1u);
+    let dims=item.dims/4u;
+    let i=1u+blocks[0]+3u*dims.x*dims.y*dims.z+(5u+(item.flags&1u))*v.index;
+    let k=rate(i,item,ray.d);
+    let budget=-log(1.-draw(seed^(blocks[1u+v.index]*0x63d83595u)));
+    if budget>=k*(exit-enter){discard;}
+    return Hit(ray.o+ray.d*(enter+budget/k),i,ray.d);
+}
+@fragment fn splat_camera(v:Vertex)->Output{
+    let item=items[v.id];
+    if !owns(item,v.p.xy,item.phase){discard;}
+    let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
+    return shade(item,splat(v,item,seed),seed);
+}
+@fragment fn splat_shadow(v:Vertex)->@builtin(frag_depth) f32 {
+    let item=items[v.id];
+    if !owns(item,v.p.xy,0u){discard;}
+    return light_depth(item,splat(v,item,pixel_key(v.p.xy,item.seed)^0x81798ba7u));
 }

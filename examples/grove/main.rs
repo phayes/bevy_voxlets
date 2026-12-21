@@ -1,6 +1,8 @@
 //! Interactive foliage viewer and a repeatable 1080p headless stand benchmark.
 #[path = "../common/measure.rs"]
 pub mod measure;
+#[path = "../common/method.rs"]
+mod method;
 #[path = "../common/sway.rs"]
 mod sway;
 use anyhow::{Result, ensure};
@@ -32,12 +34,23 @@ const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
 #[derive(Parser)]
 struct Args {
+    #[command(flatten)]
+    experiment: method::Experiment,
     /// One or more baked .voxlets files.
     #[arg(required = true)]
     files: Vec<PathBuf>,
     /// Timed frame pairs after warmup. Runs headless.
     #[arg(long, default_value_t = 0)]
     pairs: usize,
+    /// Write GPU pass intervals and paired frame times to CSV. Adds measurement passes.
+    #[arg(long, requires = "pairs")]
+    profile: Option<PathBuf>,
+    /// Count shader work on one extra untimed frame.
+    #[arg(long)]
+    work: bool,
+    /// Add opaque obstacles in front of the trees in both replays.
+    #[arg(long)]
+    occluded: bool,
     /// Read back a still to this PNG path after warmup.
     #[arg(long)]
     capture: Option<PathBuf>,
@@ -83,7 +96,7 @@ fn main() -> Result<()> {
             && a.spacing.is_finite()
             && a.spacing > 0.
     );
-    let headless = a.pairs > 0 || a.capture.is_some();
+    let headless = a.pairs > 0 || a.capture.is_some() || a.work;
     let mut app = App::new();
     let mut plugins = DefaultPlugins.set(RenderPlugin {
         synchronous_pipeline_compilation: headless,
@@ -119,6 +132,7 @@ fn main() -> Result<()> {
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
+    app.insert_resource(a.experiment.setting()?);
     app.finish();
     app.cleanup();
     let w = app.world_mut();
@@ -175,6 +189,30 @@ fn main() -> Result<()> {
         }
         .build(),
     ));
+    if a.occluded {
+        let material = w
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                base_color: Color::srgb(0.27, 0.25, 0.21),
+                ..default()
+            });
+        // Fixed barriers at different depths. Gaps, edges and moving parallax
+        // expose false positives and leave parts of the crowns in view.
+        for (x, y, z, width, height) in [
+            (-4.2, 0., -18., 6., 12.),
+            (3.4, -1.7, -22., 9., 6.),
+            (4., 3., -26., 1.5, 4.),
+        ] {
+            let mesh = w
+                .resource_mut::<Assets<Mesh>>()
+                .add(Cuboid::new(width, height, 0.5));
+            w.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(material.clone()),
+                Transform::from_xyz(x, y, z),
+            ));
+        }
+    }
     let mut assets = vec![];
     for file in &a.files {
         let data = Voxels::decode(&std::fs::read(file)?)?;
@@ -183,7 +221,7 @@ fn main() -> Result<()> {
         let hi = Vec3::from_array(g.upper().to_array());
         let h = w
             .resource_mut::<Assets<VoxletAsset>>()
-            .add(VoxletAsset::from(data));
+            .add(a.experiment.asset(file, data)?);
         assets.push((h, (lo + hi) * 0.5, (hi - lo).max_element()));
     }
     let mut trees = vec![];
@@ -222,6 +260,16 @@ fn main() -> Result<()> {
     let device = app.world().resource::<RenderDevice>().clone();
     let queue = app.world().resource::<RenderQueue>().clone();
     let timer = measure::Timer::install(&mut app, device.wgpu_device(), a.pairs > 0)?;
+    let mut passes = vec![];
+    let probe = if a.profile.is_some() {
+        ensure!(a.pairs > 0, "--profile needs a positive pair count");
+        let p = VoxletPassProbe::new(device.wgpu_device())
+            .ok_or_else(|| anyhow::anyhow!("GPU pass profiling requires timestamp queries"))?;
+        app.sub_app_mut(RenderApp).insert_resource(p.clone());
+        Some(p)
+    } else {
+        None
+    };
     let mut results = [vec![], vec![]];
     // Reset the temporal history when switching scenes. Warm up both replays.
     let rounds = if a.pairs == 0 { 1 } else { 2 };
@@ -249,7 +297,26 @@ fn main() -> Result<()> {
                 .x = 1.4 * (t * 0.23).sin();
             app.update();
             if i >= 48 {
-                samples.push(timer.time(device.wgpu_device(), queue.get_timestamp_period())?);
+                let period = queue.get_timestamp_period();
+                samples.push(timer.time(device.wgpu_device(), period)?);
+                if let Some(p) = probe.as_ref().filter(|_| enabled) {
+                    let bytes = measure::read(device.wgpu_device(), p.readback())?;
+                    let t = bytes
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u64::from_ne_bytes)
+                        .collect::<Vec<_>>();
+                    ensure!(
+                        t[0] > 0 && t[1] >= t[0],
+                        "no voxlet camera timestamps {t:?}"
+                    );
+                    let ms = |a: usize, b: usize| {
+                        t[b].saturating_sub(t[a]) as f64 * period as f64 * 1e-6
+                    };
+                    passes.push([ms(0, 1), ms(6, 7), ms(8, 9), ms(3, 4), ms(10, 11)]);
+                }
             }
         }
         let stats = *app.sub_app(RenderApp).world().resource::<VoxletStats>();
@@ -260,7 +327,52 @@ fn main() -> Result<()> {
         }
     }
     if a.pairs > 0 {
+        if let Some(path) = a.profile {
+            use std::io::Write;
+            let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+            writeln!(
+                f,
+                "frame,empty_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms,occlusion_ms"
+            )?;
+            for (i, [camera, s0, s1, copy, occlusion]) in passes.into_iter().enumerate() {
+                let (empty, full) = (results[0][i], results[1][i]);
+                writeln!(
+                    f,
+                    "{i},{empty},{full},{},{camera},{s0},{s1},{copy},{occlusion}",
+                    full - empty
+                )?;
+            }
+            f.flush()?;
+        }
         measure::report(results)?;
+    }
+    app.sub_app_mut(RenderApp)
+        .world_mut()
+        .remove_resource::<VoxletPassProbe>();
+    if a.work {
+        let counts = VoxletWorkProbe::new(device.wgpu_device());
+        let staging = counts.readback().clone();
+        app.sub_app_mut(RenderApp).insert_resource(counts);
+        app.update();
+        let data = measure::read(device.wgpu_device(), &staging)?;
+        app.sub_app_mut(RenderApp)
+            .world_mut()
+            .remove_resource::<VoxletWorkProbe>();
+        println!("pass,rays,intersections,steps,empty_jumps,coarse_steps,hits,splat_fragments");
+        for (label, bytes) in ["camera", "shadows"]
+            .into_iter()
+            .zip(data.as_chunks::<28>().0)
+        {
+            let counts = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_ne_bytes)
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>();
+            println!("{label},{}", counts.join(","));
+        }
     }
     if let Some(path) = a.capture {
         timer.capture(&mut app, device.wgpu_device(), &path)?;

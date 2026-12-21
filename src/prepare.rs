@@ -1,5 +1,6 @@
 //! Extract shared immutable assets, select levels, then batch each view's instances.
 use super::*;
+use crate::experiment::Layout;
 use bevy::{
     pbr::ShadowView,
     render::{
@@ -33,7 +34,8 @@ pub(crate) struct Scene {
     settings: VoxletSettings,
     instances: Vec<Placement>,
     poses: HashMap<(Entity, Id), Mat4>,
-    assets: HashMap<Id, Arc<Voxels>>,
+    assets: HashMap<Id, VoxletAsset>,
+    method: VoxletExperiment,
 }
 type Instances<'w, 's> = Query<
     'w,
@@ -51,6 +53,7 @@ pub(crate) fn extract(
     items: Extract<Instances>,
     assets: Extract<Res<Assets<VoxletAsset>>>,
     settings: Extract<Res<VoxletSettings>>,
+    method: Extract<Res<VoxletExperiment>>,
 ) {
     let last = std::mem::take(&mut scene.poses);
     scene.poses.reserve(last.len());
@@ -58,6 +61,7 @@ pub(crate) fn extract(
     scene.assets.clear();
     scene.frame = scene.frame.wrapping_add(1);
     scene.settings = **settings;
+    scene.method = **method;
     for (entity, vox, gt, vis, near) in &items {
         if !vis.get() {
             continue;
@@ -80,7 +84,7 @@ pub(crate) fn extract(
         if !inv.is_finite() {
             continue;
         }
-        scene.assets.entry(id).or_insert_with(|| asset.0.clone());
+        scene.assets.entry(id).or_insert_with(|| asset.clone());
         let old = last.get(&(entity, id)).copied().unwrap_or(model);
         let seed = vox.instance_seed(entity);
         let fade = u32::from(near.map_or(u16::MAX, |p| p.share)) << 16;
@@ -117,14 +121,19 @@ pub(crate) struct Batch {
     pub instances: Buffer,
     pub field: Buffer,
     pub count: u32,
+    pub layout: Layout,
+    pub occupied: u32,
+    pub tile_capacity: u64,
 }
 struct Resident {
-    asset: Arc<Voxels>,
+    asset: VoxletAsset,
+    layout: Layout,
     buffer: Buffer,
     used: u32,
 }
 #[derive(Resource, Default)]
 pub(crate) struct Cache {
+    pub method: VoxletExperiment,
     pub draws: HashMap<Entity, Vec<Batch>>,
     buffers: HashMap<Key, Resident>,
     choices: HashMap<Choice, usize>,
@@ -269,12 +278,18 @@ pub(crate) fn prepare(
     let dev = device.wgpu_device();
     let cache = &mut *cache;
     cache.draws.clear();
+    cache.method = scene.method;
     // An asset can be replaced under the same handle by hot reload.
     cache.buffers.retain(|(id, _), b| {
-        scene
-            .assets
-            .get(id)
-            .is_some_and(|a| Arc::ptr_eq(&b.asset, a))
+        scene.assets.get(id).is_some_and(|a| {
+            Arc::ptr_eq(&b.asset.0, &a.0)
+                && b.layout == scene.method.layout(a)
+                && match (&b.asset.1, &a.1) {
+                    (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
     });
     let old = std::mem::take(&mut cache.choices);
     *stats = VoxletStats {
@@ -298,7 +313,7 @@ pub(crate) fn prepare(
                 continue;
             }
             let clip = vp * item.model;
-            let levels = scene.assets[&item.id].levels();
+            let levels = scene.assets[&item.id].data().levels();
             let grid = levels[0].grid();
             let centre = (grid.lower + grid.upper()) * 0.5;
             let scale = pixel_scale(clip, size, (clip * centre.extend(1.)).w);
@@ -339,7 +354,10 @@ pub(crate) fn prepare(
     // Coarse fallbacks are mandatory. Admit refinement by increasing cost,
     // evicting unused refinements before oversubscribing the field budget.
     let mut order: Vec<_> = wanted.difference(&pins).copied().collect();
-    let cost = |(id, k): Key| scene.assets[&id].levels()[k].byte_len();
+    let cost = |(id, k): Key| {
+        let asset = &scene.assets[&id];
+        asset.bytes(k, scene.method.layout(asset))
+    };
     order.sort_by_key(|&key| (cost(key), key));
     let limit = dev.limits().max_storage_buffer_binding_size as usize;
     let capacity = scene.settings.resident_bytes;
@@ -398,9 +416,11 @@ pub(crate) fn prepare(
             .entry(key)
             .or_insert_with(|| {
                 let asset = scene.assets[&key.0].clone();
-                let gpu = buffer(dev, bytemuck::cast_slice(asset.levels()[key.1].words()));
+                let layout = scene.method.layout(&asset);
+                let gpu = buffer(dev, bytemuck::cast_slice(&asset.gpu_words(key.1, layout)));
                 Resident {
                     asset,
+                    layout,
                     buffer: gpu,
                     used: scene.frame,
                 }
@@ -410,7 +430,7 @@ pub(crate) fn prepare(
     let mut batches = HashMap::<(Entity, Key), Vec<GpuInstance>>::new();
     for r in requests {
         let item = &scene.instances[r.index];
-        let levels = scene.assets[&item.id].levels();
+        let levels = scene.assets[&item.id].data().levels();
         let Some(k) =
             (r.requested..levels.len()).find(|k| cache.buffers.contains_key(&(item.id, *k)))
         else {
@@ -468,15 +488,38 @@ pub(crate) fn prepare(
         }
     }
     for ((view, key), items) in batches {
+        let resident = &cache.buffers[&key];
+        let occupied = resident.asset.data().levels()[key.1].occupied() as u32;
+        if occupied == 0 && resident.layout == Layout::Splat {
+            continue;
+        }
         let max = dev.limits().max_storage_buffer_binding_size as usize / size_of::<GpuInstance>();
         for group in items.chunks(max) {
             let instances = buffer(dev, bytemuck::cast_slice(group));
             stats.instance_bytes += instances.size() as usize;
-            let field = cache.buffers[&key].buffer.clone();
+            let field = resident.buffer.clone();
+            let tile_capacity = if cache.method == VoxletExperiment::Tiles {
+                let size = views.get(view).unwrap().1.viewport.zw().as_vec2();
+                group
+                    .iter()
+                    .map(|g| {
+                        let [x, y, u, v] = g.rect;
+                        // Two boundary tiles per axis cover rounding and origin.
+                        let n = ((Vec2::new(u - x, v - y) * size / 16.).ceil().as_uvec2() + 2)
+                            .as_u64vec2();
+                        n.x * n.y
+                    })
+                    .sum()
+            } else {
+                0
+            };
             cache.draws.entry(view).or_default().push(Batch {
                 instances,
                 field,
                 count: group.len() as u32,
+                layout: resident.layout,
+                occupied,
+                tile_capacity,
             });
             stats.batches += 1;
         }
