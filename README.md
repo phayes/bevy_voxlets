@@ -18,7 +18,20 @@ gets a review before we choose a production implementation.
 - [Research notes and prior art](docs/ideas.md)
 - [Interactive coverage example](docs/coverage.html) (open locally in a browser)
 
-## First experiment
+## Run the Stage 0 reference
+
+```sh
+cargo test --locked --workspace
+cargo run --release --locked -- analytic
+```
+
+The CPU renderer checks six scenes with known coverage. It writes images
+and a quantitative report under `bakes/reference/analytic/`. The analytic
+cases need no downloads. See the [reference results and commands](docs/reference.md)
+for the rotating branch, [local tree models](docs/test-assets.md) and
+sampling checks.
+
+## First voxel experiment
 
 Render a tree at full detail and compare it with a voxel approximation from
 several angles and distances. Measure the difference in canopy coverage,

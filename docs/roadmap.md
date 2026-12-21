@@ -4,13 +4,13 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Calibrate the visibility benchmark on simple shapes, then capture
-the [two reference trees](test-assets.md). We will implement and assess all
-three approaches before choosing a production design.
+**Next up.** Use the [calibrated reference renderer](reference.md) to collect
+shared ray observations for the first uncompressed bake. We will implement
+and assess all three approaches before choosing a production design.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
-| [0. Reference scenes and bake](#0-reference-scenes-and-bake) | In progress | [Reference trees](test-assets.md) |
+| [0. Reference scenes and bake](#0-reference-scenes-and-bake) | In progress | [Coverage calibration](reference.md) · [Trees](test-assets.md) |
 | [1. Continuous volume integration](#1-continuous-volume-integration) | Planned | — |
 | [2. Stochastic first hits](#2-stochastic-first-hits) | Planned | — |
 | [3. Fixed binary occupancy](#3-fixed-binary-occupancy) | Planned | — |
@@ -51,7 +51,7 @@ requiring the runtime voxels to store card textures or UVs.
 
 **Question.** Can we tell when a change improves the canopy?
 
-- [ ] Start with an empty grid, a uniform slab, a slanted leaf and two
+- [x] Check an empty scene, a uniform slab, a slanted leaf and two
   half-covered layers. Aligned, independently overlapping and complementary
   layers should reveal 50%, 25% and 0% sky respectively in the geometry
   reference. Each layer covers half the pixel in all three cases.
@@ -59,16 +59,24 @@ requiring the runtime voxels to store card textures or UVs.
   leaves and needles. Record provenance, licensing caveats, hashes, units and
   material assignments. Keep wood separate so a trunk cannot hide missing
   foliage. Keep source assets in `assets/local/` and bake output in `bakes/`.
-- [ ] Capture supersampled full-detail geometry from fixed viewpoints,
-  distances and light directions. Include a camera orbit, a slow zoom and
-  a moving branch. Reserve additional views and motion for evaluation.
+- [x] Capture [supersampled geometry](reference.md) at fixed view scales
+  and light directions. Include a camera orbit, an orthographic zoom and a
+  rotating test branch. Hold back an off-axis view from below the crown and
+  a zoom reversal for evaluation.
 - [ ] Bake small, uncompressed voxel levels from the original geometry.
-  Save hit counts, ray lengths and directions, first-hit depths, materials
-  and normals. Preserve shared ray identities across cells for a sample of
-  difficult patches. Derive all three baselines from these observations.
+  Run the empty grid and slab through the same traversal. Save hit counts,
+  ray lengths and directions, first-hit depths, materials and normals.
+  Preserve shared ray identities across cells for a sample of difficult
+  patches. Derive all three baselines from these observations.
 - [ ] Make a repeatable comparison that shows the reference, candidate and
   error image together. Record the scene, camera, seed, grid, renderer
   revision, device and settings with each run.
+
+The [calibration results](reference.md#tree-checks) show why we need both
+patch averages and pixel errors. Raising the pine reference from 400 to
+1,600 rays per pixel changed the sky average by 0.0023 percentage points
+but changed individual pixels by up to 5.56 points. Check convergence again
+on close comparisons.
 
 **Review.** Reproduce the analytic cases and check that increasing reference
 samples changes the answer less than the differences we want to detect.

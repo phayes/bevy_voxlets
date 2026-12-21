@@ -145,7 +145,7 @@ Try fetching only the extinction field during traversal, then fetch appearance a
 
 ## Bevy and Nibe
 
-These are design implications from reading Bevy `5c485c424` (0.20.0-dev) and the local Nibe checkout. Verify against the version we eventually target. No renderer has been run.
+These are design implications from reading Bevy `5c485c424` (0.20.0-dev) and the local Nibe checkout. Verify against the version we eventually target. The Bevy integration has yet to be tested.
 
 ### One opaque result per pixel
 
@@ -166,7 +166,9 @@ For a first deferred prototype, use an ordinary opaque mesh for nearby foliage a
 
 Nibe already has [BVH ray queries](https://github.com/phayes/nibe/blob/db9e421b91f4a8314790e6c69a71a9ad797f63a9/src/shaders/spatial/bvh.wesl.j2#L189-L240), ray–triangle and ray–box intersection, sampling sequences, packing and dithering. Its [brick grid](https://github.com/phayes/nibe/blob/db9e421b91f4a8314790e6c69a71a9ad797f63a9/src/shaders/collections/device/brick_grid.wesl.j2) has a dense directory and 4³ scalar bricks. Its compute sampler performs eight loads with software trilinear interpolation and needs writable atomic storage. It is useful for comparisons. A read-only atlas requires different bindings and filtering.
 
-The local `nibe_gpu::light::sggx` module is in progress. Check its surface and fiber constructors, projected area and visible-normal sampler against independent cases before relying on their exact signatures. The sampler’s view points toward the ray origin. Consider contributing generic ray–grid traversal with clipped segment lengths and read-only brick addressing if the prototype needs them. Keep bake policies, scene transforms, LOD selection, residency and Bevy bindings in Voxlets.
+Nibe now includes [`nibe_gpu::light::sggx`](https://github.com/phayes/nibe/blob/901a10d0cecfc4be4a2b07cea605b338b6030c5c/src/shaders/light/sggx.wesl.j2). The visible-normal sampler takes a view direction pointing back towards the ray origin. At zero width use the surface and fibre matrices for projected area only. Keep extinction and lighting tests separate when trying directional coverage.
+
+Consider contributing generic ray–grid traversal with clipped segment lengths and read-only brick addressing if the prototype needs them. Keep bake policies, scene transforms, LOD selection, residency and Bevy bindings in Voxlets.
 
 ### When to change voxel levels
 

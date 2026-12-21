@@ -91,8 +91,8 @@ Keep the original ellipsoids available for a higher-accuracy reference.
   Each bin agrees to the published four decimal places. The pine check
   concerns shoot orientation, separate from the individual needle normals.
 - Inspected orthographic views of both trees, 1.5 m crown patches and
-  individual foliage elements. Stage 0 still needs calibrated captures,
-  including motion and shadows, before comparing the voxel methods.
+  individual foliage elements. The [reference renderer](reference.md#tree-checks)
+  compares each tree against an independently rasterized visibility mask.
 
 ### SHA-256
 
