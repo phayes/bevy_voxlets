@@ -1,4 +1,6 @@
 //! Portable foliage fields. Distances and extinction are in specimen units.
+mod clusters;
+pub use clusters::{ClusterData, cluster_grid};
 use glam::{UVec3, Vec3};
 use half::f16;
 use std::io::{Cursor, Read, Write};

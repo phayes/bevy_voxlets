@@ -134,6 +134,15 @@ fn gpu_matches_cpu() {
         let plan = options.prepare(&src, &tags).unwrap();
         let cpu = plan.bake().unwrap();
         let device = plan.bake_gpu(&gpu).unwrap();
+        let a = plan.clusters(&cpu).unwrap();
+        let b = plan.clusters_gpu(&device, &gpu).unwrap();
+        for k in 0..cpu.levels().len() {
+            let (c1, e1) = a.layer(k);
+            let (c2, e2) = b.layer(k);
+            assert_eq!(c1.grid(), c2.grid());
+            assert_eq!(c1.occupied(), c2.occupied());
+            assert!(e1.iter().zip(e2).all(|(x, y)| (x - y).abs() < 0.002));
+        }
         assert_eq!(cpu.source_hash(), device.source_hash());
         for (a, b) in cpu.levels().iter().zip(device.levels()) {
             assert_eq!(a.grid(), b.grid());
@@ -327,4 +336,25 @@ fn tagged_bakes_validate_the_recipe_and_custom_grid() {
     options.edges.reverse();
     options.samples_per_axis = 0;
     assert!(options.prepare(&src, &tags).is_err());
+}
+
+#[test]
+fn clusters_rebake_from_source_and_validate_the_base() {
+    let (mut recipe, bindings) = recipe();
+    recipe.edges = vec![0.07, 0.15, 0.33];
+    let src = cards(true, true);
+    let plan = recipe.prepare(&src, &bindings).unwrap();
+    let base = plan.bake().unwrap();
+    let companion = plan.clusters(&base).unwrap();
+    for (k, level) in base.levels().iter().enumerate() {
+        let (coarse, scores) = companion.layer(k);
+        assert_eq!(coarse.grid().edge, level.grid().edge * 2.);
+        assert_eq!(coarse.grid().lower, level.grid().lower);
+        assert_eq!(coarse, &plan.cpu_level(coarse.grid()).unwrap());
+        assert!(scores.iter().all(|s| s.is_finite() && *s >= 0.));
+        assert_eq!(scores.len(), coarse.grid().cells() as usize / 64);
+    }
+    recipe.seed += 1;
+    let other = recipe.prepare(&src, &bindings).unwrap();
+    assert!(other.clusters(&base).is_err());
 }

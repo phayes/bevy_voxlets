@@ -170,6 +170,17 @@ impl Prepared {
         });
         best
     }
+    pub(crate) fn first_hit(&self, origin: Vec3, dir: Vec3, length: f32) -> Option<f32> {
+        let h = self.hit(
+            Ray {
+                o: origin,
+                d: dir,
+                end: length,
+            },
+            false,
+        );
+        (h.weight > 0.).then_some(h.depth)
+    }
     pub fn cpu_level(&self, grid: Grid, s: Settings) -> Result<Level> {
         s.validate(grid)?;
         let ids = self.active(grid);

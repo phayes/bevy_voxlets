@@ -32,6 +32,9 @@ struct Args {
     /// Use the WESL compute path on the default adapter.
     #[arg(long)]
     gpu: bool,
+    /// Write a companion .clusters file for the local LOD experiment.
+    #[arg(long)]
+    clusters: bool,
     /// Also bake on the CPU and report discrepancies.
     #[arg(long, requires = "gpu")]
     compare: bool,
@@ -250,8 +253,8 @@ fn main() -> Result<()> {
         None
     };
     let now = Instant::now();
-    let asset = match gpu {
-        Some(b) => plan.bake_gpu(&b)?,
+    let asset = match &gpu {
+        Some(b) => plan.bake_gpu(b)?,
         None => plan.bake()?,
     };
     println!(
@@ -297,6 +300,42 @@ fn main() -> Result<()> {
     }
     if let Some(dir) = a.output.parent() {
         fs::create_dir_all(dir)?;
+    }
+    if a.clusters {
+        let path = a.output.with_extension("clusters");
+        ensure!(
+            path != a.input && a.config.as_ref() != Some(&path),
+            "choose a separate companion path"
+        );
+        let clusters = match &gpu {
+            Some(b) => plan.clusters_gpu(&asset, b)?,
+            None => plan.clusters(&asset)?,
+        };
+        let mut w = BufWriter::new(fs::File::create(&path)?);
+        clusters.write(&mut w)?;
+        w.flush()?;
+        ensure!(
+            ClusterData::decode(&asset, &fs::read(&path)?)? == clusters,
+            "cluster round trip"
+        );
+        for k in 0..asset.levels().len() {
+            let (level, errors) = clusters.layer(k);
+            let mut active = errors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &e)| {
+                    ((level.words()[3 * i] | level.words()[3 * i + 1]) != 0).then_some(e)
+                })
+                .collect::<Vec<_>>();
+            active.sort_unstable_by(f32::total_cmp);
+            if !active.is_empty() {
+                println!(
+                    "L{k} {} nonempty coarse blocks, error quartiles {:?}",
+                    active.len(),
+                    [1, 2, 3].map(|q| active[active.len() * q / 4])
+                );
+            }
+        }
     }
     let mut file = BufWriter::new(fs::File::create(&a.output).context("creating .voxlets")?);
     asset.write(&mut file)?;

@@ -1,5 +1,6 @@
 //! Authoring policies. Only the selected geometry and resolved fits reach the bakers.
 use super::*;
+mod calibration;
 use std::collections::BTreeMap;
 
 /// Project-defined names, keyed by index in the source. A mesh (one primitive)

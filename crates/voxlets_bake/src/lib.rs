@@ -12,7 +12,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 #[cfg(feature = "gpu")]
 pub use gpu::GpuBaker;
-pub use voxlets_core::{Fit, Grid, Level, Voxels};
+pub use voxlets_core::{ClusterData, Fit, Grid, Level, Voxels};
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -157,14 +157,8 @@ impl Prepared {
     pub fn bake(&self, edges: &[f32], settings: Settings) -> Result<Voxels> {
         self.levels(edges, settings, |grid| self.cpu_level(grid, settings))
     }
-    fn levels(
-        &self,
-        edges: &[f32],
-        s: Settings,
-        mut bake: impl FnMut(Grid) -> Result<Level>,
-    ) -> Result<Voxels> {
+    fn source_key(&self, edges: &[f32], s: Settings) -> [u8; 32] {
         use sha2::{Digest, Sha256};
-        validate_edges(edges)?;
         let mut key = Sha256::new();
         key.update(b"bevy_voxlets/bake/1");
         key.update(self.hash);
@@ -174,11 +168,20 @@ impl Prepared {
         {
             key.update(word.to_le_bytes());
         }
+        key.finalize().into()
+    }
+    fn levels(
+        &self,
+        edges: &[f32],
+        s: Settings,
+        mut bake: impl FnMut(Grid) -> Result<Level>,
+    ) -> Result<Voxels> {
+        validate_edges(edges)?;
         let levels = edges
             .iter()
             .map(|&e| bake(self.grid(e)?))
             .collect::<Result<_>>()?;
-        Ok(Voxels::new(key.finalize().into(), levels)?)
+        Ok(Voxels::new(self.source_key(edges, s), levels)?)
     }
     fn pack(grid: Grid, s: Settings, ids: &[u32], records: &[[u32; 6]]) -> Result<Level> {
         ensure!(ids.len() == records.len(), "incomplete bake result");
