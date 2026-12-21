@@ -121,6 +121,7 @@ struct GpuInstance {
 pub(crate) struct Batch {
     pub index: Option<index::ViewIndex>,
     pub cuts: Option<Buffer>,
+    pub decisions: Option<Buffer>,
     pub parent: Option<Buffer>,
     pub instances: Buffer,
     pub field: Buffer,
@@ -134,6 +135,7 @@ struct Resident {
     asset: VoxletAsset,
     layout: Layout,
     buffer: Buffer,
+    decisions: Option<(f32, Buffer)>,
     used: u32,
 }
 #[derive(Resource, Default)]
@@ -165,6 +167,10 @@ pub struct VoxletStats {
     pub cut_bands: [usize; 7],
     /// Local substitutions disabled while the ordinary parent mip is missing.
     pub missing_cut_parents: usize,
+    /// Bytes of cut metadata included in resident_bytes.
+    pub cut_table_bytes: usize,
+    /// Draws staying on the selected mip because a cut table did not fit.
+    pub deferred_cut_tables: usize,
     pub instances: usize,
     pub assets: usize,
     pub resident_levels: usize,
@@ -319,12 +325,16 @@ pub(crate) fn prepare(
     cache.method = scene.method;
     cache.settings = scene.settings;
     let layout = scene.method.layout(scene.settings);
+    let field_layout = match layout {
+        Layout::Cuts(_) => Layout::Regular,
+        other => other,
+    };
     // An asset can be replaced under the same handle by hot reload.
     cache.buffers.retain(|(id, _), b| {
         scene
             .assets
             .get(id)
-            .is_some_and(|a| Arc::ptr_eq(&b.asset.0, &a.0) && b.layout == layout)
+            .is_some_and(|a| Arc::ptr_eq(&b.asset.0, &a.0) && b.layout == field_layout)
     });
     let old = std::mem::take(&mut cache.choices);
     let old_cuts = std::mem::take(&mut cache.cuts);
@@ -337,6 +347,7 @@ pub(crate) fn prepare(
     let mut pins = HashSet::new();
     let mut wanted = HashSet::new();
     let mut parents = HashSet::new();
+    let mut cut_fields = HashSet::new();
     for (view_id, view, shadow) in &views {
         let size = Vec2::new(view.viewport.z as f32, view.viewport.w as f32);
         if size.min_element() <= 0. {
@@ -377,6 +388,14 @@ pub(crate) fn prepare(
             if cut > 0 {
                 wanted.insert((item.id, requested + 1));
             }
+            if matches!(layout, Layout::Cuts(_))
+                && scene.settings.for_view(shadow) == VoxletTraversal::Cuts
+            {
+                cut_fields.insert((item.id, requested));
+                if cut > 0 {
+                    cut_fields.insert((item.id, requested + 1));
+                }
+            }
             // A parent for local substitution must never evict the requested
             // mip or its dither partner. Add these only after direct requests.
             if matches!(layout, Layout::Clusters(t) if t>0.)
@@ -405,7 +424,7 @@ pub(crate) fn prepare(
     let mut order: Vec<_> = wanted.difference(&pins).copied().collect();
     let cost = |(id, k): Key| {
         let asset = &scene.assets[&id];
-        asset.bytes(k, layout)
+        asset.bytes(k, field_layout)
     };
     order.sort_by_key(|&key| (cost(key), key));
     let mut extra: Vec<_> = parents
@@ -451,6 +470,46 @@ pub(crate) fn prepare(
         admitted.push(key);
     }
     let used: HashSet<_> = admitted.iter().copied().collect();
+    // Reserve tables only for active children. Pinned and requested
+    // ordinary fields have priority, then tables, then cold fields.
+    let mut tables = HashMap::new();
+    if let Layout::Cuts(tolerance) = layout {
+        for &key in &admitted {
+            if !cut_fields.contains(&key) || (tolerance > 0. && !used.contains(&(key.0, key.1 + 1)))
+            {
+                continue;
+            }
+            let asset = scene.assets[&key.0].data();
+            let Some((parent, errors)) = asset.cluster(key.1) else {
+                continue;
+            };
+            let bytes = std::mem::size_of_val(errors);
+            if bytes > limit || reserved + bytes > capacity {
+                continue;
+            }
+            let old = cache
+                .buffers
+                .get(&key)
+                .and_then(|r| r.decisions.as_ref())
+                .filter(|(t, _)| *t == tolerance);
+            let table = if let Some((_, table)) = old {
+                table.clone()
+            } else {
+                let limit = scene.settings.upload_bytes_per_frame;
+                if limit == 0 || (stats.uploaded_bytes > 0 && stats.uploaded_bytes + bytes > limit)
+                {
+                    continue;
+                }
+                let words =
+                    experiment::cut_words(&asset.levels()[key.1], parent, errors, tolerance);
+                stats.uploaded_bytes += bytes;
+                buffer(dev, bytemuck::cast_slice(&words))
+            };
+            reserved += bytes;
+            stats.cut_table_bytes += bytes;
+            tables.insert(key, (tolerance, table));
+        }
+    }
     let mut cold: Vec<_> = cache
         .buffers
         .iter()
@@ -460,6 +519,7 @@ pub(crate) fn prepare(
     cold.sort_unstable();
     for (age, key) in cold {
         let n = cost(key);
+        cache.buffers.get_mut(&key).unwrap().decisions = None;
         if age >= 120 || reserved + n > capacity {
             cache.buffers.remove(&key);
         } else {
@@ -467,20 +527,22 @@ pub(crate) fn prepare(
         }
     }
     for key in admitted {
-        cache
-            .buffers
-            .entry(key)
-            .or_insert_with(|| {
-                let asset = scene.assets[&key.0].clone();
-                let gpu = buffer(dev, bytemuck::cast_slice(&asset.gpu_words(key.1, layout)));
-                Resident {
-                    asset,
-                    layout,
-                    buffer: gpu,
-                    used: scene.frame,
-                }
-            })
-            .used = scene.frame;
+        let resident = cache.buffers.entry(key).or_insert_with(|| {
+            let asset = scene.assets[&key.0].clone();
+            let gpu = buffer(
+                dev,
+                bytemuck::cast_slice(&asset.gpu_words(key.1, field_layout)),
+            );
+            Resident {
+                asset,
+                layout: field_layout,
+                buffer: gpu,
+                decisions: None,
+                used: scene.frame,
+            }
+        });
+        resident.used = scene.frame;
+        resident.decisions = tables.remove(&key);
     }
     let mut batches = HashMap::<(Entity, Key), Vec<GpuInstance>>::new();
     let mut bands = HashMap::<(Entity, Key), Vec<u32>>::new();
@@ -521,7 +583,10 @@ pub(crate) fn prepare(
             if missing && (cuts || matches!(layout, Layout::Clusters(_))) {
                 stats.missing_cut_parents += 1;
             }
-            if cuts && (terminal || missing) {
+            let deferred =
+                cuts && !terminal && !missing && cache.buffers[&(item.id, k)].decisions.is_none();
+            stats.deferred_cut_tables += usize::from(deferred);
+            if cuts && (terminal || missing || deferred) {
                 stats.cut_bands[6] += 1;
             } else if cuts {
                 let row = r.clip.row(3);
@@ -636,6 +701,9 @@ pub(crate) fn prepare(
             };
             cache.draws.entry(view).or_default().push(Batch {
                 index: None,
+                decisions: cuts
+                    .as_ref()
+                    .map(|_| resident.decisions.as_ref().unwrap().1.clone()),
                 cuts,
                 parent,
                 instances,

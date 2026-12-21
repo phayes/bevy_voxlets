@@ -903,7 +903,7 @@ fn main() -> Result<()> {
     );
     println!("Cold start, upload deferral, refinement and pressure eviction passed.");
     // A three-level chain with each field just one header and one cell.
-    // The first two have 4-byte decision trailers. Evict the intermediate
+    // The active child needs a 4-byte table. Evict the intermediate
     // parent while retaining both the requested mip and pinned fallback.
     let fixture = slab();
     let mut levels = fixture.data().levels().to_vec();
@@ -940,7 +940,7 @@ fn main() -> Result<()> {
         s.cut_tolerance = 0.05;
         s.upload_bytes_per_frame = 128;
     }
-    for (budget, missing) in [(68, 1), (104, 0), (68, 1)] {
+    for (budget, missing) in [(64, 1), (96, 0), (100, 0), (64, 1)] {
         app.world_mut()
             .resource_mut::<VoxletSettings>()
             .resident_bytes = budget;
@@ -949,15 +949,56 @@ fn main() -> Result<()> {
         ensure!(
             s.resident_bytes == budget
                 && s.camera_level == Some(0)
-                && s.missing_cut_parents == missing,
+                && s.missing_cut_parents == missing
+                && s.deferred_cut_tables == usize::from(budget == 96),
             "cut parent residency at {budget} bytes: {s:?}"
         );
+        if budget == 100 {
+            app.world_mut()
+                .resource_mut::<VoxletSettings>()
+                .cut_tolerance = 0.04;
+            app.update();
+            ensure!(stats(&app).uploaded_bytes == 4 && stats(&app).cut_table_bytes == 4);
+            app.update();
+            ensure!(stats(&app).uploaded_bytes == 0);
+        }
         let image = read()?;
         ensure!(
             image.iter().zip(&before).all(|(a, b)| a[0] == b[0]),
             "missing parent changed foreground"
         );
     }
+    // Switch policies without disturbing a warm level, including with
+    // uploads suspended. Only the four-byte decision word may change.
+    {
+        let mut settings = app.world_mut().resource_mut::<VoxletSettings>();
+        settings.resident_bytes = 100;
+        settings.cut_tolerance = 0.;
+    }
+    select(&mut app, VoxletTraversal::Auto, true);
+    app.update();
+    ensure!(stats(&app).uploaded_bytes == 0 && stats(&app).cut_table_bytes == 0);
+    app.world_mut()
+        .resource_mut::<VoxletSettings>()
+        .upload_bytes_per_frame = 0;
+    select(&mut app, VoxletTraversal::Cuts, true);
+    app.update();
+    ensure!(
+        stats(&app).deferred_cut_tables == 1
+            && stats(&app).camera_level == Some(0)
+            && stats(&app).uploaded_bytes == 0
+    );
+    app.world_mut()
+        .resource_mut::<VoxletSettings>()
+        .upload_bytes_per_frame = 4;
+    app.update();
+    ensure!(stats(&app).cut_table_bytes == 4 && stats(&app).uploaded_bytes == 4);
+    app.update();
+    ensure!(stats(&app).uploaded_bytes == 0);
+    select(&mut app, VoxletTraversal::Auto, true);
+    app.update();
+    ensure!(stats(&app).uploaded_bytes == 0 && stats(&app).cut_table_bytes == 0);
+    select(&mut app, VoxletTraversal::Cuts, true);
     app.world_mut().get_mut::<Voxlet>(c).unwrap().pixel_error = 1e6;
     app.update();
     ensure!(

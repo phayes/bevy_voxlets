@@ -49,6 +49,10 @@ impl Experiment {
         }
         if matches!(self.method, Method::Cuts) {
             ensure!(s.cut_bands.iter().sum::<usize>() > 0, "no cut selected");
+            ensure!(
+                s.deferred_cut_tables == 0 && s.missing_cut_parents == 0,
+                "cut traversal fell back to the ordinary mip"
+            );
         }
         Ok(())
     }

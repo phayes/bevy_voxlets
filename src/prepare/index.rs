@@ -338,6 +338,7 @@ pub(super) fn prepare(
             vec![Batch {
                 index: Some(index),
                 cuts: None,
+                decisions: None,
                 parent: None,
                 instances,
                 field: arena.packed.clone(),

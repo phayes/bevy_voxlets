@@ -344,9 +344,11 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
    for coarse fallbacks. A single large refinement can progress on an
    otherwise idle frame. `VoxletStats` in the render world reports pinned
    excess, unavailable bindings, fallback draws, field and instance bytes.
-   Local LOD adds a single decision word per parent block to the child
-   upload. The parent binds as an ordinary resident mip. Scene indices
-   have additional memory costs reported separately.
+   Cuts reuse the ordinary child and parent buffers. A separate table
+   holds one word per parent block. Changing tolerance replaces only
+   that table. The field budget includes `cut_table_bytes`. Check
+   `missing_cut_parents` and `deferred_cut_tables` for draws that stayed
+   on their selected mip. Scene indices report their own memory costs.
 6. By default, the renderer batches screen rectangles by view, handle and
    level and clips primary rays at this frame's opaque depth. Each
    instance draws one independent optical-depth sample along the local

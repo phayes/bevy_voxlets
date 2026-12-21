@@ -57,9 +57,9 @@ impl VoxletAsset {
         let l = &self.data().levels()[k];
         l.byte_len()
             + match layout {
-                Layout::Regular => 0,
+                Layout::Regular | Layout::Cuts(_) => 0,
                 Layout::Splat => 4 * (l.occupied() + 1),
-                Layout::Clusters(_) | Layout::Cuts(_) => self
+                Layout::Clusters(_) => self
                     .data()
                     .cluster(k)
                     .map_or(0, |(_, errors)| 4 * errors.len()),
@@ -69,12 +69,12 @@ impl VoxletAsset {
     pub(crate) fn gpu_words(&self, k: usize, layout: Layout) -> Cow<'_, [u32]> {
         let l = &self.data().levels()[k];
         let g = l.grid();
-        if layout == Layout::Regular {
+        if matches!(layout, Layout::Regular | Layout::Cuts(_)) {
             return Cow::Borrowed(l.words());
         }
         let mut data = Vec::with_capacity(self.bytes(k, layout) / 4);
         match layout {
-            Layout::Regular => unreachable!(),
+            Layout::Regular | Layout::Cuts(_) => unreachable!(),
             Layout::Splat => {
                 data.push(l.occupied() as u32);
                 // One block-major cell ID per occupied record, in payload order.
@@ -92,37 +92,47 @@ impl VoxletAsset {
                 }
                 data.extend(l.words());
             }
-            Layout::Clusters(tolerance) | Layout::Cuts(tolerance) => {
-                // Regular records stay at offset zero for other views. The
-                // trailer holds one decision word per parent block. The
-                // actual parent is bound from the ordinary residency cache.
-                let Some((coarse, errors)) = self.data().cluster(k) else {
-                    return Cow::Borrowed(l.words());
-                };
+            Layout::Clusters(tolerance) => {
+                // The per-step research controls read these limits as a trailer.
                 data.extend(l.words());
-                for (id, (&error, h)) in errors
-                    .iter()
-                    .zip(coarse.words().as_chunks::<3>().0.iter())
-                    .enumerate()
-                {
-                    let limit = if tolerance == 0. || error == f32::MAX {
-                        0.
-                    } else if error == 0. {
-                        1.5
-                    } else {
-                        (0.5 * tolerance / error).min(1.5)
-                    };
-                    let metadata = if matches!(layout, Layout::Cuts(_)) {
-                        cut_membership(limit, fine_occupied(l, id as u32), h[0] | h[1] != 0)
-                    } else {
-                        limit.to_bits()
-                    };
-                    data.push(metadata);
+                if let Some((_, errors)) = self.data().cluster(k) {
+                    data.extend(
+                        errors
+                            .iter()
+                            .map(|&e| projected_limit(tolerance, e).to_bits()),
+                    );
                 }
             }
         }
         debug_assert_eq!(4 * data.len(), self.bytes(k, layout));
         Cow::Owned(data)
+    }
+}
+
+// A table is independent of the regular field binding. Replacing it never
+// invalidates another view's mip, its dither partner or a packed scene.
+pub(crate) fn cut_words(fine: &Level, parent: &Level, errors: &[f32], tolerance: f32) -> Vec<u32> {
+    errors
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| {
+            let h = &parent.words()[3 * i..];
+            cut_membership(
+                projected_limit(tolerance, e),
+                fine_occupied(fine, i as u32),
+                h[0] | h[1] != 0,
+            )
+        })
+        .collect()
+}
+
+fn projected_limit(tolerance: f32, error: f32) -> f32 {
+    if tolerance == 0. || error == f32::MAX {
+        0.
+    } else if error == 0. {
+        1.5
+    } else {
+        (0.5 * tolerance / error).min(1.5)
     }
 }
 

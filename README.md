@@ -164,8 +164,10 @@ to arrange the same 64 panels side by side. The [traversal guide](docs/scene-tra
 covers device limits, timing and differences between views.
 
 Each bake stores one [aligned mip chain](docs/mip-cuts.md).
-`cuts` keeps the selected mip
-unless you explicitly allow coarser regions with `--cluster-error`.
+All traversal methods reuse the same voxel data. `cuts` keeps the selected
+mip unless you explicitly allow coarser regions with `--cluster-error`.
+Changing that threshold updates a small, separate decision table.
+If the table or parent mip is unavailable, the selected mip stays visible.
 Try `--method cuts --cluster-error 0.05` to inspect that tradeoff.
 The [earlier experiments](docs/performance-experiments.md) remain
 available as `trace`, `depth`, `tiles`, `clusters`, `cached`, `table` and `splat`.

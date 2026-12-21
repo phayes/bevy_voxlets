@@ -141,6 +141,7 @@ fn select_regions(@builtin(global_invocation_id) tid:vec3u){
     write_headers[tid.y*count+id]=selected_header(item,projection(item),region,id);
     @if(voxlet_counts) if id==0u {atomicAdd(&counts[7],count);}
 }
+@if(voxlet_cuts) @group(0) @binding(12) var<storage,read> cut_words:array<u32>;
 @if(voxlet_cuts) @group(0) @binding(9) var<storage,read> instance_cuts:array<u32>;
 
 // Hierarchical DDA. The outer walk clips to disjoint 8³ regions. A cut
@@ -153,7 +154,6 @@ fn walk_cut(item:Instance,band:u32,seed:u32,ray:Ray,inv:vec3f,parallel:vec3<bool
     let blocks_dim=item.dims/4u;
     let groups=(blocks_dim+1u)/2u;
     let count=groups.x*groups.y*groups.z;
-    let table=arrayLength(&blocks)-count;
     let payload=3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
     let stride=5u+(item.flags & 1u);
     let origin=ray.o-item.lower;
@@ -164,7 +164,7 @@ fn walk_cut(item:Instance,band:u32,seed:u32,ray:Ray,inv:vec3f,parallel:vec3<bool
     for(var n=0u;n<groups.x+groups.y+groups.z+3u;n++){
         let region=vec3u(cell)/8u;
         let id=region.x+groups.x*(region.y+groups.y*region.z);
-        let membership=blocks[table+id];
+        let membership=cut_words[id];
         let coarse=(membership&band)!=0u;
         let lower=vec3i(region)*8;
         let face=lower+8*forward;

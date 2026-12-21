@@ -394,6 +394,12 @@ impl Draw<'_> {
                     resource: parent.as_entire_binding(),
                 });
             }
+            if let Some(decisions) = &item.decisions {
+                entries.push(w::BindGroupEntry {
+                    binding: 12,
+                    resource: decisions.as_entire_binding(),
+                });
+            }
             if let Some(cuts) = &item.cuts {
                 entries.push(w::BindGroupEntry {
                     binding: 9,

@@ -80,16 +80,24 @@ to return to a coarser band. The hierarchical walk clips to the child
 bounds, traverses disjoint regions and carries one optical budget across
 them. A hit retains its mip when looking up colour, extinction and SGGX.
 
-In the forest, direct resident buffers cost 4,049,508 bytes. The two-level
-cut used 4,076,196 bytes, down from 5,168,676 with duplicate candidates.
-Regular mips, the pinned last mip and dither partners get priority over
-optional parent requests. With no resident parent the affected draw keeps
-its selected mip. `VoxletStats::missing_cut_parents` exposes the count.
-Changing layout or tolerance may trigger GPU uploads.
+The original forest run used 4,049,508 bytes for direct traversal and
+4,076,196 for two-level cuts, down from 5,168,676 with duplicate candidates.
+Those numbers include the earlier layout with tables appended to each mip.
 
-The GPU test exercises three one-cell fields. At 68 bytes only the
-requested and last mips fit. At 104 bytes all three fit. Returning to
-68 evicts the intermediate level without changing foreground depth.
+Production keeps one ordinary GPU buffer per resident asset level. Switching
+to cuts can request a missing parent. Switching back or adjusting the tolerance
+reuses all common fields. A separate decision table costs four bytes per
+parent block for each child using cuts. The last mip, requested levels and
+dither partners take priority over optional parents and decision tables.
+If either is unavailable the draw stays on its selected level.
+`VoxletStats::missing_cut_parents` and `deferred_cut_tables` distinguish
+the causes. `resident_bytes` includes `cut_table_bytes`. Per-view band
+masks belong to `instance_bytes`.
+
+The GPU check uses three 32-byte levels. At 64 bytes the requested and last
+mips fit. At 96 bytes the parent fits too. At 100 bytes the table fits.
+Changing a positive tolerance uploads only the four-byte table. Reducing
+the budget to 64 evicts the parent without changing foreground depth.
 Selecting the last mip never requests a parent. A separate coloured
 two-sheet check verifies actual coarse substitutions and retained gaps.
 
