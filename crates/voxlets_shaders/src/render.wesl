@@ -141,7 +141,7 @@ fn select_regions(@builtin(global_invocation_id) tid:vec3u){
     write_headers[tid.y*count+id]=selected_header(item,projection(item),region,id);
     @if(voxlet_counts) if id==0u {atomicAdd(&counts[7],count);}
 }
-@if(voxlet_cuts) @group(0) @binding(12) var<storage,read> cut_words:array<u32>;
+@if(voxlet_cuts || voxlet_hierarchy) @group(0) @binding(12) var<storage,read> cut_words:array<u32>;
 @if(voxlet_cuts) @group(0) @binding(9) var<storage,read> instance_cuts:array<u32>;
 
 // Hierarchical DDA. The outer walk clips to disjoint 8³ regions. A cut
@@ -192,7 +192,8 @@ fn walk_cut(item:Instance,band:u32,seed:u32,ray:Ray,inv:vec3f,parallel:vec3<bool
                 let bit=sub.x+4u*sub.y+16u*sub.z;
                 let found=mask_rank_u64(U64(mask),bit);
                 if found.present && exit>entry {
-                    let i=select(payload,PARENT+3u*count,coarse)+stride*(word(header+2u)+found.rank);
+                    @if(!voxlet_hierarchy) let i=select(payload,PARENT+3u*count,coarse)+stride*(word(header+2u)+found.rank);
+                @if(voxlet_hierarchy) let i=word(header+2u)+stride*found.rank;
                     let k=rate(i,item,ray.d);
                     let tau=k*(exit-entry);
                     if budget<tau {return Hit(ray.o+ray.d*(entry+budget/k),i,ray.d);}
@@ -255,6 +256,9 @@ fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->
         @if(!voxlet_table) if LOCAL_LOD {metric=projection(item);}
         @if(!voxlet_table) var last=EMPTY;
         var choice=0u;
+        @if(voxlet_hierarchy) var owner=0u;
+        @if(voxlet_hierarchy) var span=0u;
+        @if(voxlet_hierarchy) var first=vec3u(0u);
         let stride=5u+(item.flags & 1u);
         var budget=-log(1.-draw(seed));
         for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
@@ -274,11 +278,26 @@ fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->
                 coarse=choice!=0u;
                 header=select(header,choice,coarse);
             }
+            // A flat owner map encodes the chosen scale and the address
+            // of its shared block. The walk stays in finest-grid units.
+            @if(voxlet_hierarchy) {
+                // Unsigned underflow also detects an exit through a low face.
+                if any((q-first)>=vec3u(span)) {
+                    owner=cut_words[header/3u];
+                    span=1u<<(owner>>30u);
+                    first=q&vec3u(~(span-1u));
+                    @if(voxlet_counts) visits.w+=1u;
+                }
+                header=owner&0x3fffffffu;
+                coarse=(owner>>30u)!=0u;
+            }
             let mask=vec2u(word(header),word(header+1u));
             let empty=(mask.x|mask.y)==0u;
             @if(voxlet_counts) visits+=vec4u(1u,u32(empty),u32(coarse),0u);
-            let jump=select(1,2,coarse);
-            let local=select(c,c/2u,coarse);
+            @if(!voxlet_hierarchy) let jump=select(1,2,coarse);
+            @if(!voxlet_hierarchy) let local=select(c,c/2u,coarse);
+            @if(voxlet_hierarchy) let jump=1i<<(owner>>30u);
+            @if(voxlet_hierarchy) let local=c>>vec3u(owner>>30u);
             // Each segment has exactly one owner. Coarse and fine steps end
             // on integer planes in the fine grid and consume a shared budget.
             let block_min=vec3i(local/4u)*(4*jump);
@@ -289,7 +308,8 @@ fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->
             let bit=sub.x+4u*sub.y+16u*sub.z;
             let found=mask_rank_u64(U64(mask),bit);
             if found.present && exit>entry {
-                let i=select(payload,PARENT+3u*count,coarse)+stride*(word(header+2u)+found.rank);
+                @if(!voxlet_hierarchy) let i=select(payload,PARENT+3u*count,coarse)+stride*(word(header+2u)+found.rank);
+                @if(voxlet_hierarchy) let i=word(header+2u)+stride*found.rank;
                 let k=rate(i,item,d);
                 let tau=k*(exit-entry);
                 if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}

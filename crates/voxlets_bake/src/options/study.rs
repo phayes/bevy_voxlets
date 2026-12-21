@@ -160,20 +160,16 @@ impl Cut {
 }
 
 impl BakePlan {
-    /// Offline work and visibility comparison against held-out geometry.
-    /// Requires the same bake recipe and input as the supplied asset.
-    pub fn study_cuts(&self, asset: &Voxels) -> Result<String> {
+    /// Independent reconstruction costs for every parent block, relative
+    /// to the finest field and original geometry. No new voxel payloads.
+    pub fn direct_cut_scores(&self, asset: &Voxels) -> Result<Vec<Vec<f32>>> {
         ensure!(
             asset.source_hash() == self.prepared.source_key(&self.edges, self.settings),
             "source or recipe mismatch"
         );
         let levels = asset.levels();
         ensure!((3..=4).contains(&levels.len()), "supply three or four mips");
-        let adj: Vec<_> = (0..levels.len() - 1)
-            .map(|k| asset.cluster(k).unwrap().1)
-            .collect();
-        let mut direct = vec![adj[0]];
-        let mut scores = vec![];
+        let mut scores = vec![asset.cluster(0).unwrap().1.to_vec()];
         for (k, level) in levels.iter().enumerate().skip(2) {
             let costs: Vec<_> = (0..level.grid().cells() / 64)
                 .into_par_iter()
@@ -187,7 +183,18 @@ impl BakePlan {
                 .collect();
             scores.push(costs);
         }
-        direct.extend(scores.iter().map(Vec::as_slice));
+        Ok(scores)
+    }
+
+    /// Offline work and visibility comparison against held-out geometry.
+    /// Requires the same bake recipe and input as the supplied asset.
+    pub fn study_cuts(&self, asset: &Voxels) -> Result<String> {
+        let scores = self.direct_cut_scores(asset)?;
+        let levels = asset.levels();
+        let adj: Vec<_> = (0..levels.len() - 1)
+            .map(|k| asset.cluster(k).unwrap().1)
+            .collect();
+        let direct: Vec<_> = scores.iter().map(Vec::as_slice).collect();
         let rays = samples(&self.prepared, levels[0].grid());
         let fine = Cut::new(levels, &[], &direct, 1., 0);
         let reference: Vec<_> = rays.par_iter().map(|r| fine.trace(levels, r)).collect();

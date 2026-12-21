@@ -22,6 +22,7 @@ publish = false
 
 [features]
 default = []
+cut-study = ["dep:anyhow", "voxlets_shaders/cut-study"]
 bake = ["dep:voxlets_bake", "dep:anyhow"]
 gpu-bake = ["bake", "voxlets_bake/gpu"]
 

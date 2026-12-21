@@ -13,6 +13,8 @@ use bytemuck::{Pod, Zeroable};
 use std::collections::{HashMap, HashSet};
 use wgpu::{Buffer, BufferUsages, util::DeviceExt};
 mod index;
+#[cfg(feature = "cut-study")]
+pub(crate) mod study;
 
 type Id = AssetId<VoxletAsset>;
 type Key = (Id, usize);
@@ -117,6 +119,27 @@ struct GpuInstance {
     seed: u32,
     phase: u32,
     material: [u32; 2],
+}
+impl Placement {
+    fn gpu(&self, l: &Level, rect: [f32; 4], mix: u32, phase: u32) -> GpuInstance {
+        let g = l.grid();
+        GpuInstance {
+            model: self.model.to_cols_array(),
+            inv: self.inv.to_cols_array(),
+            old: self.old.to_cols_array(),
+            rect,
+            lower: g.lower.to_array(),
+            edge: g.edge,
+            dims: g.dims.to_array(),
+            flags: self.fade | mix | l.fit() as u32,
+            seed: self.seed,
+            phase,
+            // Keep both words in the instance. The Metal check caught
+            // corrupt emission with literal middle G-buffer channels.
+            // RGB9E5 emission, then reflectance, metallic, occlusion and clearcoat.
+            material: [0, 0x00ff004d],
+        }
+    }
 }
 pub(crate) struct Batch {
     pub index: Option<index::ViewIndex>,
@@ -315,15 +338,46 @@ pub(crate) fn prepare(
     frame: Res<bevy::diagnostic::FrameCount>,
     mut cache: ResMut<Cache>,
     mut stats: ResMut<VoxletStats>,
-    device: Res<RenderDevice>,
-    queue: Res<bevy::render::renderer::RenderQueue>,
+    (device, queue): (Res<RenderDevice>, Res<bevy::render::renderer::RenderQueue>),
     views: Views,
+    #[cfg(feature = "cut-study")] trial: Option<ResMut<study::CutTrial>>,
 ) {
     let dev = device.wgpu_device();
     let cache = &mut *cache;
     cache.index.recycle(&mut cache.draws);
     cache.method = scene.method;
     cache.settings = scene.settings;
+    #[cfg(feature = "cut-study")]
+    let phase = if let Some(mut trial) = trial {
+        if trial.phase == 0 {
+            cache.index = default();
+            cache.buffers.clear();
+            cache.choices.clear();
+            cache.cuts.clear();
+        }
+        let phase = trial.phase;
+        trial.phase = trial.phase.wrapping_add(1);
+        if let Some(fixed) = &trial.fixed {
+            fixed.draws(
+                if scene.settings.temporal_sampling {
+                    phase
+                } else {
+                    0
+                },
+                &scene,
+                cache,
+                &views,
+                &mut stats,
+                dev,
+            );
+            return;
+        }
+        phase
+    } else {
+        frame.0
+    };
+    #[cfg(not(feature = "cut-study"))]
+    let phase = frame.0;
     let layout = scene.method.layout(scene.settings);
     let field_layout = match layout {
         Layout::Cuts(_) => Layout::Regular,
@@ -620,26 +674,16 @@ pub(crate) fn prepare(
             batches
                 .entry((r.view, (item.id, k)))
                 .or_default()
-                .push(GpuInstance {
-                    model: item.model.to_cols_array(),
-                    inv: item.inv.to_cols_array(),
-                    old: item.old.to_cols_array(),
+                .push(item.gpu(
+                    l,
                     rect,
-                    lower: g.lower.to_array(),
-                    edge: g.edge,
-                    dims: g.dims.to_array(),
-                    flags: item.fade | mix | l.fit() as u32,
-                    seed: item.seed,
-                    phase: if scene.settings.temporal_sampling {
-                        frame.0
+                    mix,
+                    if scene.settings.temporal_sampling {
+                        phase
                     } else {
                         0
                     },
-                    // Keep both words in the instance. The Metal check caught
-                    // corrupt emission with literal middle G-buffer channels.
-                    // RGB9E5 emission, then reflectance, metallic, occlusion and clearcoat.
-                    material: [0, 0x00ff004d],
-                });
+                ));
         }
     }
     index::prepare(cache, &mut batches, &views, &mut stats, dev, &queue);

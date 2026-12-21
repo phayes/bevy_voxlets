@@ -24,6 +24,8 @@ use bevy::{
     transform::TransformSystems,
 };
 pub use prepare::VoxletStats;
+#[cfg(feature = "cut-study")]
+pub use prepare::study::{CutPlan, CutPolicy, CutTrial};
 pub use probe::VoxletPassProbe;
 pub use render::VoxletWorkProbe;
 use std::sync::Arc;

@@ -183,10 +183,17 @@ fn stacked() -> Result<VoxletAsset> {
             }
         })
         .collect();
+    let root = voxlets_core::cluster_grid(coarse);
+    // No ordinary adjacent substitution into the last level. The independent
+    // hierarchy test below supplies its own direct error for that level.
     Ok(Voxels::from_calibrated(
         [1; 32],
-        vec![fine, field(coarse, 2, 6, 0x0000ff)?],
-        vec![costs],
+        vec![
+            fine,
+            field(coarse, 2, 6, 0x0000ff)?,
+            field(root, 1, 3, 0x00ffff)?,
+        ],
+        vec![costs, vec![f32::MAX; root.cells() as usize / 64]],
     )?
     .into())
 }
@@ -528,6 +535,9 @@ fn main() -> Result<()> {
         .world_mut()
         .resource_mut::<Assets<VoxletAsset>>()
         .add(stacked()?);
+    // Force the same base mip for both light and camera endpoints.
+    let previous_error = app.world().get::<Voxlet>(c).unwrap().pixel_error;
+    app.world_mut().get_mut::<Voxlet>(c).unwrap().pixel_error = 0.01;
     app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = sheets;
     app.update();
     let full = read()?;
@@ -627,6 +637,81 @@ fn main() -> Result<()> {
     }
     app.insert_resource(VoxletExperiment::Off);
     select(&mut app, VoxletTraversal::Auto, true);
+    #[cfg(feature = "cut-study")]
+    {
+        let world = app.world();
+        let sheets = world
+            .resource::<Assets<VoxletAsset>>()
+            .get(&world.get::<Voxlet>(c).unwrap().asset)
+            .unwrap()
+            .clone();
+        let mut scores = vec![
+            sheets.data().cluster(0).unwrap().1.to_vec(),
+            sheets.data().cluster(1).unwrap().1.to_vec(),
+        ];
+        let install = |app: &mut App, policy, direct: &[Vec<f32>]| -> Result<()> {
+            let plan = CutPlan::new(&sheets, policy, direct)?;
+            app.sub_app_mut(RenderApp)
+                .insert_resource(plan.upload(d.wgpu_device())?);
+            app.update();
+            Ok(())
+        };
+        for policy in [CutPolicy::Whole(0), CutPolicy::Hierarchy { error: 0. }] {
+            install(&mut app, policy, &scores)?;
+            let actual = read()?;
+            ensure!(
+                actual == full,
+                "{policy:?} all-fine replay changed attachments {:?}",
+                actual.iter().zip(&full).find(|(a, b)| a != b)
+            );
+        }
+        for policy in [
+            CutPolicy::Pair {
+                level: 0,
+                error: 0.05,
+            },
+            CutPolicy::Hierarchy { error: 0.05 },
+        ] {
+            install(&mut app, policy, &scores)?;
+            let actual = read()?;
+            ensure!(
+                actual == *reference.as_ref().unwrap(),
+                "{policy:?} pair replay changed attachments {:?}",
+                actual
+                    .iter()
+                    .zip(reference.as_ref().unwrap())
+                    .find(|(a, b)| a != b)
+            );
+        }
+        install(&mut app, CutPolicy::Whole(2), &scores)?;
+        let root = read()?;
+        let g = sheets.data().levels()[2].grid();
+        for (i, score) in scores[1].iter_mut().enumerate() {
+            if g.coords(64 * i as u32).x < 8 {
+                *score = 0.;
+            }
+        }
+        install(&mut app, CutPolicy::Hierarchy { error: 0.05 }, &scores)?;
+        let mixed = read()?;
+        for (i, pixel) in mixed.iter().enumerate() {
+            let target = if i % (SIDE as usize) < SIDE as usize / 4 {
+                root[i]
+            } else {
+                reference.as_ref().unwrap()[i]
+            };
+            ensure!(
+                // The shadow map projects onto a different axis. Its
+                // endpoints were checked above for both uniform and mixed cuts.
+                pixel[..4] == target[..4] && pixel[5..] == target[5..],
+                "three-level ownership at pixel {i}: {pixel:?} vs {target:?}"
+            );
+        }
+        app.sub_app_mut(RenderApp)
+            .world_mut()
+            .remove_resource::<CutTrial>();
+        println!("Hierarchy matches whole, pair and three-level ownership on both sheets.");
+    }
+    app.world_mut().get_mut::<Voxlet>(c).unwrap().pixel_error = previous_error;
     app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = asset.clone();
     app.update();
     let original = *app.world().get::<Transform>(c).unwrap();

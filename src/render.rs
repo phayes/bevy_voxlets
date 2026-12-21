@@ -50,7 +50,9 @@ enum Selection {
 #[derive(Resource)]
 struct Pipelines {
     shader: w::ShaderModule,
-    render: [OnceLock<w::RenderPipeline>; 21],
+    render: [OnceLock<w::RenderPipeline>; 21 + 3 * cfg!(feature = "cut-study") as usize],
+    #[cfg(feature = "cut-study")]
+    hierarchy: OnceLock<w::ShaderModule>,
     cuts: OnceLock<w::ShaderModule>,
     local: OnceLock<w::ShaderModule>,
     indexed: [OnceLock<w::ShaderModule>; 2],
@@ -72,6 +74,8 @@ fn init(mut commands: Commands, d: Res<RenderDevice>) {
         indexed: default(),
         counted: false,
         cuts: default(),
+        #[cfg(feature = "cut-study")]
+        hierarchy: default(),
         local: default(),
         cull: default(),
     };
@@ -138,11 +142,31 @@ impl Pipelines {
             (Layout::Clusters(_), false) => (5, "bounds", "shadow"),
             (Layout::Splat, true) => (6, "splat_bounds", "splat_camera"),
             (Layout::Splat, false) => (7, "splat_bounds", "splat_shadow"),
+            #[cfg(feature = "cut-study")]
+            (Layout::Hierarchy, true) if !clip => (21, "bounds", "camera"),
+            #[cfg(feature = "cut-study")]
+            (Layout::Hierarchy, true) => (22, "bounds", "clipped"),
+            #[cfg(feature = "cut-study")]
+            (Layout::Hierarchy, false) => (23, "bounds", "shadow"),
             (Layout::Cuts(_), true) if !clip => (20, "bounds", "camera"),
             (Layout::Cuts(_), true) => (16, "bounds", "clipped"),
             (Layout::Cuts(_), false) => (17, "bounds", "shadow"),
         };
         self.render[index].get_or_init(|| {
+            let cut_shader = match layout {
+                Layout::Cuts(_) => Some((
+                    &self.cuts,
+                    voxlets_shaders::CUTS,
+                    voxlets_shaders::CUTS_COUNTED,
+                )),
+                #[cfg(feature = "cut-study")]
+                Layout::Hierarchy => Some((
+                    &self.hierarchy,
+                    voxlets_shaders::HIERARCHY,
+                    voxlets_shaders::HIERARCHY_COUNTED,
+                )),
+                _ => None,
+            };
             let shader = if matches!(selection, Selection::List | Selection::Query) {
                 let query = selection == Selection::Query;
                 self.indexed[usize::from(query)].get_or_init(|| {
@@ -157,17 +181,12 @@ impl Pipelines {
                         source: w::ShaderSource::Wgsl(source.into()),
                     })
                 })
-            } else if matches!(layout, Layout::Cuts(_)) {
-                self.cuts.get_or_init(|| {
+            } else if let Some((slot, regular, counted)) = cut_shader {
+                slot.get_or_init(|| {
                     dev.create_shader_module(w::ShaderModuleDescriptor {
                         label: Some("Voxlets precomputed cuts"),
                         source: w::ShaderSource::Wgsl(
-                            (if self.counted {
-                                voxlets_shaders::CUTS_COUNTED
-                            } else {
-                                voxlets_shaders::CUTS
-                            })
-                            .into(),
+                            (if self.counted { counted } else { regular }).into(),
                         ),
                     })
                 })
@@ -648,6 +667,8 @@ impl VoxletWorkProbe {
                 indexed: default(),
                 counted: true,
                 cuts: default(),
+                #[cfg(feature = "cut-study")]
+                hierarchy: default(),
                 local: default(),
                 cull: default(),
             },

@@ -1,4 +1,7 @@
 //! Inspect a RAMI tree or a masked card through the production Bevy handoff.
+#[cfg(feature = "cut-study")]
+#[path = "../common/cuts.rs"]
+mod cuts;
 mod hud;
 #[path = "../common/measure.rs"]
 pub mod measure;
@@ -121,6 +124,10 @@ struct Options {
     /// Compare mesh, auto and voxel foliage in a headless replay directory.
     #[arg(long,conflicts_with_all=["capture","timings"])]
     review: Option<PathBuf>,
+    /// Compare fixed cuts and ordinary selection with a direct score file.
+    #[cfg(feature = "cut-study")]
+    #[arg(long, requires_all=["review","bake","pixels"], conflicts_with_all=["method","scene_shadows","cluster_error","no_depth_clip","motion","wind","blend_levels","cell_pixels"])]
+    match_cuts: Option<PathBuf>,
     /// Also run a zoom reversal and a separate adjacent-level sweep.
     #[arg(long, requires = "review")]
     motion: bool,

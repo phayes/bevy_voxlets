@@ -27,6 +27,8 @@ pub(crate) enum Layout {
     Regular,
     Clusters(f32),
     Cuts(f32),
+    #[cfg(feature = "cut-study")]
+    Hierarchy,
     Splat,
 }
 impl VoxletExperiment {
@@ -58,6 +60,8 @@ impl VoxletAsset {
         l.byte_len()
             + match layout {
                 Layout::Regular | Layout::Cuts(_) => 0,
+                #[cfg(feature = "cut-study")]
+                Layout::Hierarchy => unreachable!("research field prepared separately"),
                 Layout::Splat => 4 * (l.occupied() + 1),
                 Layout::Clusters(_) => self
                     .data()
@@ -75,6 +79,8 @@ impl VoxletAsset {
         let mut data = Vec::with_capacity(self.bytes(k, layout) / 4);
         match layout {
             Layout::Regular | Layout::Cuts(_) => unreachable!(),
+            #[cfg(feature = "cut-study")]
+            Layout::Hierarchy => unreachable!("research field prepared separately"),
             Layout::Splat => {
                 data.push(l.occupied() as u32);
                 // One block-major cell ID per occupied record, in payload order.

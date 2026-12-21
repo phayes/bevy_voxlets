@@ -18,6 +18,10 @@ fn shaders_validate() {
         LOCAL_COUNTED,
         CUTS,
         CUTS_COUNTED,
+        #[cfg(feature = "cut-study")]
+        HIERARCHY,
+        #[cfg(feature = "cut-study")]
+        HIERARCHY_COUNTED,
     ] {
         let shader = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
@@ -40,6 +44,11 @@ pub const CULL: &str = include_str!(concat!(env!("OUT_DIR"), "/cull.wgsl"));
 pub const COUNTED: &str = include_str!(concat!(env!("OUT_DIR"), "/counted.wgsl"));
 
 pub const TABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/table.wgsl"));
+#[cfg(feature = "cut-study")]
+pub const HIERARCHY: &str = include_str!(concat!(env!("OUT_DIR"), "/hierarchy.wgsl"));
+#[cfg(feature = "cut-study")]
+pub const HIERARCHY_COUNTED: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/hierarchy_counted.wgsl"));
 pub const CUTS: &str = include_str!(concat!(env!("OUT_DIR"), "/cuts.wgsl"));
 pub const CUTS_COUNTED: &str = include_str!(concat!(env!("OUT_DIR"), "/cuts_counted.wgsl"));
 pub const TABLE_COUNTED: &str = include_str!(concat!(env!("OUT_DIR"), "/table_counted.wgsl"));

@@ -23,7 +23,14 @@ fn main() {
         "local_counted",
         "cuts",
         "cuts_counted",
+        "hierarchy",
+        "hierarchy_counted",
     ] {
+        let hierarchy = name.starts_with("hierarchy");
+        if hierarchy && !cfg!(feature = "cut-study") {
+            continue;
+        }
+        compiler.options.features.set("voxlet_hierarchy", hierarchy);
         let counted = name.ends_with("counted");
         let table = name.starts_with("table");
         let ray = name.starts_with("query");
@@ -39,7 +46,7 @@ fn main() {
         compiler.options.features.set("voxlet_index", index);
         compiler.options.features.set("voxlet_table", table);
         compiler.options.features.set("voxlet_counts", counted);
-        let root = if counted || table || index || cuts || local {
+        let root = if counted || table || index || cuts || local || hierarchy {
             "render"
         } else {
             name

@@ -164,7 +164,7 @@ impl Run<'_> {
         ensure!(stats.missing_instances == 0, "nonresident draw");
         self.probe.sample(self.device)
     }
-    fn still(&self, app: &mut App, mode: FoliageMode, n: u32) -> Result<Static> {
+    fn sample_still(&self, app: &mut App, mode: FoliageMode, n: u32) -> Result<Static> {
         let start = app.world().resource::<Rig>().start;
         reset(app, Pose { mode, ..start });
         // Start each endpoint on the same phase of Bevy's 8-frame jitter.
@@ -196,6 +196,15 @@ impl Run<'_> {
             .world()
             .resource::<VoxletStats>()
             .camera_level;
+        Ok(Static {
+            reference,
+            flicker,
+            share,
+            level,
+        })
+    }
+    fn still(&self, app: &mut App, mode: FoliageMode, n: u32) -> Result<Static> {
+        let result = self.sample_still(app, mode, n)?;
         let name = format!("{mode:?}").to_lowercase();
         self.timer
             .capture(app, self.device, &self.folder.join(format!("{name}.png")))?;
@@ -203,12 +212,7 @@ impl Run<'_> {
         for _ in 0..7 {
             app.update();
         }
-        Ok(Static {
-            reference,
-            flicker,
-            share,
-            level,
-        })
+        Ok(result)
     }
 }
 
@@ -249,6 +253,10 @@ pub fn run(app: &mut App, opts: &Options, folder: &Path, d: &gpu::Device) -> Res
     );
     for _ in 0..16 {
         app.update();
+    }
+    #[cfg(feature = "cut-study")]
+    if let Some(path) = &opts.match_cuts {
+        return matched::quality(app, &run, opts.frames, path);
     }
     let n = opts.frames;
     let geometry = run.still(app, FoliageMode::Mesh, n)?;
@@ -459,3 +467,6 @@ impl Run<'_> {
         Ok(())
     }
 }
+
+#[cfg(feature = "cut-study")]
+mod matched;

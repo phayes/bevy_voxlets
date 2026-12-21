@@ -35,6 +35,9 @@ struct Args {
     /// Evaluate cuts on the existing output file without replacing it. Emit CSV.
     #[arg(long, conflicts_with = "gpu")]
     study_cuts: bool,
+    /// Export direct-to-finest cut errors from an existing bake as JSON on stdout.
+    #[arg(long, conflicts_with_all = ["gpu", "study_cuts"])]
+    cut_scores: bool,
     /// Also bake on the CPU and report discrepancies.
     #[arg(long, requires = "gpu")]
     compare: bool,
@@ -227,6 +230,12 @@ fn main() -> Result<()> {
     let source = if card { cards(&a)? } else { tree(&a.input)? };
     let plan = options.prepare(&source, &tags)?;
     drop(source);
+    if a.cut_scores {
+        let asset = Voxels::decode(&fs::read(&a.output)?)?;
+        let scores = plan.direct_cut_scores(&asset)?;
+        serde_json::to_writer(std::io::stdout().lock(), &(asset.source_hash(), scores))?;
+        return Ok(());
+    }
     if a.study_cuts {
         let asset = Voxels::decode(&fs::read(&a.output)?)?;
         print!("{}", plan.study_cuts(&asset)?);

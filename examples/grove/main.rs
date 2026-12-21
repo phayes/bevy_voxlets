@@ -1,4 +1,7 @@
 //! Interactive foliage viewer and a repeatable 1080p headless stand benchmark.
+#[cfg(feature = "cut-study")]
+#[path = "../common/cuts.rs"]
+mod cuts;
 #[path = "../common/measure.rs"]
 pub mod measure;
 #[path = "../common/method.rs"]
@@ -82,6 +85,13 @@ struct Args {
     /// Write GPU pass intervals and paired frame times to CSV. Adds measurement passes.
     #[arg(long, requires = "pairs")]
     profile: Option<PathBuf>,
+    /// Replay the fixed candidates with a score file. Write CSVs in --study-dir.
+    #[cfg(feature = "cut-study")]
+    #[arg(long, requires_all=["pairs","study_dir"], conflicts_with_all=["method","scene_shadows","cluster_error","no_depth_clip","gratings","profile","work","capture","no_shadows","cell_pixels"])]
+    match_cuts: Option<PathBuf>,
+    #[cfg(feature = "cut-study")]
+    #[arg(long, requires = "match_cuts")]
+    study_dir: Option<PathBuf>,
     /// Count shader work on one extra untimed frame.
     #[arg(long)]
     work: bool,
@@ -133,6 +143,13 @@ fn main() -> Result<()> {
             && a.spacing.is_finite()
             && a.spacing > 0.
     );
+    #[cfg(feature = "cut-study")]
+    if a.match_cuts.is_some() {
+        ensure!(
+            a.files.len() == 1 && a.pairs >= 8 && a.pairs.is_multiple_of(8),
+            "use one bake and a positive multiple of eight frame pairs"
+        );
+    }
     let headless = a.pairs > 0 || a.capture.is_some() || a.work;
     let mut app = App::new();
     let mut plugins = DefaultPlugins.set(RenderPlugin {
@@ -269,7 +286,15 @@ fn main() -> Result<()> {
         let h = w
             .resource_mut::<Assets<VoxletAsset>>()
             .add(VoxletAsset::from(data));
-        assets.push((h, (lo + hi) * 0.5, (hi - lo).max_element()));
+        let extent = (hi - lo).max_element();
+        // Match the bounding-sphere diameter in the source viewer.
+        #[cfg(feature = "cut-study")]
+        let extent = if a.match_cuts.is_some() {
+            (hi - lo).length()
+        } else {
+            extent
+        };
+        assets.push((h, (lo + hi) * 0.5, extent));
     }
     let mut trees = vec![];
     let cols = ((a.count as f32 * 2.).sqrt().ceil() as usize).min(a.count);
@@ -321,6 +346,16 @@ fn main() -> Result<()> {
     }
     let device = app.world().resource::<RenderDevice>().clone();
     let queue = app.world().resource::<RenderQueue>().clone();
+    #[cfg(feature = "cut-study")]
+    if let Some(path) = &a.match_cuts {
+        let asset = app
+            .world()
+            .resource::<Assets<VoxletAsset>>()
+            .get(&assets[0].0)
+            .unwrap()
+            .clone();
+        return matched::run(&mut app, &a, camera, cuts::candidates(&asset, path)?);
+    }
     let timer = measure::Timer::install(&mut app, device.wgpu_device(), a.pairs > 0)?;
     let mut passes = vec![];
     let mut indices = vec![];
@@ -444,3 +479,6 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cut-study")]
+mod matched;
