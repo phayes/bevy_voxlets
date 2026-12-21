@@ -436,10 +436,12 @@ fn main() -> Result<()> {
         s.shadow_lod_bias = 0.;
         s.shadow_cache = ShadowCache::Off;
     }
-    // Full-viewport copies exceed the 32 inline IDs first, then exhaust
-    // 48 nodes per tile. Both the spill path and fallback must draw all IDs.
+    // Exercise the inline boundary, the shared spill pool and then
+    // the same-frame fallback. Both existing slabs are also visible.
+    let inline = voxlets_core::tiles::INLINE as usize;
+    let pool = voxlets_core::tiles::POOL_PER_TILE as usize;
     let mut dense = vec![];
-    for n in [40, 96] {
+    for n in [inline - 2, inline + 1, inline + pool + 16] {
         while dense.len() < n {
             let j = dense.len() as u32;
             dense.push(spawn(app.world_mut(), 4000 + j, 0.02 * j as f32));
@@ -677,6 +679,44 @@ fn main() -> Result<()> {
     println!("Depth clipping and compacted tiles match all foreground and shadow samples.");
     // Match every pixel to its actual endpoint, including through holes.
     app.world_mut().entity_mut(pole).insert(Visibility::Hidden);
+    // Give each of 64 bricks one opaque cell at a different bit position.
+    // Looking through both Z faces exercises all octants, including rays
+    // that cross the empty half of a brick before reaching its only hit.
+    let grid = Grid {
+        lower: Vec3::new(-0.5, -0.5, -0.0625),
+        edge: 1. / 32.,
+        dims: UVec3::new(32, 32, 4),
+    };
+    let opaque = [
+        0x00ff00,
+        0x3c00,
+        0x3c000000,
+        0x3c000000,
+        1024f32.to_bits(),
+        0,
+    ];
+    let cells = (0..64).map(|bit| (64 * bit + bit, opaque));
+    let level = Level::pack(grid, Fit::Scalar, cells)?;
+    let sparse = app
+        .world_mut()
+        .resource_mut::<Assets<VoxletAsset>>()
+        .add(VoxletAsset::from(Voxels::exact([2; 32], vec![level])?));
+    app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = sparse;
+    for sign in [-1., 1.] {
+        app.world_mut().get_mut::<Transform>(c).unwrap().scale.z = sign;
+        app.update();
+        for (i, pixel) in read()?.iter().enumerate() {
+            let x = (i as u32 % SIDE) * 32 / SIDE;
+            let y = (SIDE - 1 - i as u32 / SIDE) * 32 / SIDE;
+            let bit = x / 4 + 8 * (y / 4);
+            let hit = x % 4 == bit % 4 && y % 4 == (bit / 4) % 4;
+            ensure!(
+                (pixel[0] > 0.) == hit,
+                "brick bit {bit} at {x},{y}, Z scale {sign}"
+            );
+        }
+    }
+    println!("Sparse brick traversal passed in both directions.");
     let sheets = app
         .world_mut()
         .resource_mut::<Assets<VoxletAsset>>()

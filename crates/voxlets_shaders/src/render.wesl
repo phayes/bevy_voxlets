@@ -292,8 +292,8 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
         }
         var mask=vec2u(0u);
         if !GROUPED || header!=EMPTY {mask=vec2u(word(header),word(header+1u));}
-        let empty=(mask.x|mask.y)==0u;
-        @if(voxlet_counts) visits+=vec4u(1u,u32(empty),u32(coarse),0u);
+        let vacant=(mask.x|mask.y)==0u;
+        @if(voxlet_counts) visits+=vec4u(1u,u32(vacant),u32(coarse),0u);
         @if(voxlet_cuts) let jump=select(1,2,coarse||(membership&(band<<8u))==0u);
         @if(!voxlet_hierarchy && !voxlet_cuts) let jump=select(1,2,coarse);
         @if(!voxlet_hierarchy) let local=select(c,c/2u,jump==2);
@@ -301,16 +301,25 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
         @if(voxlet_hierarchy) let local=c>>vec3u(owner>>30u);
         // Each segment has exactly one owner. Coarse and fine steps end
         // on integer planes in the fine grid and consume a shared budget.
-        let block_min=vec3i(local/4u)*(4*jump);
-        let boundary=select((vec3i(local)+forward)*jump,block_min+(4*jump)*forward,empty);
+        // Each 32-bit half contains two adjacent Z slices. Test the
+        // 2³ octant in that half before stepping one cell at a time.
+        // Bits 0,1,4,5 in each 16-bit slice are its lower-left 2×2.
+        // All widths are powers of two in the finest grid, including
+        // when the selected mip increases jump.
+        let high=(local.z&2u)!=0u;
+        let slices=select(mask.x,mask.y,high);
+        let shift=(local.x&2u)+4u*(local.y&2u);
+        let empty=((slices>>shift)&0x00330033u)==0u;
+        let width=select(1,select(2,4,vacant),empty)*jump;
+        let block_min=cell&vec3i(-width);
+        let boundary=block_min+width*forward;
         let next=select((vec3f(boundary)*h-origin)*inv,vec3f(1e30),parallel);
         let exit=min(end,min(next.x,min(next.y,next.z)));
         let sub=local%4u;
         let bit=sub.x+4u*sub.y+16u*sub.z;
         // Test just the half containing this cell. A high-half hit
         // also counts all occupied cells in the low half of the brick.
-        let high=bit>=32u;
-        let found=mask_rank_u32(select(mask.x,mask.y,high),bit&31u);
+        let found=mask_rank_u32(slices,bit&31u);
         if found.present && exit>entry {
             let within=found.rank+select(0u,countOneBits(mask.x),high);
             let rank=word(header+2u)+within;
@@ -342,8 +351,8 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
         }
         if exit>=end {break;}
         let crossed=next<=vec3f(exit);
-        let along=clamp(vec3i(floor((origin+d*exit)/h)),block_min,block_min+4*jump-1);
-        cell=select(select(cell,along,empty||coarse),boundary+forward-1,crossed);
+        let along=clamp(vec3i(floor((origin+d*exit)/h)),block_min,block_min+width-1);
+        cell=select(along,boundary+forward-1,crossed);
         // Negative coordinates wrap beyond the grid on conversion.
         if any(vec3u(cell)>=item.dims){break;}
         entry=max(entry,exit);

@@ -77,12 +77,16 @@ depth. No sampled hit persists as an occluder for the next frame.
   partners. Sort by nearest possible reverse depth. A compute pass
   scatters IDs into 8×8 tiles. Atomic insertion can scramble that order.
   With at least eight layers of projected overlap, a second dispatch
-  orders each tile's first 32 IDs by their nearest possible depth,
+  orders each tile's first 64 IDs by their nearest possible depth,
   including with explicit `TileLists`. Every overflow node still takes
   part in the search. Original IDs decide ties and stochastic keys.
   Each tile borrows additional nodes from a shared pool sized
-  for up to 48 extra IDs per tile on average. At 1080p this costs about
-  16 MiB. A large viewport can have a smaller pool. If allocation fails
+  for up to 32 extra IDs per tile on average. The 64 inline IDs
+  and 32 two-word spill nodes use the same 128 words as the previous
+  32 inline IDs and 48 nodes. This gives depth ordering a longer
+  prefix, with less shared capacity for very concentrated overlap.
+  Including tile headers, the index costs about 16 MiB at 1080p.
+  A large viewport can have a smaller pool. If allocation fails
   on the GPU the whole view draws per instance in the same frame.
   No CPU readback is required. Each pixel checks the precise rectangle
   before tracing and shades only the nearest winner.
@@ -106,6 +110,21 @@ depth. No sampled hit persists as an occluder for the next frame.
 `index_fallback_views` counts host-side fallbacks. Shader-side overflow
 keeps the indexed submission and uses its direct-draw branch.
 `--no-shadow-cache` forces fresh shadow work when measuring traversal.
+
+## Skipping empty regions
+
+The ordered walk uses the selected mip's 64-bit occupancy mask for
+each 4³ brick. Each 32-bit half holds two 4×4 slices. A shifted
+`0x00330033` tests the 2³ octant containing the current cell. The
+ray advances to the next brick face for an empty brick, the next
+octant face for an empty octant and the next cell face otherwise.
+It spends optical depth only in occupied cells. Coarse steps scale
+the same three widths by the selected mip's cell size. No additional
+bake data, lookup table or traversal setting is needed.
+
+The headless `check` scene exercises all 64 bit positions from both Z
+directions. It also compares inline, spilled and exhausted tile lists
+against per-instance rendering.
 
 ## When GPU lists pay off
 
@@ -162,6 +181,15 @@ existing projected overlap threshold.
 
 The 10.2-layer control used 42 frame pairs per run. The other controls
 used 32. The camera and clip policy matched the first replay.
+
+The measurements above used a 32-ID prefix. A later replay of the
+4,096-instance scene at 10.2 layers compared that implementation
+(`db1bc73`) with a 64-ID prefix and empty-octant skipping. With
+`--pairs 42 --method auto --no-shadows` on the same M1 Max, median
+incremental GPU times were 29.30, 25.36, 27.22 and 27.67 ms in baseline,
+updated, updated, baseline order. The four captures were identical.
+The comparison includes binning and ordering and measures both changes
+together.
 
 ### Counted work after opaque clipping
 
