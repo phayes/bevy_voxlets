@@ -38,7 +38,7 @@ fn species(w: &mut World, a: &Args, pine: bool) -> Result<Species> {
     );
     let field = w
         .resource_mut::<Assets<VoxletAsset>>()
-        .add(a.experiment.asset(&path, data)?);
+        .add(VoxletAsset::from(data));
     let file = gltf::Gltf::open(a.root.join(format!("assets/local/rami/{key}.glb")))?;
     // The fixture stores one axis conversion at the root. Use the original
     // bark, omitting leaf stalks and the individual pine shoot twigs.

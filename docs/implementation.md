@@ -4,6 +4,8 @@
 crowns into a deferred camera and directional shadow cascades. CPU and
 WESL GPU bakers produce the same versioned asset type. The cost still
 exceeds the [Stage 5 target](stage5.md) at 108 px on the test Mac.
+See [scene traversal](scene-traversal.md) for the selectable camera and
+shadow methods, their current costs and device requirements.
 
 ## Try it
 
@@ -286,8 +288,9 @@ let gpu = plan.bake_gpu(&gpu_baker)?; // gpu-bake feature
   An explicit mesh tag replaces the material tag. Each unset field
   inherits `options.defaults`. Unbound and unknown names use the defaults.
   Tags only affect the bake and are independent of Bevy's `MeshTag`.
-- `edges` (finest first), `samples_per_axis` and `seed` apply to the
-  entire asset. The default 8 × 8 pattern on three axes gives 192 rays
+- `edges` starts with any positive cell size in source units. Each next
+  edge must be exactly twice the previous one. `samples_per_axis` and
+  `seed` apply to the entire asset. The default 8 × 8 pattern on three axes gives 192 rays
   per candidate cell. Excluded primitives contribute nothing to bounds,
   acceleration structures, upload or cache identity.
 - A cell has one fit. Any accepted nearest hit requesting a directional
@@ -321,12 +324,19 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
    bounded batches, drops empty cells and builds the sparse block directory.
    CPU baking uses Rayon and a separate intersection implementation. The
    two estimators can differ on edge hits and floating-point rounding.
-4. A `.voxlets` file starts with `VOXLETS`, version byte 1, a 32-byte source
-   and settings digest and a little-endian level count. Each 36-byte entry
-   carries origin, edge, dimensions, fit and payload word count. The following
-   payloads run from finest to coarsest. Each 4³ block has two mask words
-   and a base record offset. Active cells occupy 20 or 24 bytes. Presence
-   only skips empty space. Visibility comes from the rate.
+4. Each level covers its predecessor with a shared lower corner and
+   twice the cell edge. Round up to whole 4³ blocks on the upper faces.
+   The CPU compares adjacent levels against new oblique source rays,
+   including alpha tests. The [mip experiment](mip-cuts.md) explains the
+   resulting error scores and measured tradeoffs.
+   A `.voxlets` file starts with `VOXLETS`, version byte 3, a 32-byte
+   source and settings digest and a little-endian level count. Each
+   36-byte directory entry holds origin, edge, dimensions, fit and word
+   count. The fields follow from finest to coarsest. Each 4³ block has
+   two mask words and a base record offset. Active cells occupy 20 or
+   24 bytes. The file ends with one `f32` error per parent block, in
+   adjacent-pair order. The last level has no parent. The loader requires
+   the full chain and validates its alignment and error counts.
 5. Bevy loads the asset into CPU memory. The render world coalesces camera
    and light requests and uploads complete levels per unique asset. It
    pins the active coarse fallbacks and caches unused levels for up to
@@ -334,7 +344,11 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
    for coarse fallbacks. A single large refinement can progress on an
    otherwise idle frame. `VoxletStats` in the render world reports pinned
    excess, unavailable bindings, fallback draws, field and instance bytes.
-6. The renderer batches screen rectangles by view, handle and level. Each
+   Local LOD adds a single decision word per parent block to the child
+   upload. The parent binds as an ordinary resident mip. Scene indices
+   have additional memory costs reported separately.
+6. By default, the renderer batches screen rectangles by view, handle and
+   level and clips primary rays at this frame's opaque depth. Each
    instance draws one independent optical-depth sample along the local
    ray. Traversal skips empty blocks and uses exact segment lengths inside
    active blocks. The nearest surviving hit supplies reverse depth, native

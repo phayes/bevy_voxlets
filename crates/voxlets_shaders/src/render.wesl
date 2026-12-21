@@ -96,13 +96,20 @@ fn local_ray(item:Instance,pixel:vec2f)->Ray {
     let d=normalize((item.inv*vec4f(world(pixel,0.25)-near,0.)).xyz);
     return Ray(o,d);
 }
+// A tagged word offset preserves the mip identity through deferred
+// shading. Storage bindings are limited to far fewer than 2^31 words.
+const PARENT:u32=0x80000000u;
+@if(voxlet_parent) @group(0) @binding(11) var<storage,read> parent_mip:array<u32>;
+fn word(i:u32)->u32 {
+    @if(voxlet_parent) if (i&PARENT)!=0u {return parent_mip[i^PARENT];}
+    return blocks[i];
+}
 fn rate(i:u32,item:Instance,d:vec3f)->f32 {
-    if (item.flags&1u)==0u { return bitcast<f32>(blocks[i+4u]); }
-    let rates=vec3f(unpack2x16float(blocks[i+4u]),unpack2x16float(blocks[i+5u]).x);
+    if (item.flags&1u)==0u { return bitcast<f32>(word(i+4u)); }
+    let rates=vec3f(unpack2x16float(word(i+4u)),unpack2x16float(word(i+5u)).x);
     return length(rates*d);
 }
-// Zero chooses a fine block. Coarse headers start at word 1, after the
-// precomputed error limit. The last region may span only half a block.
+// Zero chooses a fine block. The last region can span half a block.
 struct Projection { scale:f32, w:vec4f }
 fn projection(item:Instance)->Projection {
     let t=transpose(view.clip*item.model);
@@ -110,12 +117,13 @@ fn projection(item:Instance)->Projection {
     return Projection(scale,t[3]);
 }
 fn selected_header(item:Instance,screen_size:Projection,region:vec3u,id:u32)->u32 {
-    let base=4u*id;
-    let limit=bitcast<f32>(blocks[base]);
+    let dim=(item.dims+7u)/8u;
+    let table=arrayLength(&blocks)-dim.x*dim.y*dim.z;
+    let limit=bitcast<f32>(blocks[table+id]);
     let fine_start=region*8u;
     let span=min(item.dims-fine_start,vec3u(8u));
     let centre=item.lower+(vec3f(fine_start)+0.5*vec3f(span))*item.edge;
-    return select(0u,base+1u,screen_size.scale<=limit*dot(screen_size.w,vec4f(centre,1.)));
+    return select(0u,PARENT+3u*id,screen_size.scale<=limit*dot(screen_size.w,vec4f(centre,1.)));
 }
 
 @if(voxlet_table) @group(0) @binding(7) var<storage,read_write> write_headers:array<u32>;
@@ -133,7 +141,79 @@ fn select_regions(@builtin(global_invocation_id) tid:vec3u){
     write_headers[tid.y*count+id]=selected_header(item,projection(item),region,id);
     @if(voxlet_counts) if id==0u {atomicAdd(&counts[7],count);}
 }
-fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32)->Hit {
+@if(voxlet_cuts) @group(0) @binding(9) var<storage,read> instance_cuts:array<u32>;
+
+// Hierarchical DDA. The outer walk clips to disjoint 8³ regions. A cut
+// chooses the inner grid once at entry. Coordinates and all optical
+// distances stay relative to the original ray, including across gaps.
+@if(voxlet_cuts)
+fn walk_cut(item:Instance,band:u32,seed:u32,ray:Ray,inv:vec3f,parallel:vec3<bool>,start:f32,end:f32)->Hit {
+    let h=item.edge;
+    let dims=vec3i(item.dims);
+    let blocks_dim=item.dims/4u;
+    let groups=(blocks_dim+1u)/2u;
+    let count=groups.x*groups.y*groups.z;
+    let table=arrayLength(&blocks)-count;
+    let payload=3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
+    let stride=5u+(item.flags & 1u);
+    let origin=ray.o-item.lower;
+    let forward=select(vec3i(0),vec3i(1),ray.d>vec3f(0.));
+    var entry=start;
+    var cell=clamp(vec3i(floor((origin+ray.d*entry)/h)),vec3i(0),dims-1);
+    var budget=-log(1.-draw(seed));
+    for(var n=0u;n<groups.x+groups.y+groups.z+3u;n++){
+        let region=vec3u(cell)/8u;
+        let id=region.x+groups.x*(region.y+groups.y*region.z);
+        let membership=blocks[table+id];
+        let coarse=(membership&band)!=0u;
+        let lower=vec3i(region)*8;
+        let face=lower+8*forward;
+        let far=select((vec3f(face)*h-origin)*inv,vec3f(1e30),parallel);
+        let stop=min(end,min(far.x,min(far.y,far.z)));
+        @if(voxlet_counts) visits.w+=1u;
+        if (membership&(band<<8u))==0u {
+            @if(voxlet_counts) visits+=vec4u(1u,1u,u32(coarse),0u);
+        } else {
+            let step_size=select(1,2,coarse);
+            var c=cell/step_size;
+            // At most 3*8 plane crossings, including partial regions.
+            for(var j=0u;j<25u;j++){
+                let q=vec3u(c)/4u;
+                let fine=3u*(q.x+blocks_dim.x*(q.y+blocks_dim.y*q.z));
+                let header=select(fine,PARENT+3u*id,coarse);
+                let mask=vec2u(word(header),word(header+1u));
+                let empty=(mask.x|mask.y)==0u;
+                @if(voxlet_counts) visits+=vec4u(1u,u32(empty),u32(coarse),0u);
+                let block_min=vec3i(q)*4;
+                let boundary=select(c+forward,block_min+4*forward,empty);
+                let next=select((vec3f(boundary*step_size)*h-origin)*inv,vec3f(1e30),parallel);
+                let exit=min(stop,min(next.x,min(next.y,next.z)));
+                let sub=vec3u(c)%4u;
+                let bit=sub.x+4u*sub.y+16u*sub.z;
+                let found=mask_rank_u64(U64(mask),bit);
+                if found.present && exit>entry {
+                    let i=select(payload,PARENT+3u*count,coarse)+stride*(word(header+2u)+found.rank);
+                    let k=rate(i,item,ray.d);
+                    let tau=k*(exit-entry);
+                    if budget<tau {return Hit(ray.o+ray.d*(entry+budget/k),i,ray.d);}
+                    budget-=tau;
+                }
+                if exit>=stop {break;}
+                let along=clamp(vec3i(floor((origin+ray.d*exit)/(h*f32(step_size)))),block_min,block_min+3);
+                c=select(select(c,along,empty),boundary+forward-1,next<=vec3f(exit));
+                entry=max(entry,exit);
+            }
+        }
+        if stop>=end {break;}
+        let along=clamp(vec3i(floor((origin+ray.d*stop)/h)),lower,lower+7);
+        cell=select(along,face+forward-1,far<=vec3f(stop));
+        if any(cell<vec3i(0))||any(cell>=dims){break;}
+        entry=max(entry,stop);
+    }
+    return Hit(vec3f(0.),EMPTY,vec3f(0.));
+}
+
+fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->Hit {
     @if(voxlet_counts) atomicAdd(&counts[0],1u);
     let miss=Hit(vec3f(0.),EMPTY,vec3f(0.));
     let ray=local_ray(item,pixel);
@@ -159,65 +239,71 @@ fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32)->Hit {
         end=min(end,dist+max(h*0.001,abs(dist)*0.00002));
     }
     if entry>=end {return miss;}
-    let dims=vec3i(item.dims);
-    var cell=clamp(vec3i(floor((origin+d*entry)/h)),vec3i(0),dims-1);
-    let forward=select(vec3i(0),vec3i(1),d>vec3f(0.));
-    let blocks_dim=item.dims/4u;
-    let groups=(blocks_dim+1u)/2u;
-    let prefix=select(0u,4u*groups.x*groups.y*groups.z,LOCAL_LOD);
-    let payload=prefix+3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
-    @if(!voxlet_table) var metric:Projection;
-    @if(!voxlet_table) if LOCAL_LOD {metric=projection(item);}
-    @if(!voxlet_table) var last=EMPTY;
-    var choice=0u;
-    let stride=5u+(item.flags & 1u);
-    var budget=-log(1.-draw(seed));
-    for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
-        let c=vec3u(cell);
-        let q=c/4u;
-        var header=prefix+3u*(q.x+blocks_dim.x*(q.y+blocks_dim.y*q.z));
-        var coarse=false;
-        if LOCAL_LOD {
-            let region=q/2u;
-            let id=region.x+groups.x*(region.y+groups.y*region.z);
-            @if(voxlet_table) choice=read_headers[instance*(prefix/4u)+id];
-            @if(!voxlet_table) if !CACHE_REGION || last!=id {
-                last=id;
-                choice=selected_header(item,metric,region,id);
-                @if(voxlet_counts) visits.w+=1u;
-            }
-            coarse=choice!=0u;
-            header=select(header,choice,coarse);
-        }
-        let mask=vec2u(blocks[header],blocks[header+1u]);
-        let empty=(mask.x|mask.y)==0u;
-        @if(voxlet_counts) visits+=vec4u(1u,u32(empty),u32(coarse),0u);
-        let jump=select(1,2,coarse);
-        let local=select(c,c/2u,coarse);
-        // Each segment has exactly one owner. Coarse and fine steps end
-        // on integer planes in the fine grid and consume a shared budget.
-        let block_min=vec3i(local/4u)*(4*jump);
-        let boundary=select((vec3i(local)+forward)*jump,block_min+(4*jump)*forward,empty);
-        let next=select((vec3f(boundary)*h-origin)*inv,vec3f(1e30),parallel);
-        let exit=min(end,min(next.x,min(next.y,next.z)));
-        let sub=local%4u;
-        let bit=sub.x+4u*sub.y+16u*sub.z;
-        let found=mask_rank_u64(U64(mask),bit);
-        if found.present && exit>entry {
-            let i=payload+stride*(blocks[header+2u]+found.rank);
-            let k=rate(i,item,d);
-            let tau=k*(exit-entry);
-            if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}
-            budget-=tau;
-        }
-        if exit>=end {break;}
-        let crossed=next<=vec3f(exit);
-        let along=clamp(vec3i(floor((origin+d*exit)/h)),block_min,block_min+4*jump-1);
-        cell=select(select(cell,along,empty||coarse),boundary+forward-1,crossed);
-        if any(cell<vec3i(0))||any(cell>=dims){break;}
-        entry=max(entry,exit);
+    @if(voxlet_cuts) {
+        return walk_cut(item,instance_cuts[instance],seed,ray,inv,parallel,entry,end);
     }
-    return miss;
+    @if(!voxlet_cuts) {
+        let dims=vec3i(item.dims);
+        var cell=clamp(vec3i(floor((origin+d*entry)/h)),vec3i(0),dims-1);
+        let forward=select(vec3i(0),vec3i(1),d>vec3f(0.));
+        let blocks_dim=item.dims/4u;
+        let groups=(blocks_dim+1u)/2u;
+        let count=groups.x*groups.y*groups.z;
+        let prefix=field;
+        let payload=prefix+3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
+        @if(!voxlet_table) var metric:Projection;
+        @if(!voxlet_table) if LOCAL_LOD {metric=projection(item);}
+        @if(!voxlet_table) var last=EMPTY;
+        var choice=0u;
+        let stride=5u+(item.flags & 1u);
+        var budget=-log(1.-draw(seed));
+        for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
+            let c=vec3u(cell);
+            let q=c/4u;
+            var header=prefix+3u*(q.x+blocks_dim.x*(q.y+blocks_dim.y*q.z));
+            var coarse=false;
+            if LOCAL_LOD {
+                let region=q/2u;
+                let id=region.x+groups.x*(region.y+groups.y*region.z);
+                @if(voxlet_table) choice=read_headers[instance*count+id];
+                @if(!voxlet_table) if !CACHE_REGION || last!=id {
+                    last=id;
+                    choice=selected_header(item,metric,region,id);
+                    @if(voxlet_counts) visits.w+=1u;
+                }
+                coarse=choice!=0u;
+                header=select(header,choice,coarse);
+            }
+            let mask=vec2u(word(header),word(header+1u));
+            let empty=(mask.x|mask.y)==0u;
+            @if(voxlet_counts) visits+=vec4u(1u,u32(empty),u32(coarse),0u);
+            let jump=select(1,2,coarse);
+            let local=select(c,c/2u,coarse);
+            // Each segment has exactly one owner. Coarse and fine steps end
+            // on integer planes in the fine grid and consume a shared budget.
+            let block_min=vec3i(local/4u)*(4*jump);
+            let boundary=select((vec3i(local)+forward)*jump,block_min+(4*jump)*forward,empty);
+            let next=select((vec3f(boundary)*h-origin)*inv,vec3f(1e30),parallel);
+            let exit=min(end,min(next.x,min(next.y,next.z)));
+            let sub=local%4u;
+            let bit=sub.x+4u*sub.y+16u*sub.z;
+            let found=mask_rank_u64(U64(mask),bit);
+            if found.present && exit>entry {
+                let i=select(payload,PARENT+3u*count,coarse)+stride*(word(header+2u)+found.rank);
+                let k=rate(i,item,d);
+                let tau=k*(exit-entry);
+                if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}
+                budget-=tau;
+            }
+            if exit>=end {break;}
+            let crossed=next<=vec3f(exit);
+            let along=clamp(vec3i(floor((origin+d*exit)/h)),block_min,block_min+4*jump-1);
+            cell=select(select(cell,along,empty||coarse),boundary+forward-1,crossed);
+            if any(cell<vec3i(0))||any(cell>=dims){break;}
+            entry=max(entry,exit);
+        }
+        return miss;
+    }
 }
 fn screen(p:vec4f)->vec2f{return p.xy/p.w*vec2f(0.5,-0.5)+0.5;}
 fn oct(n:vec3f)->u32{
@@ -228,9 +314,9 @@ fn oct(n:vec3f)->u32{
 }
 fn normal(hit:Hit,item:Instance,seed:u32)->vec3f {
     let i=hit.offset;
-    let a=unpack2x16float(blocks[i+1u]);
-    let b=unpack2x16float(blocks[i+2u]);
-    let c=unpack2x16float(blocks[i+3u]);
+    let a=unpack2x16float(word(i+1u));
+    let b=unpack2x16float(word(i+2u));
+    let c=unpack2x16float(word(i+3u));
     let l=mat3x3f(vec3f(a,b.x),vec3f(0.,b.y,c.x),vec3f(0.,0.,c.y));
     // Nibe's SGGX visible-normal construction with a pre-factored matrix.
     let basis=orthonormal_basis(normalize((-hit.dir)*l));
@@ -258,14 +344,14 @@ struct Output {
     @location(1) route:u32, @location(2) n:vec4f, @location(3) motion:vec2f,
 }
 fn shade(item:Instance,hit:Hit,seed:u32)->Output {
-    @if(voxlet_counts) record(hit);
+    @if(voxlet_counts && !voxlet_index) record(hit);
     if hit.offset==EMPTY {discard;}
     let pos=item.model*vec4f(hit.pos,1.);
     let clip=view.clip*pos;
     if clip.z<0. || clip.z>clip.w {discard;}
     let velocity=screen(view.stable*pos)-screen(previous.stable*item.old*vec4f(hit.pos,1.));
     let n=normal(hit,item,seed);
-    let base=unpack4x8unorm(blocks[hit.offset]).xyz;
+    let base=unpack4x8unorm(word(hit.offset)).xyz;
     let g=vec4u(pack4x8unorm(vec4f(pow(base,vec3f(1./2.2)),0.82)),item.material.x,
         item.material.y,oct(n)|(6u<<24u));
     return Output(clip.z/clip.w,g,1u,vec4f(n*0.5+0.5,1.),velocity);
@@ -274,23 +360,23 @@ fn shade(item:Instance,hit:Hit,seed:u32)->Output {
     let item=items[v.id];
     if !owns(item,v.p.xy,item.phase) {discard;}
     let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
-    return shade(item,trace(v.id,item,v.p.xy,seed,0.),seed);
+    return shade(item,trace(v.id,item,v.p.xy,seed,0.,0u),seed);
 }
 @fragment fn clipped(v:Vertex)->Output {
     let item=items[v.id];
     if !owns(item,v.p.xy,item.phase) {discard;}
     let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
     let stop_z=textureLoad(previous_depth,vec2i(v.p.xy),0);
-    return shade(item,trace(v.id,item,v.p.xy,seed,stop_z),seed);
+    return shade(item,trace(v.id,item,v.p.xy,seed,stop_z,0u),seed);
 }
 @fragment fn shadow(v:Vertex)->@builtin(frag_depth) f32 {
     let item=items[v.id];
     if !owns(item,v.p.xy,0u) {discard;}
-    let hit=trace(v.id,item,v.p.xy,pixel_key(v.p.xy,item.seed)^0x81798ba7u,0.);
+    let hit=trace(v.id,item,v.p.xy,pixel_key(v.p.xy,item.seed)^0x81798ba7u,0.,0u);
     return light_depth(item,hit);
 }
 fn light_depth(item:Instance,hit:Hit)->f32 {
-    @if(voxlet_counts) record(hit);
+    @if(voxlet_counts && !voxlet_index) record(hit);
     if hit.offset==EMPTY {discard;}
     let clip=view.clip*item.model*vec4f(hit.pos,1.);
     if clip.z<0. || clip.z>clip.w {discard;}
@@ -333,4 +419,102 @@ fn splat(v:Vertex,item:Instance,seed:u32)->Hit {
     let item=items[v.id];
     if !owns(item,v.p.xy,0u){discard;}
     return light_depth(item,splat(v,item,pixel_key(v.p.xy,item.seed)^0x81798ba7u));
+}
+
+// A single fragment owns each sample in an active 16x16 tile. Word zero
+// points past the per-instance field offsets to the compact tile headers.
+@if(voxlet_index) @group(0) @binding(9) var<storage,read> index_words:array<u32>;
+@if(voxlet_ray) @group(0) @binding(10) var boxes:acceleration_structure;
+
+@if(voxlet_index) @vertex
+fn scene_bounds(@builtin(vertex_index) i:u32,@builtin(instance_index) slot:u32)->Vertex {
+    let header=index_words[0]+3u*slot;
+    let xy=index_words[header];
+    let start=16.*vec2f(vec2u(xy&65535u,xy>>16u));
+    let top=start/view.viewport.zw;
+    let bottom=min((start+16.)/view.viewport.zw,vec2f(1.));
+    let r=vec4f(top.x,1.-bottom.y,bottom.x,1.-top.y)*2.-1.;
+    return Vertex(quad(r,i),index_words[header+1u],index_words[header+2u]);
+}
+
+@if(voxlet_index) struct Winner { id:u32, seed:u32, z:f32, hit:Hit }
+
+// Recreate the original draw even if candidates arrive out of order. A
+// gap in this object leaves the previous limit untouched. The final depth
+// test also resolves contacts within the opaque clipping margin.
+@if(voxlet_index)
+fn candidate_hit(id:u32,p:vec2f,light:bool,limit:f32)->Winner {
+    let item=items[id];
+    let phase=select(item.phase,0u,light);
+    let miss=Winner(EMPTY,0u,limit,Hit(vec3f(0.),EMPTY,vec3f(0.)));
+    if !owns(item,p,phase){return miss;}
+    let seed=pixel_key(p,item.seed)^select(phase*0x9e3779b9u,0x81798ba7u,light);
+    let hit=trace(id,item,p,seed,limit,index_words[1u+id]);
+    @if(voxlet_counts) {
+        record(hit);
+        visits=vec4u(0u);
+    }
+    if hit.offset==EMPTY {return miss;}
+    let pos=item.model*vec4f(hit.pos,1.);
+    let clip=view.clip*pos;
+    if clip.w<=0. || clip.z<0. || clip.z>clip.w {return miss;}
+    let z=clip.z/clip.w;
+    if z<limit {return miss;}
+    return Winner(id,seed,z,hit);
+}
+
+@if(voxlet_index)
+fn nearest(v:Vertex,light:bool,stop:f32)->Winner {
+    let p=v.p.xy;
+    var best=Winner(EMPTY,0u,stop,Hit(vec3f(0.),EMPTY,vec3f(0.)));
+    @if(voxlet_ray) {
+        let origin=world(p,1.);
+        let direction=normalize(world(p,0.25)-origin);
+        var t_max=1e30;
+        if stop>0. {
+            let distance=length(world(p,stop)-origin);
+            t_max=distance+max(0.0001,distance*0.00002);
+        }
+        var visibility_query:ray_query;
+        rayQueryInitialize(&visibility_query,boxes,RayDesc(0u,255u,0.,t_max,origin,direction));
+        while rayQueryProceed(&visibility_query) {
+            let box_hit=rayQueryGetCandidateIntersection(&visibility_query);
+            let id=box_hit.instance_index;
+            let next=candidate_hit(id,p,light,best.z);
+            if next.id==EMPTY {continue;}
+            let pos=(items[id].model*vec4f(next.hit.pos,1.)).xyz;
+            let t=dot(pos-origin,direction);
+            if t>=0. && t<t_max {
+                rayQueryGenerateIntersection(&visibility_query,t);
+                t_max=t;
+                best=next;
+            }
+        }
+    }
+    @if(!voxlet_ray) {
+        // Approximate ordering is sufficient. Each remaining box still
+        // tests its exact entry against the nearest accepted hit.
+        for(var i=v.id;i<v.index;i++){
+            let id=index_words[i];
+            let next=candidate_hit(id,p,light,best.z);
+            if next.id!=EMPTY {best=next;}
+        }
+    }
+    return best;
+}
+@if(voxlet_index) @fragment fn scene_camera(v:Vertex)->Output {
+    let winner=nearest(v,false,textureLoad(previous_depth,vec2i(v.p.xy),0));
+    if winner.id==EMPTY {discard;}
+    return shade(items[winner.id],winner.hit,winner.seed);
+}
+@if(voxlet_index) @fragment fn scene_shadow(v:Vertex)->@builtin(frag_depth) f32 {
+    let winner=nearest(v,true,0.);
+    if winner.id==EMPTY {discard;}
+    return light_depth(items[winner.id],winner.hit);
+}
+
+@if(voxlet_index) @fragment fn unclipped_scene_camera(v:Vertex)->Output {
+    let winner=nearest(v,false,0.);
+    if winner.id==EMPTY {discard;}
+    return shade(items[winner.id],winner.hit,winner.seed);
 }

@@ -1,62 +1,101 @@
-//! Shared switches for reproducible experimental comparisons.
-use anyhow::{Context, Result, ensure};
-use bevy_voxlets::{ClusterData, Voxels, VoxletAsset, VoxletExperiment};
-use std::path::Path;
+//! Shared controls for production traversal and research comparisons.
+use anyhow::{Result, ensure};
+use bevy::prelude::App;
+use bevy_voxlets::{VoxletExperiment, VoxletSettings, VoxletStats, VoxletTraversal};
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
 enum Method {
     #[default]
+    Auto,
+    Instance,
     Trace,
     Depth,
+    Query,
+    Lists,
+    Cuts,
     Tiles,
     Clusters,
     Cached,
     Table,
     Splat,
 }
+
 #[derive(clap::Args, Clone, Copy, Default)]
 pub struct Experiment {
-    /// Compare regular traversal, depth clipping, GPU tiles, local LOD or splats.
-    #[arg(long, value_enum, default_value = "trace")]
+    /// Traversal policy or a research control. Trace disables clipping.
+    #[arg(long, value_enum, default_value = "auto")]
     method: Method,
-    /// Maximum projected excess prediction error for clusters, cached or table.
-    #[arg(long, default_value_t = 0.05)]
-    cluster_error: f32,
+    /// Also select this traversal policy for the shadow views.
+    #[arg(long)]
+    scene_shadows: bool,
+    /// Disable opaque prepass clipping independently of camera traversal.
+    #[arg(long)]
+    no_depth_clip: bool,
+    /// Coarse error tolerance. Cuts default to zero, cluster controls to 0.05.
+    #[arg(long)]
+    cluster_error: Option<f32>,
 }
+
 impl Experiment {
-    pub fn setting(&self) -> Result<VoxletExperiment> {
+    /// Do not label a clipped fallback as a successful indexed replay.
+    pub fn verify(&self, s: VoxletStats) -> Result<()> {
+        if matches!(self.method, Method::Query | Method::Lists) {
+            ensure!(
+                s.indexed_views > 0
+                    && s.index_fallback_views == 0
+                    && (!matches!(self.method, Method::Query) || s.query_instances > 0),
+                "scene traversal fell back to per-instance draws, check device features and scene size"
+            );
+        }
+        if matches!(self.method, Method::Cuts) {
+            ensure!(s.cut_bands.iter().sum::<usize>() > 0, "no cut selected");
+        }
+        Ok(())
+    }
+    pub fn install(&self, app: &mut App) -> Result<()> {
+        let tolerance = self.cluster_error.unwrap_or(0.05);
         ensure!(
-            self.cluster_error.is_finite() && self.cluster_error >= 0.,
+            tolerance.is_finite() && tolerance >= 0.,
             "invalid cluster error"
         );
-        Ok(match self.method {
-            Method::Trace => VoxletExperiment::Trace,
-            Method::Depth => VoxletExperiment::Depth,
-            Method::Tiles => VoxletExperiment::Tiles,
-            Method::Clusters => VoxletExperiment::Clusters {
-                tolerance: self.cluster_error,
-            },
-            Method::Cached => VoxletExperiment::CachedClusters {
-                tolerance: self.cluster_error,
-            },
-            Method::Table => VoxletExperiment::ClusterTable {
-                tolerance: self.cluster_error,
-            },
-            Method::Splat => VoxletExperiment::Splat,
-        })
-    }
-    pub fn asset(self, path: &Path, field: Voxels) -> Result<VoxletAsset> {
-        let asset = VoxletAsset::from(field);
-        if !matches!(
-            self.method,
-            Method::Clusters | Method::Cached | Method::Table
-        ) {
-            return Ok(asset);
-        }
-        let path = path.with_extension("clusters");
-        let data = std::fs::read(&path)
-            .with_context(|| format!("Bake {} with voxlets_cli --clusters", path.display()))?;
-        let clusters = ClusterData::decode(asset.data(), &data)?;
-        Ok(asset.with_clusters(clusters)?)
+        let (method, control) = match self.method {
+            Method::Auto => (VoxletTraversal::Auto, VoxletExperiment::Off),
+            Method::Instance | Method::Trace | Method::Depth => {
+                (VoxletTraversal::PerInstance, VoxletExperiment::Off)
+            }
+            Method::Query => (VoxletTraversal::RayQuery, VoxletExperiment::Off),
+            Method::Lists => (VoxletTraversal::TileLists, VoxletExperiment::Off),
+            Method::Cuts => (VoxletTraversal::Cuts, VoxletExperiment::Off),
+            Method::Tiles => (VoxletTraversal::Auto, VoxletExperiment::Tiles),
+            Method::Clusters => (
+                VoxletTraversal::Auto,
+                VoxletExperiment::Clusters { tolerance },
+            ),
+            Method::Cached => (
+                VoxletTraversal::Auto,
+                VoxletExperiment::CachedClusters { tolerance },
+            ),
+            Method::Table => (
+                VoxletTraversal::Auto,
+                VoxletExperiment::ClusterTable { tolerance },
+            ),
+            Method::Splat => (VoxletTraversal::Auto, VoxletExperiment::Splat),
+        };
+        ensure!(
+            control == VoxletExperiment::Off || (!self.scene_shadows && !self.no_depth_clip),
+            "experimental controls use fixed shadow and clipping settings"
+        );
+        app.insert_resource(control);
+        let mut settings = app.world_mut().resource_mut::<VoxletSettings>();
+        settings.traversal = method;
+        settings.shadow_traversal = if self.scene_shadows {
+            method
+        } else {
+            VoxletTraversal::Auto
+        };
+        settings.opaque_depth_clipping =
+            !self.no_depth_clip && !matches!(self.method, Method::Trace);
+        settings.cut_tolerance = self.cluster_error.unwrap_or(0.);
+        Ok(())
     }
 }

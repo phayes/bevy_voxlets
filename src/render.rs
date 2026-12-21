@@ -44,11 +44,17 @@ enum Selection {
     PerStep,
     PerRegion,
     Table,
+    List,
+    Query,
 }
 #[derive(Resource)]
 struct Pipelines {
     shader: w::ShaderModule,
-    render: [OnceLock<w::RenderPipeline>; 12],
+    render: [OnceLock<w::RenderPipeline>; 21],
+    cuts: OnceLock<w::ShaderModule>,
+    local: OnceLock<w::ShaderModule>,
+    indexed: [OnceLock<w::ShaderModule>; 2],
+    counted: bool,
     table: OnceLock<ClusterTable>,
     table_source: &'static str,
     cull: OnceLock<Culling>,
@@ -63,6 +69,10 @@ fn init(mut commands: Commands, d: Res<RenderDevice>) {
         table: default(),
         table_source: voxlets_shaders::TABLE,
         render: default(),
+        indexed: default(),
+        counted: false,
+        cuts: default(),
+        local: default(),
         cull: default(),
     };
     for camera in [true, false] {
@@ -93,6 +103,21 @@ impl Pipelines {
         selection: Selection,
     ) -> &w::RenderPipeline {
         let (index, vertex, name) = match (layout, camera) {
+            (Layout::Regular, _) if matches!(selection, Selection::List | Selection::Query) => (
+                if camera && !clip {
+                    18 + usize::from(selection == Selection::Query)
+                } else {
+                    12 + usize::from(!camera) + 2 * usize::from(selection == Selection::Query)
+                },
+                "scene_bounds",
+                if camera && !clip {
+                    "unclipped_scene_camera"
+                } else if camera {
+                    "scene_camera"
+                } else {
+                    "scene_shadow"
+                },
+            ),
             (Layout::Regular, true) if tiles => (0, "tile_bounds", "clipped"),
             (Layout::Regular, true) if clip => (1, "bounds", "clipped"),
             (Layout::Regular, true) => (2, "bounds", "camera"),
@@ -113,10 +138,53 @@ impl Pipelines {
             (Layout::Clusters(_), false) => (5, "bounds", "shadow"),
             (Layout::Splat, true) => (6, "splat_bounds", "splat_camera"),
             (Layout::Splat, false) => (7, "splat_bounds", "splat_shadow"),
+            (Layout::Cuts(_), true) if !clip => (20, "bounds", "camera"),
+            (Layout::Cuts(_), true) => (16, "bounds", "clipped"),
+            (Layout::Cuts(_), false) => (17, "bounds", "shadow"),
         };
         self.render[index].get_or_init(|| {
-            let shader = if selection == Selection::Table {
+            let shader = if matches!(selection, Selection::List | Selection::Query) {
+                let query = selection == Selection::Query;
+                self.indexed[usize::from(query)].get_or_init(|| {
+                    let source = match (query, self.counted) {
+                        (true, true) => voxlets_shaders::QUERY_COUNTED,
+                        (true, false) => voxlets_shaders::QUERY,
+                        (false, true) => voxlets_shaders::LISTS_COUNTED,
+                        (false, false) => voxlets_shaders::LISTS,
+                    };
+                    dev.create_shader_module(w::ShaderModuleDescriptor {
+                        label: Some("Voxlets scene traversal"),
+                        source: w::ShaderSource::Wgsl(source.into()),
+                    })
+                })
+            } else if matches!(layout, Layout::Cuts(_)) {
+                self.cuts.get_or_init(|| {
+                    dev.create_shader_module(w::ShaderModuleDescriptor {
+                        label: Some("Voxlets precomputed cuts"),
+                        source: w::ShaderSource::Wgsl(
+                            (if self.counted {
+                                voxlets_shaders::CUTS_COUNTED
+                            } else {
+                                voxlets_shaders::CUTS
+                            })
+                            .into(),
+                        ),
+                    })
+                })
+            } else if selection == Selection::Table {
                 &self.table(dev).shader
+            } else if matches!(layout, Layout::Clusters(_)) {
+                self.local.get_or_init(|| {
+                    let source = if self.counted {
+                        voxlets_shaders::LOCAL_COUNTED
+                    } else {
+                        voxlets_shaders::LOCAL
+                    };
+                    dev.create_shader_module(w::ShaderModuleDescriptor {
+                        label: Some("Voxlets local selection"),
+                        source: w::ShaderSource::Wgsl(source.into()),
+                    })
+                })
             } else {
                 &self.shader
             };
@@ -204,13 +272,20 @@ struct Draw<'a> {
     counters: Option<&'a VoxletWorkProbe>,
 }
 impl Draw<'_> {
-    fn select_clusters(
+    fn prepare_view(
         &self,
         e: &mut w::CommandEncoder,
         offset: u32,
         items: &[Batch],
         camera: bool,
     ) -> Option<Vec<Option<w::Buffer>>> {
+        if let Some(tlas) = items
+            .first()
+            .and_then(|b| b.index.as_ref())
+            .and_then(|i| i.tlas.as_ref())
+        {
+            e.build_acceleration_structures([], [tlas]);
+        }
         if !matches!(self.method, VoxletExperiment::ClusterTable { .. })
             || !items.iter().any(|b| b.cluster_count > 0)
         {
@@ -243,6 +318,8 @@ impl Draw<'_> {
             let tile = camera.as_ref().and_then(|c| c.tiles).map(|v| &v[i]);
             let table = tables.and_then(|t| t[i].as_ref());
             let selection = match (item.layout, self.method, table) {
+                _ if item.index.as_ref().is_some_and(|i| i.tlas.is_some()) => Selection::Query,
+                _ if item.index.is_some() => Selection::List,
                 (_, _, Some(_)) => Selection::Table,
                 (
                     Layout::Clusters(_),
@@ -299,6 +376,30 @@ impl Draw<'_> {
                     resource: t.as_entire_binding(),
                 });
             }
+            if let Some(index) = &item.index {
+                entries.push(w::BindGroupEntry {
+                    binding: 9,
+                    resource: index.words.as_entire_binding(),
+                });
+                if let Some(tlas) = &index.tlas {
+                    entries.push(w::BindGroupEntry {
+                        binding: 10,
+                        resource: tlas.as_binding(),
+                    });
+                }
+            }
+            if let Some(parent) = &item.parent {
+                entries.push(w::BindGroupEntry {
+                    binding: 11,
+                    resource: parent.as_entire_binding(),
+                });
+            }
+            if let Some(cuts) = &item.cuts {
+                entries.push(w::BindGroupEntry {
+                    binding: 9,
+                    resource: cuts.as_entire_binding(),
+                });
+            }
             if let Some(c) = self.counters {
                 let buf = if camera.is_some() {
                     &c.camera
@@ -316,7 +417,9 @@ impl Draw<'_> {
                 entries: &entries,
             });
             pass.set_bind_group(0, &group, &[]);
-            if let Some(t) = tile {
+            if let Some(index) = &item.index {
+                pass.draw(0..6, 0..index.tiles);
+            } else if let Some(t) = tile {
                 pass.draw_indirect(&t.args, 0);
             } else {
                 let quads = if item.layout == Layout::Splat {
@@ -403,7 +506,7 @@ fn draw(
         let Ok((sv, offset, light_view)) = shadows.get(light) else {
             continue;
         };
-        let tables = state.select_clusters(e, offset.offset, items, false);
+        let tables = state.prepare_view(e, offset.offset, items, false);
         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("Voxlets shadow"),
             timestamp_writes: probe
@@ -426,10 +529,12 @@ fn draw(
     let Some(items) = cache.draws.get(&id) else {
         return;
     };
-    let stop = if matches!(
-        cache.method,
-        VoxletExperiment::Depth | VoxletExperiment::Tiles
-    ) {
+    let clip = match cache.method {
+        VoxletExperiment::Off => cache.settings.opaque_depth_clipping,
+        VoxletExperiment::Tiles => true,
+        _ => false,
+    };
+    let stop = if clip {
         pre.depth_only_view().map(|d| &**d)
     } else {
         None
@@ -453,7 +558,7 @@ fn draw(
                 items,
             )
         });
-    let tables = state.select_clusters(e, off.offset, items, true);
+    let tables = state.prepare_view(e, off.offset, items, true);
     let colors = [
         Some(deferred.get_attachment()),
         Some(route.get_attachment()),
@@ -534,6 +639,10 @@ impl VoxletWorkProbe {
                 table: default(),
                 table_source: voxlets_shaders::TABLE_COUNTED,
                 render: default(),
+                indexed: default(),
+                counted: true,
+                cuts: default(),
+                local: default(),
                 cull: default(),
             },
             camera: counters(),

@@ -112,14 +112,19 @@ impl Timer {
             .resource::<bevy::render::renderer::RenderAdapter>();
         let info = adapter.get_info();
         let queries = w::Features::EXPERIMENTAL_RAY_QUERY;
+        let settings = app.world().resource::<bevy_voxlets::VoxletSettings>();
         println!(
-            "GPU {} | {:?} | {} {} | ray query advertised={} enabled={} | voxel path uses shader traversal or rasterization",
+            "GPU {} | {:?} | {} {} | ray query advertised={} enabled={} | camera {:?}, light {:?}, clip {} | control {:?}",
             info.name,
             info.backend,
             info.driver,
             info.driver_info,
             adapter.features().contains(queries),
-            d.features().contains(queries)
+            d.features().contains(queries),
+            settings.traversal,
+            settings.shadow_traversal,
+            settings.opaque_depth_clipping,
+            app.world().resource::<bevy_voxlets::VoxletExperiment>()
         );
         ensure!(
             !timed || d.features().contains(w::Features::TIMESTAMP_QUERY),

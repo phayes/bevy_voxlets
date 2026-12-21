@@ -12,6 +12,7 @@ use bevy::{
 use bytemuck::{Pod, Zeroable};
 use std::collections::{HashMap, HashSet};
 use wgpu::{Buffer, BufferUsages, util::DeviceExt};
+mod index;
 
 type Id = AssetId<VoxletAsset>;
 type Key = (Id, usize);
@@ -118,6 +119,9 @@ struct GpuInstance {
     material: [u32; 2],
 }
 pub(crate) struct Batch {
+    pub index: Option<index::ViewIndex>,
+    pub cuts: Option<Buffer>,
+    pub parent: Option<Buffer>,
     pub instances: Buffer,
     pub field: Buffer,
     pub count: u32,
@@ -134,14 +138,33 @@ struct Resident {
 }
 #[derive(Resource, Default)]
 pub(crate) struct Cache {
+    index: index::Storage,
     pub method: VoxletExperiment,
+    pub settings: VoxletSettings,
     pub draws: HashMap<Entity, Vec<Batch>>,
     buffers: HashMap<Key, Resident>,
     choices: HashMap<Choice, usize>,
+    cuts: HashMap<(RetainedViewEntity, Entity, usize), usize>,
 }
 /// Render-world counters. Field bytes exclude common Bevy targets and driver allocation overhead.
 #[derive(Default, Resource, Debug, Clone, Copy)]
 pub struct VoxletStats {
+    /// Views actually rendered with a shared index. Zero on fallback.
+    pub indexed_views: usize,
+    /// Requested views that had to use regular draws.
+    pub index_fallback_views: usize,
+    /// Packed copy of resident fields for scene traversal, shared by all views.
+    pub packed_bytes: usize,
+    /// Tile headers, offsets and candidate lists across views, excluding driver memory.
+    pub index_bytes: usize,
+    /// Number of procedural boxes submitted across views.
+    pub query_instances: usize,
+    /// CPU time spent preparing scene indices, excluding GPU builds.
+    pub index_prepare_us: u64,
+    /// Instances per selected cut. The last bucket is the all-fine cut.
+    pub cut_bands: [usize; 7],
+    /// Local substitutions disabled while the ordinary parent mip is missing.
+    pub missing_cut_parents: usize,
     pub instances: usize,
     pub assets: usize,
     pub resident_levels: usize,
@@ -166,7 +189,7 @@ fn buffer(d: &wgpu::Device, data: &[u8]) -> Buffer {
     d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Voxlets"),
         contents: data,
-        usage: BufferUsages::STORAGE,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
     })
 }
 /// Keep the coarsest grid within the screen-space error bound. Do not
@@ -226,17 +249,11 @@ fn bounds(clip: Mat4, g: Grid, size: Vec2) -> Option<[f32; 4]> {
     min.cmplt(max).all().then_some([min.x, min.y, max.x, max.y])
 }
 
-// Blend ±20% around a transition. Meet neighbouring bands at their
-// geometric midpoint for irregularly spaced grids. Never need three levels.
+// At 2:1 spacing the ±20% transition windows are disjoint.
 fn blend(count: usize, edge: impl Fn(usize) -> f32, scale: f32, error: f32) -> (usize, u32) {
     for coarse in (1..count).rev() {
         let ratio = edge(coarse) * scale / error;
-        let lo = if coarse + 1 == count {
-            0.8
-        } else {
-            0.8_f32.max((edge(coarse) / edge(coarse + 1)).sqrt())
-        };
-        let hi = 1.2_f32.min((edge(coarse) / edge(coarse - 1)).sqrt());
+        let (lo, hi) = (0.8, 1.2);
         if ratio <= lo {
             return (coarse, 0);
         }
@@ -261,6 +278,25 @@ struct Request {
     clip: Mat4,
     size: Vec2,
 }
+
+// Bound the existing projection metric at the nearest depth of the
+// transformed grid. Increase detail immediately, but wait for a 10%
+// margin before returning to a coarser cut.
+fn cut_band(scale: f32, old: Option<usize>) -> usize {
+    let bands = crate::experiment::BANDS;
+    bands
+        .iter()
+        .enumerate()
+        .position(|(i, &limit)| {
+            let margin = if old.is_some_and(|last| i < last) {
+                0.9
+            } else {
+                1.
+            };
+            scale <= limit * margin
+        })
+        .unwrap_or(bands.len())
+}
 type Views<'w, 's> = Query<
     'w,
     's,
@@ -274,25 +310,24 @@ pub(crate) fn prepare(
     mut cache: ResMut<Cache>,
     mut stats: ResMut<VoxletStats>,
     device: Res<RenderDevice>,
+    queue: Res<bevy::render::renderer::RenderQueue>,
     views: Views,
 ) {
     let dev = device.wgpu_device();
     let cache = &mut *cache;
-    cache.draws.clear();
+    cache.index.recycle(&mut cache.draws);
     cache.method = scene.method;
+    cache.settings = scene.settings;
+    let layout = scene.method.layout(scene.settings);
     // An asset can be replaced under the same handle by hot reload.
     cache.buffers.retain(|(id, _), b| {
-        scene.assets.get(id).is_some_and(|a| {
-            Arc::ptr_eq(&b.asset.0, &a.0)
-                && b.layout == scene.method.layout(a)
-                && match (&b.asset.1, &a.1) {
-                    (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-                    (None, None) => true,
-                    _ => false,
-                }
-        })
+        scene
+            .assets
+            .get(id)
+            .is_some_and(|a| Arc::ptr_eq(&b.asset.0, &a.0) && b.layout == layout)
     });
     let old = std::mem::take(&mut cache.choices);
+    let old_cuts = std::mem::take(&mut cache.cuts);
     *stats = VoxletStats {
         instances: scene.instances.len(),
         assets: scene.assets.len(),
@@ -301,6 +336,7 @@ pub(crate) fn prepare(
     let mut requests = Vec::new();
     let mut pins = HashSet::new();
     let mut wanted = HashSet::new();
+    let mut parents = HashSet::new();
     for (view_id, view, shadow) in &views {
         let size = Vec2::new(view.viewport.z as f32, view.viewport.w as f32);
         if size.min_element() <= 0. {
@@ -341,6 +377,18 @@ pub(crate) fn prepare(
             if cut > 0 {
                 wanted.insert((item.id, requested + 1));
             }
+            // A parent for local substitution must never evict the requested
+            // mip or its dither partner. Add these only after direct requests.
+            if matches!(layout, Layout::Clusters(t) if t>0.)
+                || (matches!(layout,Layout::Cuts(t) if t>0.)
+                    && scene.settings.for_view(shadow) == VoxletTraversal::Cuts)
+            {
+                for k in requested..=requested + usize::from(cut > 0) {
+                    if k + 1 < levels.len() {
+                        parents.insert((item.id, k + 1));
+                    }
+                }
+            }
             requests.push(Request {
                 index,
                 view: view_id,
@@ -357,9 +405,16 @@ pub(crate) fn prepare(
     let mut order: Vec<_> = wanted.difference(&pins).copied().collect();
     let cost = |(id, k): Key| {
         let asset = &scene.assets[&id];
-        asset.bytes(k, scene.method.layout(asset))
+        asset.bytes(k, layout)
     };
     order.sort_by_key(|&key| (cost(key), key));
+    let mut extra: Vec<_> = parents
+        .difference(&wanted)
+        .filter(|k| !pins.contains(k))
+        .copied()
+        .collect();
+    extra.sort_by_key(|&key| (cost(key), key));
+    order.extend(extra);
     let limit = dev.limits().max_storage_buffer_binding_size as usize;
     let capacity = scene.settings.resident_bytes;
     let mut reserved = pins
@@ -417,7 +472,6 @@ pub(crate) fn prepare(
             .entry(key)
             .or_insert_with(|| {
                 let asset = scene.assets[&key.0].clone();
-                let layout = scene.method.layout(&asset);
                 let gpu = buffer(dev, bytemuck::cast_slice(&asset.gpu_words(key.1, layout)));
                 Resident {
                     asset,
@@ -429,6 +483,7 @@ pub(crate) fn prepare(
             .used = scene.frame;
     }
     let mut batches = HashMap::<(Entity, Key), Vec<GpuInstance>>::new();
+    let mut bands = HashMap::<(Entity, Key), Vec<u32>>::new();
     for r in requests {
         let item = &scene.instances[r.index];
         let levels = scene.assets[&item.id].data().levels();
@@ -457,6 +512,40 @@ pub(crate) fn prepare(
             let Some(rect) = bounds(r.clip, g, r.size) else {
                 continue;
             };
+            let cuts = matches!(layout, Layout::Cuts(_))
+                && scene.settings.for_view(r.shadow) == VoxletTraversal::Cuts;
+            let terminal = k + 1 == levels.len();
+            let missing = !terminal
+                && matches!(layout,Layout::Cuts(t)|Layout::Clusters(t) if t>0.)
+                && !cache.buffers.contains_key(&(item.id, k + 1));
+            if missing && (cuts || matches!(layout, Layout::Clusters(_))) {
+                stats.missing_cut_parents += 1;
+            }
+            if cuts && (terminal || missing) {
+                stats.cut_bands[6] += 1;
+            } else if cuts {
+                let row = r.clip.row(3);
+                let nearest = row.w
+                    + row.truncate().dot(g.lower)
+                    + row.truncate().min(Vec3::ZERO).dot(g.upper() - g.lower);
+                let scale = if nearest > 0. {
+                    pixel_scale(r.clip, r.size, nearest) * g.edge
+                } else {
+                    f32::INFINITY
+                };
+                let history = (
+                    views.get(r.view).unwrap().1.retained_view_entity,
+                    item.entity,
+                    k,
+                );
+                let band = cut_band(scale, old_cuts.get(&history).copied());
+                cache.cuts.insert(history, band);
+                stats.cut_bands[band] += 1;
+                bands
+                    .entry((r.view, (item.id, k)))
+                    .or_default()
+                    .push(1 << band);
+            }
             let level = if r.shadow {
                 &mut stats.shadow_level
             } else {
@@ -488,6 +577,7 @@ pub(crate) fn prepare(
                 });
         }
     }
+    index::prepare(cache, &mut batches, &views, &mut stats, dev, &queue);
     for ((view, key), items) in batches {
         let resident = &cache.buffers[&key];
         let occupied = resident.asset.data().levels()[key.1].occupied() as u32;
@@ -495,7 +585,15 @@ pub(crate) fn prepare(
             continue;
         }
         let max = dev.limits().max_storage_buffer_binding_size as usize / size_of::<GpuInstance>();
-        for group in items.chunks(max) {
+        for (part, group) in items.chunks(max).enumerate() {
+            let cuts = bands.get(&(view, key)).map(|masks| {
+                let start = part * max;
+                stats.instance_bytes += group.len() * 4;
+                buffer(
+                    dev,
+                    bytemuck::cast_slice(&masks[start..start + group.len()]),
+                )
+            });
             let instances = buffer(dev, bytemuck::cast_slice(group));
             stats.instance_bytes += instances.size() as usize;
             let field = resident.buffer.clone();
@@ -514,15 +612,40 @@ pub(crate) fn prepare(
             } else {
                 0
             };
+            // At zero tolerance all selections are fine. A self-binding
+            // satisfies the pipeline layout without requesting an unused mip.
+            let parent = match layout {
+                Layout::Clusters(t) | Layout::Cuts(t)
+                    if resident.asset.data().cluster(key.1).is_some()
+                        && (cuts.is_some() || matches!(layout, Layout::Clusters(_))) =>
+                {
+                    if t == 0. {
+                        Some(field.clone())
+                    } else {
+                        cache
+                            .buffers
+                            .get(&(key.0, key.1 + 1))
+                            .map(|r| r.buffer.clone())
+                    }
+                }
+                _ => None,
+            };
+            let draw_layout = match layout {
+                Layout::Clusters(_) | Layout::Cuts(_) if parent.is_none() => Layout::Regular,
+                _ => layout,
+            };
             cache.draws.entry(view).or_default().push(Batch {
+                index: None,
+                cuts,
+                parent,
                 instances,
                 field,
                 count: group.len() as u32,
-                layout: resident.layout,
+                layout: draw_layout,
                 occupied,
                 tile_capacity,
-                cluster_count: if matches!(resident.layout, Layout::Clusters(_)) {
-                    resident.asset.1.as_ref().unwrap().layer(key.1).1.len() as u32
+                cluster_count: if matches!(draw_layout, Layout::Clusters(_)) {
+                    resident.asset.data().cluster(key.1).unwrap().1.len() as u32
                 } else {
                     0
                 },
@@ -538,6 +661,14 @@ pub(crate) fn prepare(
 mod tests {
     use super::*;
     #[test]
+    fn cuts_refine_at_the_limit_but_require_a_margin_to_coarsen() {
+        assert_eq!(cut_band(0.5, None), 1);
+        assert_eq!(cut_band(0.501, Some(1)), 2);
+        assert_eq!(cut_band(0.49, Some(2)), 2);
+        assert_eq!(cut_band(0.44, Some(2)), 1);
+        assert_eq!(cut_band(f32::INFINITY, None), 6);
+    }
+    #[test]
     fn adjacent_levels_have_continuous_coverage() {
         let edges = [0.25, 0.5, 1.];
         let choose = |scale| blend(3, |i| edges[i], scale, 1.);
@@ -546,7 +677,7 @@ mod tests {
         assert_eq!(choose(1.2), (1, 0));
         assert_eq!(choose(2.), (0, 8192));
         assert_eq!(choose(2.4), (0, 0));
-        for edges in [[0.25, 0.5, 1.], [1., 1.04, 1.09]] {
+        for edges in [[0.25, 0.5, 1.], [0.1, 0.2, 0.4]] {
             let mut last = 2.;
             for step in 1..=5000 {
                 let (level, cut) = blend(3, |i| edges[i], step as f32 / 1000., 1.);

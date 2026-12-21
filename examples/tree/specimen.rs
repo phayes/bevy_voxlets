@@ -211,7 +211,7 @@ pub fn load(w: &mut World, args: &Options, tip: Entity) -> Result<Model> {
     let edges = data.levels().iter().map(|l| l.grid().edge).collect();
     let handle = w
         .resource_mut::<Assets<VoxletAsset>>()
-        .add(args.experiment.asset(&path, data)?);
+        .add(VoxletAsset::from(data));
     let near = branch(w, tip, Transform::IDENTITY);
     let wood = branch(w, tip, Transform::IDENTITY);
     let base = args.root.join("assets/local");

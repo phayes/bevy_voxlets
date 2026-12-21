@@ -6,6 +6,7 @@ publish = false
 
 [features]
 default = ["gpu"]
+cut-study = []
 serde = ["dep:serde", "voxlets_core/serde"]
 gpu = ["dep:wgpu", "dep:voxlets_shaders"]
 

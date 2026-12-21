@@ -18,7 +18,9 @@ opaque barriers. The 108 px stand still missed the [Stage 5](stage5.md)
 
 The [original review](performance-review.md) describes the proposals and
 earlier controls. All methods remain available in `tree` and `grove`.
-The default `.voxlets` file, near rendering and transform contract are unchanged.
+See [scene traversal](scene-traversal.md) for the current defaults.
+These original runs used separate files for local LOD. The current bake
+includes that data for every method.
 
 ## Paired GPU measurements
 
@@ -106,12 +108,11 @@ Peak GPU memory and diverse-asset streaming remain open measurements.
 
 ### Error-based cluster LOD
 
-`voxlets_cli --clusters` writes a separate `.clusters` file. Each regular
-level gets a new grid with the same lower bound, twice the cell edge and
-padding only at the upper faces. It is rebaked from the original source.
-This works with non-dyadic input levels and odd numbers of 4³ blocks.
-One coarse block covers up to 8³ fine cells. Source key, fit, layout,
-counts and error values are checked when loading.
+The original experiment put a separate coarse grid beside each regular
+level. [Shared mips](mip-cuts.md) now give each fine grid a parent with
+the same lower bound, twice the cell edge and padding only at the upper
+faces. Each mip is rebaked from the original geometry. One parent block
+covers up to 8³ fine cells. The last mip always uses its own field.
 
 For each occupied candidate, cast 64 oblique test rays in each of six
 directions through the source, including the original alpha test. Compare
@@ -127,8 +128,9 @@ The camera and each cascade make their own selection. Use coarse cells
 when score × projected coarse edge at the region centre is at most the
 tolerance, with a 3 px coarse-edge cap. Zero tolerance forces fine.
 The shader uses one optical-depth budget across region boundaries and
-clips to the original bounds. The regular whole-level residency policy
-admits or evicts both grids together. This prototype tests two local
+clips to the original bounds. The original comparison admitted both
+grids together. The current implementation uses the normal resident
+parent and can retain fine cells under pressure. This prototype tests two local
 resolutions per selected level. It has no local hysteresis or separate
 page streamer.
 
@@ -232,13 +234,10 @@ per-frame CSVs, timing logs, diagnostic PNGs and image-quality folders.
 the reverse run. Use `--profile file.csv` with `--pairs` for pass timestamps
 and `--work` for counters in a separate frame.
 
-For a Bevy host, insert one `VoxletExperiment` resource at a time.
-`Trace` needs no setup. `Depth` and `Tiles` use the current camera prepass.
-`Splat` builds the occupied-cell list on upload. For `Clusters { tolerance }`,
-construct the asset with `VoxletAsset::with_clusters` after
-`ClusterData::decode`, or obtain the companion directly from
-`BakePlan::clusters` or `BakePlan::clusters_gpu`. The latter bakes aligned
-levels on the GPU and scores the independent rays on the CPU.
-The ordinary asset loader leaves assets without companions on regular
-traversal. Both examples require the sibling file in cluster mode to
-avoid timing an accidental fallback.
+For a Bevy host, use `VoxletSettings` for camera and shadow traversal.
+The historical `trace` and `depth` controls both select `PerInstance`,
+with clipping off and on respectively. Use `VoxletExperiment` for the
+remaining research controls. `Tiles` uses the current camera prepass.
+`Splat` builds the occupied-cell list on upload. The cluster controls read
+the aligned records baked by `BakePlan::bake` or `BakePlan::bake_gpu`.
+Leave this resource at `Off` to use the standard traversal settings.

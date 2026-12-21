@@ -32,13 +32,50 @@ use sway::Sway;
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Gratings {
+    Side,
+    Stack,
+}
+
+// Sparse industrial grating control with holes. Place the same panels
+// four deep or side by side at equal nominal projected size.
+fn grating() -> Result<Voxels> {
+    let grid = Grid {
+        lower: [-0.5, -0.5, -0.0625].into(),
+        edge: 1. / 64.,
+        dims: [64, 64, 8].into(),
+    };
+    let cells = (0..grid.cells()).filter_map(|i| {
+        let c = grid.coords(i);
+        (c.z == 4 && (c.x % 8 < 2 || c.y % 8 < 2)).then_some((
+            i,
+            [
+                0x66aa88,
+                0x3c00,
+                0x3c000000,
+                0x3c000000,
+                (4.0 / grid.edge).to_bits(),
+                0,
+            ],
+        ))
+    });
+    Ok(Voxels::exact(
+        [2; 32],
+        vec![Level::pack(grid, Fit::Scalar, cells)?],
+    )?)
+}
+
 #[derive(Parser)]
 struct Args {
     #[command(flatten)]
     experiment: method::Experiment,
     /// One or more baked .voxlets files.
-    #[arg(required = true)]
+    #[arg(required_unless_present = "gratings", conflicts_with = "gratings")]
     files: Vec<PathBuf>,
+    /// Built-in non-vegetation control. Use --spacing 1.3 with 64 panels.
+    #[arg(long, value_enum)]
+    gratings: Option<Gratings>,
     /// Timed frame pairs after warmup. Runs headless.
     #[arg(long, default_value_t = 0)]
     pairs: usize,
@@ -132,7 +169,7 @@ fn main() -> Result<()> {
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
-    app.insert_resource(a.experiment.setting()?);
+    a.experiment.install(&mut app)?;
     app.finish();
     app.cleanup();
     let w = app.world_mut();
@@ -214,6 +251,16 @@ fn main() -> Result<()> {
         }
     }
     let mut assets = vec![];
+    if a.gratings.is_some() {
+        ensure!(
+            a.count.is_multiple_of(4),
+            "grating count must be divisible by four"
+        );
+        let h = w
+            .resource_mut::<Assets<VoxletAsset>>()
+            .add(VoxletAsset::from(grating()?));
+        assets.push((h, Vec3::ZERO, 1.));
+    }
     for file in &a.files {
         let data = Voxels::decode(&std::fs::read(file)?)?;
         let g = data.levels()[0].grid();
@@ -221,7 +268,7 @@ fn main() -> Result<()> {
         let hi = Vec3::from_array(g.upper().to_array());
         let h = w
             .resource_mut::<Assets<VoxletAsset>>()
-            .add(a.experiment.asset(file, data)?);
+            .add(VoxletAsset::from(data));
         assets.push((h, (lo + hi) * 0.5, (hi - lo).max_element()));
     }
     let mut trees = vec![];
@@ -229,15 +276,28 @@ fn main() -> Result<()> {
     let rows = a.count.div_ceil(cols);
     for i in 0..a.count {
         let (h, center, extent) = &assets[i % assets.len()];
-        let z = 36. + (i * 13 % 17) as f32;
+        let slot = if matches!(a.gratings, Some(Gratings::Stack)) {
+            i % (a.count / 4)
+        } else {
+            i
+        };
+        let z = if a.gratings.is_some() {
+            36. + 5. * (i / (a.count / 4)) as f32
+        } else {
+            36. + (i * 13 % 17) as f32
+        };
         let pitch = a.pixels * a.spacing;
         let offset = Vec2::new(
-            (i % cols) as f32 - 0.5 * (cols - 1) as f32,
-            0.5 * (rows - 1) as f32 - (i / cols) as f32,
+            (slot % cols) as f32 - 0.5 * (cols - 1) as f32,
+            0.5 * (rows - 1) as f32 - (slot / cols) as f32,
         );
         let target = (offset * pitch * z / focal).extend(-z);
         let scale = a.pixels * z / (focal * extent);
-        let rotation = Quat::from_rotation_y(i as f32 * 2.39);
+        let rotation = if a.gratings.is_some() {
+            Quat::IDENTITY
+        } else {
+            Quat::from_rotation_y(i as f32 * 2.39)
+        };
         let mut vox = Voxlet::new(h.clone());
         vox.seed = Some(i as u32 + 101);
         vox.cast_shadows = !a.no_shadows;
@@ -253,7 +313,9 @@ fn main() -> Result<()> {
         trees.push(joint);
     }
     if !headless {
-        app.add_systems(Update, update);
+        if a.gratings.is_none() {
+            app.add_systems(Update, update);
+        }
         app.run();
         return Ok(());
     }
@@ -261,6 +323,7 @@ fn main() -> Result<()> {
     let queue = app.world().resource::<RenderQueue>().clone();
     let timer = measure::Timer::install(&mut app, device.wgpu_device(), a.pairs > 0)?;
     let mut passes = vec![];
+    let mut indices = vec![];
     let probe = if a.profile.is_some() {
         ensure!(a.pairs > 0, "--profile needs a positive pair count");
         let p = VoxletPassProbe::new(device.wgpu_device())
@@ -288,19 +351,27 @@ fn main() -> Result<()> {
         for i in 0..(48 + a.pairs) {
             let t = i as f32 / 60.;
             for (j, &id) in trees.iter().enumerate() {
-                app.world_mut().get_mut::<Sway>(id).unwrap().0 = pose(j, t);
+                app.world_mut().get_mut::<Sway>(id).unwrap().0 =
+                    if a.gratings.is_some() { 0. } else { pose(j, t) };
             }
             app.world_mut()
                 .get_mut::<Transform>(camera)
                 .unwrap()
                 .translation
-                .x = 1.4 * (t * 0.23).sin();
+                .x = if a.gratings.is_some() {
+                0.
+            } else {
+                1.4 * (t * 0.23).sin()
+            };
             app.update();
             if i >= 48 {
                 let period = queue.get_timestamp_period();
                 samples.push(timer.time(device.wgpu_device(), period)?);
                 if let Some(p) = probe.as_ref().filter(|_| enabled) {
                     passes.push(measure::pass_times(device.wgpu_device(), p, period)?);
+                    let stats = *app.sub_app(RenderApp).world().resource::<VoxletStats>();
+                    a.experiment.verify(stats)?;
+                    indices.push(stats);
                 }
             }
         }
@@ -309,6 +380,7 @@ fn main() -> Result<()> {
         ensure!(stats.instances == if enabled { a.count } else { 0 });
         if enabled {
             ensure!(stats.assets > 0 && stats.batches > 0);
+            a.experiment.verify(stats)?;
         }
     }
     if a.pairs > 0 {
@@ -317,14 +389,20 @@ fn main() -> Result<()> {
             let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
             writeln!(
                 f,
-                "frame,empty_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms,occlusion_ms"
+                "frame,empty_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms,occlusion_ms,indexed_views,query_instances,packed_bytes,index_bytes,index_prepare_us"
             )?;
             for (i, [camera, s0, s1, copy, occlusion]) in passes.into_iter().enumerate() {
                 let (empty, full) = (results[0][i], results[1][i]);
+                let s = indices[i];
                 writeln!(
                     f,
-                    "{i},{empty},{full},{},{camera},{s0},{s1},{copy},{occlusion}",
-                    full - empty
+                    "{i},{empty},{full},{},{camera},{s0},{s1},{copy},{occlusion},{},{},{},{},{}",
+                    full - empty,
+                    s.indexed_views,
+                    s.query_instances,
+                    s.packed_bytes,
+                    s.index_bytes,
+                    s.index_prepare_us
                 )?;
             }
             f.flush()?;

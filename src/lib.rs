@@ -27,13 +27,13 @@ pub use prepare::VoxletStats;
 pub use probe::VoxletPassProbe;
 pub use render::VoxletWorkProbe;
 use std::sync::Arc;
-pub use voxlets_core::{ClusterData, Fit, Grid, Level, Voxels};
+pub use voxlets_core::{Fit, Grid, Level, Voxels};
 
 #[derive(Asset, TypePath, Clone)]
-pub struct VoxletAsset(Arc<Voxels>, Option<Arc<ClusterData>>);
+pub struct VoxletAsset(Arc<Voxels>);
 impl From<Voxels> for VoxletAsset {
     fn from(data: Voxels) -> Self {
-        Self(Arc::new(data), None)
+        Self(Arc::new(data))
     }
 }
 impl VoxletAsset {
@@ -236,11 +236,38 @@ impl NearFoliage {
     }
 }
 
-/// GPU level residency. Coarsest levels remain pinned for visible assets.
+/// Scene traversal policy. All paths accept the same baked fields and
+/// use the same ownership, shading, motion and first-hit contract.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoxletTraversal {
+    /// Currently uses direct per-instance draws on all devices. An exposed
+    /// ray query API alone does not establish dedicated traversal hardware.
+    #[default]
+    Auto,
+    /// One rasterized bound per instance. Depth testing picks the winner.
+    PerInstance,
+    /// One ray per active sample, sharing its best hit within a tile list.
+    TileLists,
+    /// One procedural box per instance. Unsupported views use PerInstance.
+    RayQuery,
+    /// Hierarchical traversal over aligned regions of uniform resolution.
+    Cuts,
+}
+
+/// GPU level residency and traversal. Coarsest levels remain pinned for visible assets.
 /// The limits are soft for pinned levels. A single oversized refinement can
 /// progress on an otherwise idle frame. Zero upload bytes pauses refinement.
 #[derive(Resource, Clone, Copy)]
 pub struct VoxletSettings {
+    /// Camera traversal. Can change between frames without a new bake.
+    pub traversal: VoxletTraversal,
+    /// Independent traversal policy for light views.
+    pub shadow_traversal: VoxletTraversal,
+    /// Shorten primary rays to this frame's opaque prepass depth.
+    pub opaque_depth_clipping: bool,
+    /// Maximum projected error for coarse substitutions with Cuts.
+    /// Zero keeps the original grid in every occupied region.
+    pub cut_tolerance: f32,
     pub upload_bytes_per_frame: usize,
     pub resident_bytes: usize,
     /// Freeze the stochastic sequence for debugging or cameras without TAA.
@@ -249,9 +276,27 @@ pub struct VoxletSettings {
 impl Default for VoxletSettings {
     fn default() -> Self {
         Self {
+            traversal: VoxletTraversal::Auto,
+            shadow_traversal: VoxletTraversal::Auto,
+            opaque_depth_clipping: true,
+            cut_tolerance: 0.,
             upload_bytes_per_frame: 4 << 20,
             resident_bytes: 128 << 20,
             temporal_sampling: true,
+        }
+    }
+}
+
+impl VoxletSettings {
+    fn for_view(self, shadow: bool) -> VoxletTraversal {
+        let method = if shadow {
+            self.shadow_traversal
+        } else {
+            self.traversal
+        };
+        match method {
+            VoxletTraversal::Auto => VoxletTraversal::PerInstance,
+            other => other,
         }
     }
 }

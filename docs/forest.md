@@ -6,15 +6,16 @@ LOD choices eliminated most of the decisions, but ordinary traversal still
 won. The next scene query to measure on dedicated ray hardware is one
 procedural box per instance with the existing local tracer.
 
-The default remains `Trace`. These are opt-in experiments. The measurement
-of a known nearest hit is an upper bound on avoidable steps. It cannot
-predict GPU time on a different architecture.
+The [follow-up](scene-traversal.md) implements scene traversal and
+precomputed cuts. `Auto` now uses the clipped baseline. In this earlier
+study a known nearest hit gives an upper bound on avoidable steps. It
+cannot predict GPU time on a different architecture.
 
 ## Walk the ridge
 
 Prepare the two [RAMI fixtures](test-assets.md), then run from the project
 root on AC power. The script bakes the two 5 cm fields, a 10 cm control
-and their aligned cluster companions. Reuse the files across runs.
+with aligned local LOD data inside each asset. Reuse the files across runs.
 
 ```sh
 cargo build --release --locked -p voxlets_cli
@@ -25,7 +26,7 @@ cargo run --release --locked --example forest -- --method depth
 
 The [interactive example](../examples/forest/main.rs) follows a 29 m
 path up to a ridge and back. Space pauses, Left and Right scrub, and D
-switches between ordinary and depth-clipped tracing. The projected
+toggles opaque depth clipping. T cycles camera traversal. The clipping
 change should be invisible. The terrain, boulders, shrubs, grass, trunks
 and nearby leaf meshes write real foreground depth.
 
@@ -95,7 +96,7 @@ with motion and shadow gaps still apply.
 
 ## Amortizing local decisions
 
-These three variants use the same aligned `.clusters` data at tolerance
+These three variants use the same aligned local LOD data at tolerance
 0.05. They run independently of the depth experiment. Compare them to
 each other and `trace` to isolate selection cost.
 
@@ -224,7 +225,7 @@ A global switch based on scene type would miss this reversal.
    interval tests and a fallback for overflow. Time binning, sorting,
    compaction and traversal together. Keep direct clipped drawing available
    for sparse views. Never reuse a sampled hit as opaque depth next frame.
-3. **Test precomputed cuts separately.** Deduplicate a few projected-size
+3. **Measure precomputed cuts.** Deduplicate a few projected-size
    bands of aligned fine and coarse bricks, select one conservative cut
    per instance and view, then traverse uniform regions. Try hierarchical
    grid traversal before adding many proxy draws. Compare against the

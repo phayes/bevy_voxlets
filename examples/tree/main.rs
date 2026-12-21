@@ -595,7 +595,7 @@ fn main() -> Result<()> {
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
-    app.insert_resource(args.experiment.setting()?);
+    args.experiment.install(&mut app)?;
     app.finish();
     let rig = setup(app.world_mut(), &args, headless)?;
     println!(
@@ -650,6 +650,9 @@ fn main() -> Result<()> {
         let rig = app.world().resource::<Rig>();
         let pair = app.world().get::<NearFoliage>(rig.field).unwrap();
         let stats = app.sub_app(RenderApp).world().resource::<VoxletStats>();
+        if pair.voxel_share() > 0. {
+            args.experiment.verify(*stats)?;
+        }
         println!(
             "Projected {:.1} px   finest voxel {:.3} px   voxels {:.1}%   {stats:?}",
             pair.projected_pixels().unwrap_or(0.),

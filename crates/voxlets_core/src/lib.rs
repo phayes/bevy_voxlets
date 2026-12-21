@@ -1,12 +1,12 @@
 //! Portable foliage fields. Distances and extinction are in specimen units.
 mod clusters;
-pub use clusters::{ClusterData, cluster_grid};
+pub use clusters::cluster_grid;
 use glam::{UVec3, Vec3};
 use half::f16;
 use std::io::{Cursor, Read, Write};
 use thiserror::Error;
 
-const MAGIC: &[u8; 8] = b"VOXLETS\x01";
+const MAGIC: &[u8; 8] = b"VOXLETS\x03";
 pub const MAX_LEVELS: usize = 32;
 pub const MAX_CELLS: u32 = 1 << 26;
 
@@ -231,23 +231,60 @@ impl Level {
     }
 }
 
-/// Levels are sorted from finest to coarsest. Each has its own grid origin.
+/// A finest-to-coarsest chain with one shared origin. Adjacent levels
+/// have a 2:1 edge ratio. Only the upper faces may acquire extra padding.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Voxels {
     source: [u8; 32],
     levels: Vec<Level>,
+    errors: Vec<Vec<f32>>,
 }
 impl Voxels {
-    pub fn new(source: [u8; 32], levels: Vec<Level>) -> Result<Self> {
+    /// Hand-authored fields without an error model never permit a local
+    /// substitution. Whole-level selection still works as usual.
+    pub fn exact(source: [u8; 32], levels: Vec<Level>) -> Result<Self> {
+        let errors = levels
+            .iter()
+            .skip(1)
+            .map(|parent| vec![f32::MAX; parent.grid().cells() as usize / 64])
+            .collect();
+        Self::from_calibrated(source, levels, errors)
+    }
+
+    /// One error per 8³ region for each adjacent pair. The coarsest level
+    /// has no parent and no errors.
+    pub fn from_calibrated(
+        source: [u8; 32],
+        levels: Vec<Level>,
+        errors: Vec<Vec<f32>>,
+    ) -> Result<Self> {
         if levels.is_empty()
             || levels.len() > MAX_LEVELS
-            || levels.windows(2).any(|w| w[0].grid.edge >= w[1].grid.edge)
+            || levels.len() - 1 != errors.len()
+            || levels.windows(2).zip(&errors).any(|(pair, e)| {
+                let [fine, parent] = [&pair[0], &pair[1]];
+                parent.grid() != cluster_grid(fine.grid())
+                    || fine.fit() != parent.fit()
+                    || e.len() != parent.grid().cells() as usize / 64
+                    || e.iter().any(|v| !v.is_finite() || *v < 0.)
+            })
         {
             return Err(Error::Invalid(
-                "expected 1..32 levels in increasing edge order",
+                "expected aligned 2:1 mip levels and one error per parent block",
             ));
         }
-        Ok(Self { source, levels })
+        Ok(Self {
+            source,
+            levels,
+            errors,
+        })
+    }
+
+    /// The returned parent is also the next ordinary render level.
+    pub fn cluster(&self, level: usize) -> Option<(&Level, &[f32])> {
+        self.errors
+            .get(level)
+            .map(|e| (&self.levels[level + 1], e.as_slice()))
     }
     pub fn source_hash(&self) -> [u8; 32] {
         self.source
@@ -277,6 +314,9 @@ impl Voxels {
             for x in &l.words {
                 out.write_all(&x.to_le_bytes())?;
             }
+        }
+        for error in self.errors.iter().flatten() {
+            out.write_all(&error.to_le_bytes())?;
         }
         Ok(())
     }
@@ -315,27 +355,45 @@ impl Voxels {
         }
         let mut rest = &bytes[r.position() as usize..];
         let mut levels = Vec::with_capacity(n);
-        for (grid, fit, len) in entries {
-            if len > rest.len() / 4 || len > grid.cells() as usize * 7 {
+        let mut errors = Vec::with_capacity(n - 1);
+        let mut words = |len: usize| -> Result<Vec<u32>> {
+            if len > rest.len() / 4 {
                 return Err(Error::Invalid("payload length"));
             }
-            let (data, tail) = rest.split_at(len * 4);
+            let (bytes, tail) = rest.split_at(len * 4);
             rest = tail;
-            let words = data
+            Ok(bytes
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .copied()
                 .map(u32::from_le_bytes)
-                .collect();
-            let level = Level { grid, fit, words };
+                .collect())
+        };
+        for (grid, fit, len) in entries {
+            if len > grid.cells() as usize * 7 {
+                return Err(Error::Invalid("payload length"));
+            }
+            let level = Level {
+                grid,
+                fit,
+                words: words(len)?,
+            };
             level.validate()?;
             levels.push(level);
+        }
+        for parent in levels.iter().skip(1) {
+            errors.push(
+                words(parent.grid().cells() as usize / 64)?
+                    .into_iter()
+                    .map(f32::from_bits)
+                    .collect(),
+            );
         }
         if !rest.is_empty() {
             return Err(Error::Invalid("trailing data"));
         }
-        Self::new(source, levels)
+        Self::from_calibrated(source, levels, errors)
     }
 }
 

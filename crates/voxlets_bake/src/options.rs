@@ -1,6 +1,8 @@
 //! Authoring policies. Only the selected geometry and resolved fits reach the bakers.
 use super::*;
-mod calibration;
+pub(super) mod calibration;
+#[cfg(feature = "cut-study")]
+mod study;
 use std::collections::BTreeMap;
 
 /// Project-defined names, keyed by index in the source. A mesh (one primitive)
@@ -32,7 +34,7 @@ pub struct TagOptions {
     serde(default, deny_unknown_fields)
 )]
 pub struct BakeOptions {
-    /// Cell edges in source units, finest first.
+    /// Cell edges in source units, finest first. Double the edge at each mip.
     pub edges: Vec<f32>,
     /// A square grid of strata per axis, for 3 × samples_per_axis² rays per cell.
     pub samples_per_axis: u32,

@@ -9,7 +9,7 @@ mkdir -p "$out"
 bake() {
     power_check
     "$bin/voxlets_cli" "assets/local/rami/$1.glb" "$out/$2.voxlets" \
-        --edges "$3" --gpu --clusters
+        --edges "$3" --gpu
     power_check
 }
 forest() {

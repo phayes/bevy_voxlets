@@ -68,6 +68,7 @@ pub fn run(app: &mut App, a: &Args) -> Result<()> {
                 continue;
             }
             timer.capture(app, d, &folder.join(format!("{i:03}.png")))?;
+            a.experiment.verify(stats(app))?;
             let [near, fade, far] = population(app.world());
             let bytes = stats(app).resident_bytes;
             let raw = measure::read(d, &read)?;
@@ -81,7 +82,11 @@ pub fn run(app: &mut App, a: &Args) -> Result<()> {
                 }
                 writeln!(log)?;
             }
-            println!("frame {i} near {near}, fade {fade}, far {far}");
+            let s = stats(app);
+            println!(
+                "frame {i} near {near}, fade {fade}, far {far}, cut bands {:?}, missing parents {}",
+                s.cut_bands, s.missing_cut_parents
+            );
         }
         log.flush()?;
         return Ok(());
@@ -90,7 +95,7 @@ pub fn run(app: &mut App, a: &Args) -> Result<()> {
     let mut log = BufWriter::new(fs::File::create(a.csv.as_ref().unwrap())?);
     writeln!(
         log,
-        "frame,near,fade,far,resident_bytes,baseline_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms"
+        "frame,near,fade,far,resident_bytes,baseline_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms,indexed_views,query_instances,packed_bytes,index_bytes,index_prepare_us"
     )?;
     let period = app.world().resource::<RenderQueue>().get_timestamp_period();
     let probe = if a.profile {
@@ -150,10 +155,21 @@ pub fn run(app: &mut App, a: &Args) -> Result<()> {
             )?;
             if let Some(p) = &probe {
                 let [camera, s0, s1, copy, _] = measure::pass_times(d, p, period)?;
-                writeln!(log, ",{camera},{s0},{s1},{copy}")?;
+                write!(log, ",{camera},{s0},{s1},{copy}")?;
             } else {
-                writeln!(log, ",,,,")?;
+                write!(log, ",,,,")?;
             }
+            let s = stats(app);
+            a.experiment.verify(s)?;
+            writeln!(
+                log,
+                ",{},{},{},{},{}",
+                s.indexed_views,
+                s.query_instances,
+                s.packed_bytes,
+                s.index_bytes,
+                s.index_prepare_us
+            )?;
         }
     }
     log.flush()?;

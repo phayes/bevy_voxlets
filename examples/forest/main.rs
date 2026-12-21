@@ -36,7 +36,9 @@ use trees::Tree;
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
 #[derive(Parser)]
-#[command(about = "Forest trail. Space pauses, arrows scrub, D toggles depth clipping and trace.")]
+#[command(
+    about = "Forest trail. Space pauses, arrows scrub, D toggles depth clipping, T cycles camera traversal."
+)]
 struct Args {
     #[command(flatten)]
     experiment: method::Experiment,
@@ -103,14 +105,25 @@ fn live(w: &mut World) {
     let pause = keys.just_pressed(KeyCode::Space);
     let direction =
         i32::from(keys.pressed(KeyCode::ArrowRight)) - i32::from(keys.pressed(KeyCode::ArrowLeft));
-    if toggle {
-        let mut method = w.resource_mut::<VoxletExperiment>();
-        *method = if *method == VoxletExperiment::Depth {
-            VoxletExperiment::Trace
-        } else {
-            VoxletExperiment::Depth
-        };
-        println!("{method:?}");
+    let cycle = keys.just_pressed(KeyCode::KeyT);
+    if (toggle || cycle) && *w.resource::<VoxletExperiment>() == VoxletExperiment::Off {
+        let mut settings = w.resource_mut::<VoxletSettings>();
+        if toggle {
+            settings.opaque_depth_clipping = !settings.opaque_depth_clipping;
+        }
+        if cycle {
+            settings.traversal = match settings.traversal {
+                VoxletTraversal::Auto => VoxletTraversal::PerInstance,
+                VoxletTraversal::PerInstance => VoxletTraversal::TileLists,
+                VoxletTraversal::TileLists => VoxletTraversal::RayQuery,
+                VoxletTraversal::RayQuery => VoxletTraversal::Cuts,
+                VoxletTraversal::Cuts => VoxletTraversal::Auto,
+            };
+        }
+        println!(
+            "Camera {:?}, opaque depth clipping {}",
+            settings.traversal, settings.opaque_depth_clipping
+        );
     }
     let mut walk = w.resource_mut::<Walk>();
     if pause {
@@ -233,11 +246,11 @@ fn main() -> Result<()> {
     app.insert_resource(DefaultOpaqueRendererMethod::deferred())
         .add_plugins(plugins)
         .add_plugins(VoxletsPlugin)
-        .insert_resource(a.experiment.setting()?)
         .add_systems(
             PostUpdate,
             sway::apply.before(bevy::transform::TransformSystems::Propagate),
         );
+    a.experiment.install(&mut app)?;
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }

@@ -3,54 +3,23 @@
 use super::*;
 use glam::UVec3;
 use rayon::prelude::*;
-use voxlets_core::cluster_grid;
 
-impl BakePlan {
-    /// Experimental local LOD companion. The original level is always available.
-    pub fn clusters(&self, base: &Voxels) -> Result<ClusterData> {
-        self.calibrate(base, |g| self.cpu_level(g))
-    }
-
-    /// Use WESL for the aligned rebakes. The independent reference rays run
-    /// on the CPU just as in the CPU-only path.
-    #[cfg(feature = "gpu")]
-    pub fn clusters_gpu(&self, base: &Voxels, gpu: &GpuBaker) -> Result<ClusterData> {
-        self.calibrate(base, |g| gpu.level(&self.prepared, g, self.settings))
-    }
-
-    fn calibrate(
-        &self,
-        base: &Voxels,
-        mut bake: impl FnMut(Grid) -> Result<Level>,
-    ) -> Result<ClusterData> {
-        ensure!(
-            self.prepared.source_key(&self.edges, self.settings) == base.source_hash(),
-            "cluster source differs from bake"
-        );
-        let mut levels = vec![];
-        let mut errors = vec![];
-        for fine in base.levels() {
-            let grid = cluster_grid(fine.grid());
-            self.validate(grid)?;
-            let coarse = bake(grid)?;
-            let costs = (0..grid.cells() / 64)
-                .into_par_iter()
-                .map(|i| score(&self.prepared, fine, &coarse, i))
-                .collect();
-            levels.push(coarse);
-            errors.push(costs);
-        }
-        Ok(ClusterData::new(base, levels, errors)?)
-    }
+pub(crate) fn calibrate(source: &Prepared, fine: &Level, coarse: &Level) -> Vec<f32> {
+    (0..coarse.grid().cells() / 64)
+        .into_par_iter()
+        .map(|i| score::<2>(source, fine, coarse, i))
+        .collect()
 }
 
 // Integrate optical depth to the middle and end of one ray. A cluster
 // spans at most eight cells along each axis, so enumerate its exact cuts.
-fn transmittance(l: &Level, o: Vec3, d: Vec3, len: f32) -> [f32; 2] {
+fn transmittance<const RATIO: u32>(l: &Level, o: Vec3, d: Vec3, len: f32) -> [f32; 2] {
     let g = l.grid();
     let start = (o - g.lower) / g.edge;
     let delta = d * (len / g.edge);
-    let mut ts = [0.; 28];
+    // Normal adjacent scoring needs eight cells. The offline cut
+    // study also compares up to 32 cells against the finest field.
+    let mut ts = [0.; 3 + 3 * 32];
     ts[1] = 0.5;
     ts[2] = 1.;
     let mut n = 3;
@@ -58,7 +27,7 @@ fn transmittance(l: &Level, o: Vec3, d: Vec3, len: f32) -> [f32; 2] {
         let a = start[k];
         let b = a + delta[k];
         let plane = a.min(b).floor() as i32 + 1;
-        for j in plane..plane + 8 {
+        for j in plane..plane + (4 * RATIO) as i32 {
             let t = (j as f32 - a) / delta[k];
             if t > 0. && t < 1. {
                 ts[n] = t;
@@ -84,11 +53,16 @@ fn transmittance(l: &Level, o: Vec3, d: Vec3, len: f32) -> [f32; 2] {
     [(-mid).exp(), (-tau).exp()]
 }
 
-fn score(source: &Prepared, fine: &Level, coarse: &Level, i: u32) -> f32 {
+pub(super) fn score<const RATIO: u32>(
+    source: &Prepared,
+    fine: &Level,
+    coarse: &Level,
+    i: u32,
+) -> f32 {
     let g = fine.grid();
-    let lo = coarse.grid().coords(i * 64) * 2;
-    let has_fine = (0..8).any(|k| {
-        let c = lo + 4 * UVec3::new(k & 1, (k >> 1) & 1, k >> 2);
+    let lo = coarse.grid().coords(i * 64) * RATIO;
+    let has_fine = (0..RATIO.pow(3)).any(|k| {
+        let c = lo + 4 * UVec3::new(k % RATIO, k / RATIO % RATIO, k / (RATIO * RATIO));
         if c.cmpge(g.dims).any() {
             return false;
         }
@@ -105,7 +79,7 @@ fn score(source: &Prepared, fine: &Level, coarse: &Level, i: u32) -> f32 {
         return 0.;
     }
     let lower = g.lower + lo.as_vec3() * g.edge;
-    let size = (g.dims - lo).min(UVec3::splat(8)).as_vec3() * g.edge;
+    let size = (g.dims - lo).min(UVec3::splat(4 * RATIO)).as_vec3() * g.edge;
     let mut worst = 0f32;
     let mut total = 0.;
     // Distinct from axial bake samples. Include slanted upward and downward
@@ -134,8 +108,8 @@ fn score(source: &Prepared, fine: &Level, coarse: &Level, i: u32) -> f32 {
             let length = a.max(b).min_element() - t0;
             let origin = lower + (p + d * t0);
             let hit = source.first_hit(origin, d, length).unwrap_or(f32::INFINITY);
-            let f = transmittance(fine, origin, d, length);
-            let c = transmittance(coarse, origin, d, length);
+            let f = transmittance::<RATIO>(fine, origin, d, length);
+            let c = transmittance::<2>(coarse, origin, d, length);
             for m in 0..2 {
                 let truth = f32::from(hit >= length * (0.5 + 0.5 * m as f32));
                 change += (c[m] - f[m]).abs();
@@ -163,7 +137,7 @@ fn integrated_cdf_splits_oblique_chords() {
     let dir = Vec3::ONE.normalize();
     for (o, d) in [(g.lower, dir), (g.upper(), -dir)] {
         let len = 2. * 3f32.sqrt();
-        let [a, b] = transmittance(&l, o, d, len);
+        let [a, b] = transmittance::<2>(&l, o, d, len);
         assert!((a - (-0.25 * len).exp()).abs() < 1e-5 && (b - (-0.5 * len).exp()).abs() < 1e-5);
     }
 }

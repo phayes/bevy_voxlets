@@ -9,7 +9,7 @@ mkdir -p "$out"
 bake() {
     power_check
     "$bin/voxlets_cli" "assets/local/$1" "$out/$2.voxlets" \
-        --gpu --clusters --edges "$3" --bilinear
+        --gpu --edges "$3" --bilinear
     power_check
 }
 stand() {

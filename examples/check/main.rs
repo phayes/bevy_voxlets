@@ -137,7 +137,8 @@ fn slab() -> VoxletAsset {
         0,
     ];
     let l = Level::pack(g, Fit::Scalar, [(0, packed)]).unwrap();
-    Voxels::new([0; 32], vec![l]).unwrap().into()
+    let parent = Level::pack(voxlets_core::cluster_grid(g), Fit::Scalar, [(0, packed)]).unwrap();
+    Voxels::exact([0; 32], vec![l, parent]).unwrap().into()
 }
 // Two 50% sheets. The near sheet changes from green to red only in
 // cheap clusters. The rear sheet stays fine and uses a separate colour.
@@ -170,7 +171,7 @@ fn stacked() -> Result<VoxletAsset> {
         });
         Level::pack(g, Fit::Scalar, cells)
     };
-    let data = Voxels::new([1; 32], vec![field(grid, 5, 13, 0x00ff00)?])?;
+    let fine = field(grid, 5, 13, 0x00ff00)?;
     let costs = (0..coarse.cells() / 64)
         .map(|i| {
             let c = coarse.coords(i * 64);
@@ -182,8 +183,19 @@ fn stacked() -> Result<VoxletAsset> {
             }
         })
         .collect();
-    let side = ClusterData::new(&data, vec![field(coarse, 2, 6, 0x0000ff)?], vec![costs])?;
-    Ok(VoxletAsset::from(data).with_clusters(side)?)
+    Ok(Voxels::from_calibrated(
+        [1; 32],
+        vec![fine, field(coarse, 2, 6, 0x0000ff)?],
+        vec![costs],
+    )?
+    .into())
+}
+
+fn select(app: &mut App, method: VoxletTraversal, clip: bool) {
+    let mut settings = app.world_mut().resource_mut::<VoxletSettings>();
+    settings.traversal = method;
+    settings.shadow_traversal = method;
+    settings.opaque_depth_clipping = clip;
 }
 
 fn main() -> Result<()> {
@@ -279,6 +291,15 @@ fn main() -> Result<()> {
         app.update();
     }
     let read = || probe.pixels(d.wgpu_device());
+    let mut indexed = vec![VoxletTraversal::TileLists];
+    if d.wgpu_device()
+        .features()
+        .contains(w::Features::EXPERIMENTAL_RAY_QUERY)
+    {
+        indexed.push(VoxletTraversal::RayQuery);
+    } else {
+        println!("Skipping native query checks on this device.");
+    }
     let sky = |f: &[[f32; 8]]| f.iter().filter(|p| p[0] == 0.).count() as f32 / f.len() as f32;
     let first = read()?;
     let b = spawn(app.world_mut(), 41, -1.4);
@@ -295,7 +316,7 @@ fn main() -> Result<()> {
         (sky(&first) - 0.50).abs() < 0.02 && (sky(&both) - 0.25).abs() < 0.02,
         "unexpected coverage"
     );
-    ensure!(stats.assets == 1 && stats.instances == 2 && stats.resident_levels == 1);
+    ensure!(stats.assets == 1 && stats.instances == 2 && stats.resident_levels == 2);
     ensure!(both.iter().any(|p| p[4] > 0.), "empty shadow");
     for (near, combined) in first.iter().zip(&both) {
         if near[0] > 0. {
@@ -362,7 +383,69 @@ fn main() -> Result<()> {
             );
         }
     }
-    for id in extra.into_iter().chain([rear]) {
+    // A non-uniform parent times a rotated child introduces shear.
+    // Keep the projected shape fixed while comparing all depth, deferred
+    // and velocity samples. Nine boxes interleave and include mirrors.
+    let parent = app
+        .world_mut()
+        .spawn(Transform::from_scale(Vec3::new(1.15, 0.93, 0.7)))
+        .id();
+    app.world_mut().entity_mut(extra[0]).insert(ChildOf(parent));
+    app.world_mut()
+        .get_mut::<Transform>(extra[0])
+        .unwrap()
+        .rotation = Quat::from_rotation_y(0.31);
+    app.update();
+    app.update();
+    let overlap = read()?;
+    let cuts = VoxletTraversal::Cuts;
+    let policies = indexed
+        .iter()
+        .flat_map(|&m| [(m, m), (cuts, m), (m, cuts)])
+        .chain([(cuts, cuts)]);
+    for (camera, shadow) in policies {
+        for clip in [true, false] {
+            select(&mut app, camera, clip);
+            app.world_mut()
+                .resource_mut::<VoxletSettings>()
+                .shadow_traversal = shadow;
+            app.update();
+            let stats = *app.sub_app(RenderApp).world().resource::<VoxletStats>();
+            let cut_views = usize::from(camera == cuts) + usize::from(shadow == cuts);
+            ensure!(
+                stats.indexed_views == 2 - cut_views
+                    && stats.index_fallback_views == 0
+                    && (stats.cut_bands.iter().sum::<usize>() > 0) == (cut_views > 0),
+                "{camera:?}/{shadow:?} unexpectedly fell back {stats:?}"
+            );
+            let data = read()?;
+            let changed = data.iter().zip(&overlap).filter(|(a, b)| a != b).count();
+            let worst: [f32; 8] = std::array::from_fn(|i| {
+                data.iter()
+                    .zip(&overlap)
+                    .map(|(a, b)| (a[i] - b[i]).abs())
+                    .fold(0f32, f32::max)
+            });
+            println!(
+                "{camera:?}/{shadow:?} nine overlapping layers, shear, clip={clip}, {changed} differences, maximum by channel {worst:?}"
+            );
+            for (a, b) in data.iter().zip(&overlap) {
+                for k in 0..8 {
+                    let depth = matches!(k, 0 | 4);
+                    ensure!(
+                        a[k] == b[k]
+                            || (depth
+                                && a[k] > 0.
+                                && b[k] > 0.
+                                && (a[k] - b[k]).abs() <= 2. * f32::EPSILON),
+                        "{camera:?}/{shadow:?} changed sample {a:?} vs {b:?}"
+                    );
+                }
+            }
+        }
+    }
+    select(&mut app, VoxletTraversal::Auto, true);
+    for id in extra.into_iter().chain([rear, parent]) {
         app.world_mut().despawn(id);
     }
     // An ordinary opaque mesh must occlude all sampled hits behind it.
@@ -407,16 +490,32 @@ fn main() -> Result<()> {
         app.update();
         app.update();
         let expected = read()?;
-        for method in [VoxletExperiment::Depth, VoxletExperiment::Tiles] {
-            app.insert_resource(method);
+        for method in indexed
+            .iter()
+            .copied()
+            .chain([VoxletTraversal::Cuts, VoxletTraversal::PerInstance])
+        {
+            select(&mut app, method, true);
             app.update();
-            let actual = read()?;
             ensure!(
-                actual == expected,
+                read()? == expected,
                 "{method:?} changed foreground or shadow at {x}, {z}"
             );
         }
-        app.insert_resource(VoxletExperiment::Trace);
+        select(&mut app, VoxletTraversal::Auto, false);
+        app.update();
+        ensure!(
+            read()? == expected,
+            "opaque clipping changed foreground or shadow"
+        );
+        select(&mut app, VoxletTraversal::Auto, true);
+        app.insert_resource(VoxletExperiment::Tiles);
+        app.update();
+        ensure!(
+            read()? == expected,
+            "compacted tiles changed foreground or shadow"
+        );
+        app.insert_resource(VoxletExperiment::Off);
     }
     app.world_mut()
         .get_mut::<Transform>(pole)
@@ -438,14 +537,26 @@ fn main() -> Result<()> {
         VoxletExperiment::Clusters { tolerance: 0.05 },
         VoxletExperiment::CachedClusters { tolerance: 0.05 },
         VoxletExperiment::ClusterTable { tolerance: 0.05 },
+        VoxletExperiment::Off,
         VoxletExperiment::Splat,
     ] {
         app.insert_resource(method);
+        let label = if method == VoxletExperiment::Off {
+            "Cuts".to_owned()
+        } else {
+            format!("{method:?}")
+        };
+        if method == VoxletExperiment::Off {
+            select(&mut app, VoxletTraversal::Cuts, true);
+            app.world_mut()
+                .resource_mut::<VoxletSettings>()
+                .cut_tolerance = 0.05;
+        }
         app.update();
         let data = read()?;
         ensure!(
             (sky(&data) - 0.25).abs() < 0.025,
-            "{method:?} lost the two-layer gaps: {}",
+            "{label} lost the two-layer gaps: {}",
             sky(&data)
         );
         let mixed = match method {
@@ -453,10 +564,12 @@ fn main() -> Result<()> {
                 reference = Some(data.clone());
                 true
             }
-            VoxletExperiment::CachedClusters { .. } | VoxletExperiment::ClusterTable { .. } => {
+            VoxletExperiment::CachedClusters { .. }
+            | VoxletExperiment::ClusterTable { .. }
+            | VoxletExperiment::Off => {
                 ensure!(
                     Some(&data) == reference.as_ref(),
-                    "{method:?} changed a cluster sample"
+                    "{label} changed a cluster sample"
                 );
                 true
             }
@@ -470,7 +583,7 @@ fn main() -> Result<()> {
             if front {
                 ensure!(
                     (p[6] > 0.9) == coarse,
-                    "{method:?} incorrect cluster or splat payload at {i}"
+                    "{label} incorrect cluster or splat payload at {i}"
                 );
                 if coarse {
                     red += 1;
@@ -496,23 +609,24 @@ fn main() -> Result<()> {
                 };
                 ensure!(
                     (lo - 0.001..=hi + 0.001).contains(&local),
-                    "{method:?} hit outside the accepted cell {local}"
+                    "{label} hit outside the accepted cell {local}"
                 );
             }
         }
         ensure!(
             (7750..8650).contains(&(red + green)),
-            "{method:?} wrong first-hit distribution {red}/{green}"
+            "{label} wrong first-hit distribution {red}/{green}"
         );
         if mixed {
             ensure!((3800..4400).contains(&red), "coarse region never selected");
         }
         println!(
-            "{method:?} leaves {:.4} sky, {green} fine and {red} coarse foreground hits.",
+            "{label} leaves {:.4} sky, {green} fine and {red} coarse foreground hits.",
             sky(&data)
         );
     }
-    app.insert_resource(VoxletExperiment::Trace);
+    app.insert_resource(VoxletExperiment::Off);
+    select(&mut app, VoxletTraversal::Auto, true);
     app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = asset.clone();
     app.update();
     let original = *app.world().get::<Transform>(c).unwrap();
@@ -703,7 +817,7 @@ fn main() -> Result<()> {
             ],
         )],
     )?;
-    let lod = VoxletAsset::from(Voxels::new([9; 32], vec![fine, coarse])?);
+    let lod = VoxletAsset::from(Voxels::exact([9; 32], vec![fine, coarse])?);
     let lod = app
         .world_mut()
         .resource_mut::<Assets<VoxletAsset>>()
@@ -788,6 +902,71 @@ fn main() -> Result<()> {
         "eviction left a hole"
     );
     println!("Cold start, upload deferral, refinement and pressure eviction passed.");
+    // A three-level chain with each field just one header and one cell.
+    // The first two have 4-byte decision trailers. Evict the intermediate
+    // parent while retaining both the requested mip and pinned fallback.
+    let fixture = slab();
+    let mut levels = fixture.data().levels().to_vec();
+    let mut terminal = levels[1].grid();
+    terminal.edge *= 2.;
+    let record = [
+        0x00ff00,
+        0x3c00,
+        0x3c000000,
+        0x3c000000,
+        0.25f32.to_bits(),
+        0,
+    ];
+    levels.push(Level::pack(terminal, Fit::Scalar, [(0, record)])?);
+    let chain = VoxletAsset::from(Voxels::from_calibrated(
+        [12; 32],
+        levels,
+        vec![vec![0.], vec![0.]],
+    )?);
+    let chain = app
+        .world_mut()
+        .resource_mut::<Assets<VoxletAsset>>()
+        .add(chain);
+    {
+        let mut v = app.world_mut().get_mut::<Voxlet>(c).unwrap();
+        v.asset = chain;
+        v.blend_levels = false;
+        v.cast_shadows = false;
+        v.pixel_error = 1.5;
+    }
+    select(&mut app, VoxletTraversal::Cuts, true);
+    {
+        let mut s = app.world_mut().resource_mut::<VoxletSettings>();
+        s.cut_tolerance = 0.05;
+        s.upload_bytes_per_frame = 128;
+    }
+    for (budget, missing) in [(68, 1), (104, 0), (68, 1)] {
+        app.world_mut()
+            .resource_mut::<VoxletSettings>()
+            .resident_bytes = budget;
+        app.update();
+        let s = stats(&app);
+        ensure!(
+            s.resident_bytes == budget
+                && s.camera_level == Some(0)
+                && s.missing_cut_parents == missing,
+            "cut parent residency at {budget} bytes: {s:?}"
+        );
+        let image = read()?;
+        ensure!(
+            image.iter().zip(&before).all(|(a, b)| a[0] == b[0]),
+            "missing parent changed foreground"
+        );
+    }
+    app.world_mut().get_mut::<Voxlet>(c).unwrap().pixel_error = 1e6;
+    app.update();
+    ensure!(
+        stats(&app).camera_level == Some(2)
+            && stats(&app).missing_cut_parents == 0
+            && stats(&app).cut_bands[6] == 1,
+        "terminal mip must never coarsen"
+    );
+    println!("Cut parent admission, eviction and terminal mip passed.");
     app.world_mut().entity_mut(camera).remove::<NormalPrepass>();
     app.update();
     ensure!(

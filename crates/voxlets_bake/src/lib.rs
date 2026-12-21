@@ -12,7 +12,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 #[cfg(feature = "gpu")]
 pub use gpu::GpuBaker;
-pub use voxlets_core::{ClusterData, Fit, Grid, Level, Voxels};
+pub use voxlets_core::{Fit, Grid, Level, Voxels};
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -144,8 +144,8 @@ fn validate_edges(edges: &[f32]) -> Result<()> {
         !edges.is_empty()
             && edges.len() <= voxlets_core::MAX_LEVELS
             && edges.iter().all(|e| e.is_finite() && *e > 0.)
-            && edges.windows(2).all(|w| w[0] < w[1]),
-        "expected increasing level sizes"
+            && edges.windows(2).all(|w| w[0] * 2. == w[1]),
+        "expected mip sizes with each edge exactly twice the preceding edge"
     );
     Ok(())
 }
@@ -160,7 +160,7 @@ impl Prepared {
     fn source_key(&self, edges: &[f32], s: Settings) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut key = Sha256::new();
-        key.update(b"bevy_voxlets/bake/1");
+        key.update(b"bevy_voxlets/bake/3");
         key.update(self.hash);
         for word in [s.fit as u32, s.samples, s.seed]
             .into_iter()
@@ -177,11 +177,23 @@ impl Prepared {
         mut bake: impl FnMut(Grid) -> Result<Level>,
     ) -> Result<Voxels> {
         validate_edges(edges)?;
-        let levels = edges
-            .iter()
-            .map(|&e| bake(self.grid(e)?))
-            .collect::<Result<_>>()?;
-        Ok(Voxels::new(self.source_key(edges, s), levels)?)
+        let mut grid = self.grid(edges[0])?;
+        let mut levels = Vec::with_capacity(edges.len());
+        for _ in edges {
+            // Trace every resolution against the source. Only the grid
+            // layout comes from the preceding level.
+            levels.push(bake(grid)?);
+            grid = voxlets_core::cluster_grid(grid);
+        }
+        let errors = levels
+            .windows(2)
+            .map(|pair| options::calibration::calibrate(self, &pair[0], &pair[1]))
+            .collect();
+        Ok(Voxels::from_calibrated(
+            self.source_key(edges, s),
+            levels,
+            errors,
+        )?)
     }
     fn pack(grid: Grid, s: Settings, ids: &[u32], records: &[[u32; 6]]) -> Result<Level> {
         ensure!(ids.len() == records.len(), "incomplete bake result");

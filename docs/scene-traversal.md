@@ -1,0 +1,185 @@
+# Scene traversal on a shared bake
+
+**Keep `Auto` on direct per-instance drawing with opaque clipping.**
+Shared tile lists saved time in the dense stand on the last replay,
+but the advantage varied across runs. The Metal ray-query implementation
+works on this M1 Max. This machine has no dedicated ray traversal hardware.
+Repeat the comparison on the target GPU before changing the default.
+
+## Try the methods
+
+```rust
+use bevy_voxlets::{VoxletSettings, VoxletTraversal};
+
+app.insert_resource(VoxletSettings {
+    traversal: VoxletTraversal::TileLists,
+    shadow_traversal: VoxletTraversal::Auto,
+    opaque_depth_clipping: true,
+    ..Default::default()
+});
+```
+
+Change these settings between frames. Every method consumes the same
+[aligned asset](mip-cuts.md) and ordinary Bevy transforms. No tree type,
+vegetation tag, wind model or material-specific branch enters scene
+traversal. The choice applies to the camera and shadow view classes
+independently. `tree`, `grove` and `forest` accept the following flags.
+
+| `--method` | `VoxletTraversal` | How the nearest sample is selected |
+| --- | --- | --- |
+| `auto` | `Auto` | Uses `PerInstance` for both view classes today. |
+| `instance` | `PerInstance` | Rasterize one bound per placement and resolve by depth. |
+| `lists` | `TileLists` | Visit a shared candidate list per 16×16 pixel tile. |
+| `query` | `RayQuery` | Traverse procedural instance boxes using native ray queries. |
+| `cuts` | `Cuts` | Traverse 8³ regions with a precomputed resolution and occupancy mask. |
+
+Use `--no-depth-clip` to turn off clipping by current opaque geometry.
+Use `--scene-shadows` to apply the chosen traversal to lights too.
+In the forest, **T** cycles camera methods and **D** toggles clipping.
+**Space** pauses and the arrow keys scrub. The older `tiles` control
+compacts per-object rectangles. `lists` shares a nearest hit across objects.
+
+`Cuts` keeps the original mip at the default `cut_tolerance = 0.0`.
+Set `--cluster-error 0.05` to permit approximate replacements. The
+error setting deliberately changes the representation. There is no
+automatic relaxation when changing methods. See the [cut study](mip-cuts.md)
+for the memory, quality and multi-level results.
+
+## Where a shared hit helps
+
+A box intersection is only a candidate. Apply the original fade ownership,
+seed and local stochastic traversal to each candidate. A gap leaves the
+previous limit intact. Only a sampled event can shorten the remaining
+search. Compare distances in a common view, even for nonuniform transforms.
+The winner supplies its original material, SGGX normal, velocity and
+depth. No sampled hit persists as an occluder for the next frame.
+
+- **Lists.** Collect visible bounds across assets and both LOD fade
+  partners. Sort by conservative forward extent, count, prefix-sum and
+  scatter IDs on the CPU. Draw only active tiles. Projected ordering is
+  approximate, so the shader still checks every remaining candidate.
+- **Queries.** A single reusable bottom-level acceleration structure
+  (BLAS) contains a unit procedural box. The top-level structure (TLAS)
+  transforms that box for each visible placement and level. Reuse the
+  allocation and rebuild it for a moving view. The shader reports the
+  distance of a real event. Candidate order does not change the seed.
+- **Memory.** Both use a packed copy of resident fields, rebuilt when
+  the buffers change. It added 1,451,288 bytes in the dense stand and
+  4,049,508 in the forest. Camera-only index buffers peaked at 20,564
+  and 62,720 bytes for lists, 6,956 and 28,116 for queries. Driver BLAS,
+  TLAS and scratch allocations are additional. They have not been sized.
+- **Limits.** A missing ray-query feature, device limits or an oversized
+  binding keeps the ordinary draws for the affected views. Packed and
+  index buffers each have a 64 MiB safety limit. Inspect
+  `VoxletStats::index_fallback_views`. Headless indexed replays reject
+  a fallback. The normal plugin does not require ray support.
+
+### Counted work after opaque clipping
+
+The following untimed counts include empty-block jumps. Camera and light
+views use the selected index in these runs. The paired panel control
+changes only the arrangement of the same 64 instances of a grating.
+The open and grating controls were recorded in the initial traversal
+experiment. The dense stand, cards and forest use the shared-mip files.
+
+| View | Direct steps | Tile lists | Ray query | Reduction with lists |
+| --- | ---: | ---: | ---: | ---: |
+| Gratings, side by side | 3,904,923 | 3,904,923 | 3,904,923 | 0% |
+| Gratings, four deep | 4,147,253 | 2,726,841 | 2,726,841 | 34.2% |
+| Open stand | 13,292,184 | 13,288,592 | 13,288,766 | 0.03% |
+| Dense stand | 12,444,452 | 7,690,736 | 7,878,066 | 38.2% |
+| Masked branch stand | 7,074,732 | 5,396,784 | 5,470,084 | 23.7% |
+| Forest camera, 13 poses | 49,845,012 | 41,535,353 | 41,528,998 | 16.7% |
+| Forest shadows, 13 poses | 81,882,083 | 79,599,046 | 79,552,290 | 2.8% |
+
+The original [forest bound](forest.md) predicted a 16.82% camera saving.
+The first implementation on those fields came within 0.05% of the
+known-winner step count. Across the aligned forest, lists invoked the
+local tracer 17.45 million times versus 13.00 million direct and
+2.85 million with queries. Rounding coverage out to full tiles can add
+many cheap rejections. Reduced step counts alone cannot predict time.
+
+## GPU replay
+
+Metal on AC power, release build, 1920 × 1080 with TAA and two directional
+cascades. Each run warms up for 48 frames per pass. Hold shadow traversal
+at `Auto`. Compare the same trajectory with only the voxel draws
+suppressed, preserving terrain, near geometry and handoff. The two rounds
+reverse method order. Values are per-frame incremental GPU milliseconds,
+reported as **median / p95** for 180 paired dense frames or 120 forest
+frames per round. Whole-view timestamps include the per-view TLAS build.
+The camera pass timestamp alone excludes that build. Initial packing, cold
+BLAS creation, CPU preparation and waits are outside the timed interval.
+
+| Method | Dense 1 | Dense 2 | Forest 1 | Forest 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Auto | 3.01 / 4.48 | 3.21 / 4.29 | 3.55 / 6.33 | 3.82 / 7.14 |
+| Tile lists | 2.52 / 3.88 | 2.88 / 5.22 | 4.21 / 7.69 | 3.84 / 8.77 |
+| Ray query | 4.65 / 6.09 | 4.85 / 6.47 | 6.17 / 9.25 | 5.84 / 9.93 |
+| Cuts, exact | 5.79 / 8.19 | 5.79 / 7.66 | 5.25 / 8.84 | 3.93 / 9.62 |
+| Cuts, 0.05 | 5.64 / 7.14 | 5.61 / 8.48 | 3.80 / 8.20 | 6.15 / 9.51 |
+
+The dense list runs gained 10–16% at the median. Their p95 moved in
+opposite directions. In the forest, direct had the lowest p95 in both
+rounds. The median CPU time to prepare the forest camera index was
+113–114 µs for lists and 96–108 µs for queries. None of the methods met
+the 2 ms p95 goal on these workloads.
+
+Earlier measurements with independent grids put the open stand at
+3.12 and 2.98 ms median direct, 3.34 and 3.19 ms with lists and 4.71
+and 4.49 ms with queries. In the dense stand those earlier list medians
+were 3.85 and 3.00 ms versus 3.30 both times direct. The order-dependent
+variation argues against a new universal default. Shared parent binding
+also has a cost. The previous packed two-level control took 4.76 and
+5.02 ms at zero tolerance and 4.75 and 4.79 ms with local substitutions
+in the dense stand. The shared version took about 5.8 and 5.6 ms
+respectively. Treat these as separate runs. Neither local path won.
+
+### Image checks
+
+The [native check](../examples/check/main.rs) compares nine layers with
+shear and mirrors, mixed camera and light methods, and clipping both ways.
+Coverage, material and motion matched. Maximum absolute reverse depth
+differences were 1.20 × 10⁻⁷ for the camera and 2.99 × 10⁻⁸ for light.
+The pole test covers foreground occlusion. The coloured two-sheet test
+checks actual coarse payloads. Both two-level selection and the cluster
+controls left 25.15% sky.
+
+Final shaded frames show small numerical differences. Of 26,956,800 forest pixels,
+95 in the query run, 100 with lists and 8 with exact cuts differed from
+direct by more than five 8-bit levels in any channel. The maximum
+differences were 64, 64 and 23. With tolerance 0.05 the count rose to
+102,221. The masked branch stand showed a larger indexed difference
+of 825 pixels above that threshold out of 2,073,600, with a maximum of
+36. Exact cuts changed one such pixel. The two indexed runs changed
+both camera and light, while cuts changed camera only. These tests cover selected poses. They cannot
+establish temporal equivalence for every scene.
+
+## Reproduction and next comparison
+
+After [preparing the two RAMI models](test-assets.md), run from the root
+with external power connected.
+
+```sh
+cargo build --locked --release -p voxlets_cli
+cargo build --locked --release --example forest --example grove --example check
+sh tools/quality/forest.sh bake
+./target/release/examples/check
+./target/release/examples/forest --check-queries
+SCENES="dense forest" GROVE_PAIRS=180 FOREST_PAIRS=120 \
+  sh tools/quality/traversal.sh time bakes/traversal auto lists query cuts adaptive
+SCENES="side stack open dense forest" \
+  sh tools/quality/traversal.sh review bakes/traversal auto lists-shadows query-shadows cuts adaptive
+```
+
+The script uses `adaptive` as shorthand for `cuts --cluster-error 0.05`.
+Add `cards` to `SCENES` after `sh tools/quality/methods.sh bake`.
+On a device without queries, omit `--check-queries` and the query cases.
+Each run logs the adapter and power state. CSVs include per-pass times,
+index bytes, CPU index preparation and the number of TLAS instances.
+
+**Next target test.** Repeat on dedicated hardware, separating camera
+and shadow costs. Compare one box per instance with a shared occupied
+4³-block BLAS per fixed mip before trying mixed-resolution indices.
+Charge updates, scratch, motion and disocclusion. Keep scene merging
+separate until the workload justifies losing instance identity.

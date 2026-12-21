@@ -83,7 +83,7 @@ fn masked_holes_pass_through_to_a_second_surface() {
 #[test]
 fn round_trip_and_reject_corrupt_assets() {
     let p = cards(true, true).prepare().unwrap();
-    let baked = p.bake(&[0.125, 0.5], settings()).unwrap();
+    let baked = p.bake(&[0.125, 0.25], settings()).unwrap();
     let mut bytes = Vec::new();
     baked.write(&mut bytes).unwrap();
     assert_eq!(Voxels::decode(&bytes).unwrap(), baked);
@@ -112,7 +112,7 @@ fn round_trip_and_reject_corrupt_assets() {
     assert!(p.bake(&[f32::NAN], settings()).is_err());
     assert_ne!(
         baked.source_hash(),
-        p.bake(&[0.125, 0.5], Settings::default())
+        p.bake(&[0.125, 0.25], Settings::default())
             .unwrap()
             .source_hash()
     );
@@ -134,11 +134,9 @@ fn gpu_matches_cpu() {
         let plan = options.prepare(&src, &tags).unwrap();
         let cpu = plan.bake().unwrap();
         let device = plan.bake_gpu(&gpu).unwrap();
-        let a = plan.clusters(&cpu).unwrap();
-        let b = plan.clusters_gpu(&device, &gpu).unwrap();
-        for k in 0..cpu.levels().len() {
-            let (c1, e1) = a.layer(k);
-            let (c2, e2) = b.layer(k);
+        for k in 0..cpu.levels().len() - 1 {
+            let (c1, e1) = cpu.cluster(k).unwrap();
+            let (c2, e2) = device.cluster(k).unwrap();
             assert_eq!(c1.grid(), c2.grid());
             assert_eq!(c1.occupied(), c2.occupied());
             assert!(e1.iter().zip(e2).all(|(x, y)| (x - y).abs() < 0.002));
@@ -339,15 +337,21 @@ fn tagged_bakes_validate_the_recipe_and_custom_grid() {
 }
 
 #[test]
-fn clusters_rebake_from_source_and_validate_the_base() {
+fn aligned_mips_retrace_source_and_score_only_adjacent_pairs() {
     let (mut recipe, bindings) = recipe();
     recipe.edges = vec![0.07, 0.15, 0.33];
     let src = cards(true, true);
+    assert!(recipe.prepare(&src, &bindings).is_err());
+    recipe.edges = vec![0.07, 0.14, 0.28];
     let plan = recipe.prepare(&src, &bindings).unwrap();
     let base = plan.bake().unwrap();
-    let companion = plan.clusters(&base).unwrap();
     for (k, level) in base.levels().iter().enumerate() {
-        let (coarse, scores) = companion.layer(k);
+        let Some((coarse, scores)) = base.cluster(k) else {
+            assert_eq!(k + 1, base.levels().len());
+            continue;
+        };
+        assert!(std::ptr::eq(coarse, &base.levels()[k + 1]));
+        assert!(coarse.grid().upper().cmpge(level.grid().upper()).all());
         assert_eq!(coarse.grid().edge, level.grid().edge * 2.);
         assert_eq!(coarse.grid().lower, level.grid().lower);
         assert_eq!(coarse, &plan.cpu_level(coarse.grid()).unwrap());
@@ -356,5 +360,5 @@ fn clusters_rebake_from_source_and_validate_the_base() {
     }
     recipe.seed += 1;
     let other = recipe.prepare(&src, &bindings).unwrap();
-    assert!(other.clusters(&base).is_err());
+    assert_ne!(other.bake().unwrap().source_hash(), base.source_hash());
 }

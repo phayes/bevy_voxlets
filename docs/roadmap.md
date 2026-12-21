@@ -4,8 +4,8 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Review the [forest and overlap measurements](forest.md).
-Compare scene traversal on a target GPU with dedicated ray hardware.
+**Next up.** Repeat the [scene traversal comparison](scene-traversal.md)
+on a target GPU with dedicated ray hardware.
 Use depth-clipped traversal as the software control. The Stage 5 quality
 and GPU targets remain open.
 
@@ -240,6 +240,15 @@ original alpha-masked mesh. This path stays independent of
   selection table against recalculating the cluster choice at every step.
 - [x] Check procedural block queries against a CPU reference. Estimate
   the remaining opportunity for one nearest-hit query after depth clipping.
+- [x] Compare one procedural box per instance, scene-wide tile lists and
+  projected-size cuts on a common bake. Include a non-vegetation control
+  and measure how much work remains after opaque clipping.
+- [x] Make traversal selectable per camera and shadow policy, with `Auto`
+  as the default and camera depth clipping as an independent switch.
+- [x] Compare [shared mips and multi-level cuts](mip-cuts.md) against
+  duplicate fields, two-level cuts and ordinary whole-level selection.
+- [ ] Retest coarse alpha cards at the host's actual projected sizes and
+  texture mips. Keep the five-pixel filtered branch as a stress case.
 - [ ] Test shared traversal on dedicated ray hardware, including instance
   updates, scratch memory, motion, disocclusion and off-camera casters.
 - [ ] Repeat the camera and shadow comparison at target resolution with

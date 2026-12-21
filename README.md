@@ -86,16 +86,17 @@ only needed once. The replay scripts check power on macOS.
 ```sh
 cargo build --release --locked -p voxlets_cli
 sh tools/quality/forest.sh bake
-cargo run --release --locked --example forest -- --method depth
+cargo run --release --locked --example forest
 ```
 
-**Space** pauses the walk. **Left/Right** scrub the path. **D** toggles
-camera depth clipping. Look for a change in cost while the hill hides the
-valley. The two views should look the same. Only the lindens cross the
+**Space** pauses the walk. **Left/Right** scrub the path. **T** cycles
+camera traversal and **D** toggles opaque depth clipping independently.
+Look for a change in cost while the hill hides the valley. The two views should look the same. Only the lindens cross the
 mesh threshold. The distant pine needles stay in voxels.
 
-See the [forest results](docs/forest.md) for matched GPU replays, cluster
-selection variants and the optional `--check-queries` device check.
+See [scene traversal](docs/scene-traversal.md) for matched GPU replays,
+the [forest results](docs/forest.md) for the depth experiment and the
+optional `--check-queries` device check.
 
 ### Voxel stands with `grove`
 
@@ -143,32 +144,31 @@ cargo run --release --locked --example grove -- \
   bakes/production/maple.voxlets --count 3 --pixels 546 --spacing 0.9
 ```
 
-### Compare the rendering experiments
+### Compare traversal methods
 
-The [measurements and tradeoffs](docs/performance-experiments.md) cover
-both the tree viewer and the 64-crown stand. `trace` is the default.
-Use `--method depth` for opaque depth clipping, `tiles` for GPU tile
-culling plus clipping, or `splat` for per-cell rasterization.
-
-```sh
-cargo run --release --locked --example grove -- \
-  bakes/production/linden.voxlets bakes/production/pine.voxlets --occluded --method depth
-cargo run --release --locked --example tree -- --method splat --midpoint --wind
-```
-
-For error-based LOD, bake a matching `.clusters` companion. Each
-8³ region chooses between its original cells and a coarser source-ray
-bake. `--cluster-error 0` holds every region at its original resolution.
-Compare `--method clusters` (one choice per step), `--method cached`
-(one per region visited by a ray) and `--method table` (precomputed
-for each instance and view). All three read the same companion bake.
+`tree`, `grove` and `forest` accept the same `--method` choices. `auto`
+currently selects direct per-instance drawing with camera depth clipping.
+Try `instance`, `lists`, `query` or `cuts` on the same asset. Add
+`--no-depth-clip` to disable clipping or `--scene-shadows` to apply the
+chosen traversal to shadow views too. Ray queries need device support.
 
 ```sh
-cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \
-  bakes/methods/linden.voxlets --edges 0.1,0.2,0.4 --gpu --clusters
-cargo run --release --locked --example tree -- --bake bakes/methods/linden.voxlets \
-  --method clusters --cluster-error 0.05 --midpoint --wind
+cargo run --release --locked --example forest -- --method lists
+cargo run --release --locked --example forest -- --method query --scene-shadows
+cargo run --release --locked --example tree -- --method cuts --midpoint --wind
+cargo run --release --locked --example grove -- --gratings stack --spacing 1.3 --method lists
 ```
+
+The grating control needs no external assets. Replace `stack` with `side`
+to arrange the same 64 panels side by side. The [traversal guide](docs/scene-traversal.md)
+covers device limits, timing and differences between views.
+
+Each bake stores one [aligned mip chain](docs/mip-cuts.md).
+`cuts` keeps the selected mip
+unless you explicitly allow coarser regions with `--cluster-error`.
+Try `--method cuts --cluster-error 0.05` to inspect that tradeoff.
+The [earlier experiments](docs/performance-experiments.md) remain
+available as `trace`, `depth`, `tiles`, `clusters`, `cached`, `table` and `splat`.
 
 ### GPU check
 
@@ -184,6 +184,9 @@ cargo run --release --locked --example check
 Prepare the [RAMI models](docs/test-assets.md#rebuild-the-pair) once,
 then bake the files used by `grove`. Omit `--gpu` for the CPU baker or
 add `--compare` to check the WESL GPU bake against CPU results.
+List edges from finest to coarsest, doubling each time. Both bakers
+trace the original geometry at every size. One `.voxlets` file serves
+all traversal methods.
 
 ```sh
 cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \

@@ -3,12 +3,28 @@ pub const BAKE: &str = include_str!(concat!(env!("OUT_DIR"), "/bake.wgsl"));
 
 #[test]
 fn shaders_validate() {
-    for source in [BAKE, RENDER, CULL, COUNTED, TABLE, TABLE_COUNTED] {
+    for source in [
+        BAKE,
+        RENDER,
+        CULL,
+        COUNTED,
+        TABLE,
+        TABLE_COUNTED,
+        LISTS,
+        LISTS_COUNTED,
+        QUERY,
+        QUERY_COUNTED,
+        LOCAL,
+        LOCAL_COUNTED,
+        CUTS,
+        CUTS_COUNTED,
+    ] {
         let shader = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+                | naga::valid::Capabilities::RAY_QUERY,
         )
         .validate(&shader)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
@@ -24,4 +40,12 @@ pub const CULL: &str = include_str!(concat!(env!("OUT_DIR"), "/cull.wgsl"));
 pub const COUNTED: &str = include_str!(concat!(env!("OUT_DIR"), "/counted.wgsl"));
 
 pub const TABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/table.wgsl"));
+pub const CUTS: &str = include_str!(concat!(env!("OUT_DIR"), "/cuts.wgsl"));
+pub const CUTS_COUNTED: &str = include_str!(concat!(env!("OUT_DIR"), "/cuts_counted.wgsl"));
 pub const TABLE_COUNTED: &str = include_str!(concat!(env!("OUT_DIR"), "/table_counted.wgsl"));
+pub const LISTS: &str = include_str!(concat!(env!("OUT_DIR"), "/lists.wgsl"));
+pub const LISTS_COUNTED: &str = include_str!(concat!(env!("OUT_DIR"), "/lists_counted.wgsl"));
+pub const QUERY: &str = include_str!(concat!(env!("OUT_DIR"), "/query.wgsl"));
+pub const QUERY_COUNTED: &str = include_str!(concat!(env!("OUT_DIR"), "/query_counted.wgsl"));
+pub const LOCAL: &str = include_str!(concat!(env!("OUT_DIR"), "/local.wgsl"));
+pub const LOCAL_COUNTED: &str = include_str!(concat!(env!("OUT_DIR"), "/local_counted.wgsl"));
