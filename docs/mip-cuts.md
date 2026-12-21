@@ -1,10 +1,9 @@
 # Sharing mip levels and choosing cuts
 
-**Use the next mip for two-level cuts. Keep deeper cuts in the offline
-study.** These are independent choices. Sharing removed about a fifth of
-the bytes in the tree files. Allowing a third resolution within one cut
-offered no extra choices on the recorded forest path. At smaller projected
-sizes it can retain more detail than a whole-mip switch, at higher cost.
+**Use shared mips in production.** Sharing removed about a fifth of the
+bytes in the tree files. Whole mips remain the default. Two-level cuts
+are selectable. The [matched-quality study](matched-cuts.md) tests
+independent coarsest-first cuts on the GPU with the `cut-study` feature.
 
 ## One bake for every traversal
 
@@ -76,9 +75,12 @@ Its bits encode coarse eligibility and occupancy for six projected-size
 bands and an all-fine choice. An instance uses the nearest extent of
 its transformed grid to bound the projection. The bands end at 0.25,
 0.50, 0.75, 1, 1.25 and 1.5 px. Refine immediately. Require a 10% margin
-to return to a coarser band. The hierarchical walk clips to the child
-bounds, traverses disjoint regions and carries one optical budget across
-them. A hit retains its mip when looking up colour, extinction and SGGX.
+to return to a coarser band. A zero tolerance skips the table. For each
+batch, compare the instance bands to the union of eligible bands in
+regions occupied on either level. If the intersection is empty, issue an
+ordinary draw. Otherwise cache the choice on entering each 8³ region and
+walk the chosen cells with one optical budget. Skip fully empty regions
+in one jump, clipped to the child bounds. A hit retains its mip when looking up colour, extinction and SGGX.
 
 The original forest run used 4,049,508 bytes for direct traversal and
 4,076,196 for two-level cuts, down from 5,168,676 with duplicate candidates.
@@ -161,12 +163,10 @@ a detailed maple card and 5.4% on the branch. All five visited more steps
 than ordinary whole-level selection at that size. For the 5 cm linden
 the deeper cut improves the whole-mip Brier score at a cost of 7.1% more
 steps and 4.8× the referenced fields. Keep it as a possible quality
-option. The next test should compare independent coarsest-first cuts,
-whole-mip selection and whole mips plus two-level substitutions at
-matched visual quality. Measure actual shaded views, resident bytes and
-GPU time while sweeping the quality limits. The 1,555-placement result
-only applies when whole-mip selection happens first. Test a fixed-mip occupied-block
-BLAS first on dedicated ray hardware.
+option. The 1,555-placement result only applies when whole-mip selection
+happens first. The [GPU study](matched-cuts.md) removes this constraint
+and measures shaded views, residency and GPU time. Test a fixed-mip
+occupied-block BLAS first on dedicated ray hardware.
 
 ## Reproduce
 

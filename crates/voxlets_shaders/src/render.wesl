@@ -144,76 +144,6 @@ fn select_regions(@builtin(global_invocation_id) tid:vec3u){
 @if(voxlet_cuts || voxlet_hierarchy) @group(0) @binding(12) var<storage,read> cut_words:array<u32>;
 @if(voxlet_cuts) @group(0) @binding(9) var<storage,read> instance_cuts:array<u32>;
 
-// Hierarchical DDA. The outer walk clips to disjoint 8³ regions. A cut
-// chooses the inner grid once at entry. Coordinates and all optical
-// distances stay relative to the original ray, including across gaps.
-@if(voxlet_cuts)
-fn walk_cut(item:Instance,band:u32,seed:u32,ray:Ray,inv:vec3f,parallel:vec3<bool>,start:f32,end:f32)->Hit {
-    let h=item.edge;
-    let dims=vec3i(item.dims);
-    let blocks_dim=item.dims/4u;
-    let groups=(blocks_dim+1u)/2u;
-    let count=groups.x*groups.y*groups.z;
-    let payload=3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
-    let stride=5u+(item.flags & 1u);
-    let origin=ray.o-item.lower;
-    let forward=select(vec3i(0),vec3i(1),ray.d>vec3f(0.));
-    var entry=start;
-    var cell=clamp(vec3i(floor((origin+ray.d*entry)/h)),vec3i(0),dims-1);
-    var budget=-log(1.-draw(seed));
-    for(var n=0u;n<groups.x+groups.y+groups.z+3u;n++){
-        let region=vec3u(cell)/8u;
-        let id=region.x+groups.x*(region.y+groups.y*region.z);
-        let membership=cut_words[id];
-        let coarse=(membership&band)!=0u;
-        let lower=vec3i(region)*8;
-        let face=lower+8*forward;
-        let far=select((vec3f(face)*h-origin)*inv,vec3f(1e30),parallel);
-        let stop=min(end,min(far.x,min(far.y,far.z)));
-        @if(voxlet_counts) visits.w+=1u;
-        if (membership&(band<<8u))==0u {
-            @if(voxlet_counts) visits+=vec4u(1u,1u,u32(coarse),0u);
-        } else {
-            let step_size=select(1,2,coarse);
-            var c=cell/step_size;
-            // At most 3*8 plane crossings, including partial regions.
-            for(var j=0u;j<25u;j++){
-                let q=vec3u(c)/4u;
-                let fine=3u*(q.x+blocks_dim.x*(q.y+blocks_dim.y*q.z));
-                let header=select(fine,PARENT+3u*id,coarse);
-                let mask=vec2u(word(header),word(header+1u));
-                let empty=(mask.x|mask.y)==0u;
-                @if(voxlet_counts) visits+=vec4u(1u,u32(empty),u32(coarse),0u);
-                let block_min=vec3i(q)*4;
-                let boundary=select(c+forward,block_min+4*forward,empty);
-                let next=select((vec3f(boundary*step_size)*h-origin)*inv,vec3f(1e30),parallel);
-                let exit=min(stop,min(next.x,min(next.y,next.z)));
-                let sub=vec3u(c)%4u;
-                let bit=sub.x+4u*sub.y+16u*sub.z;
-                let found=mask_rank_u64(U64(mask),bit);
-                if found.present && exit>entry {
-                    @if(!voxlet_hierarchy) let i=select(payload,PARENT+3u*count,coarse)+stride*(word(header+2u)+found.rank);
-                @if(voxlet_hierarchy) let i=word(header+2u)+stride*found.rank;
-                    let k=rate(i,item,ray.d);
-                    let tau=k*(exit-entry);
-                    if budget<tau {return Hit(ray.o+ray.d*(entry+budget/k),i,ray.d);}
-                    budget-=tau;
-                }
-                if exit>=stop {break;}
-                let along=clamp(vec3i(floor((origin+ray.d*exit)/(h*f32(step_size)))),block_min,block_min+3);
-                c=select(select(c,along,empty),boundary+forward-1,next<=vec3f(exit));
-                entry=max(entry,exit);
-            }
-        }
-        if stop>=end {break;}
-        let along=clamp(vec3i(floor((origin+ray.d*stop)/h)),lower,lower+7);
-        cell=select(along,face+forward-1,far<=vec3f(stop));
-        if any(cell<vec3i(0))||any(cell>=dims){break;}
-        entry=max(entry,stop);
-    }
-    return Hit(vec3f(0.),EMPTY,vec3f(0.));
-}
-
 fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->Hit {
     @if(voxlet_counts) atomicAdd(&counts[0],1u);
     let miss=Hit(vec3f(0.),EMPTY,vec3f(0.));
@@ -240,90 +170,102 @@ fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->
         end=min(end,dist+max(h*0.001,abs(dist)*0.00002));
     }
     if entry>=end {return miss;}
-    @if(voxlet_cuts) {
-        return walk_cut(item,instance_cuts[instance],seed,ray,inv,parallel,entry,end);
-    }
-    @if(!voxlet_cuts) {
-        let dims=vec3i(item.dims);
-        var cell=clamp(vec3i(floor((origin+d*entry)/h)),vec3i(0),dims-1);
-        let forward=select(vec3i(0),vec3i(1),d>vec3f(0.));
-        let blocks_dim=item.dims/4u;
-        let groups=(blocks_dim+1u)/2u;
-        let count=groups.x*groups.y*groups.z;
-        let prefix=field;
-        let payload=prefix+3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
-        @if(!voxlet_table) var metric:Projection;
-        @if(!voxlet_table) if LOCAL_LOD {metric=projection(item);}
-        @if(!voxlet_table) var last=EMPTY;
-        var choice=0u;
-        @if(voxlet_hierarchy) var owner=0u;
-        @if(voxlet_hierarchy) var span=0u;
-        @if(voxlet_hierarchy) var first=vec3u(0u);
-        let stride=5u+(item.flags & 1u);
-        var budget=-log(1.-draw(seed));
-        for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
-            let c=vec3u(cell);
-            let q=c/4u;
-            var header=prefix+3u*(q.x+blocks_dim.x*(q.y+blocks_dim.y*q.z));
-            var coarse=false;
-            if LOCAL_LOD {
-                let region=q/2u;
-                let id=region.x+groups.x*(region.y+groups.y*region.z);
-                @if(voxlet_table) choice=read_headers[instance*count+id];
-                @if(!voxlet_table) if !CACHE_REGION || last!=id {
-                    last=id;
-                    choice=selected_header(item,metric,region,id);
-                    @if(voxlet_counts) visits.w+=1u;
-                }
-                coarse=choice!=0u;
-                header=select(header,choice,coarse);
+    let dims=vec3i(item.dims);
+    var cell=clamp(vec3i(floor((origin+d*entry)/h)),vec3i(0),dims-1);
+    let forward=select(vec3i(0),vec3i(1),d>vec3f(0.));
+    let blocks_dim=item.dims/4u;
+    let groups=(blocks_dim+1u)/2u;
+    let count=groups.x*groups.y*groups.z;
+    let prefix=field;
+    let payload=prefix+3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
+    @if(!voxlet_table) var metric:Projection;
+    @if(!voxlet_table) if LOCAL_LOD {metric=projection(item);}
+    @if(!voxlet_table) var last=EMPTY;
+    var choice=0u;
+    @if(voxlet_cuts) let band=instance_cuts[instance];
+    @if(voxlet_cuts) var membership=0u;
+    @if(voxlet_hierarchy) var owner=0u;
+    @if(voxlet_hierarchy) var span=0u;
+    @if(voxlet_hierarchy) var first=vec3u(0u);
+    let stride=5u+(item.flags & 1u);
+    var budget=-log(1.-draw(seed));
+    for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
+        let c=vec3u(cell);
+        let q=c/4u;
+        var header=prefix+3u*(q.x+blocks_dim.x*(q.y+blocks_dim.y*q.z));
+        var coarse=false;
+        if LOCAL_LOD {
+            let region=q/2u;
+            let id=region.x+groups.x*(region.y+groups.y*region.z);
+            @if(voxlet_table) choice=read_headers[instance*count+id];
+            @if(!voxlet_table) if !CACHE_REGION || last!=id {
+                last=id;
+                choice=selected_header(item,metric,region,id);
+                @if(voxlet_counts) visits.w+=1u;
             }
-            // A flat owner map encodes the chosen scale and the address
-            // of its shared block. The walk stays in finest-grid units.
-            @if(voxlet_hierarchy) {
-                // Unsigned underflow also detects an exit through a low face.
-                if any((q-first)>=vec3u(span)) {
-                    owner=cut_words[header/3u];
-                    span=1u<<(owner>>30u);
-                    first=q&vec3u(~(span-1u));
-                    @if(voxlet_counts) visits.w+=1u;
-                }
-                header=owner&0x3fffffffu;
-                coarse=(owner>>30u)!=0u;
-            }
-            let mask=vec2u(word(header),word(header+1u));
-            let empty=(mask.x|mask.y)==0u;
-            @if(voxlet_counts) visits+=vec4u(1u,u32(empty),u32(coarse),0u);
-            @if(!voxlet_hierarchy) let jump=select(1,2,coarse);
-            @if(!voxlet_hierarchy) let local=select(c,c/2u,coarse);
-            @if(voxlet_hierarchy) let jump=1i<<(owner>>30u);
-            @if(voxlet_hierarchy) let local=c>>vec3u(owner>>30u);
-            // Each segment has exactly one owner. Coarse and fine steps end
-            // on integer planes in the fine grid and consume a shared budget.
-            let block_min=vec3i(local/4u)*(4*jump);
-            let boundary=select((vec3i(local)+forward)*jump,block_min+(4*jump)*forward,empty);
-            let next=select((vec3f(boundary)*h-origin)*inv,vec3f(1e30),parallel);
-            let exit=min(end,min(next.x,min(next.y,next.z)));
-            let sub=local%4u;
-            let bit=sub.x+4u*sub.y+16u*sub.z;
-            let found=mask_rank_u64(U64(mask),bit);
-            if found.present && exit>entry {
-                @if(!voxlet_hierarchy) let i=select(payload,PARENT+3u*count,coarse)+stride*(word(header+2u)+found.rank);
-                @if(voxlet_hierarchy) let i=word(header+2u)+stride*found.rank;
-                let k=rate(i,item,d);
-                let tau=k*(exit-entry);
-                if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}
-                budget-=tau;
-            }
-            if exit>=end {break;}
-            let crossed=next<=vec3f(exit);
-            let along=clamp(vec3i(floor((origin+d*exit)/h)),block_min,block_min+4*jump-1);
-            cell=select(select(cell,along,empty||coarse),boundary+forward-1,crossed);
-            if any(cell<vec3i(0))||any(cell>=dims){break;}
-            entry=max(entry,exit);
+            coarse=choice!=0u;
+            header=select(header,choice,coarse);
         }
-        return miss;
+        // Cache the decision until the ray leaves the 8³ region. If
+        // all eight fine blocks are empty we can cross the entire
+        // region with the ordinary empty-block jump at twice the scale.
+        @if(voxlet_cuts) {
+            let region=q/2u;
+            let id=region.x+groups.x*(region.y+groups.y*region.z);
+            if last!=id {
+                last=id;
+                membership=cut_words[id];
+                @if(voxlet_counts) visits.w+=1u;
+            }
+            coarse=(membership&band)!=0u;
+            header=select(header,PARENT+3u*id,coarse);
+        }
+        // A flat owner map encodes the chosen scale and the address
+        // of its shared block. The walk stays in finest-grid units.
+        @if(voxlet_hierarchy) {
+            // Unsigned underflow also detects an exit through a low face.
+            if any((q-first)>=vec3u(span)) {
+                owner=cut_words[header/3u];
+                span=1u<<(owner>>30u);
+                first=q&vec3u(~(span-1u));
+                @if(voxlet_counts) visits.w+=1u;
+            }
+            header=owner&0x3fffffffu;
+            coarse=(owner>>30u)!=0u;
+        }
+        let mask=vec2u(word(header),word(header+1u));
+        let empty=(mask.x|mask.y)==0u;
+        @if(voxlet_counts) visits+=vec4u(1u,u32(empty),u32(coarse),0u);
+        @if(voxlet_cuts) let jump=select(1,2,coarse||(membership&(band<<8u))==0u);
+        @if(!voxlet_hierarchy && !voxlet_cuts) let jump=select(1,2,coarse);
+        @if(!voxlet_hierarchy) let local=select(c,c/2u,jump==2);
+        @if(voxlet_hierarchy) let jump=1i<<(owner>>30u);
+        @if(voxlet_hierarchy) let local=c>>vec3u(owner>>30u);
+        // Each segment has exactly one owner. Coarse and fine steps end
+        // on integer planes in the fine grid and consume a shared budget.
+        let block_min=vec3i(local/4u)*(4*jump);
+        let boundary=select((vec3i(local)+forward)*jump,block_min+(4*jump)*forward,empty);
+        let next=select((vec3f(boundary)*h-origin)*inv,vec3f(1e30),parallel);
+        let exit=min(end,min(next.x,min(next.y,next.z)));
+        let sub=local%4u;
+        let bit=sub.x+4u*sub.y+16u*sub.z;
+        let found=mask_rank_u64(U64(mask),bit);
+        if found.present && exit>entry {
+            @if(!voxlet_hierarchy) let i=select(payload,PARENT+3u*count,coarse)+stride*(word(header+2u)+found.rank);
+            @if(voxlet_hierarchy) let i=word(header+2u)+stride*found.rank;
+            let k=rate(i,item,d);
+            let tau=k*(exit-entry);
+            if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}
+            budget-=tau;
+        }
+        if exit>=end {break;}
+        let crossed=next<=vec3f(exit);
+        let along=clamp(vec3i(floor((origin+d*exit)/h)),block_min,block_min+4*jump-1);
+        cell=select(select(cell,along,empty||coarse),boundary+forward-1,crossed);
+        if any(cell<vec3i(0))||any(cell>=dims){break;}
+        entry=max(entry,exit);
     }
+    return miss;
 }
 fn screen(p:vec4f)->vec2f{return p.xy/p.w*vec2f(0.5,-0.5)+0.5;}
 fn oct(n:vec3f)->u32{

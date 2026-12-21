@@ -146,6 +146,15 @@ fn projected_limit(tolerance: f32, error: f32) -> f32 {
 // occupied in that cut. Band 6 always uses the original fine grid.
 pub(crate) const BANDS: [f32; 6] = [0.25, 0.5, 0.75, 1., 1.25, 1.5];
 
+/// Coarsening an empty region into another empty region is a no-op.
+/// Include fine-only and parent-only occupancy as well as occupied pairs.
+pub(crate) fn active_bands(words: &[u32]) -> u32 {
+    words
+        .iter()
+        .filter(|&&w| w >> 8 != 0)
+        .fold(0, |mask, &w| mask | (w & 0x3f))
+}
+
 fn cut_membership(limit: f32, fine: bool, coarse: bool) -> u32 {
     let mask = (1u32 << BANDS.partition_point(|&cap| cap <= limit)) - 1;
     let occupied = (if fine { 0x7f ^ mask } else { 0 }) | (if coarse { mask } else { 0 });
@@ -180,5 +189,8 @@ mod tests {
         assert_eq!(cut_membership(0.75, true, false), 0x7807);
         assert_eq!(cut_membership(1.5, true, true), 0x7f3f);
         assert_eq!(cut_membership(1.5, false, false), 0x003f);
+        assert_eq!(active_bands(&[0x003f, 0x7f00]), 0);
+        assert_eq!(active_bands(&[0x003f, 0x0303, 0x7807]), 7);
+        assert_eq!(active_bands(&[0x3f3f]), 0x3f);
     }
 }

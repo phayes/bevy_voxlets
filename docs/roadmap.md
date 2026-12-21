@@ -247,6 +247,9 @@ original alpha-masked mesh. This path stays independent of
   as the default and camera depth clipping as an independent switch.
 - [x] Compare [shared mips and multi-level cuts](mip-cuts.md) against
   duplicate fields, two-level cuts and ordinary whole-level selection.
+- [x] [Match visual quality](matched-cuts.md) for independent coarsest-first
+  traversal, two-level cuts and whole mips. Check a held-out view, GPU time,
+  steps and warm residency on trees and masked cards.
 - [ ] Retest coarse alpha cards at the host's actual projected sizes and
   texture mips. Keep the five-pixel filtered branch as a stress case.
 - [ ] Test shared traversal on dedicated ray hardware, including instance

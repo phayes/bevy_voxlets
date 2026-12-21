@@ -154,11 +154,18 @@ pub(crate) struct Batch {
     pub tile_capacity: u64,
     pub cluster_count: u32,
 }
+#[derive(Clone)]
+struct CutTable {
+    tolerance: f32,
+    buffer: Buffer,
+    // Union over all regions that can change the sampled field.
+    active_bands: u32,
+}
 struct Resident {
     asset: VoxletAsset,
     layout: Layout,
     buffer: Buffer,
-    decisions: Option<(f32, Buffer)>,
+    decisions: Option<CutTable>,
     used: u32,
 }
 #[derive(Resource, Default)]
@@ -194,6 +201,8 @@ pub struct VoxletStats {
     pub cut_table_bytes: usize,
     /// Draws staying on the selected mip because a cut table did not fit.
     pub deferred_cut_tables: usize,
+    /// Cut draws using ordinary traversal because no region can change.
+    pub fine_only_instances: usize,
     pub instances: usize,
     pub assets: usize,
     pub resident_levels: usize,
@@ -527,10 +536,11 @@ pub(crate) fn prepare(
     // Reserve tables only for active children. Pinned and requested
     // ordinary fields have priority, then tables, then cold fields.
     let mut tables = HashMap::new();
-    if let Layout::Cuts(tolerance) = layout {
+    if let Layout::Cuts(tolerance) = layout
+        && tolerance > 0.
+    {
         for &key in &admitted {
-            if !cut_fields.contains(&key) || (tolerance > 0. && !used.contains(&(key.0, key.1 + 1)))
-            {
+            if !cut_fields.contains(&key) || !used.contains(&(key.0, key.1 + 1)) {
                 continue;
             }
             let asset = scene.assets[&key.0].data();
@@ -545,8 +555,8 @@ pub(crate) fn prepare(
                 .buffers
                 .get(&key)
                 .and_then(|r| r.decisions.as_ref())
-                .filter(|(t, _)| *t == tolerance);
-            let table = if let Some((_, table)) = old {
+                .filter(|table| table.tolerance == tolerance);
+            let table = if let Some(table) = old {
                 table.clone()
             } else {
                 let limit = scene.settings.upload_bytes_per_frame;
@@ -557,11 +567,15 @@ pub(crate) fn prepare(
                 let words =
                     experiment::cut_words(&asset.levels()[key.1], parent, errors, tolerance);
                 stats.uploaded_bytes += bytes;
-                buffer(dev, bytemuck::cast_slice(&words))
+                CutTable {
+                    tolerance,
+                    buffer: buffer(dev, bytemuck::cast_slice(&words)),
+                    active_bands: experiment::active_bands(&words),
+                }
             };
             reserved += bytes;
             stats.cut_table_bytes += bytes;
-            tables.insert(key, (tolerance, table));
+            tables.insert(key, table);
         }
     }
     let mut cold: Vec<_> = cache
@@ -637,10 +651,12 @@ pub(crate) fn prepare(
             if missing && (cuts || matches!(layout, Layout::Clusters(_))) {
                 stats.missing_cut_parents += 1;
             }
+            let fine_only = terminal || matches!(layout, Layout::Cuts(0.));
             let deferred =
-                cuts && !terminal && !missing && cache.buffers[&(item.id, k)].decisions.is_none();
+                cuts && !fine_only && !missing && cache.buffers[&(item.id, k)].decisions.is_none();
             stats.deferred_cut_tables += usize::from(deferred);
-            if cuts && (terminal || missing || deferred) {
+            if cuts && (fine_only || missing || deferred) {
+                stats.fine_only_instances += usize::from(fine_only);
                 stats.cut_bands[6] += 1;
             } else if cuts {
                 let row = r.clip.row(3);
@@ -695,13 +711,16 @@ pub(crate) fn prepare(
         }
         let max = dev.limits().max_storage_buffer_binding_size as usize / size_of::<GpuInstance>();
         for (part, group) in items.chunks(max).enumerate() {
-            let cuts = bands.get(&(view, key)).map(|masks| {
+            let cuts = bands.get(&(view, key)).and_then(|masks| {
                 let start = part * max;
+                let masks = &masks[start..start + group.len()];
+                let active = resident.decisions.as_ref().unwrap().active_bands;
+                if masks.iter().all(|mask| mask & active == 0) {
+                    stats.fine_only_instances += group.len();
+                    return None;
+                }
                 stats.instance_bytes += group.len() * 4;
-                buffer(
-                    dev,
-                    bytemuck::cast_slice(&masks[start..start + group.len()]),
-                )
+                Some(buffer(dev, bytemuck::cast_slice(masks)))
             });
             let instances = buffer(dev, bytemuck::cast_slice(group));
             stats.instance_bytes += instances.size() as usize;
@@ -747,7 +766,7 @@ pub(crate) fn prepare(
                 index: None,
                 decisions: cuts
                     .as_ref()
-                    .map(|_| resident.decisions.as_ref().unwrap().1.clone()),
+                    .map(|_| resident.decisions.as_ref().unwrap().buffer.clone()),
                 cuts,
                 parent,
                 instances,

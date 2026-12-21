@@ -348,7 +348,11 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
    holds one word per parent block. Changing tolerance replaces only
    that table. The field budget includes `cut_table_bytes`. Check
    `missing_cut_parents` and `deferred_cut_tables` for draws that stayed
-   on their selected mip. Scene indices report their own memory costs.
+   on their selected mip. A zero tolerance requires no table. When no
+   instance in a batch can substitute an occupied region, the ordinary
+   shader handles that batch. `fine_only_instances` counts these draws
+   and terminal or zero-tolerance draws. Scene indices report their own
+   memory costs. See [quality and GPU cost](matched-cuts.md).
 6. By default, the renderer batches screen rectangles by view, handle and
    level and clips primary rays at this frame's opaque depth. Each
    instance draws one independent optical-depth sample along the local

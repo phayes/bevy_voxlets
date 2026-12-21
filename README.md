@@ -169,6 +169,9 @@ mip unless you explicitly allow coarser regions with `--cluster-error`.
 Changing that threshold updates a small, separate decision table.
 If the table or parent mip is unavailable, the selected mip stays visible.
 Try `--method cuts --cluster-error 0.05` to inspect that tradeoff.
+See [matching visual quality](docs/matched-cuts.md) for measured GPU time,
+traversal work and resident bytes, including an experimental coarsest-first
+cut. Ordinary per-view selection remains the default.
 The [earlier experiments](docs/performance-experiments.md) remain
 available as `trace`, `depth`, `tiles`, `clusters`, `cached`, `table` and `splat`.
 

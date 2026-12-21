@@ -1025,7 +1025,7 @@ fn main() -> Result<()> {
         s.cut_tolerance = 0.05;
         s.upload_bytes_per_frame = 128;
     }
-    for (budget, missing) in [(64, 1), (96, 0), (100, 0), (64, 1)] {
+    for (budget, missing) in [(64, 1), (96, 0), (100, 0), (64, 1), (100, 0)] {
         app.world_mut()
             .resource_mut::<VoxletSettings>()
             .resident_bytes = budget;
@@ -1041,7 +1041,7 @@ fn main() -> Result<()> {
         if budget == 100 {
             app.world_mut()
                 .resource_mut::<VoxletSettings>()
-                .cut_tolerance = 0.04;
+                .cut_tolerance *= 0.8;
             app.update();
             ensure!(stats(&app).uploaded_bytes == 4 && stats(&app).cut_table_bytes == 4);
             app.update();
@@ -1067,6 +1067,16 @@ fn main() -> Result<()> {
         .resource_mut::<VoxletSettings>()
         .upload_bytes_per_frame = 0;
     select(&mut app, VoxletTraversal::Cuts, true);
+    app.update();
+    ensure!(
+        stats(&app).deferred_cut_tables == 0
+            && stats(&app).fine_only_instances == 1
+            && stats(&app).cut_table_bytes == 0,
+        "zero tolerance needs no table"
+    );
+    app.world_mut()
+        .resource_mut::<VoxletSettings>()
+        .cut_tolerance = 0.05;
     app.update();
     ensure!(
         stats(&app).deferred_cut_tables == 1
