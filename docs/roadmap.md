@@ -4,10 +4,10 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Review the [performance proposals](further-ideas.md#from-prior-art)
-against the [GPU measurements](implementation.md#release-gpu-replay) and
-[visual results](visual-quality.md). The Stage 5 quality and GPU targets
-remain open.
+**Next up.** Choose the first experiment from the [performance review](performance-review.md).
+It compares the [proposals](further-ideas.md#from-prior-art) with repeated
+GPU measurements and [visual results](visual-quality.md). The Stage 5
+quality and GPU targets remain open.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
