@@ -1,6 +1,7 @@
 //! Portable foliage fields. Distances and extinction are in specimen units.
 mod clusters;
 pub mod encoding;
+pub mod tiles;
 pub use clusters::cluster_grid;
 use glam::{UVec3, Vec3};
 use half::f16;

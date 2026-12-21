@@ -28,6 +28,7 @@ pub struct Profile {
     half: bool,
     normals: bool,
     nonempty: Vec<usize>,
+    occupied: Vec<Option<(Vec3, Vec3)>>,
 }
 
 fn factors(r: &[u32]) -> [f32; 6] {
@@ -44,16 +45,33 @@ impl Profile {
         let mut half = true;
         let mut normals = true;
         let mut nonempty = vec![];
+        let mut occupied = vec![];
         for l in data.levels() {
             let (blocks, records) = l.words().split_at(l.header());
-            nonempty.push(
-                blocks
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .filter(|b| b[0] | b[1] != 0)
-                    .count(),
-            );
+            let g = l.grid();
+            let mut lo = g.dims;
+            let mut hi = UVec3::ZERO;
+            let mut count = 0;
+            for (block, h) in blocks.as_chunks::<3>().0.iter().enumerate() {
+                let mut mask = u64::from(h[0]) | (u64::from(h[1]) << 32);
+                if mask == 0 {
+                    continue;
+                }
+                count += 1;
+                while mask != 0 {
+                    let c = g.coords(block as u32 * 64 + mask.trailing_zeros());
+                    lo = lo.min(c);
+                    hi = hi.max(c + 1);
+                    mask &= mask - 1;
+                }
+            }
+            nonempty.push(count);
+            occupied.push((count != 0).then(|| {
+                (
+                    g.lower + lo.as_vec3() * g.edge,
+                    g.lower + hi.as_vec3() * g.edge,
+                )
+            }));
             for r in records.chunks_exact(l.fit.stride()) {
                 same &= *color.get_or_insert(r[0]) == r[0];
                 if half && l.fit == Fit::Scalar {
@@ -75,12 +93,20 @@ impl Profile {
             half,
             normals,
             nonempty,
+            occupied,
         }
+    }
+
+    /// Outermost occupied cell faces in bake coordinates, before encoding.
+    /// Parent substitutions still need the full region's conservative bound.
+    pub fn occupied_bounds(&self, level: usize) -> Option<(Vec3, Vec3)> {
+        self.occupied[level]
     }
 
     /// Heap capacity of the per-level profile, shared by every placement.
     pub fn heap_bytes(&self) -> usize {
         self.nonempty.capacity() * size_of::<usize>()
+            + self.occupied.capacity() * size_of::<Option<(Vec3, Vec3)>>()
     }
 
     /// The sparse directory is adaptive per level. Keep the flat one on a tie.
@@ -326,6 +352,21 @@ mod tests {
         }
         let coarse = Level::pack(cluster_grid(g), fit, [(0, r)]).unwrap();
         Voxels::exact([0; 32], vec![fine, coarse]).unwrap()
+    }
+    #[test]
+    fn occupied_bounds_follow_cell_faces_each_mip() {
+        let data = make(Fit::Scalar, 1., true);
+        let profile = Profile::new(&data);
+        let g = data.levels()[0].grid;
+        assert_eq!(profile.occupied_bounds(0), Some((g.lower, g.upper())));
+        let g = data.levels()[1].grid;
+        assert_eq!(
+            profile.occupied_bounds(1),
+            Some((g.lower, g.lower + Vec3::splat(g.edge)))
+        );
+        let empty = Level::pack(g, Fit::Scalar, []).unwrap();
+        let data = Voxels::exact([0; 32], vec![empty]).unwrap();
+        assert!(Profile::new(&data).occupied_bounds(0).is_none());
     }
     #[test]
     fn every_address_and_partial_group() {

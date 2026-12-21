@@ -202,10 +202,38 @@ including in the shadow pass. If the volume owns a sample and misses, it
 leaves a real hole. `FoliageMode` can force either endpoint for comparison.
 Both constructors use hysteresis until you opt into a fade.
 
-With `VoxletSettings::temporal_sampling` enabled, the mesh and voxel
-camera passes advance the same dither pattern from Bevy's frame counter.
-Shadows keep the phase fixed. A tree's previous matrix stays available
-even when its mesh owned every sample on the preceding frame.
+`VoxletSettings::sampling` defaults to `VoxletSampling::Auto`. Cameras
+with `TemporalJitter` advance the optical and SGGX sample every frame.
+Other cameras anchor it to each placement's projected grid origin. This
+preserves the pattern on integer pans. Rotation, zoom and subpixel
+motion can still move a ray to another cell. Force `Temporal` for a
+custom accumulator, `Instance` for anchoring, or `Screen` for a fixed
+screen pattern. The existing `temporal_sampling = false` capture switch
+overrides the camera choice with `Screen`.
+
+Both sides of each near transition keep their complementary integer
+screen mask. Only temporal cameras advance its phase. Light views keep
+their phase fixed and anchor optical samples independently. The previous
+matrix stays available even when the near mesh owned every sample.
+
+`shadow_lod_bias` scales the light's projected error metric by
+`2^(-bias)`. The default is zero. A bias of one favors a mip twice as
+coarse where available. Camera detail, mesh handoff and the asset
+remain unchanged. A coarser light mip can alter transmission and contact
+shadows, so test it on your assets.
+
+`ShadowCache::Auto` admits a private reverse-depth layer after two
+consecutive identical light views. Subsequent hits skip instance uploads,
+scene-index construction and tracing for that light. A depth-tested
+fullscreen triangle merges the layer with Bevy's current caster depth.
+Moving mesh casters therefore remain live. The match includes the light
+projection, viewport size, codec, traversal policy, field allocation
+identity, selected mips, caster transforms, seeds and both fade masks.
+Changing or removing a caster invalidates the layer. Camera-dependent
+cascades can change on every frame and see no reuse. The cache bypasses
+offset viewports, cut-based lights, research passes and layers beyond
+a total 64 MiB of depth storage. Inspect `VoxletStats::cached_shadow_views`
+and `shadow_cache_bytes` or select `ShadowCache::Off` for a fresh draw.
 
 Set `Voxlet::blend_levels` to `true` for a second, independent choice
 between two adjacent voxel levels. The blend spans up to ±20% around
@@ -363,14 +391,27 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
    The optional `sparse_directory` trades an extra lookup for empty brick
    savings. See [field budgets and peak memory](memory.md) and the
    [cut study](matched-cuts.md).
-6. By default, the renderer batches screen rectangles by view, handle and
-   level and clips primary rays at this frame's opaque depth. Each
-   instance draws one independent optical-depth sample along the local
-   ray. Traversal skips empty blocks and uses exact segment lengths inside
+6. The renderer projects occupied cell faces for each selected mip.
+   Cuts keep the full region so a parent cannot be clipped by a tighter
+   child bound. Direct draws batch by view, handle and level. Busy views
+   can [share candidates](scene-traversal.md) across these batches.
+   Primary rays clip at the current opaque depth by default. Each
+   placement contributes an independent optical sample along its local ray. Traversal skips empty blocks and uses exact segment lengths inside
    active blocks. The nearest surviving hit supplies reverse depth, native
    PBR material, normal and velocity. Cascades have their own projected
    cell sizes and light-space samples. The plugin updates the sampled depth
    copy before deferred lighting.
+
+The Bevy deferred path writes one surface per pixel with `Msaa::Off`.
+A forward MSAA host can import `render::packet` from the same WESL source.
+It walks the centre ray once with four stratified optical thresholds.
+Pass the farthest reverse-Z limit, then depth-test each lane separately.
+Use `render::sample_normal` with the winning lane, seed and encoding flags
+to stratify SGGX directions. `render::trace` is the scalar equivalent.
+`tiles::insert_rect` and `tiles::candidate` share the buffer layout in
+`voxlets_core::tiles`. A host clears the list buffer before binning,
+reads it in a separate pass and falls back to direct draws when `bins[0]`
+is nonzero.
 
 WESL compilation uses the pinned Nibe dependency in `voxlets_shaders`.
 The camera uses Nibe's mask rank, orthonormal basis and cosine sampling

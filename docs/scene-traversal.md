@@ -1,10 +1,13 @@
 # Scene traversal on a shared bake
 
-**Keep `Auto` on direct per-instance drawing with opaque clipping.**
-Shared tile lists saved time in the dense stand on the last replay,
-but the advantage varied across runs. The Metal ray-query implementation
-works on this M1 Max. This machine has no dedicated ray traversal hardware.
-Repeat the comparison on the target GPU before changing the default.
+**`Auto` evaluates each camera and light separately.** It considers GPU
+lists when at least 1,024 visible placements have clipped rectangles
+whose combined area covers the viewport at least eight times.
+These thresholds are a heuristic. A few large
+objects or many small separated objects retain per-instance draws.
+Explicit policies remain available on the same assets. Opaque depth
+clipping is independent. Metal ray queries work on the M1 Max used here.
+Dedicated ray traversal hardware still needs separate measurements.
 
 ## Try the methods
 
@@ -27,9 +30,9 @@ independently. `tree`, `grove` and `forest` accept the following flags.
 
 | `--method` | `VoxletTraversal` | How the nearest sample is selected |
 | --- | --- | --- |
-| `auto` | `Auto` | Uses `PerInstance` for both view classes today. |
+| `auto` | `Auto` | Choose between direct draws and lists per view. |
 | `instance` | `PerInstance` | Rasterize one bound per placement and resolve by depth. |
-| `lists` | `TileLists` | Visit a shared candidate list per 16×16 pixel tile. |
+| `lists` | `TileLists` | Visit a GPU-built candidate list per 8×8 pixel tile. |
 | `query` | `RayQuery` | Traverse procedural instance boxes using native ray queries. |
 | `cuts` | `Cuts` | Traverse 8³ regions with a precomputed resolution and occupancy mask. |
 
@@ -55,9 +58,14 @@ The winner supplies its original material, SGGX normal, velocity and
 depth. No sampled hit persists as an occluder for the next frame.
 
 - **Lists.** Collect visible bounds across assets and both LOD fade
-  partners. Sort by conservative forward extent, count, prefix-sum and
-  scatter IDs on the CPU. Draw only active tiles. Projected ordering is
-  approximate, so the shader still checks every remaining candidate.
+  partners. Sort by nearest possible reverse depth. A compute pass
+  scatters IDs into 8×8 tiles. Each tile holds
+  32 inline IDs and borrows additional nodes from a shared pool sized
+  for up to 48 extra IDs per tile on average. At 1080p this costs about
+  16 MiB. A large viewport can have a smaller pool. If allocation fails
+  on the GPU the whole view draws per instance in the same frame.
+  No CPU readback is required. Each pixel checks the precise rectangle
+  before tracing and shades only the nearest winner.
 - **Queries.** A single reusable bottom-level acceleration structure
   (BLAS) contains a unit procedural box. The top-level structure (TLAS)
   transforms that box for each visible placement and level. Reuse the
@@ -75,7 +83,47 @@ depth. No sampled hit persists as an occluder for the next frame.
   `VoxletStats::index_fallback_views`. Headless indexed replays reject
   a fallback. The normal plugin does not require ray support.
 
+`index_fallback_views` counts host-side fallbacks. Shader-side overflow
+keeps the indexed submission and uses its direct-draw branch.
+`--no-shadow-cache` forces fresh shadow work when measuring traversal.
+
+## When GPU lists pay off
+
+The `grove` replay used the production linden at 1920×1080 on an M1 Max
+on AC power. The camera moved and the instances swayed. Shadows were
+disabled to isolate camera traversal. Each time is the median additional
+GPU cost in milliseconds over an empty replay, including list construction
+on the GPU. The first two rows used 18 paired frames each and the last
+two used 24 each after 48 warmup frames. The final column comes from
+a separate `auto` replay. Layers are the sum of clipped projected grid
+areas divided by the viewport area on the final frame. The render-world
+stat `max_projected_layers` takes the maximum across views.
+
+| Copies | Pixels | Spacing | Layers | Direct ms | Lists ms | Auto |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1,536 | 88 | 0.37 | 3.9 | 16.14 | 16.35 | Direct |
+| 4,096 | 44 | 0.45 | 3.1 | 9.53 | 9.88 | Direct |
+| 4,096 | 88 | 0.22 | 10.2 | 42.92 | 38.66 | Lists |
+| 2,048 | 128 | 0.23 | 10.1 | 63.40 | 54.52 | Lists |
+
+Run both methods and `auto` with the same arguments. Substitute the
+count, pixels, spacing and number of pairs for the other cases.
+
+```sh
+cargo run --release --locked --all-features --example grove -- \
+  bakes/production/linden.voxlets --count 4096 --pixels 88 --spacing 0.22 \
+  --pairs 24 --no-shadows --method lists --profile /tmp/voxlet-lists.csv
+```
+
+These short runs motivate a conservative threshold. Hardware, coverage
+and shading cost can move the crossover. Four-sample forward hosts also
+amortize traversal across lanes, which changes that comparison.
+
 ### Counted work after opaque clipping
+
+The following historical comparisons used CPU-built, depth-sorted 16×16
+lists and fresh shadow draws. GPU list order, preparation cost and scratch
+memory differ. Recheck current workloads before using those numbers.
 
 The following untimed counts include empty-block jumps. Camera and light
 views use the selected index in these runs. The paired panel control

@@ -60,6 +60,8 @@ struct Pipelines {
     table: OnceLock<ClusterTable>,
     table_source: &'static str,
     cull: OnceLock<Culling>,
+    bin: OnceLock<w::ComputePipeline>,
+    composite: OnceLock<w::RenderPipeline>,
 }
 fn init(mut commands: Commands, d: Res<RenderDevice>) {
     let dev = d.wgpu_device();
@@ -78,6 +80,8 @@ fn init(mut commands: Commands, d: Res<RenderDevice>) {
         hierarchy: default(),
         local: default(),
         cull: default(),
+        bin: default(),
+        composite: default(),
     };
     for camera in [true, false] {
         pipelines.get(
@@ -295,6 +299,111 @@ struct Draw<'a> {
     counters: Option<&'a VoxletWorkProbe>,
 }
 impl Draw<'_> {
+    fn composite(&self, pass: &mut w::RenderPass, layer: &w::TextureView, view: &ExtractedView) {
+        let dev = self.device;
+        let pipeline = self.pipelines.composite.get_or_init(|| {
+            let shader = dev.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("Voxlets shadow composition"),
+                source: w::ShaderSource::Wgsl(voxlets_shaders::COMPOSITE.into()),
+            });
+            dev.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("Voxlets shadow composition"),
+                layout: None,
+                vertex: w::VertexState {
+                    module: &shader,
+                    entry_point: Some("triangle"),
+                    compilation_options: default(),
+                    buffers: &[],
+                },
+                fragment: Some(w::FragmentState {
+                    module: &shader,
+                    entry_point: Some("composite"),
+                    compilation_options: default(),
+                    targets: &[],
+                }),
+                primitive: default(),
+                depth_stencil: Some(w::DepthStencilState {
+                    format: F::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(w::CompareFunction::GreaterEqual),
+                    stencil: default(),
+                    bias: default(),
+                }),
+                multisample: default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+        let group = dev.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("Voxlets shadow composition"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[w::BindGroupEntry {
+                binding: 0,
+                resource: w::BindingResource::TextureView(layer),
+            }],
+        });
+        pass.set_viewport(
+            0.,
+            0.,
+            view.viewport.z as f32,
+            view.viewport.w as f32,
+            0.,
+            1.,
+        );
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn bin_instances(
+        &self,
+        e: &mut w::CommandEncoder,
+        offset: u32,
+        batch: &Batch,
+        bins: &w::Buffer,
+    ) {
+        let dev = self.device;
+        let pipeline = self.pipelines.bin.get_or_init(|| {
+            let module = dev.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("Voxlets tile lists"),
+                source: w::ShaderSource::Wgsl(voxlets_shaders::BIN.into()),
+            });
+            dev.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some("Voxlets bin visible instances"),
+                layout: None,
+                module: &module,
+                entry_point: Some("bin_instances"),
+                compilation_options: default(),
+                cache: None,
+            })
+        });
+        let group = dev.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("Voxlets tile lists"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform(self.views, offset, 496),
+                },
+                w::BindGroupEntry {
+                    binding: 2,
+                    resource: batch.instances.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 15,
+                    resource: bins.as_entire_binding(),
+                },
+            ],
+        });
+        e.clear_buffer(bins, 0, None);
+        let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
+            label: Some("Voxlets tile lists"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(batch.count.div_ceil(64), 1, 1);
+    }
     fn prepare_view(
         &self,
         e: &mut w::CommandEncoder,
@@ -302,12 +411,15 @@ impl Draw<'_> {
         items: &[Batch],
         camera: bool,
     ) -> Option<Vec<Option<w::Buffer>>> {
-        if let Some(tlas) = items
-            .first()
-            .and_then(|b| b.index.as_ref())
-            .and_then(|i| i.tlas.as_ref())
+        if let Some(batch) = items.first()
+            && let Some(index) = &batch.index
         {
-            e.build_acceleration_structures([], [tlas]);
+            if let Some(tlas) = &index.tlas {
+                e.build_acceleration_structures([], [tlas]);
+            }
+            if let Some(bins) = &index.bins {
+                self.bin_instances(e, offset, batch, bins);
+            }
         }
         if !matches!(self.method, VoxletExperiment::ClusterTable { .. })
             || !items.iter().any(|b| b.cluster_count > 0)
@@ -404,6 +516,12 @@ impl Draw<'_> {
                     binding: 9,
                     resource: index.words.as_entire_binding(),
                 });
+                if let Some(bins) = &index.bins {
+                    entries.push(w::BindGroupEntry {
+                        binding: 17,
+                        resource: bins.as_entire_binding(),
+                    });
+                }
                 if let Some(tlas) = &index.tlas {
                     entries.push(w::BindGroupEntry {
                         binding: 10,
@@ -529,31 +647,77 @@ fn draw(
     let mut shadow_pairs = 0;
     // Shadow visibility is independent of camera visibility.
     for &light in lights.into_iter().flat_map(|l| &l.lights) {
-        let Some(items) = cache.draws.get(&light) else {
-            continue;
-        };
         let Ok((sv, offset, light_view)) = shadows.get(light) else {
             continue;
         };
-        let tables = state.prepare_view(e, offset.offset, items, false);
-        let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("Voxlets shadow"),
-            timestamp_writes: probe
-                .filter(|_| shadow_pairs < 2)
-                .map(|p| p.stamp(2 * shadow_pairs)),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(sv.depth_attachment.get_attachment(w::StoreOp::Store)),
-            ..default()
-        });
+        let layer = cache.shadows.get(light_view);
+        let items = cache.draws.get(&light);
+        if layer.is_none() && items.is_none() {
+            continue;
+        }
+        let stamp = probe
+            .filter(|_| shadow_pairs < 2)
+            .map(|p| p.stamp(2 * shadow_pairs));
         shadow_pairs = (shadow_pairs + 1).min(2);
-        state.batches(
-            &mut pass,
-            items,
-            light_view,
-            offset.offset,
-            None,
-            tables.as_deref(),
-        );
+        if let Some(layer) = layer {
+            if let Some(items) = items {
+                let tables = state.prepare_view(e, offset.offset, items, false);
+                let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                    label: Some("Voxlets store static shadow layer"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                        view: &layer.depth,
+                        depth_ops: Some(w::Operations {
+                            load: w::LoadOp::Clear(0.),
+                            store: w::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..default()
+                });
+                state.batches(
+                    &mut pass,
+                    items,
+                    light_view,
+                    offset.offset,
+                    None,
+                    tables.as_deref(),
+                );
+                drop(pass);
+                layer.recorded();
+            }
+            let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("Voxlets compose shadow"),
+                timestamp_writes: stamp,
+                color_attachments: &[],
+                depth_stencil_attachment: Some(
+                    sv.depth_attachment.get_attachment(w::StoreOp::Store),
+                ),
+                ..default()
+            });
+            let [x, y, width, height] = layer.scissor;
+            pass.set_scissor_rect(x, y, width, height);
+            state.composite(&mut pass, &layer.depth, light_view);
+        } else if let Some(items) = items {
+            let tables = state.prepare_view(e, offset.offset, items, false);
+            let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("Voxlets shadow"),
+                timestamp_writes: stamp,
+                color_attachments: &[],
+                depth_stencil_attachment: Some(
+                    sv.depth_attachment.get_attachment(w::StoreOp::Store),
+                ),
+                ..default()
+            });
+            state.batches(
+                &mut pass,
+                items,
+                light_view,
+                offset.offset,
+                None,
+                tables.as_deref(),
+            );
+        }
     }
     let Some(items) = cache.draws.get(&id) else {
         return;
@@ -675,6 +839,8 @@ impl VoxletWorkProbe {
                 hierarchy: default(),
                 local: default(),
                 cull: default(),
+                bin: default(),
+                composite: default(),
             },
             camera: counters(),
             light: counters(),

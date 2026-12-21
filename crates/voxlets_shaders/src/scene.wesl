@@ -6,7 +6,7 @@ struct View {
 }
 struct Previous { eye:mat4x4f, clip:mat4x4f, stable:mat4x4f }
 struct Instance {
-    model:mat4x4f, inv:mat4x4f, old:mat4x4f,
+    model:mat4x4f, inv:mat4x4f, old:mat3x4f, shift:u32, nearest:f32,
     rect:vec4f, lower:vec3f, edge:f32, dims:vec3u, flags:u32,
     seed:u32, phase:u32, material:vec2u,
 }

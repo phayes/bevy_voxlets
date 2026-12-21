@@ -2,7 +2,9 @@
 mod packing;
 use anyhow::{Result, ensure};
 use bevy::prelude::App;
-use bevy_voxlets::{VoxletExperiment, VoxletSettings, VoxletStats, VoxletTraversal};
+use bevy_voxlets::{
+    ShadowCache, VoxletExperiment, VoxletSampling, VoxletSettings, VoxletStats, VoxletTraversal,
+};
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
 enum Method {
@@ -21,6 +23,15 @@ enum Method {
     Splat,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Default)]
+enum Sampling {
+    #[default]
+    Auto,
+    Temporal,
+    Instance,
+    Screen,
+}
+
 #[derive(clap::Args, Clone, Copy, Default)]
 pub struct Experiment {
     #[command(flatten)]
@@ -34,6 +45,15 @@ pub struct Experiment {
     /// Disable opaque prepass clipping independently of camera traversal.
     #[arg(long)]
     no_depth_clip: bool,
+    /// Optical and normal samples. Auto advances the pattern on jittered cameras.
+    #[arg(long, value_enum, default_value = "auto")]
+    sampling: Sampling,
+    /// Additional mip bias for light views, in octaves.
+    #[arg(long, default_value_t = 0., allow_negative_numbers = true)]
+    shadow_lod_bias: f32,
+    /// Rebuild all shadow views for comparisons.
+    #[arg(long)]
+    no_shadow_cache: bool,
     /// Coarse error tolerance. Cuts default to zero, cluster controls to 0.05.
     #[arg(long)]
     cluster_error: Option<f32>,
@@ -95,6 +115,19 @@ impl Experiment {
         app.insert_resource(control);
         let mut settings = app.world_mut().resource_mut::<VoxletSettings>();
         self.packing.set(&mut settings);
+        ensure!(self.shadow_lod_bias.is_finite(), "invalid shadow LOD bias");
+        settings.sampling = match self.sampling {
+            Sampling::Auto => VoxletSampling::Auto,
+            Sampling::Temporal => VoxletSampling::Temporal,
+            Sampling::Instance => VoxletSampling::Instance,
+            Sampling::Screen => VoxletSampling::Screen,
+        };
+        settings.shadow_lod_bias = self.shadow_lod_bias;
+        settings.shadow_cache = if self.no_shadow_cache {
+            ShadowCache::Off
+        } else {
+            ShadowCache::Auto
+        };
         settings.traversal = method;
         settings.shadow_traversal = if self.scene_shadows {
             method

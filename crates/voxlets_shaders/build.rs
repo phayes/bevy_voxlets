@@ -10,6 +10,9 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for name in [
         "bake",
+        "bin",
+        "composite",
+        "packet_check",
         "render",
         "cull",
         "counted",

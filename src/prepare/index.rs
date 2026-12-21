@@ -9,11 +9,13 @@ const SCRATCH_LIMIT: usize = 64 * 1024 * 1024;
 pub(crate) struct ViewIndex {
     pub words: Buffer,
     pub tiles: u32,
+    pub bins: Option<Buffer>,
     pub tlas: Option<w::Tlas>,
 }
 
 #[derive(Default)]
 pub(super) struct Storage {
+    bins: HashMap<Entity, Buffer>,
     cube: Option<w::Blas>,
     recycled: HashMap<Entity, w::Tlas>,
 }
@@ -21,14 +23,14 @@ pub(super) struct Storage {
 impl Storage {
     pub(super) fn recycle(&mut self, draws: &mut HashMap<Entity, Vec<Batch>>) {
         self.recycled.clear();
-        if self.cube.is_some() {
-            for (&view, batches) in draws.iter_mut() {
-                if let Some(tlas) = batches
-                    .first_mut()
-                    .and_then(|b| b.index.as_mut())
-                    .and_then(|i| i.tlas.take())
-                {
+        self.bins.clear();
+        for (&view, batches) in draws.iter_mut() {
+            if let Some(i) = batches.first_mut().and_then(|b| b.index.as_mut()) {
+                if let Some(tlas) = i.tlas.take() {
                     self.recycled.insert(view, tlas);
+                }
+                if let Some(bins) = i.bins.take() {
+                    self.bins.insert(view, bins);
                 }
             }
         }
@@ -131,62 +133,71 @@ fn tile_range(rect: [f32; 4], size: UVec2) -> impl Iterator<Item = usize> {
     (lo.y..hi.y).flat_map(move |j| (lo.x..hi.x).map(move |i| (i + j * grid.x) as usize))
 }
 
-// CPU count, prefix sum and scatter. Both paths draw only nonempty
-// screen tiles. The ray path needs the mask but no per-tile candidate IDs.
-fn bins(
-    items: &[(u32, GpuInstance)],
-    size: UVec2,
-    ray: bool,
-    limit: usize,
-) -> Option<(Vec<u32>, u32)> {
-    let grid = (size + TILE - 1) / TILE;
+// The query backend needs just an active-tile mask and field offsets.
+fn ray_mask(items: &[(u32, GpuInstance)], size: UVec2, limit: usize) -> Option<(Vec<u32>, u32)> {
+    let grid = UVec2::new(size.x.div_ceil(TILE), size.y.div_ceil(TILE));
     let n = grid.x as usize * grid.y as usize;
     if size.min_element() == 0 || grid.max_element() > 65535 || n > limit / 4 {
         return None;
     }
-    let mut counts = vec![0u32; n];
-    let mut total = 0;
+    let mut mask = vec![false; n];
     for (_, item) in items {
         for tile in tile_range(item.rect, size) {
-            counts[tile] += 1;
-            total += usize::from(!ray);
-            if total > limit / 4 {
-                return None;
-            }
+            mask[tile] = true;
         }
     }
-    let active = counts.iter().filter(|&&c| c != 0).count();
-    let first = 1 + items.len();
-    let mut cursor = first + 3 * active;
-    if active == 0 || cursor + total > limit / 4 {
+    let first = items.len() + 1;
+    let active = mask.iter().filter(|&&b| b).count();
+    if active == 0 || first + active > limit / 4 {
         return None;
     }
-    let mut words = Vec::with_capacity(cursor + total);
+    let mut words = Vec::with_capacity(first + active);
     words.push(first as u32);
     words.extend(items.iter().map(|(base, _)| *base));
-    for (tile, count) in counts.iter_mut().enumerate() {
-        if *count == 0 {
-            continue;
-        }
-        let x = tile as u32 % grid.x;
-        let y = tile as u32 / grid.x;
-        let start = cursor as u32;
-        if !ray {
-            cursor += *count as usize;
-        }
-        words.extend([x | (y << 16), start, cursor as u32]);
-        *count = start;
-    }
-    if !ray {
-        words.resize(cursor, 0);
-        for (id, (_, item)) in items.iter().enumerate() {
-            for tile in tile_range(item.rect, size) {
-                words[counts[tile] as usize] = id as u32;
-                counts[tile] += 1;
-            }
+    for (tile, enabled) in mask.into_iter().enumerate() {
+        if enabled {
+            let x = tile as u32 % grid.x;
+            let y = tile as u32 / grid.x;
+            words.push(x | (y << 16));
         }
     }
     Some((words, active as u32))
+}
+
+// Auto requires many placements AND substantial projected overlap. Small
+// views and a few large proxies rarely amortize a whole-view compute pass.
+pub(super) fn auto_lists(count: usize, area: f32) -> bool {
+    count >= 1024 && area >= 8.
+}
+
+fn gpu_bins(
+    dev: &w::Device,
+    old: Option<Buffer>,
+    size: UVec2,
+    count: u32,
+    limit: usize,
+) -> Option<(Buffer, u32)> {
+    use voxlets_core::tiles::{INLINE, TILE, buffer_bytes};
+    let grid = UVec2::new(size.x.div_ceil(TILE), size.y.div_ceil(TILE));
+    let n = grid.x.checked_mul(grid.y)?;
+    // Allow a smaller overflow pool at high resolutions. The flag and
+    // inline buckets must always fit, even if there are no extra nodes.
+    let bytes = buffer_bytes(size.x, size.y).min(limit as u64 & !7);
+    if n == 0
+        || 8 + u64::from(n) * (2 + INLINE) * 4 > bytes
+        || count.div_ceil(64) > dev.limits().max_compute_workgroups_per_dimension
+    {
+        return None;
+    }
+    let bins = old.filter(|b| b.size() == bytes).unwrap_or_else(|| {
+        dev.create_buffer(&w::BufferDescriptor {
+            label: Some("Voxlets view tile lists"),
+            size: bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
+    Some((bins, n.max(count)))
 }
 
 pub(super) fn prepare(
@@ -197,13 +208,14 @@ pub(super) fn prepare(
     dev: &w::Device,
     queue: &w::Queue,
 ) {
-    let indexed = |shadow| {
-        matches!(
-            cache.settings.for_view(shadow),
-            VoxletTraversal::TileLists | VoxletTraversal::RayQuery
-        )
+    let indexed = |view: Entity, shadow| {
+        cache.auto_lists.contains(&view)
+            || matches!(
+                cache.settings.for_view(shadow),
+                VoxletTraversal::TileLists | VoxletTraversal::RayQuery
+            )
     };
-    if cache.method != VoxletExperiment::Off || (!indexed(false) && !indexed(true)) {
+    if cache.method != VoxletExperiment::Off || !views.iter().any(|(v, _, s, _)| indexed(v, s)) {
         cache.index = default();
         return;
     }
@@ -217,13 +229,13 @@ pub(super) fn prepare(
     let Some(arena) = cache.arena.as_ref() else {
         stats.index_fallback_views = views
             .iter()
-            .filter(|(v, _, s)| indexed(*s) && batches.keys().any(|(id, _)| id == v))
+            .filter(|(v, _, s, _)| indexed(*v, *s) && batches.keys().any(|(id, _)| id == v))
             .count();
         cache.index = default();
         return;
     };
-    for (view_id, view, shadow) in views {
-        if !indexed(shadow) {
+    for (view_id, view, shadow, _) in views {
+        if !indexed(view_id, shadow) {
             continue;
         }
         let ray = cache.settings.for_view(shadow) == VoxletTraversal::RayQuery;
@@ -245,16 +257,29 @@ pub(super) fn prepare(
         {
             continue;
         }
-        // A lower bound on forward depth only prioritizes likely hits.
-        // Interleaved boxes can still win and are always intersected.
-        let eye = view.world_from_view.to_matrix().inverse();
-        data.sort_by_cached_key(|(_, i)| {
-            let z = (eye * box_matrix(i)).row(2);
-            let depth = -z.w - z.truncate().max(Vec3::ZERO).element_sum();
-            (depth.max(0.).to_bits(), i.seed, i.flags)
-        });
-        let Some((words, tiles)) = bins(&data, view.viewport.zw(), ray, limit) else {
-            continue;
+        let (words, tiles, bins) = if ray {
+            let Some((words, tiles)) = ray_mask(&data, view.viewport.zw(), limit) else {
+                continue;
+            };
+            (words, tiles, None)
+        } else {
+            let Some((bins, tiles)) = gpu_bins(
+                dev,
+                cache.index.bins.remove(&view_id),
+                view.viewport.zw(),
+                count as u32,
+                limit,
+            ) else {
+                continue;
+            };
+            stats.index_bytes += bins.size() as usize;
+            // Dispatch likely occluders first. Atomics may still publish IDs
+            // in any order, so only an accepted depth can reject another box.
+            data.sort_by_cached_key(|(_, i)| std::cmp::Reverse(i.nearest.to_bits()));
+            let words = std::iter::once(0)
+                .chain(data.iter().map(|(base, _)| *base))
+                .collect();
+            (words, tiles, Some(bins))
         };
         let items: Vec<_> = data.into_iter().map(|(_, i)| i).collect();
         let tlas = ray.then(|| {
@@ -268,6 +293,7 @@ pub(super) fn prepare(
         let index = ViewIndex {
             words: buffer(dev, bytemuck::cast_slice(&words)),
             tiles,
+            bins,
             tlas,
         };
         let instances = buffer(dev, bytemuck::cast_slice(&items));
@@ -310,31 +336,27 @@ mod tests {
     }
 
     #[test]
-    fn lists_cover_partial_edge_tiles_and_preserve_candidate_order() {
-        // A single row. The last tile is just one pixel wide.
-        let size = UVec2::new(33, 16);
+    fn query_mask_covers_partial_tiles_once_and_flips_y() {
         let items = [item(51, [-1., -1., 1., 1.]), item(11, [0.97, -1., 1., 1.])];
-        let (words, n) = bins(&items, size, false, 64).unwrap();
-        assert_eq!(n, 3);
         assert_eq!(
-            words,
-            [3, 51, 11, 0, 12, 13, 1, 13, 14, 2, 14, 16, 0, 0, 0, 1]
+            ray_mask(&items, UVec2::new(33, 16), 24),
+            Some((vec![3, 51, 11, 0, 1, 2], 3))
         );
-        assert!(bins(&items, size, false, 63).is_none());
-        let (mask, n) = bins(&items, size, true, 48).unwrap();
-        assert_eq!(n, 3);
-        assert_eq!(mask, [3, 51, 11, 0, 12, 12, 1, 12, 12, 2, 12, 12]);
-    }
-
-    #[test]
-    fn compact_masks_flip_ndc_y_and_skip_inactive_tiles() {
-        let size = UVec2::splat(32);
+        assert!(ray_mask(&items, UVec2::new(33, 16), 23).is_none());
         let items = [item(7, [0., -1., 1., 0.])];
-        let (words, n) = bins(&items, size, false, 64).unwrap();
-        assert_eq!(n, 1);
-        assert_eq!(words, [2, 7, 0x10001, 5, 6, 0]);
-        assert!(bins(&[], size, true, 64).is_none());
-        assert!(bins(&items, UVec2::ZERO, false, 64).is_none());
-        assert!(bins(&items, UVec2::splat(4096), false, 64).is_none());
+        assert_eq!(
+            ray_mask(&items, UVec2::splat(32), 64),
+            Some((vec![2, 7, 0x10001], 1))
+        );
+        assert!(ray_mask(&[], UVec2::splat(32), 64).is_none());
+        assert!(ray_mask(&items, UVec2::ZERO, 64).is_none());
+        assert!(ray_mask(&items, UVec2::splat(4096), 64).is_none());
+    }
+    #[test]
+    fn automatic_lists_require_count_and_overlap() {
+        assert!(!auto_lists(16, 14.));
+        assert!(!auto_lists(100_000, 0.9));
+        assert!(!auto_lists(4096, 5.));
+        assert!(auto_lists(1024, 8.));
     }
 }

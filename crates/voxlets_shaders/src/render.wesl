@@ -1,3 +1,4 @@
+import package::tiles::{bins, TILE, bucket, candidate, tile_grid};
 import package::fade::volume_pixel;
 import nibe_gpu::bits::rank::mask_rank_u64;
 import nibe_gpu::math::integer::wide::U64;
@@ -175,7 +176,11 @@ fn select_regions(@builtin(global_invocation_id) tid:vec3u){
 @if(voxlet_cuts || voxlet_hierarchy) @group(0) @binding(12) var<storage,read> cut_words:array<u32>;
 @if(voxlet_cuts) @group(0) @binding(9) var<storage,read> instance_cuts:array<u32>;
 
-fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->Hit {
+// Each lane keeps its own first event. A scalar pass uses the exact same
+// intervals and decoding, with only lane zero live after specialization.
+struct Events { offsets:vec4u, distances:vec4f }
+fn walk(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32,
+        multi:bool, events:ptr<function,Events>)->Hit {
     @if(voxlet_counts) atomicAdd(&counts[0],1u);
     let miss=Hit(vec3f(0.),EMPTY,vec3f(0.));
     let ray=local_ray(item,pixel);
@@ -226,6 +231,8 @@ fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->
         @if(voxlet_cuts) coarse_info=descriptor(PARENT);
     }
     var budget=-log(1.-draw(seed));
+    var lanes=vec4f(0.);
+    if multi {lanes=-log(1.-fract(draw(seed)+vec4f(0.,0.25,0.5,0.75)));}
     for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
         let c=vec3u(cell);
         let q=c/4u;
@@ -310,8 +317,18 @@ fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->
                 k=rate(i,item,d);
             }
             let tau=k*(exit-entry);
-            if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}
-            budget-=tau;
+            if multi {
+                if k>0. {
+                    let won=((*events).offsets==vec4u(EMPTY)) & (lanes<vec4f(tau));
+                    (*events).offsets=select((*events).offsets,vec4u(i),won);
+                    (*events).distances=select((*events).distances,entry+lanes/k,won);
+                    if all((*events).offsets!=vec4u(EMPTY)) {break;}
+                    lanes-=vec4f(tau);
+                }
+            } else {
+                if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}
+                budget-=tau;
+            }
         }
         if exit>=end {break;}
         let crossed=next<=vec3f(exit);
@@ -321,6 +338,17 @@ fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->
         entry=max(entry,exit);
     }
     return miss;
+}
+fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->Hit {
+    var unused:Events;
+    return walk(instance,item,pixel,seed,stop_z,field,false,&unused);
+}
+// Four stratified optical samples along a common centre ray. For per-lane
+// depth tests pass the farthest reverse-Z limit, then test each hit.
+fn packet(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->Events {
+    var events=Events(vec4u(EMPTY),vec4f(0.));
+    _ = walk(instance,item,pixel,seed,stop_z,field,true,&events);
+    return events;
 }
 fn screen(p:vec4f)->vec2f{return p.xy/p.w*vec2f(0.5,-0.5)+0.5;}
 fn oct(n:vec3f)->u32{
@@ -341,16 +369,28 @@ fn factor(i:u32,flags:u32)->mat3x3f {
     let c=unpack2x16float(word(i+3u));
     return mat3x3f(vec3f(a,b.x),vec3f(0.,b.y,c.x),vec3f(0.,0.,c.y));
 }
-fn normal(hit:Hit,item:Instance,seed:u32,flags:u32)->vec3f {
+fn sample_normal(hit:Hit,item:Instance,seed:u32,flags:u32,lane:u32)->vec3f {
     let l=factor(hit.offset,flags);
     // Nibe's SGGX visible-normal construction with a pre-factored matrix.
     let basis=orthonormal_basis(normalize((-hit.dir)*l));
     let u=vec2f(draw(seed^0x723de134u),draw(seed^0xe729ab11u));
-    let local=l*(basis*cosine_hemisphere_direction(u));
+    let offset=vec2f(0.5*f32(lane&1u),0.25*f32(lane));
+    let local=l*(basis*cosine_hemisphere_direction(fract(u+offset)));
     return normalize((vec4f(local,0.)*item.inv).xyz);
 }
 fn pixel_key(p:vec2f,seed:u32)->u32 {
     return (u32(p.x)+65537u*u32(p.y))^(seed*0xda3e39cbu);
+}
+// Signed projected coordinates are intentional when the pivot is offscreen.
+fn pixel_shift(anchor:vec2f)->u32 {
+    let cell=vec2i(floor(anchor));
+    return bitcast<u32>(cell.x)+65537u*bitcast<u32>(cell.y);
+}
+fn key(pixel:vec2f,shift:u32,seed:u32)->u32 {
+    return (pixel_key(pixel,0u)-shift)^pixel_key(vec2f(0.),seed);
+}
+fn sample_key(item:Instance,p:vec2f,light:bool)->u32 {
+    return key(p,item.shift,item.seed)^select(item.phase*0x9e3779b9u,0x81798ba7u,light);
 }
 // Bits 16..31 select near vs volume. Bits 1..14 encode an independent
 // cross-level threshold and bit 15 selects its complement. Bit 0 is the fit.
@@ -374,10 +414,10 @@ fn shade(item:Instance,hit:Hit,seed:u32,field:u32)->Output {
     let pos=item.model*vec4f(hit.pos,1.);
     let clip=view.clip*pos;
     if clip.z<0. || clip.z>clip.w {discard;}
-    let velocity=screen(view.stable*pos)-screen(previous.stable*item.old*vec4f(hit.pos,1.));
+    let velocity=screen(view.stable*pos)-screen(previous.stable*vec4f(vec4f(hit.pos,1.)*item.old,1.));
     var flags=0u;
     if PACKED { flags=word(field); }
-    let n=normal(hit,item,seed,flags);
+    let n=sample_normal(hit,item,seed,flags,0u);
     let color=select(hit.offset,field+1u,PACKED&&(flags&1u)!=0u);
     let base=unpack4x8unorm(word(color)).xyz;
     let g=vec4u(pack4x8unorm(vec4f(pow(base,vec3f(1./2.2)),0.82)),item.material.x,
@@ -387,20 +427,20 @@ fn shade(item:Instance,hit:Hit,seed:u32,field:u32)->Output {
 @fragment fn camera(v:Vertex)->Output {
     let item=items[v.id];
     if !owns(item,v.p.xy,item.phase) {discard;}
-    let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
+    let seed=sample_key(item,v.p.xy,false);
     return shade(item,trace(v.id,item,v.p.xy,seed,0.,0u),seed,0u);
 }
 @fragment fn clipped(v:Vertex)->Output {
     let item=items[v.id];
     if !owns(item,v.p.xy,item.phase) {discard;}
-    let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
+    let seed=sample_key(item,v.p.xy,false);
     let stop_z=textureLoad(previous_depth,vec2i(v.p.xy),0);
     return shade(item,trace(v.id,item,v.p.xy,seed,stop_z,0u),seed,0u);
 }
 @fragment fn shadow(v:Vertex)->@builtin(frag_depth) f32 {
     let item=items[v.id];
     if !owns(item,v.p.xy,0u) {discard;}
-    let hit=trace(v.id,item,v.p.xy,pixel_key(v.p.xy,item.seed)^0x81798ba7u,0.,0u);
+    let hit=trace(v.id,item,v.p.xy,sample_key(item,v.p.xy,true),0.,0u);
     return light_depth(item,hit);
 }
 fn light_depth(item:Instance,hit:Hit)->f32 {
@@ -440,29 +480,47 @@ fn splat(v:Vertex,item:Instance,seed:u32)->Hit {
 @fragment fn splat_camera(v:Vertex)->Output{
     let item=items[v.id];
     if !owns(item,v.p.xy,item.phase){discard;}
-    let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
+    let seed=sample_key(item,v.p.xy,false);
     return shade(item,splat(v,item,seed),seed,0u);
 }
 @fragment fn splat_shadow(v:Vertex)->@builtin(frag_depth) f32 {
     let item=items[v.id];
     if !owns(item,v.p.xy,0u){discard;}
-    return light_depth(item,splat(v,item,pixel_key(v.p.xy,item.seed)^0x81798ba7u));
+    return light_depth(item,splat(v,item,sample_key(item,v.p.xy,true)));
 }
 
-// A single fragment owns each sample in an active 16x16 tile. Word zero
-// points past the per-instance field offsets to the compact tile headers.
+// The ray path uses compact active tiles. GPU lists keep one bucket
+// per screen tile, with a per-instance overflow path in the same draw.
 @if(voxlet_index) @group(0) @binding(9) var<storage,read> index_words:array<u32>;
 @if(voxlet_ray) @group(0) @binding(10) var boxes:acceleration_structure;
 
-@if(voxlet_index) @vertex
+@if(voxlet_ray) @vertex
 fn scene_bounds(@builtin(vertex_index) i:u32,@builtin(instance_index) slot:u32)->Vertex {
-    let header=index_words[0]+3u*slot;
+    let header=index_words[0]+slot;
     let xy=index_words[header];
     let start=16.*vec2f(vec2u(xy&65535u,xy>>16u));
     let top=start/view.viewport.zw;
     let bottom=min((start+16.)/view.viewport.zw,vec2f(1.));
     let r=vec4f(top.x,1.-bottom.y,bottom.x,1.-top.y)*2.-1.;
-    return Vertex(quad(r,i),index_words[header+1u],index_words[header+2u]);
+    return Vertex(quad(r,i),0u,0u);
+}
+
+@if(voxlet_index && !voxlet_ray) @vertex
+fn scene_bounds(@builtin(vertex_index) i:u32,@builtin(instance_index) slot:u32)->Vertex {
+    let skip=Vertex(vec4f(2.,2.,2.,1.),0u,0u);
+    if bins[0]!=0u {
+        if slot>=arrayLength(&items) {return skip;}
+        return Vertex(quad(items[slot].rect,i),slot,EMPTY);
+    }
+    let size=vec2u(view.viewport.zw);
+    let shape=tile_grid(size);
+    if slot>=shape.x*shape.y {return skip;}
+    let tile=vec2u(slot%shape.x,slot/shape.x);
+    let k=bucket(tile,size);
+    if bins[k]==0u {return skip;}
+    let a=vec2f(tile*TILE)/view.viewport.zw;
+    let b=vec2f(min((tile+1u)*TILE,size))/view.viewport.zw;
+    return Vertex(quad(vec4f(a.x,1.-b.y,b.x,1.-a.y)*2.-1.,i),k,bins[k]);
 }
 
 @if(voxlet_index) struct Winner { id:u32, seed:u32, z:f32, hit:Hit }
@@ -476,7 +534,7 @@ fn candidate_hit(id:u32,p:vec2f,light:bool,limit:f32)->Winner {
     let phase=select(item.phase,0u,light);
     let miss=Winner(EMPTY,0u,limit,Hit(vec3f(0.),EMPTY,vec3f(0.)));
     if !owns(item,p,phase){return miss;}
-    let seed=pixel_key(p,item.seed)^select(phase*0x9e3779b9u,0x81798ba7u,light);
+    let seed=sample_key(item,p,light);
     let hit=trace(id,item,p,seed,limit,index_words[1u+id]);
     @if(voxlet_counts) {
         record(hit);
@@ -520,12 +578,19 @@ fn nearest(v:Vertex,light:bool,stop:f32)->Winner {
         }
     }
     @if(!voxlet_ray) {
-        // Approximate ordering is sufficient. Each remaining box still
-        // tests its exact entry against the nearest accepted hit.
-        for(var i=v.id;i<v.index;i++){
-            let id=index_words[i];
+        let fallback=v.index==EMPTY;
+        let count=select(v.index,1u,fallback);
+        let ndc=((p-view.viewport.xy)/view.viewport.zw-0.5)*vec2f(2.,-2.);
+        var node=0u;
+        if !fallback {node=bins[v.id+1u];}
+        for(var j=0u;j<count;j++){
+            var id=v.id;
+            if !fallback {id=candidate(v.id,j,&node);}
+            if items[id].nearest<best.z {continue;}
+            let r=items[id].rect;
+            if any(ndc<r.xy)||any(ndc>r.zw) {continue;}
             let next=candidate_hit(id,p,light,best.z);
-            if next.id!=EMPTY {best=next;}
+            if next.id!=EMPTY && (best.id==EMPTY || next.z>best.z || id>best.id) {best=next;}
         }
     }
     return best;

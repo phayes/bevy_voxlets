@@ -13,6 +13,7 @@ use bytemuck::{Pod, Zeroable};
 use std::collections::{HashMap, HashSet};
 use wgpu::{Buffer, BufferUsages, util::DeviceExt};
 mod index;
+mod shadow;
 mod storage;
 use storage::Field;
 #[cfg(feature = "cut-study")]
@@ -112,7 +113,11 @@ pub(crate) fn extract(
 struct GpuInstance {
     model: [f32; 16],
     inv: [f32; 16],
-    old: [f32; 16],
+    // Three affine rows leave room for a precomputed sampling anchor.
+    old: [[f32; 4]; 3],
+    shift: u32,
+    nearest: f32,
+    _padding: [u32; 2],
     rect: [f32; 4],
     lower: [f32; 3],
     edge: f32,
@@ -123,13 +128,16 @@ struct GpuInstance {
     material: [u32; 2],
 }
 impl Placement {
-    fn gpu(&self, l: &Level, rect: [f32; 4], mix: u32, phase: u32) -> GpuInstance {
+    fn gpu(&self, l: &Level, proxy: Proxy, mix: u32, phase: u32, shift: u32) -> GpuInstance {
         let g = l.grid();
         GpuInstance {
             model: self.model.to_cols_array(),
             inv: self.inv.to_cols_array(),
-            old: self.old.to_cols_array(),
-            rect,
+            old: std::array::from_fn(|i| self.old.row(i).to_array()),
+            shift,
+            nearest: proxy.nearest,
+            _padding: [0; 2],
+            rect: proxy.rect,
             lower: g.lower.to_array(),
             edge: g.edge,
             dims: g.dims.to_array(),
@@ -189,6 +197,8 @@ struct Resident {
 #[derive(Resource, Default)]
 pub(crate) struct Cache {
     index: index::Storage,
+    pub shadows: shadow::Shadows,
+    auto_lists: HashSet<Entity>,
     arena: Option<storage::Arena>,
     pub method: VoxletExperiment,
     pub settings: VoxletSettings,
@@ -202,6 +212,12 @@ pub(crate) struct Cache {
 pub struct VoxletStats {
     /// Views actually rendered with a shared index. Zero on fallback.
     pub indexed_views: usize,
+    /// Largest sum of clipped proxy areas divided by view area, before streaming.
+    pub max_projected_layers: f32,
+    /// Light views reusing a completed depth layer this frame.
+    pub cached_shadow_views: usize,
+    /// Extra depth layer bytes, separate from immutable field residency.
+    pub shadow_cache_bytes: usize,
     /// Requested views that had to use regular draws.
     pub index_fallback_views: usize,
     /// Extra indexed field copies. Zero when indexed views share the resident ranges.
@@ -284,14 +300,20 @@ fn select(
         })
         .unwrap_or(0)
 }
-fn bounds(clip: Mat4, g: Grid, size: Vec2) -> Option<[f32; 4]> {
-    let lo = g.lower;
-    let hi = g.upper();
+struct Proxy {
+    rect: [f32; 4],
+    nearest: f32,
+}
+fn bounds(clip: Mat4, g: Grid, size: Vec2) -> Option<Proxy> {
+    project_bounds(clip, g.lower, g.upper(), size)
+}
+fn project_bounds(clip: Mat4, lo: Vec3, hi: Vec3, size: Vec2) -> Option<Proxy> {
     let mut min = Vec2::splat(f32::INFINITY);
     let mut max = Vec2::splat(f32::NEG_INFINITY);
     let mut behind = true;
     let mut outside = true;
     let mut crosses = false;
+    let mut nearest = 0f32;
     for z in [lo.z, hi.z] {
         for y in [lo.y, hi.y] {
             for x in [lo.x, hi.x] {
@@ -302,7 +324,9 @@ fn bounds(clip: Mat4, g: Grid, size: Vec2) -> Option<[f32; 4]> {
                     crosses = true;
                     continue;
                 }
-                let xy = p.truncate().truncate() / p.w;
+                let ndc = p.truncate() / p.w;
+                nearest = nearest.max(ndc.z);
+                let xy = ndc.xy();
                 min = min.min(xy);
                 max = max.max(xy);
             }
@@ -312,12 +336,19 @@ fn bounds(clip: Mat4, g: Grid, size: Vec2) -> Option<[f32; 4]> {
         return None;
     }
     if crosses {
-        return Some([-1., -1., 1., 1.]);
+        return Some(Proxy {
+            rect: [-1., -1., 1., 1.],
+            nearest: 1.,
+        });
     }
     let pad = Vec2::splat(4.) / size;
     min = (min - pad).max(Vec2::NEG_ONE);
     max = (max + pad).min(Vec2::ONE);
-    min.cmplt(max).all().then_some([min.x, min.y, max.x, max.y])
+    // Conservative reverse-Z upper bound including arithmetic at a face.
+    min.cmplt(max).all().then_some(Proxy {
+        rect: [min.x, min.y, max.x, max.y],
+        nearest: (nearest + 0.00002).min(1.),
+    })
 }
 
 // At 2:1 spacing the ±20% transition windows are disjoint.
@@ -340,10 +371,37 @@ fn blend(count: usize, edge: impl Fn(usize) -> f32, scale: f32, error: f32) -> (
     (0, 0)
 }
 
+fn sample_mode(settings: VoxletSettings, shadow: bool, jitter: bool, frame: u32) -> (u32, bool) {
+    if shadow {
+        return (0, true);
+    }
+    match settings.sampling_for(jitter) {
+        VoxletSampling::Temporal => (frame, false),
+        VoxletSampling::Instance => (0, true),
+        _ => (0, false),
+    }
+}
+
+// Use the shared grid origin even when upper padding changes between mips.
+// Signed screen positions wrap just like the shader's pixel hash.
+fn pixel_shift(clip: Mat4, grid: Grid, viewport: UVec4) -> u32 {
+    let a = clip * grid.lower.extend(1.);
+    if a.w <= 1e-5 {
+        return 0;
+    }
+    let uv = a.xy() / a.w * Vec2::new(0.5, -0.5) + 0.5;
+    let p = (viewport.xy().as_vec2() + uv * viewport.zw().as_vec2())
+        .floor()
+        .as_ivec2();
+    (p.x as u32).wrapping_add(65537u32.wrapping_mul(p.y as u32))
+}
+
 struct Request {
     index: usize,
     view: Entity,
     requested: usize,
+    phase: u32,
+    shift: u32,
     cut: u32,
     shadow: bool,
     clip: Mat4,
@@ -371,7 +429,12 @@ fn cut_band(scale: f32, old: Option<usize>) -> usize {
 type Views<'w, 's> = Query<
     'w,
     's,
-    (Entity, &'static ExtractedView, Has<ShadowView>),
+    (
+        Entity,
+        &'static ExtractedView,
+        Has<ShadowView>,
+        Has<TemporalJitter>,
+    ),
     Or<(With<Camera3d>, With<ShadowView>)>,
 >;
 
@@ -387,6 +450,7 @@ pub(crate) fn prepare(
     let dev = device.wgpu_device();
     let cache = &mut *cache;
     cache.index.recycle(&mut cache.draws);
+    cache.auto_lists.clear();
     cache.method = scene.method;
     cache.settings = scene.settings;
     #[cfg(feature = "cut-study")]
@@ -401,18 +465,8 @@ pub(crate) fn prepare(
         let phase = trial.phase;
         trial.phase = trial.phase.wrapping_add(1);
         if let Some(fixed) = &trial.fixed {
-            fixed.draws(
-                if scene.settings.temporal_sampling {
-                    phase
-                } else {
-                    0
-                },
-                &scene,
-                cache,
-                &views,
-                &mut stats,
-                dev,
-            );
+            cache.shadows = default();
+            fixed.draws(phase, &scene, cache, &views, &mut stats, dev);
             return;
         }
         phase
@@ -451,11 +505,17 @@ pub(crate) fn prepare(
     let mut wanted = HashSet::new();
     let mut parents = HashSet::new();
     let mut cut_fields = HashSet::new();
-    for (view_id, view, shadow) in &views {
+    for (view_id, view, shadow, jitter) in &views {
         let size = Vec2::new(view.viewport.z as f32, view.viewport.w as f32);
         if size.min_element() <= 0. {
             continue;
         }
+        let automatic = scene.method == VoxletExperiment::Off
+            && scene.settings.for_view(shadow) == VoxletTraversal::Auto;
+        let first = requests.len();
+        let mut area = 0.;
+        let (phase, anchored) = sample_mode(scene.settings, shadow, jitter, phase);
+        let bias = scene.settings.lod_scale(shadow);
         let vp = view
             .clip_from_world
             .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse());
@@ -467,7 +527,7 @@ pub(crate) fn prepare(
             let levels = scene.assets[&item.id].data().levels();
             let grid = levels[0].grid();
             let centre = (grid.lower + grid.upper()) * 0.5;
-            let scale = pixel_scale(clip, size, (clip * centre.extend(1.)).w);
+            let scale = pixel_scale(clip, size, (clip * centre.extend(1.)).w) * bias;
             let choice = (view.retained_view_entity, item.entity);
             let (requested, cut) = if item.blend {
                 blend(levels.len(), |i| levels[i].grid().edge, scale, item.error)
@@ -482,9 +542,13 @@ pub(crate) fn prepare(
                     0,
                 )
             };
-            if bounds(clip, levels[requested].grid(), size).is_none() {
+            let Some(Proxy {
+                rect: [x, y, z, w], ..
+            }) = bounds(clip, levels[requested].grid(), size)
+            else {
                 continue;
-            }
+            };
+            area += (z - x) * (w - y) * 0.25;
             cache.choices.insert(choice, requested);
             pins.insert((item.id, levels.len() - 1));
             wanted.insert((item.id, requested));
@@ -515,11 +579,21 @@ pub(crate) fn prepare(
                 index,
                 view: view_id,
                 requested,
+                phase,
+                shift: if anchored {
+                    pixel_shift(clip, grid, view.viewport)
+                } else {
+                    0
+                },
                 cut,
                 shadow,
                 clip,
                 size,
             });
+        }
+        stats.max_projected_layers = stats.max_projected_layers.max(area);
+        if automatic && index::auto_lists(requests.len() - first, area) {
+            cache.auto_lists.insert(view_id);
         }
     }
     // Coarse fallbacks are mandatory. Admit refinement by increasing cost,
@@ -726,11 +800,19 @@ pub(crate) fn prepare(
                 0
             };
             let g = l.grid();
-            let Some(rect) = bounds(r.clip, g, r.size) else {
-                continue;
-            };
             let cuts = matches!(layout, Layout::Cuts(_))
                 && scene.settings.for_view(r.shadow) == VoxletTraversal::Cuts;
+            let proxy = if cuts || matches!(layout, Layout::Clusters(_)) {
+                bounds(r.clip, g, r.size)
+            } else {
+                scene.assets[&item.id]
+                    .1
+                    .occupied_bounds(k)
+                    .and_then(|(lo, hi)| project_bounds(r.clip, lo, hi, r.size))
+            };
+            let Some(proxy) = proxy else {
+                continue;
+            };
             let terminal = k + 1 == levels.len();
             let missing = !terminal
                 && matches!(layout,Layout::Cuts(t)|Layout::Clusters(t) if t>0.)
@@ -777,18 +859,12 @@ pub(crate) fn prepare(
             batches
                 .entry((r.view, (item.id, k)))
                 .or_default()
-                .push(item.gpu(
-                    l,
-                    rect,
-                    mix,
-                    if scene.settings.temporal_sampling {
-                        phase
-                    } else {
-                        0
-                    },
-                ));
+                .push(item.gpu(l, proxy, mix, r.phase, r.shift));
         }
     }
+    cache
+        .shadows
+        .prepare(&scene, &views, &mut batches, &mut stats, dev);
     index::prepare(cache, &mut batches, &views, &mut stats, dev, &queue);
     for ((view, key), items) in batches {
         let resident = &cache.buffers[&key];
@@ -886,6 +962,25 @@ pub(crate) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proxy_covers_near_plane_and_shift_wraps_offscreen() {
+        let g = Grid {
+            lower: Vec3::new(-1.5, -0.5, -0.5),
+            edge: 0.25,
+            dims: UVec3::splat(4),
+        };
+        let vp = UVec4::new(2, 3, 100, 200);
+        let anchor = pixel_shift(Mat4::IDENTITY, g, vp);
+        assert_eq!(anchor, (-23i32 + 153 * 65537) as u32);
+        let mut projection = Mat4::IDENTITY;
+        projection.z_axis.w = 1.;
+        projection.w_axis.w = 0.;
+        let proxy = bounds(projection, g, vp.zw().as_vec2()).unwrap();
+        assert_eq!(proxy.nearest, 1.);
+        assert_eq!(proxy.rect, [-1., -1., 1., 1.]);
+        assert_eq!(size_of::<GpuInstance>(), 256);
+    }
+
     #[test]
     fn cuts_refine_at_the_limit_but_require_a_margin_to_coarsen() {
         assert_eq!(cut_band(0.5, None), 1);

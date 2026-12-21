@@ -9,7 +9,7 @@ and alpha-masked cards.
 **Status** · The first implementation runs on Metal. See the
 [implementation guide and measurements](docs/implementation.md) for
 limitations, timing results and reproduction commands. The render path
-targets desktop deferred cameras with TAA. It has no meshlet dependency.
+targets desktop deferred cameras with or without TAA. It has no meshlet dependency.
 
 ## Run the examples
 
@@ -194,8 +194,9 @@ cargo run --release --locked --example grove -- \
 ### Compare traversal methods
 
 `tree`, `grove` and `forest` accept the same `--method` choices. `auto`
-currently selects direct per-instance drawing with camera depth clipping.
-Try `instance`, `lists`, `query` or `cuts` on the same asset. Add
+checks projected overlap and placement count in each view. Camera depth
+clipping is enabled independently. Try `instance`, `lists`, `query` or
+`cuts` on the same asset. Add
 `--no-depth-clip` to disable clipping or `--scene-shadows` to apply the
 chosen traversal to shadow views too. Ray queries need device support.
 
@@ -205,6 +206,12 @@ cargo run --release --locked --example forest -- --method query --scene-shadows
 cargo run --release --locked --example tree -- --method cuts --midpoint --wind
 cargo run --release --locked --example grove -- --gratings stack --spacing 1.3 --method lists
 ```
+
+Try `--sampling instance` to keep the noise pattern attached to each
+placement during a pan. With `--sampling auto` a jittered camera uses
+temporal sampling. Use `--shadow-lod-bias 1` to try one coarser light mip
+or `--no-shadow-cache` to compare freshly traced shadows. Both switches
+leave the camera's LOD policy alone.
 
 The grating control needs no external assets. Replace `stack` with `side`
 to arrange the same 64 panels side by side. The [traversal guide](docs/scene-traversal.md)

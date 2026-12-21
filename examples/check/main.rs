@@ -242,6 +242,8 @@ fn main() -> Result<()> {
     world.insert_resource(DirectionalLightShadowMap {
         size: SIDE as usize,
     });
+    world.resource_mut::<VoxletSettings>().shadow_cache = ShadowCache::Off;
+    world.resource_mut::<VoxletSettings>().sampling = VoxletSampling::Temporal;
     world.resource_mut::<VoxletSettings>().temporal_sampling = false;
     let target = world
         .resource_mut::<Assets<Image>>()
@@ -339,6 +341,127 @@ fn main() -> Result<()> {
             );
         }
     }
+    // No TAA on this orthographic camera. Panning by eight physical
+    // pixels must translate each object's optical sample by eight pixels.
+    {
+        let mut s = app.world_mut().resource_mut::<VoxletSettings>();
+        s.temporal_sampling = true;
+        s.sampling = VoxletSampling::Auto;
+    }
+    app.update();
+    let anchored = read()?;
+    app.world_mut()
+        .get_mut::<Transform>(camera)
+        .unwrap()
+        .translation
+        .x += 8. / SIDE as f32;
+    app.update();
+    let pan = read()?;
+    for (before, after) in anchored
+        .as_chunks::<{ SIDE as usize }>()
+        .0
+        .iter()
+        .zip(pan.as_chunks::<{ SIDE as usize }>().0.iter())
+    {
+        for (a, b) in before[8..].iter().zip(after) {
+            ensure!(
+                a[0] == b[0],
+                "static optical sample changed on an integral pan"
+            );
+        }
+    }
+    app.world_mut()
+        .get_mut::<Transform>(camera)
+        .unwrap()
+        .translation
+        .x = 0.;
+    {
+        let mut s = app.world_mut().resource_mut::<VoxletSettings>();
+        s.temporal_sampling = false;
+        s.sampling = VoxletSampling::Temporal;
+        s.shadow_cache = ShadowCache::Auto;
+    }
+    let status = |app: &App| *app.sub_app(RenderApp).world().resource::<VoxletStats>();
+    for method in [VoxletTraversal::PerInstance, VoxletTraversal::TileLists] {
+        select(&mut app, method, true);
+        app.update();
+        let fresh = read()?;
+        for _ in 0..2 {
+            app.update();
+        }
+        let state = status(&app);
+        ensure!(
+            state.cached_shadow_views == 1
+                && state.shadow_cache_bytes == 4 * (SIDE * SIDE) as usize,
+            "layer not reused {state:?}"
+        );
+        ensure!(
+            read()?.iter().zip(&fresh).all(|(x, y)| x[4] == y[4]),
+            "cached depth changed a sample on {method:?}"
+        );
+        // Same handle and dimensions, new field allocation.
+        app.world_mut()
+            .resource_mut::<Assets<VoxletAsset>>()
+            .insert(asset.id(), slab())
+            .unwrap();
+        app.update();
+        ensure!(status(&app).cached_shadow_views == 0);
+        app.update();
+        app.update();
+        ensure!(status(&app).cached_shadow_views == 1);
+        app.world_mut().get_mut::<Voxlet>(b).unwrap().cast_shadows = false;
+        app.update();
+        ensure!(status(&app).cached_shadow_views == 0);
+        let removed = read()?;
+        ensure!(
+            removed
+                .iter()
+                .zip(&first)
+                .all(|(x, y)| (x[4] == 0.) == (y[4] == 0.)),
+            "stale removed caster"
+        );
+        app.world_mut().get_mut::<Voxlet>(b).unwrap().cast_shadows = true;
+    }
+    app.world_mut()
+        .resource_mut::<VoxletSettings>()
+        .shadow_lod_bias = 8.;
+    app.update();
+    let state = status(&app);
+    ensure!(
+        state.shadow_level == Some(1) && state.camera_level == Some(0),
+        "biased {state:?}"
+    );
+    {
+        let mut s = app.world_mut().resource_mut::<VoxletSettings>();
+        s.shadow_lod_bias = 0.;
+        s.shadow_cache = ShadowCache::Off;
+    }
+    // Full-viewport copies exceed the 32 inline IDs first, then exhaust
+    // 48 nodes per tile. Both the spill path and fallback must draw all IDs.
+    let mut dense = vec![];
+    for n in [40, 96] {
+        while dense.len() < n {
+            let j = dense.len() as u32;
+            dense.push(spawn(app.world_mut(), 4000 + j, 0.02 * j as f32));
+        }
+        select(&mut app, VoxletTraversal::PerInstance, true);
+        app.update();
+        let expected = read()?;
+        select(&mut app, VoxletTraversal::TileLists, true);
+        app.update();
+        ensure!(status(&app).indexed_views == 2);
+        ensure!(
+            read()?
+                .iter()
+                .zip(&expected)
+                .all(|(x, y)| x[..4] == y[..4] && x[5..] == y[5..]),
+            "tile spill or overflow lost a hit at {n} copies"
+        );
+    }
+    for id in dense {
+        app.world_mut().despawn(id);
+    }
+    println!("Anchored pan, cached shadows, independent light LOD and GPU list overflow passed.");
     for m in indexed.iter().copied().chain([VoxletTraversal::Auto]) {
         select(&mut app, m, true);
         for sparse in [false, true] {

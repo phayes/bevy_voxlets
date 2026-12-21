@@ -20,7 +20,7 @@ use bevy::{
     core_pipeline::prepass::{DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass},
     mesh::MeshTag,
     prelude::*,
-    render::{ExtractSchedule, Render, RenderApp, RenderSystems},
+    render::{ExtractSchedule, Render, RenderApp, RenderSystems, camera::TemporalJitter},
     transform::TransformSystems,
 };
 pub use prepare::VoxletStats;
@@ -244,8 +244,7 @@ impl NearFoliage {
 /// use the same ownership, shading, motion and first-hit contract.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VoxletTraversal {
-    /// Currently uses direct per-instance draws on all devices. An exposed
-    /// ray query API alone does not establish dedicated traversal hardware.
+    /// Choose GPU tile lists for large overlapping views, direct draws elsewhere.
     #[default]
     Auto,
     /// One rasterized bound per instance. Depth testing picks the winner.
@@ -258,6 +257,31 @@ pub enum VoxletTraversal {
     Cuts,
 }
 
+/// Sampling policy for camera rays and SGGX normals. Light views always
+/// freeze the phase. Near mesh handoff uses a matching screen-space mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoxletSampling {
+    /// Use temporal sampling on jittered views, instance anchoring elsewhere.
+    #[default]
+    Auto,
+    /// Advance the stochastic sequence every frame.
+    Temporal,
+    /// Translate the pattern with the projected instance origin.
+    Instance,
+    /// Fixed screen coordinates for comparisons and capture.
+    Screen,
+}
+
+/// Reuse of voxel-only depth for unchanged light views.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShadowCache {
+    /// Admit a layer after two consecutive identical projections and caster sets.
+    #[default]
+    Auto,
+    /// Draw directly into Bevy's shadow attachment every frame.
+    Off,
+}
+
 /// GPU level residency and traversal. Coarsest levels remain pinned for visible assets.
 /// The limits are soft for pinned levels. A single oversized refinement can
 /// progress on an otherwise idle frame. Zero upload bytes pauses refinement.
@@ -267,6 +291,13 @@ pub struct VoxletSettings {
     pub traversal: VoxletTraversal,
     /// Independent traversal policy for light views.
     pub shadow_traversal: VoxletTraversal,
+    /// Sampling policy for camera views.
+    pub sampling: VoxletSampling,
+    /// Additional shadow mip bias in octaves. Positive selects coarser
+    /// shadow levels without changing the camera or mesh transition.
+    pub shadow_lod_bias: f32,
+    /// Cache static light layers independently of traversal.
+    pub shadow_cache: ShadowCache,
     /// Shorten primary rays to this frame's opaque prepass depth.
     pub opaque_depth_clipping: bool,
     /// Maximum projected error for coarse substitutions with Cuts.
@@ -278,7 +309,7 @@ pub struct VoxletSettings {
     pub sparse_directory: bool,
     pub upload_bytes_per_frame: usize,
     pub resident_bytes: usize,
-    /// Freeze the stochastic sequence for debugging or cameras without TAA.
+    /// Set false for fixed screen-space debug captures, overriding `sampling`.
     pub temporal_sampling: bool,
 }
 impl Default for VoxletSettings {
@@ -286,6 +317,9 @@ impl Default for VoxletSettings {
         Self {
             traversal: VoxletTraversal::Auto,
             shadow_traversal: VoxletTraversal::Auto,
+            sampling: VoxletSampling::Auto,
+            shadow_lod_bias: 0.,
+            shadow_cache: ShadowCache::Auto,
             opaque_depth_clipping: true,
             cut_tolerance: 0.,
             encoding: VoxletEncoding::Original,
@@ -299,14 +333,27 @@ impl Default for VoxletSettings {
 
 impl VoxletSettings {
     fn for_view(self, shadow: bool) -> VoxletTraversal {
-        let method = if shadow {
+        if shadow {
             self.shadow_traversal
         } else {
             self.traversal
-        };
-        match method {
-            VoxletTraversal::Auto => VoxletTraversal::PerInstance,
+        }
+    }
+    fn sampling_for(self, jitter: bool) -> VoxletSampling {
+        if !self.temporal_sampling {
+            return VoxletSampling::Screen;
+        }
+        match self.sampling {
+            VoxletSampling::Auto if jitter => VoxletSampling::Temporal,
+            VoxletSampling::Auto => VoxletSampling::Instance,
             other => other,
+        }
+    }
+    fn lod_scale(self, shadow: bool) -> f32 {
+        if shadow && self.shadow_lod_bias.is_finite() {
+            (-self.shadow_lod_bias.clamp(-32., 32.)).exp2()
+        } else {
+            1.
         }
     }
 }
@@ -345,7 +392,12 @@ impl Plugin for VoxletsPlugin {
 type HandoffCameras<'w, 's> = Query<
     'w,
     's,
-    (&'static Camera, &'static GlobalTransform, &'static Msaa),
+    (
+        &'static Camera,
+        &'static GlobalTransform,
+        &'static Msaa,
+        Has<TemporalJitter>,
+    ),
     (
         With<Camera3d>,
         With<DeferredPrepass>,
@@ -391,7 +443,7 @@ fn handoff(
             continue;
         };
         let projected = (|| {
-            let (camera, cam, msaa) = cameras.get(pair.camera).ok()?;
+            let (camera, cam, msaa, _) = cameras.get(pair.camera).ok()?;
             if !camera.is_active || *msaa != Msaa::Off {
                 return None;
             }
@@ -412,7 +464,9 @@ fn handoff(
             }
             let tag = if partial(share) {
                 NearFoliage::tag(share, vox.instance_seed(entity))
-                    | u32::from(settings.temporal_sampling)
+                    | u32::from(cameras.get(pair.camera).is_ok_and(|(_, _, _, jitter)| {
+                        settings.sampling_for(jitter) == VoxletSampling::Temporal
+                    }))
             } else {
                 0
             };
@@ -449,6 +503,22 @@ fn handoff(
 mod tests {
     use super::*;
 
+    #[test]
+    fn automatic_sampling_is_view_local_and_shadow_bias_is_independent() {
+        let mut s = VoxletSettings::default();
+        assert_eq!(s.sampling_for(false), VoxletSampling::Instance);
+        assert_eq!(s.sampling_for(true), VoxletSampling::Temporal);
+        s.sampling = VoxletSampling::Temporal;
+        assert_eq!(s.sampling_for(false), VoxletSampling::Temporal);
+        s.temporal_sampling = false;
+        assert_eq!(s.sampling_for(true), VoxletSampling::Screen);
+        assert_eq!(s.lod_scale(true), 1.);
+        s.shadow_lod_bias = 1.;
+        assert_eq!(s.lod_scale(false), 1.);
+        assert_eq!(s.lod_scale(true), 0.5);
+        s.shadow_lod_bias = f32::NAN;
+        assert_eq!(s.lod_scale(true), 1.);
+    }
     #[test]
     fn automatic_handoff_uses_the_finest_cell() {
         let mut p = NearFoliage::for_camera(Entity::PLACEHOLDER, Entity::PLACEHOLDER);

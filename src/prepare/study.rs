@@ -268,7 +268,7 @@ impl Fixed {
             return;
         }
         let l = &self.asset.data().levels()[self.base];
-        for (id, view, shadow) in views {
+        for (id, view, shadow, jitter) in views {
             let size = view.viewport.zw().as_vec2();
             if size.min_element() <= 0. {
                 continue;
@@ -276,11 +276,20 @@ impl Fixed {
             let vp = view.clip_from_world.unwrap_or_else(|| {
                 view.clip_from_view * view.world_from_view.to_matrix().inverse()
             });
+            let (phase, anchored) = sample_mode(scene.settings, shadow, jitter, phase);
             let items: Vec<_> = scene
                 .instances
                 .iter()
                 .filter(|i| !shadow || i.shadows)
-                .filter_map(|i| Some(i.gpu(l, bounds(vp * i.model, l.grid(), size)?, 0, phase)))
+                .filter_map(|i| {
+                    let clip = vp * i.model;
+                    let shift = if anchored {
+                        pixel_shift(clip, l.grid(), view.viewport)
+                    } else {
+                        0
+                    };
+                    Some(i.gpu(l, bounds(clip, l.grid(), size)?, 0, phase, shift))
+                })
                 .collect();
             if items.is_empty() {
                 continue;
