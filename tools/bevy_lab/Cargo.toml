@@ -1,0 +1,31 @@
+[package]
+name = "voxlets_bevy_lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Headless Bevy GPU comparisons for bevy_voxlets"
+
+# Keep the GPU toolchain optional for the CPU reference.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+bevy_app = "0.20.1"
+bevy_ecs = "0.20.1"
+bevy_render = "0.20.1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+glam = "0.34"
+pollster = "1"
+serde_json = "1"
+voxlets_reference = { path = "../reference" }
+wgpu = { version = "30", default-features = false, features = ["wgsl"] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.voxlets_reference]
+opt-level = 3
+
+[profile.dev.package.voxlets_bevy_lab]
+opt-level = 2

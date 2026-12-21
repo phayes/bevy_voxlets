@@ -27,7 +27,13 @@ pub fn anchored(grid: Lattice, ray: Ray, seed: u32) -> u64 {
 
 impl<K: Rate> Field<K> {
     pub fn sample(&self, ray: Ray, key: u64) -> (Sample, u32) {
-        let mut budget = -(-random(key)).ln_1p();
+        self.sample_draws(ray, random(key), random(key ^ 0x632be59bd9b4e019))
+    }
+
+    /// External uniform draws allow the CPU to replay the GPU's exact stream.
+    pub fn sample_draws(&self, ray: Ray, extinction: f64, material: f64) -> (Sample, u32) {
+        debug_assert!((0.0..1.0).contains(&extinction) && (0.0..1.0).contains(&material));
+        let mut budget = -(-extinction).ln_1p();
         let mut result = Sample::Sky;
         let mut steps = 0;
         self.grid.walk(ray, |id, a, b| {
@@ -36,7 +42,7 @@ impl<K: Rate> Field<K> {
             let rate = k.per_metre(ray.direction);
             let tau = rate * (b - a);
             if budget < tau {
-                let layer = if random(key ^ 0x632be59bd9b4e019) < f64::from(rear) {
+                let layer = if material < f64::from(rear) {
                     Layer::Rear
                 } else {
                     Layer::Foliage

@@ -40,7 +40,7 @@ impl Lattice {
         Ok(())
     }
 
-    pub fn len(self) -> usize {
+    pub fn cell_count(self) -> usize {
         self.dims.element_product() as usize
     }
 

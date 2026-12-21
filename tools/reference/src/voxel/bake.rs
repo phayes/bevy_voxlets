@@ -136,11 +136,11 @@ impl Spec {
     pub fn collect(self, scene: &Scene, mut log: impl Write) -> Result<(Observations, Vec<Value>)> {
         self.grid.validate()?;
         ensure!((1..=64).contains(&self.samples), "invalid sample grid");
-        let mut cells = vec![Cell::default(); self.grid.len()];
+        let mut cells = vec![Cell::default(); self.grid.cell_count()];
         let mut reports = Vec::new();
         for axis in 0..3 {
             let depth = self.grid.dims[axis];
-            let count = self.grid.len() as u32 / depth;
+            let count = self.grid.cell_count() as u32 / depth;
             ensure!(
                 count.checked_mul(self.trials()).is_some(),
                 "probe id overflow"
@@ -239,7 +239,7 @@ impl Observations {
         ensure!((1..=64).contains(&spec.samples), "invalid sample count");
         let data = fs::read(dir.join("cells.u32le"))?;
         ensure!(
-            data.len() == spec.grid.len() * 16
+            data.len() == spec.grid.cell_count() * 16
                 && manifest["cells_sha256"] == format!("{:x}", Sha256::digest(&data)),
             "invalid or mismatched cell file"
         );

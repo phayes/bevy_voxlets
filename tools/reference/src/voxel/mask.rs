@@ -32,7 +32,7 @@ fn address(dims: UVec3, p: UVec3) -> (usize, u64) {
 impl<T: Copy> Packed<T> {
     pub fn build(grid: Lattice, mut entry: impl FnMut(usize) -> Option<T>) -> Result<Self> {
         ensure!(grid.dims % 4 == UVec3::ZERO, "mask requires padded blocks");
-        let mut masks = vec![0u64; grid.len() / 64];
+        let mut masks = vec![0u64; grid.cell_count() / 64];
         let mut starts = Vec::with_capacity(masks.len());
         let mut payload = Vec::new();
         let blocks = grid.dims / 4;
@@ -59,6 +59,19 @@ impl<T: Copy> Packed<T> {
             starts: starts.into_boxed_slice(),
             payload: payload.into_boxed_slice(),
         })
+    }
+
+    /// Upload order for the probe shader. Each block header occupies three
+    /// 32-bit words. Payload indices count records, not individual words.
+    pub fn words<const N: usize>(&self, encode: impl Fn(T) -> [u32; N]) -> Vec<u32> {
+        let mut words = Vec::with_capacity(self.masks.len() * 3 + self.payload.len() * N);
+        for (&bits, &base) in self.masks.iter().zip(&self.starts) {
+            words.extend([bits as u32, (bits >> 32) as u32, base]);
+        }
+        for &record in &self.payload {
+            words.extend(encode(record));
+        }
+        words
     }
 
     pub fn bytes(&self) -> usize {

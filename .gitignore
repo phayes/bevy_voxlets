@@ -1,5 +1,6 @@
 # Rust build output
 /target/
+/tools/bevy_lab/target/
 
 # Local test models and bake output
 /assets/local/

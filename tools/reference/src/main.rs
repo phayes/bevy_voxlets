@@ -1,18 +1,7 @@
 //! Standalone reference tool. No Bevy renderer, window or GPU required.
-mod analytic;
-mod branch;
-mod bvh;
-mod capture;
-mod film;
-mod ray;
-mod scene;
-#[cfg(test)]
-mod tests;
-mod tree;
-mod voxel;
-
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use voxlets_reference::{analytic, branch, tree, voxel};
 
 #[derive(Parser)]
 #[command(about, version)]

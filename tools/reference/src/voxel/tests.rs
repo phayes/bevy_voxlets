@@ -179,7 +179,7 @@ fn integrated_slab_depth_and_transmission_survive_clipping_and_subdivision() {
         for rate in [0., 1e-7_f32, 0.5, 1000.] {
             let f = Field {
                 grid,
-                data: Storage::Dense(vec![(rate, 0.25); grid.len()]),
+                data: Storage::Dense(vec![(rate, 0.25); grid.cell_count()]),
             };
             let (p, _) = f.integrate(ray, |_| {});
             let tau = 0.75 * f64::from(rate);
@@ -275,7 +275,7 @@ fn fixed_line_and_budget_survive_translation_clipping_and_subdivision() {
     );
     let f = |n| Field {
         grid: unit(n),
-        data: Storage::Dense(vec![(1.5_f32, 0.3); unit(n).len()]),
+        data: Storage::Dense(vec![(1.5_f32, 0.3); unit(n).cell_count()]),
     };
     let (single, many) = (f(1), f(11));
     for key in 0..1024 {
@@ -308,7 +308,7 @@ fn compact_rank_across_word_and_block_boundaries() {
     };
     let mut obs = Observations {
         spec,
-        cells: vec![Cell::default(); grid.len()],
+        cells: vec![Cell::default(); grid.cell_count()],
     };
     for (p, rear) in [
         ([0, 0, 0], 0),
@@ -368,7 +368,7 @@ fn frozen_threshold_uses_one_draw_per_cell_and_no_runtime_noise() {
                 count: UVec3::ONE,
                 rear: 0
             };
-            grid.len()
+            grid.cell_count()
         ],
     };
     let a = Mask::new(&obs, Some(27)).unwrap();
@@ -377,7 +377,7 @@ fn frozen_threshold_uses_one_draw_per_cell_and_no_runtime_noise() {
     assert_eq!(Mask::new(&obs, None).unwrap().occupied(), 0);
     assert!((900..1150).contains(&a.occupied()));
     let material = |m: &Mask| {
-        (0..grid.len())
+        (0..grid.cell_count())
             .map(|i| m.material(grid.coords(i)))
             .collect::<Vec<_>>()
     };
@@ -395,7 +395,7 @@ fn pack_preserves_fitted_coefficients_and_empty_voxels() {
     };
     let mut obs = Observations {
         spec,
-        cells: vec![Cell::default(); grid.len()],
+        cells: vec![Cell::default(); grid.cell_count()],
     };
     for (i, c) in obs.cells.iter_mut().enumerate().step_by(7) {
         c.count = UVec3::new((i % 5) as u32, 1, 4);
@@ -404,7 +404,20 @@ fn pack_preserves_fitted_coefficients_and_empty_voxels() {
     let dense = Field::<f32>::new(&obs);
     let packed = Field::<f32>::sparse(&obs).unwrap();
     assert_eq!(packed.bytes(), 12 * 8 + 8 * 512_usize.div_ceil(7));
-    for i in 0..grid.len() {
+    for i in 0..grid.cell_count() {
         assert_eq!(dense.cell(i), packed.cell(i));
     }
+}
+
+#[test]
+fn shader_headers_address_both_halves_and_next_payload() {
+    let grid = unit(8);
+    let packed = super::mask::Packed::build(grid, |i| {
+        let p = grid.coords(i);
+        (p == UVec3::ZERO || p == UVec3::splat(3) || p == UVec3::new(4, 0, 0)).then_some(i as u32)
+    })
+    .unwrap();
+    let words = packed.words(|v| [v]);
+    assert_eq!(&words[..6], &[1, 1 << 31, 0, 1, 0, 2]);
+    assert_eq!(&words[24..], &[0, 219, 4]);
 }
