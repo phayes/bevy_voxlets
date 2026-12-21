@@ -120,9 +120,10 @@ cargo run --release --locked -- tree assets/local/rami/PISY5.glb \
 `--samples` is per axis. `--span` is the view height in metres. The camera
 is 50 m from its centre with a 100 m far limit. Use `tree --help` for
 motion and view options. The loader expects the named, opaque, double-sided
-RAMI primitives. Before loading masked cards, add UV sampling at the
-intersection acceptance step. Rejecting a candidate there leaves the depth
-limit unchanged so the ray can hit a surface behind it.
+RAMI primitives. [Stage 4 cards](stage4.md#the-card-result-changes-the-bake)
+use a separate loader. `Scene::with_coverage` tests UV coverage before
+shortening the search interval, so both camera and bake rays can find
+a leaf behind a rejected intersection.
 
 ## Read a capture
 

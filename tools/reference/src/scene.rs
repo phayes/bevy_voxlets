@@ -13,12 +13,6 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    // The loader currently admits only two-sided opaque primitives. A future
-    // cutout test here must use the same UV and cutoff rules on both paths.
-    fn accepts(&self, _hit: Hit) -> bool {
-        true
-    }
-
     pub fn quad(layer: Layer, p: DVec3, u: DVec3, v: DVec3) -> Self {
         Self {
             layer,
@@ -58,6 +52,7 @@ pub struct Scene {
     mesh_trees: Vec<Bvh>,
     world_to_local: Vec<DAffine3>,
     instance_tree: Bvh,
+    coverage: Option<Box<dyn Fn(Hit) -> bool + Send + Sync>>,
 }
 
 impl Scene {
@@ -92,7 +87,19 @@ impl Scene {
             mesh_trees,
             world_to_local,
             instance_tree: Bvh::new(boxes),
+            coverage: None,
         }
+    }
+
+    /// Install one cutout predicate for primary, light and paired bake rays.
+    /// Rejected hits never shorten the BVH search interval.
+    pub fn with_coverage(mut self, test: impl Fn(Hit) -> bool + Send + Sync + 'static) -> Self {
+        self.coverage = Some(Box::new(test));
+        self
+    }
+
+    fn accepts(&self, hit: Hit) -> bool {
+        self.coverage.as_ref().is_none_or(|test| test(hit))
     }
 
     pub fn bounds(&self) -> Option<Bounds> {
@@ -148,8 +155,8 @@ impl Scene {
 
     pub fn hits(&self, ray: Ray, output: &mut Vec<Hit>) {
         output.clear();
-        self.visit(ray, |mesh, hit, _| {
-            if mesh.accepts(hit) {
+        self.visit(ray, |_, hit, _| {
+            if self.accepts(hit) {
                 output.push(hit);
             }
         });
@@ -172,7 +179,7 @@ impl Scene {
             {
                 return;
             }
-            if mesh.accepts(hit) && accept(mesh, hit) {
+            if self.accepts(hit) && accept(mesh, hit) {
                 *limit = hit.intersection.distance;
                 best = Some(hit);
             }

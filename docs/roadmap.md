@@ -4,11 +4,10 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Put the [measured visibility paths](gpu.md) in a lit Bevy
-scene with ordinary near meshes. Test the depth snapshot, complementary
-fade and first-hit material output. Preserve the integrated path as the
-visibility expectation and the geometry as the accuracy reference.
-Production decisions stay open.
+**Next up.** Review [Stage 4](stage4.md) and set visual and performance
+targets for Stage 5. Keep sampled opaque hits and continuous integration.
+Evaluate continuous self-shadow separately. Preserve directional probes
+for cards. Frozen and threshold masks are controls.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
@@ -16,7 +15,7 @@ Production decisions stay open.
 | [1. Continuous volume integration](#1-continuous-volume-integration) | CPU review | [Continuous integration](experiments.md#1-continuous-integration) |
 | [2. Stochastic first hits](#2-stochastic-first-hits) | CPU review | [First hits and motion](experiments.md#2-stochastic-first-hits) |
 | [3. Fixed binary occupancy](#3-fixed-binary-occupancy) | CPU review | [Masks and storage](experiments.md#3-fixed-binary-occupancy) |
-| [4. Side-by-side Bevy evaluation](#4-side-by-side-bevy-evaluation) | In progress | [GPU probe](gpu.md) · [Zoom reversal](experiments.md#4-zoom-reversal-control) |
+| [4. Side-by-side Bevy evaluation](#4-side-by-side-bevy-evaluation) | Reviewed on Metal | [Lit comparison](stage4.md) · [GPU probe](gpu.md) · [Zoom reversal](experiments.md#4-zoom-reversal-control) |
 | [5. Production decision](#5-production-decision) | Open | — |
 
 After each experiment, pause for review. Use the [review template](#review-template)
@@ -33,7 +32,7 @@ the difference between sampling noise and missing visibility information.
 
 Start with individually modelled leaves and needles. **Every design must
 also accommodate [alpha-masked foliage cards](#foliage-card-validation).**
-Implement the card path later. A single card can contain a whole branch,
+A single card can contain a whole branch,
 and one leaf can use a crossed pair of cards, as in Procgena. Avoid
 assuming that a triangle or a mesh corresponds to one leaf.
 
@@ -149,19 +148,17 @@ recover enough detail to justify the storage and traversal cost.
 **Question.** Which tradeoffs survive a moving camera, dynamic lighting and
 a forest of overlapping trees?
 
-The [headless probe](gpu.md) covers single-tree visibility, including the
-held-out view from below. The [zoom control](experiments.md#4-zoom-reversal-control)
-uses recorded near images. Neither measures total cost in a lit scene.
+The [lit review](stage4.md) follows the [headless probe](gpu.md) and
+[recorded-image zoom](experiments.md#4-zoom-reversal-control). The
+[replay lab](../tools/stage4/README.md) includes all three candidates,
+full-detail geometry, two switches, multiple budgets and card fixtures.
 
-Replay all three implementations on the same scenes and held-out views.
-First match grid resolution to isolate reconstruction differences. Then
-compare quality at equal memory and at equal GPU time. Include full-detail
-geometry as the common reference in every capture.
-
-Use a small Bevy scene with an ordinary near mesh so each voxel path can run
-standalone. Test a hard switch with hysteresis and a complementary dither
-transition. Test meshlet interoperability separately, including whether the
-near path can yield depth to the voxel path during a fade.
+- [x] Compare equal grids, equal byte ceilings and nearby GPU times.
+- [x] Test ordinary near geometry yielding depth during a complementary fade.
+- [x] Audit the meshlet schedule, query the adapter and reproduce the
+  failure when the near path keeps depth.
+- [ ] Verify the real meshlet handoff on hardware with `TEXTURE_INT64_ATOMIC`.
+  This M1 Max lacks it. The ordinary mesh path runs independently.
 
 | Test | What to record |
 | --- | --- |
@@ -196,16 +193,16 @@ remaining test that could change the decision before selecting a design.
 
 ### Foliage card validation
 
-After the geometry experiments, test Procgena specimens covering a single
-card, a crossed pair and a textured branch. Use the original alpha-masked
-mesh as the near view and reference. Keep this path independent of
+The [card test](stage4.md#the-card-result-changes-the-bake) covers a single
+card, a crossed pair and a textured branch. The near view and reference use the
+original alpha-masked mesh. This path stays independent of
 [meshlet material restrictions](ideas.md#one-opaque-result-per-pixel).
 
-- [ ] Put a second leaf behind a transparent hole. Verify camera and shadow
+- [x] Put a second leaf behind a transparent hole. Verify camera and shadow
   rays reach it from either side. Check that transparent texels contribute
   no colour and that authored vertex normals and normal maps affect shading
   without filling holes.
-- [ ] Compare the voxel result with the masked reference at grazing angles,
+- [x] Compare the voxel result with the masked reference at grazing angles,
   across texture mip levels and through the near-to-far transition. Record
   changes in sky fraction, depth, shadow gaps and backlighting. Check for
   colour fringes and flicker as the camera moves.
@@ -214,9 +211,9 @@ mesh as the near view and reference. Keep this path independent of
 
 - [x] All three experiment reviews are linked above, including reproducible
   failures and unresolved questions.
-- [ ] All candidates have comparable held-out captures and cost measurements.
+- [x] All candidates have comparable held-out captures and cost measurements.
   Separate measured results from projections and mark missing data explicitly.
-- [ ] Explain how the candidate accepts masked foliage through the same
+- [x] Explain how the candidate accepts masked foliage through the same
   bake inputs. Flag assumptions that every triangle is opaque or that the
   near renderer requires meshlets. Resolve these before fixing the format.
 - [ ] Choose the simplest approach meeting the agreed visual and performance

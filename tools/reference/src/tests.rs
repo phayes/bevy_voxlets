@@ -384,3 +384,22 @@ fn rami_patch_visibility_matches_independent_rasterization() {
         assert_eq!(format!("{:x}", Sha256::digest(&mask)), digest, "{name}");
     }
 }
+
+#[test]
+fn cutout_rejection_keeps_the_rear_surface_from_both_sides() {
+    for side in [-1.0, 1.0] {
+        let quad = |z| Mesh::quad(Layer::Foliage, DVec3::new(0., 0., z), DVec3::X, DVec3::Y);
+        let scene = Scene::untransformed(vec![quad(0.), quad(-0.5 * side)])
+            .with_coverage(|h| h.instance != 0 || h.intersection.barycentric.x < 0.1);
+        let ray = Ray {
+            origin: DVec3::new(0.25, 0.15, side),
+            direction: -side * DVec3::Z,
+            far: 2.,
+        };
+        assert_eq!(scene.first_hit(ray, |_, _| true).unwrap().instance, 1);
+        let mut hits = vec![];
+        scene.hits(ray, &mut hits);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].instance, 1);
+    }
+}

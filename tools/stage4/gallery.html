@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voxlets · Stage 4</title>
+<style>
+:root{--ink:#182922;--quiet:#546259;--line:#d2dbd5;--brand:#15573c;--mint:#d8efe0}
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6f2;color:var(--ink);font:15px/1.55 system-ui,-apple-system,sans-serif}
+main{max-width:1360px;padding:28px 4vw 48px;margin:auto}
+header,.toolbar,#timeline,.topline{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--line);padding-bottom:14px}
+header strong,.kicker{font-size:12px;text-transform:uppercase;letter-spacing:.12em;color:var(--brand);font-weight:750}
+h1{font-size:clamp(30px,4vw,50px);margin:20px 0 4px;line-height:1.13;letter-spacing:-.047em;font-weight:680}
+p{margin:6px 0 16px;max-width:86ch}small,label,footer,.hint{color:var(--quiet);font-size:13px}
+.toolbar{align-items:end;justify-content:flex-start;margin:20px 0 15px;gap:10px}
+label{display:grid;gap:4px;font-size:12px;font-weight:620;flex:1 1 160px}
+button,select{border:1px solid #bfcfc5;color:var(--ink);background:white;border-radius:7px;font:inherit;font-size:14px;font-weight:520;padding:9px 12px;max-width:100%;cursor:pointer}
+button:hover,select:hover{border-color:var(--brand)}button[aria-pressed=true]{background:var(--brand);color:white;border-color:var(--brand)}
+button:disabled{opacity:.35;cursor:default}
+nav{display:flex;flex-wrap:wrap;gap:6px}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:16px}
+article{background:white;border:1px solid var(--line);overflow:hidden;border-radius:12px}
+h2{font-size:16px;letter-spacing:-.02em;margin:0}article .topline{padding:14px 15px 11px;gap:4px}
+article small{font-variant-numeric:tabular-nums}
+.panel{aspect-ratio:1;position:relative;background:#000}
+canvas{width:100%;height:100%;display:block;position:absolute;inset:0;cursor:crosshair;image-rendering:pixelated}
+.patch{position:absolute;outline:1.5px solid #f3c047;box-shadow:inset 0 0 0 1px #070707;width:6.25%;height:6.25%;pointer-events:none}
+.metrics{padding:13px 15px;font-size:13px}
+.key{font-weight:640;color:var(--brand);font-size:22px;letter-spacing:-.03em;margin-bottom:7px}
+.row{display:flex;justify-content:space-between;gap:4px;color:var(--quiet);margin:3px 0;flex-wrap:wrap}
+b,.key,output{font-variant-numeric:tabular-nums}b{color:var(--ink);font-weight:620}
+.note{padding:14px 18px;background:var(--mint);border-radius:9px;font-size:14px;margin-top:16px}
+.hint{margin-top:12px}footer{border-top:1px solid var(--line);margin-top:24px;padding-top:16px}
+#timeline{padding:14px 0 0}input{accent-color:var(--brand);flex:1;min-width:100px}
+#timeline[hidden],label[hidden],nav[hidden]{display:none}
+@media(max-width:950px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:520px){main{padding:16px 12px}.grid{gap:7px}article .topline,.metrics{padding:8px 9px}h2{font-size:15px}.key{font-size:18px}.metrics{font-size:12px}label{min-width:0;flex:1 1 140px}button,select{font-size:13px;padding:7px 9px}header small{font-size:11px}.topline small{font-size:11px}}
+</style></head>
+<body><main>
+<header><strong>Bevy Voxlets &nbsp; / &nbsp; 04</strong><small>Apple M1 Max &nbsp; · &nbsp; Metal &nbsp; · &nbsp; Bevy 0.20.1</small></header>
+<h1>What stays visible?</h1>
+<p>Compare the same rays through full foliage and three voxel reconstructions. Select a patch to see how much sky each method leaves open.</p>
+<div class="toolbar">
+<label>Specimen<select id="species"></select></label>
+<label id="testLabel">Experiment<select id="test"></select></label>
+<label id="viewLabel">View or lighting<select id="view"></select></label>
+<label id="trackLabel" hidden>Transition<select id="track"><option value="move">Volume throughout</option><option value="hard">Hard switch</option><option value="fade">Complementary fade</option></select></label>
+</div>
+<nav id="modes">
+<button data-mode="rgb">Lit</button><button data-mode="mask">Coverage</button>
+<button data-mode="error">Patch error</button><button data-mode="shadow">Shadow map</button>
+<button data-mode="motion">Motion</button>
+</nav>
+<div id="timeline" hidden><button id="play">Play</button><input type="range" aria-label="Replay frame" id="seek" min="0" max="31" value="12"><output id="frame"></output></div>
+<div class="grid" id="panels"></div>
+<div class="hint" id="legend"></div><div class="note" id="note"></div>
+<footer>
+<p>Camera captures are 192 × 192 with one 256 × 256 directional shadow cascade. Lit captures use the same linear diffuse and transmission model except for the deferred view and the poles. Bright values clip for display. The integral uses its own lighting in all views. The coverage channel in the pole view shows the foliage contribution.</p>
+<p>Each grid contains 16 × 16 patches. The mean absolute error includes patches with reference foliage. The worst patch searches the whole image. Positive error means more sky. GPU medians and p95 values include shadows, lighting, temporal antialiasing and postprocessing. They come from separate front-view runs. An em dash indicates an unmeasured configuration.</p>
+</footer></main>
+<script>
+const data=/*DATA*/null;
+const $=id=>document.getElementById(id);
+const titles=["Geometry","Continuous","First hit","Frozen"];
+const entries=data.methods;
+let mode="rgb",patch=null,timer=null,token=0;
+const options=(el,map)=>el.replaceChildren(...Object.entries(map).map(([v,k])=>new Option(k,v)));
+const fmt=(n,d=2)=>Number(n).toFixed(d);
+const signed=n=>(n>0?"+":"")+fmt(n);
+const mean=a=>a.reduce((x,y)=>x+y,0)/Math.max(a.length,1);
+function choose(){
+ const sp=$("species").value;
+ options($("test"),Object.fromEntries(Object.keys(data.choices[sp]).map(k=>[k,k])));
+ const motion=Object.keys(data.clips[sp]).length>0;
+ document.querySelector('[data-mode="motion"]').disabled=!motion;
+ if(!motion&&mode==="motion")mode="rgb";
+ updateViews();
+}
+function list(){
+ const sp=$("species").value;
+ const ids=data.choices[sp][$("test").value];
+ return ids.map((id,i)=>({id,meta:data.files[id].meta,...data.files[id].methods[entries[i]]}));
+}
+function updateViews(){
+ const old=$("view").value,items=list();
+ const available=Object.entries(data.views).filter(([k])=>items.every(r=>r.images[k]));
+ options($("view"),Object.fromEntries(available));
+ if(available.some(([k])=>k===old))$("view").value=old;
+ patch=null; render();
+}
+function selectPatch(i){
+ patch=i;
+ document.querySelectorAll(".patch").forEach(p=>{
+    p.style.left=(i%16)*6.25+"%";p.style.top=Math.floor(i/16)*6.25+"%";
+ });
+ document.querySelectorAll("[data-sky]").forEach((el,k)=>{
+    const a=list().map(item=>item.images[$("view").value].patches.flat()[i]);
+    el.textContent=fmt(100*(1-a[k]),1)+"%";
+    $("delta"+k).textContent=signed(100*(a[0]-a[k]))+" pp";
+ });
+}
+function stop(){clearInterval(timer);timer=null;$("play").textContent="Play"}
+function row(k,v){return '<div class="row"><span>'+k+'</span><b>'+v+'</b></div>'}
+function put(canvas,base,t){
+ const img=new Image();
+ img.onload=()=>{if(t===token){canvas.width=canvas.height=img.width;canvas.getContext("2d").drawImage(img,0,0)}};
+ img.src="data:image/webp;base64,"+base;
+}
+function move(){
+ const sp=$("species").value,j=Number($("seek").value),t=++token;
+ entries.forEach((m,i)=>put($("c"+i),data.clips[sp][m][i?$("track").value:"move"][j],t));
+ $("frame").value="Frame "+(j+1)+" / 32 · "+(j<12?"Moving out":j<24?"Returning":"Stopped");
+}
+function render(){
+ stop();
+ const motion=mode==="motion",sp=$("species").value,view=$("view").value,trees=sp.endsWith("5");
+ const items=list(),t=++token;
+ $("trackLabel").hidden=$("timeline").hidden=!motion;
+ $("testLabel").hidden=$("viewLabel").hidden=motion;
+ document.querySelectorAll("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode));
+ $("panels").replaceChildren();
+ const field=mode==="shadow"?"light":"patches";
+ const ref=items[0].images[view][field].flat();
+ let worstIndex=0,worst=0;
+ items.forEach((item,i)=>{
+    const article=document.createElement("article"),method=entries[i],cost=item.cost;
+    const frame=item.images[view];
+    let metric="",sub="";
+    const delta=frame[field].flat().map((q,k)=>100*(ref[k]-q));
+    const mae=mean(delta.filter((q,k)=>ref[k]>0).map(Math.abs));
+    const local=Math.max(...delta.map(Math.abs));
+    if(local>worst){worst=local;worstIndex=delta.findIndex(x=>Math.abs(x)===local)}
+    if(motion){
+       const kind=i?$("track").value:"move";
+       const r=data.motion.find(r=>r.case===sp+(trees?"-main":"-mip0")&&r.kind===kind&&r.method===method);
+       sub=i?"Voxel replay":"Mesh replay";
+       metric='<div class="key">'+fmt(1000*r.patch_y_mae,2)+' mY</div>'+row("Reprojected Δ",fmt(1000*r.reproject_mae)+" mY")+row("Peak jump",fmt(1000*r.peak_jump)+" mY")+row("Excess jump",fmt(1000*r.peak_excess_jump)+" mY");
+    }else{
+       const m=item.meta;
+       sub=i?fmt(m.edge*100,2)+" cm":m.triangles.toLocaleString()+" tris";
+       const mem=m.bytes[[0,1,1,2][i]];
+       metric='<div class="key">'+(i?fmt(mae)+" pp":"Reference")+'</div>';
+       if(mode!=="shadow"){
+          metric+=row("Patch sky",'<span data-sky></span>')+row("Patch error",'<span id="delta'+i+'"></span>');
+       }else{metric+=row("Light worst",fmt(local)+" pp");}
+       metric+=row("Data",mem>=1e6?fmt(mem/1e6)+" MB":fmt(mem/1000,1)+" kB");
+       metric+=row("GPU p50 / p95",cost?fmt(cost.total_p50_ms)+" / "+fmt(cost.total_p95_ms)+" ms":"—");
+    }
+    article.innerHTML='<div class="topline"><h2>'+titles[i]+'</h2><small>'+sub+'</small></div><div class="panel"><canvas id="c'+i+'" aria-label="'+titles[i]+' capture"></canvas></div><div class="metrics">'+metric+'</div>';
+    $("panels").append(article);
+    if(motion)return;
+    const canvas=$("c"+i);
+    if(mode!=="shadow"){
+       const marker=document.createElement("div");marker.className="patch";canvas.parentElement.append(marker);
+       canvas.onclick=ev=>{const rect=canvas.getBoundingClientRect();selectPatch(Math.floor(16*(ev.clientY-rect.top)/rect.height)*16+Math.floor(16*(ev.clientX-rect.left)/rect.width))};
+    }
+    if(mode==="error"&&i){
+       canvas.width=canvas.height=16;const ctx=canvas.getContext("2d");
+       delta.forEach((d,k)=>{
+         const c=d>0?[208,84,42]:[11,117,118],w=Math.min(1,Math.abs(d)/20);
+         ctx.fillStyle="rgb("+c.map(x=>Math.round(242*(1-w)+x*w)).join(",")+")";ctx.fillRect(k%16,Math.floor(k/16),1,1);
+       });
+    }else{put(canvas,frame[mode==="error"?"mask":mode],t);}
+ });
+ if(motion){move();}
+ else if(mode!=="shadow"){selectPatch(patch??worstIndex);}
+ $("legend").textContent=motion?"Mean patch brightness error against geometry over the first 25 frames. One mY is 0.001 linear luminance. All replays use the shared grid or mip 0.":mode==="shadow"?"Black texels block light. The numbers measure gap error on the directional shadow map in percentage points.":(mode==="error"?"Orange opens gaps. Teal closes them. Colour saturates at ±20 pp. ":"")+"Mean absolute sky error in percentage points. Click any image to compare a patch across all four.";
+ const test=$("test").value;
+ $("note").textContent=motion?"The camera reverses on frame 13 and stops on frame 25. The canopy bends and returns during the same replay. Each transition uses its own TAA history.":test==="Directional density"?"Three measured axis rates replace the scalar fit for continuous and first-hit rendering. The frozen mask stays unchanged. In the continuous self-shadow view the mesh and frozen mask keep their ordinary shadows.":test==="Equal memory ceiling"?"All candidates fit the scalar grid’s byte ceiling. Frozen occupancy can afford smaller cells. Its holes stay fixed in object space.":test==="Closest GPU times"?"This combination minimizes the ratio of the slowest and fastest measured median across the grid sweep. Accuracy was excluded from the selection.":trees?"The integral shades all intervals and writes no foliage depth. The two opaque paths publish a single depth, normal and velocity for deferred rendering.":"The near mesh and the baker reject transparent texels before updating depth. Switch to directional density to see where scalar averaging loses coverage.";
+}
+$("species").onchange=choose;$("test").onchange=updateViews;
+$("view").onchange=()=>{patch=null;render()};$("track").onchange=render;
+document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{mode=b.dataset.mode;render()});
+$("seek").oninput=move;
+$("play").onclick=()=>{if(timer){stop();return;} $("play").textContent="Pause";timer=setInterval(()=>{$("seek").value=(Number($("seek").value)+1)%32;move()},150)};
+options($("species"),data.scenes);choose();
+</script></body></html>

@@ -17,7 +17,9 @@ gets a review before we choose a production implementation.
 - [Roadmap and experiment reviews](docs/roadmap.md)
 - [Research notes and prior art](docs/ideas.md)
 - [Voxel bake, coverage, storage and transition results](docs/experiments.md)
-- [Bevy GPU measurements](docs/gpu.md)
+- [Stage 4 results and remaining options](docs/stage4.md)
+- [Lit Bevy lab, card fixtures and local viewer](tools/stage4/README.md)
+- [Unlit Bevy GPU measurements](docs/gpu.md)
 - [Interactive coverage example](docs/coverage.html) (open locally in a browser)
 
 ## Run the Stage 0 reference
@@ -56,5 +58,19 @@ python3 tools/reference/review.py --gpu bakes/gpu
 ```
 
 The lab plugin runs a compute visibility pass and compares its result with
-CPU replay. Integration with lit Bevy scenes, meshlets, SGGX shading and
-streaming remain [research questions](docs/roadmap.md).
+CPU replay. The [lit scene](docs/stage4.md) adds deferred camera hits,
+continuous compositing, SGGX, shadows, temporal replay and Procgena cards.
+
+## Run the lit scene
+
+With the RAMI assets available, start the interactive comparison with
+
+```sh
+sh tools/stage4/bakes.sh
+cargo run --locked --manifest-path tools/stage4/Cargo.toml -- --specimen TICO5
+```
+
+Keys 1–4 select geometry, continuous integration, sampled hits and frozen
+occupancy. See the [lab instructions](tools/stage4/README.md) for the full
+controls, optional inputs and headless replay. The [production decision](docs/roadmap.md#5-production-decision)
+is open.

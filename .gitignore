@@ -1,6 +1,8 @@
 # Rust build output
 /target/
 /tools/bevy_lab/target/
+/tools/stage4/target/
+/tools/stage4/__pycache__/
 
 # Local test models and bake output
 /assets/local/

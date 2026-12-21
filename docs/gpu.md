@@ -151,8 +151,6 @@ dispatch time. A frozen mask can cost less at a fixed cell width, with
 substantial bias in oblique views.
 
 The screen-space strips check the clipping arithmetic only. They bypass
-Bevy's depth texture. The next [Stage 4 tests](roadmap.md#4-side-by-side-bevy-evaluation)
-need ordinary near meshes, real depth and material attachments, camera
-reversals with [real draws in both LODs](experiments.md#4-zoom-reversal-control), SGGX lighting, overlapping crowns and end-to-end timing.
-Compare integrated compositing with first-hit deferred shading at equal
-total cost. Keep the frozen mask as a control.
+Bevy's depth texture. The [lit comparison](stage4.md) adds real depth
+and deferred attachments, overlapping crowns, moving geometry, shadow
+maps and whole-view timings.

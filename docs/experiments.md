@@ -3,8 +3,8 @@
 **Keep measured probabilities through the bake.** A packed field of
 extinction coefficients gave lower sky error than a finer binary mask on
 both crown patches at the same memory limit. It can supply either a smooth
-integral or one opaque hit. Which of those works better for a moving, lit
-Bevy scene is still open.
+integral or one opaque hit. The [lit Bevy comparison](stage4.md)
+evaluates both in motion.
 
 These are flat-colour experiments on **one linden and one pine**. They
 measure visibility. They do not establish a production format, a frame
@@ -356,6 +356,5 @@ some voxels in views where the hard switch already showed full geometry.
 For integrated linden the mean frame MAE against geometry rose from
 7.73 to 7.86 pp, and pine rose from 2.51 to 2.57 pp. All 65 dithered
 frames matched their corresponding reverse-path images exactly. These
-are static crowns, fixed thresholds and saved near images. Real depth
-competition, two simultaneous draw paths, jitter and temporal response
-remain to be tested in Bevy.
+are static crowns, fixed thresholds and saved near images. The [lit Bevy replay](stage4.md#motion-and-transition)
+adds depth competition, simultaneous draws, jitter and TAA history.
