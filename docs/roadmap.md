@@ -4,10 +4,10 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Profile the [first implementation](implementation.md) against
-the Stage 5 GPU target and validate the visual limits on held-out scenes.
-The CPU and WESL GPU bakers, shared instance rendering, near handoff and
-GPU level residency are available for testing.
+**Next up.** Review the [viewer and quality results](visual-quality.md)
+before changing the API or optimising the renderer. The [tree viewer](../README.md#interactive-tree-viewer)
+and replay cover the mesh handoff, motion, shadows and voxel levels.
+The Stage 5 quality and GPU targets remain open.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ GPU level residency are available for testing.
 | [2. Stochastic first hits](#2-stochastic-first-hits) | CPU review | [First hits and motion](experiments.md#2-stochastic-first-hits) |
 | [3. Fixed binary occupancy](#3-fixed-binary-occupancy) | CPU review | [Masks and storage](experiments.md#3-fixed-binary-occupancy) |
 | [4. Side-by-side Bevy evaluation](#4-side-by-side-bevy-evaluation) | Reviewed on Metal | [Lit comparison](stage4.md) · [GPU probe](gpu.md) · [Zoom reversal](experiments.md#4-zoom-reversal-control) |
-| [5. Production decision](#5-production-decision) | Implementing | [Decisions](stage5.md) · [First results](implementation.md) |
+| [5. Production decision](#5-production-decision) | Implementing | [Decisions](stage5.md) · [First results](implementation.md) · [Visual quality](visual-quality.md) |
 
 After each experiment, pause for review. Use the [review template](#review-template)
 to record the result, link it in the table, and update **Next up**. An
@@ -224,6 +224,10 @@ original alpha-masked mesh. This path stays independent of
   and 9 layers, including mirrored and scaled placements.
 - [x] Compare CPU and WESL GPU bakes on both RAMI specimens and a masked card.
 - [x] Exercise the 1080p camera and two cascades on independent instances.
+- [x] Inspect the mesh and volume in one viewer with a shared transform
+  hierarchy. Compare a hard switch and a complementary fade.
+- [x] Replay both RAMI trees at 240, 108 and 43 px. Check rotated and
+  filtered cards, a zoom reversal with sway and a voxel level sweep.
 - [ ] Repeat the camera and shadow comparison at target resolution with
   overlapping trees, rotated cards, filtered mips and the host's near LODs.
 - [ ] Validate sampled camera and shadow hits against the agreed targets.

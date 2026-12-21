@@ -13,10 +13,18 @@ import bevy_pbr::{
 @if(!DEFERRED_PREPASS)
 import bevy_pbr::render::pbr_prepass_functions::prepass_sample_color_and_alpha_discard;
 
+// Bevy 0.20 binds the globals at slot 1 in the prepass.
+@if(DEFERRED_PREPASS)
+@group(0) @binding(1) var<uniform> globals: bevy_render::globals::Globals;
+
 // One choice for every surface of the same instance in this pixel. Discard
 // before writing depth even when the complementary volume ray will miss.
 fn relinquish(in: VertexOutput) {
-    if volume_pixel(in.position.xy, mesh[in.instance_index].tag) { discard; }
+    let tag = mesh[in.instance_index].tag;
+    var phase = 0u;
+    @if(DEFERRED_PREPASS)
+    phase = select(0u, globals.frame_count, (tag & 1u) != 0u);
+    if volume_pixel(in.position.xy, tag, phase) { discard; }
 }
 
 @if(DEFERRED_PREPASS)

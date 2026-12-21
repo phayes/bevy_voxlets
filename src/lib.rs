@@ -67,6 +67,9 @@ pub struct Voxlet {
     pub cast_shadows: bool,
     /// Maximum projected cell edge in pixels. Smaller requests finer grids.
     pub pixel_error: f32,
+    /// Dither between adjacent voxel levels when both are resident.
+    /// Off by default so a level change costs one draw per instance.
+    pub blend_levels: bool,
 }
 impl Voxlet {
     fn instance_seed(&self, entity: Entity) -> u32 {
@@ -79,6 +82,7 @@ impl Voxlet {
             seed: None,
             cast_shadows: true,
             pixel_error: 1.5,
+            blend_levels: false,
         }
     }
 }
@@ -225,6 +229,13 @@ type HandoffCameras<'w, 's> = Query<
     ),
 >;
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct NearMeshes<'w, 's> {
+    children: Query<'w, 's, &'static Children>,
+    meshes: FadingMeshes<'w, 's>,
+    commands: Commands<'w, 's>,
+}
+
 type FadingMeshes<'w, 's> = Query<
     'w,
     's,
@@ -237,9 +248,12 @@ type FadingMeshes<'w, 's> = Query<
 
 fn handoff(
     mut pairs: Query<(Entity, &Voxlet, &GlobalTransform, &mut NearFoliage)>,
-    children: Query<&Children>,
-    mut meshes: FadingMeshes,
-    mut commands: Commands,
+    NearMeshes {
+        children,
+        mut meshes,
+        mut commands,
+    }: NearMeshes,
+    settings: Res<VoxletSettings>,
     cameras: HandoffCameras,
     assets: Res<Assets<VoxletAsset>>,
     mut visibility: Query<&mut Visibility>,
@@ -278,6 +292,7 @@ fn handoff(
             }
             let tag = if partial(share) {
                 NearFoliage::tag(share, vox.instance_seed(entity))
+                    | u32::from(settings.temporal_sampling)
             } else {
                 0
             };

@@ -67,7 +67,7 @@ fn pipeline(d: &w::Device, name: &str) -> w::ComputePipeline {
         cache: None,
     })
 }
-fn read(d: &w::Device, b: &w::Buffer) -> Result<Vec<u8>> {
+pub(crate) fn read(d: &w::Device, b: &w::Buffer) -> Result<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     b.slice(..).map_async(w::MapMode::Read, move |r| {
         let _ = tx.send(r);
@@ -159,6 +159,7 @@ impl Timer {
         app.sub_app_mut(RenderApp).insert_resource(timer);
         app.update();
         let pixels = read(d, &staging)?;
+        app.sub_app_mut(RenderApp).insert_resource(self.clone());
         let mut png = png::Encoder::new(
             std::io::BufWriter::new(std::fs::File::create(path)?),
             WIDTH,

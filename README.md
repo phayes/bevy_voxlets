@@ -37,10 +37,11 @@ shows the fraction of camera samples assigned to voxels.
 | A/D · Q/E | Rotate the sun · change sun elevation |
 | Space · B · G | Toggle wind · wood · ground |
 | [ and ] · F | Adjust the transition size · toggle the fade |
-| − and + | Change the projected voxel size limit |
+| − and + · L | Change the projected voxel size limit · toggle blending between voxel levels |
 | R · H · Esc | Reset · hide controls · exit |
 
 ```sh
+cargo run --release --locked --example tree -- --pixels 240 --wind
 cargo run --release --locked --example tree -- --specimen PISY5
 cargo run --release --locked --example tree -- --specimen single --wind
 cargo run --release --locked --example tree -- --pixels 240 --capture linden.png
@@ -52,6 +53,23 @@ The card fixtures `single`, `cross` and `branch` require the corresponding
 [card bakes](docs/implementation.md#try-it). See the
 [viewer guide](docs/implementation.md#interactive-viewer) for matching
 captures, GPU timing and the transition settings.
+
+### Compare the handoff
+
+Run the same camera path with full geometry, a hard switch and a fade.
+This headless replay writes PNG frames and CSV measurements into the
+directory you supply.
+
+```sh
+cargo run --release --locked --example tree -- --specimen TICO5 \
+  --review bakes/quality/motion-linden --motion --frames 16
+```
+
+See the [visual quality report](docs/visual-quality.md) for the zoom
+reversal, shadow gaps, smaller crowns and filtered cards. It includes
+commands to build the offline comparison gallery. The fade softens
+the largest brightness jumps. Shadow accuracy and moving brightness
+still need work.
 
 ### Voxel stands with `grove`
 

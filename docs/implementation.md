@@ -69,6 +69,10 @@ coverage is complete above 300 px and voxels take over below 180 px.
 These are inspection settings. The best crossover depends on the asset
 and hardware. Use `--fade 0` for the hard switch with hysteresis.
 `--cell-pixels` controls the level selection within the baked asset.
+Use **L** or `--blend-levels` to try a second fade between adjacent voxel
+levels. **F** controls the mesh transition independently. The
+[visual quality report](visual-quality.md) gives the tradeoffs and
+replay commands.
 
 For a repeatable inspection, set the angle, light and framing once. Run
 these commands from the repository root. The images use the same 1440 × 900
@@ -175,6 +179,18 @@ including in the shadow pass. If the volume owns a sample and misses, it
 leaves a real hole. `FoliageMode` can force either endpoint for comparison.
 The hard switch remains the default for `NearFoliage::new`.
 
+With `VoxletSettings::temporal_sampling` enabled, the mesh and voxel
+camera passes advance the same dither pattern from Bevy's frame counter.
+Shadows keep the phase fixed. A tree's previous matrix stays available
+even when its mesh owned every sample on the preceding frame.
+
+Set `Voxlet::blend_levels` to `true` for a second, independent choice
+between two adjacent voxel levels. The blend spans up to ±20% around
+the projected cell limit. Closely spaced transitions meet at the
+geometric midpoint. A missing partner gives the resident level full
+ownership. Blending can add a second draw to a camera or cascade, so
+the default keeps single-level hysteresis.
+
 ## Bake from application data
 
 The default plugin needs no baker at runtime. Enable the `bake` feature for
@@ -279,7 +295,10 @@ and local depth scaling preserved the expected distribution. A 0.125
 screen-width translation moved 7,183 foreground hits by the expected
 amount. The foreground mesh retained depth and colour. The test also
 covers near switching, missing assets, cold uploads, delayed refinement
-and eviction under a reduced field budget.
+and eviction under a reduced field budget. It checks complementary
+ownership pixel by pixel through a reversal, including the shadow map.
+It also checks parent motion on the first voxel frame after a mesh-only
+frame and removes a level during a blend.
 
 An early Metal capture showed unintended emissive values. The renderer
 now passes both middle G-buffer words through the instance record. A
@@ -351,10 +370,10 @@ are outside the GPU interval.
 
 ### Next checks
 
-- Compare held-out foliage gaps, shadows, backlighting, noise and motion
-  trails against supersampled geometry. Check a mixed crown and the host's
-  actual lower mesh or impostor at the crossover. Assess live meshlet
-  handoff on capable hardware.
+- Follow up the [production viewer measurements](visual-quality.md).
+  Resolve light gap and moving brightness errors. Check unseen and mixed
+  crowns against supersampled geometry, then compare the host's actual
+  lower mesh or impostor. Assess live meshlet handoff on capable hardware.
 - Profile primary traversal, shadow traversal and the refreshed depth copy.
   Test independent light quality settings and a larger variety of assets.
   Keep continuous integration in the lab for checking the expectation.
@@ -372,6 +391,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 cargo test --locked --workspace --all-features
 cargo test --locked --workspace --all-features -- --include-ignored
+cargo test --release --locked -p bevy_voxlets --examples
 cargo run --release --locked --example check
 ```
 

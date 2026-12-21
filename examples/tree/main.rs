@@ -2,6 +2,7 @@
 mod hud;
 #[path = "../common/measure.rs"]
 pub mod measure;
+mod review;
 mod specimen;
 #[path = "../common/sway.rs"]
 mod sway;
@@ -78,6 +79,9 @@ struct Options {
     fade: f32,
     #[arg(long, default_value_t = 1.5)]
     cell_pixels: f32,
+    /// Dither between adjacent voxel levels as well as between mesh and voxels.
+    #[arg(long)]
+    blend_levels: bool,
     /// Camera azimuth in degrees.
     #[arg(long, default_value_t = 18., allow_hyphen_values = true)]
     angle: f32,
@@ -99,6 +103,12 @@ struct Options {
     /// Save the settled view as a PNG without opening a window.
     #[arg(long)]
     capture: Option<PathBuf>,
+    /// Compare mesh, auto and voxel foliage in a headless replay directory.
+    #[arg(long,conflicts_with_all=["capture","timings"])]
+    review: Option<PathBuf>,
+    /// Also run a zoom reversal and a separate adjacent-level sweep.
+    #[arg(long, requires = "review")]
+    motion: bool,
     /// Include the controls in a headless capture.
     #[arg(long, requires = "capture")]
     show_ui: bool,
@@ -149,6 +159,7 @@ struct Pose {
     switch: f32,
     fade: f32,
     cell: f32,
+    blend: bool,
     mode: FoliageMode,
     wind: bool,
     ground: bool,
@@ -319,6 +330,7 @@ fn setup(w: &mut World, a: &Options, headless: bool) -> Result<Rig> {
         switch: a.switch,
         fade: a.fade,
         cell: a.cell_pixels,
+        blend: a.blend_levels,
         mode: a.mode.into(),
         wind: a.wind,
         wood: !a.isolated,
@@ -383,18 +395,19 @@ fn input(
     if hit(KeyG) {
         p.ground = !p.ground;
     }
+    if hit(KeyL) {
+        p.blend = !p.blend;
+    }
     if hit(KeyB) {
         p.wood = !p.wood;
     }
     if hit(KeyF) {
         p.fade = if p.fade > 0. {
             0.
+        } else if rig.start.fade > 0. {
+            p.switch * rig.start.fade / rig.start.switch
         } else {
-            if rig.start.fade > 0. {
-                p.switch * rig.start.fade / rig.start.switch
-            } else {
-                p.switch * 0.5
-            }
+            p.switch * 0.5
         };
     }
     p.angle += dt * 60. * axis(ArrowRight, ArrowLeft);
@@ -429,6 +442,7 @@ fn drive(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut wind: Query<&mut sway::Sway>,
+    mut fog: Single<&mut DistanceFog>,
     mut fields: Query<(&mut Voxlet, &mut NearFoliage)>,
 ) {
     let p = rig.current;
@@ -440,6 +454,13 @@ fn drive(
         .get_mut(rig.light)
         .unwrap()
         .set_if_neq(rig.light());
+    // Soften the ground horizon while keeping the entire test subject
+    // inside the clear region at every inspection distance.
+    let dist = rig.place().translation.distance(rig.centre);
+    fog.falloff = FogFalloff::Linear {
+        start: dist + rig.span,
+        end: dist + rig.span * 10.,
+    };
     let amount = if p.wind {
         0.022 * (1.7 * rig.phase).sin()
     } else {
@@ -458,15 +479,40 @@ fn drive(
     }
     let (mut vox, mut pair) = fields.get_mut(rig.field).unwrap();
     vox.pixel_error = p.cell;
+    vox.blend_levels = p.blend;
     pair.mode = p.mode;
     pair.fade_pixels = p.fade;
     pair.switch_pixels = p.switch;
 }
 
+// Explicit mode changes and resets are cuts. Keep TAA history throughout
+// a continuous automatic handoff, including reversals inside the fade.
+fn reset_history(
+    rig: Res<Rig>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut cameras: Query<&mut TemporalAntiAliasing>,
+    mut frames: Local<u32>,
+    mut last: Local<FoliageMode>,
+) {
+    *frames = frames.saturating_add(1);
+    if *frames == 16 || *last != rig.current.mode || keys.just_pressed(KeyCode::KeyR) {
+        cameras.get_mut(rig.camera).unwrap().reset = true;
+    }
+    *last = rig.current.mode;
+}
+
 fn main() -> Result<()> {
-    let args = Options::parse();
+    let mut args = Options::parse();
     args.validate()?;
-    let headless = args.capture.is_some();
+    if args.review.is_some() {
+        args.isolated = true;
+        args.pixels.get_or_insert(args.switch);
+        ensure!(
+            args.frames.is_multiple_of(8),
+            "use multiples of eight frames for the jitter cycle"
+        );
+    }
+    let headless = args.capture.is_some() || args.review.is_some();
     let mut app = App::new();
     let mut plugins = DefaultPlugins.set(RenderPlugin {
         synchronous_pipeline_compilation: headless,
@@ -501,7 +547,6 @@ fn main() -> Result<()> {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
     app.finish();
-    app.cleanup();
     let rig = setup(app.world_mut(), &args, headless)?;
     println!(
         "{}   {} foliage triangles   levels {:?} m",
@@ -524,11 +569,26 @@ fn main() -> Result<()> {
         }
         None
     };
+    // PipelinedRenderingPlugin moves RenderApp to the render thread at
+    // cleanup. Install the HUD publisher and live timer before that handoff.
+    app.cleanup();
+    if let Some(folder) = args.review.as_ref() {
+        return review::run(&mut app, &args, folder, d);
+    }
     if let Some(path) = args.capture {
         let timer = match live {
             Some(t) => t,
             None => measure::Timer::install(&mut app, d, false)?,
         };
+        // Give the geometry and TAA pipelines time to initialise before
+        // beginning a repeatable capture. Keep the initial pose fixed.
+        for _ in 0..8 {
+            app.update();
+        }
+        let camera = app.world().resource::<Rig>().camera;
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(TemporalAntiAliasing::default());
         for i in 0..args.frames {
             app.world_mut().resource_mut::<Rig>().phase = i as f32 / 60.;
             app.update();
@@ -552,7 +612,7 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    app.add_systems(Update, input.before(drive));
+    app.add_systems(Update, (input.before(drive), reset_history.after(input)));
     app.run();
     Ok(())
 }
@@ -560,6 +620,98 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keyboard_and_pointer_controls() {
+        use KeyCode::*;
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(50));
+        let start = Pose {
+            angle: 0.,
+            elevation: 7.,
+            sun: 45.,
+            height: 45.,
+            pixels: 240.,
+            offset: Vec3::ZERO,
+            switch: 240.,
+            fade: 120.,
+            cell: 1.5,
+            blend: false,
+            mode: FoliageMode::Auto,
+            wind: false,
+            wood: true,
+            ground: true,
+        };
+        let camera = app
+            .world_mut()
+            .spawn(TemporalAntiAliasing { reset: false })
+            .id();
+        app.insert_resource(Rig {
+            camera,
+            light: Entity::PLACEHOLDER,
+            wood: Entity::PLACEHOLDER,
+            joint: Entity::PLACEHOLDER,
+            field: Entity::PLACEHOLDER,
+            ground: Entity::PLACEHOLDER,
+            specimen: Specimen::Linden,
+            centre: Vec3::ZERO,
+            target: Vec3::ZERO,
+            span: 10.,
+            diameter: 10.,
+            triangles: 0,
+            edges: vec![],
+            start,
+            current: start,
+            phase: 0.,
+            show_ui: true,
+        })
+        .insert_resource(time)
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<AccumulatedMouseScroll>()
+        .insert_resource(AccumulatedMouseMotion {
+            delta: Vec2::new(2., 3.),
+        })
+        .add_systems(Update, (input, reset_history).chain());
+        let run = |app: &mut App, keys: &[KeyCode], button: Option<MouseButton>| {
+            let mut input = ButtonInput::default();
+            for &key in keys {
+                input.press(key);
+            }
+            let mut mouse = ButtonInput::default();
+            if let Some(key) = button {
+                mouse.press(key);
+            }
+            app.insert_resource(input).insert_resource(mouse);
+            app.update();
+            app.world().resource::<Rig>().current
+        };
+        let p = run(
+            &mut app,
+            &[Digit1, Space, KeyF, KeyL, KeyS, KeyD],
+            Some(MouseButton::Left),
+        );
+        assert!(p.wind && p.blend && p.pixels < 240. && p.sun > 45. && p.angle != 0.);
+        assert_eq!(p.mode, FoliageMode::Mesh);
+        assert!(
+            app.world()
+                .get::<TemporalAntiAliasing>(camera)
+                .unwrap()
+                .reset
+        );
+        assert_eq!(p.fade, 0.);
+        let p = run(
+            &mut app,
+            &[Digit2, KeyF, KeyG, KeyB],
+            Some(MouseButton::Right),
+        );
+        assert!(!p.ground && !p.wood && p.offset != Vec3::ZERO);
+        assert_eq!(p.mode, FoliageMode::Voxels);
+        assert_eq!(p.fade, 120.);
+        assert_eq!(run(&mut app, &[Digit3], None).mode, FoliageMode::Auto);
+        let p = run(&mut app, &[KeyR], None);
+        assert!(p.wood && p.ground && !p.wind && p.offset == Vec3::ZERO);
+    }
+
     #[test]
     fn command_line() {
         use clap::CommandFactory;

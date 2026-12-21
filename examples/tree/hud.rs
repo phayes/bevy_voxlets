@@ -86,7 +86,7 @@ fn setup(mut commands: Commands, rig: Res<Rig>) {
         flex_direction:FlexDirection::Column,border_radius:BorderRadius::all(px(10)),..default()
     })).with_children(|p|{
         p.spawn(label("Drag  Orbit     Right drag  Pan     Wheel or W/S  Zoom     Space  Wind     A/D Q/E  Sun",13.,white));
-        p.spawn(label("[ ]  Switch     F  Fade     -/+  Cell size     B  Wood     G  Ground     R  Reset     H  Hide",13.,grey));
+        p.spawn(label("[ ]  Switch     F  Fade   L  Levels   -/+  Cell     B  Wood     G  Ground     R  Reset     H  Hide",13.,grey));
     });
 }
 
@@ -136,6 +136,13 @@ fn update(
         })
         .unwrap_or_else(|| "off".into())
     };
+    let policy = if !p.blend {
+        "hard"
+    } else if stats.blended_views > 0 {
+        "mixing"
+    } else {
+        "soft"
+    };
     let wind = if p.wind { "on" } else { "off" };
     let timing = match timing {
         Some(timing) if timing.milliseconds() > 0. => {
@@ -155,6 +162,7 @@ fn update(
 Switch         {:.0} px
 Fade width     {:.0} px
 Cell limit     {:.2} px
+Level change   {policy}
 
 Camera         {}
 Shadow         {}

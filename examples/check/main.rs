@@ -259,7 +259,7 @@ fn main() -> Result<()> {
         }
         if combined[0] > 0. {
             ensure!(
-                combined[3] == 1. && combined[5] == 4. && combined[7] > 0.9,
+                combined[3] == 1. && combined[5] == 6. && combined[7] > 0.9,
                 "deferred material mismatch"
             );
         }
@@ -408,7 +408,7 @@ fn main() -> Result<()> {
         let mut shadow_far = 0;
         let mut shadow_near = 0;
         for (i, p) in mixed.iter().enumerate() {
-            let expected = if far_at(i as u32, tag) {
+            let expected = if owns(i as u32, tag, 0) {
                 shadow_far += usize::from(far[i][4] != red[i][4]);
                 far[i]
             } else {
@@ -436,7 +436,61 @@ fn main() -> Result<()> {
             last = Some(mixed);
         }
     }
-    app.world_mut().despawn(near);
+    // Animated coverage ownership must match the exact frame Bevy uses
+    // in the mesh prepass. Shadows stay fixed for a static light.
+    app.world_mut()
+        .resource_mut::<VoxletSettings>()
+        .temporal_sampling = true;
+    let frozen = last.unwrap();
+    for _ in 0..8 {
+        app.update();
+        let frame = app
+            .sub_app(RenderApp)
+            .world()
+            .resource::<bevy::diagnostic::FrameCount>()
+            .0;
+        let tag = app.world().get::<bevy::mesh::MeshTag>(leaf).unwrap().value;
+        let animated = read()?;
+        for (i, p) in animated.iter().enumerate() {
+            let far = owns(i as u32, tag, frame);
+            ensure!((p[6] < 0.5) == far, "near mask out of phase");
+            ensure!(p[4] == frozen[i][4], "stationary shadow flickered");
+        }
+        ensure!(
+            (sky(&animated) - 0.25).abs() < 0.02,
+            "temporal ownership disagreement"
+        );
+    }
+    app.world_mut()
+        .resource_mut::<VoxletSettings>()
+        .temporal_sampling = false;
+    // Move a parent while only the mesh is showing. On the first volume
+    // frame the matrix history must still contain that prior world pose.
+    app.world_mut().get_mut::<NearFoliage>(c).unwrap().mode = FoliageMode::Mesh;
+    let parent = app
+        .world_mut()
+        .spawn((Transform::from_xyz(-0.125, 0., 0.), Visibility::Inherited))
+        .id();
+    for child in [near, c] {
+        app.world_mut().entity_mut(child).insert(ChildOf(parent));
+    }
+    app.update();
+    app.world_mut()
+        .get_mut::<Transform>(parent)
+        .unwrap()
+        .translation = Vec3::ZERO;
+    app.world_mut().get_mut::<NearFoliage>(c).unwrap().mode = FoliageMode::Voxels;
+    app.update();
+    let moved = read()?;
+    ensure!(
+        moved.iter().filter(|p| p[0] > 0.).count() > 7000
+            && moved
+                .iter()
+                .all(|p| p[0] == 0. || (p[1] - 0.125).abs() < 0.001),
+        "parent motion lost on first visible voxel frame"
+    );
+    app.world_mut().entity_mut(c).remove::<ChildOf>();
+    app.world_mut().despawn(parent);
     *app.world_mut().get_mut::<Transform>(c).unwrap() = original;
     println!("Complementary camera and shadow fades match both endpoints through a zoom reversal.");
     // The near hook owns only this sibling. Make both sides of the handoff
@@ -507,6 +561,28 @@ fn main() -> Result<()> {
         .upload_bytes_per_frame = 64;
     app.update();
     ensure!(stats(&app).resident_levels == 2 && stats(&app).fallback_instances == 0);
+    // Both levels cover this orthographic camera. Their complementary
+    // partition must retain the endpoint coverage, even during eviction.
+    {
+        let mut v = app.world_mut().get_mut::<Voxlet>(c).unwrap();
+        v.pixel_error = SIDE as f32 * 2.;
+        v.blend_levels = true;
+    }
+    let before = read()?;
+    app.update();
+    let mixed = read()?;
+    ensure!(
+        stats(&app).blended_views > 0 && stats(&app).camera_level == Some(0),
+        "expected adjacent level draws"
+    );
+    // The coarse slab has twice the path length, k=0.5. Its sky
+    // transmission is exp(-1), while the fine slab transmits one half.
+    let coarse_sky = (-1.0_f32).exp();
+    ensure!(
+        (sky(&mixed) - (0.5 + coarse_sky) * 0.5).abs() < 0.025,
+        "level fade transmission {}",
+        sky(&mixed)
+    );
     app.world_mut()
         .resource_mut::<VoxletSettings>()
         .resident_bytes = 32;
@@ -516,7 +592,23 @@ fn main() -> Result<()> {
             && stats(&app).fallback_instances >= 1
             && stats(&app).uploaded_bytes == 0
     );
-    ensure!(sky(&read()?) < 0.8, "eviction left a hole");
+    ensure!(
+        stats(&app).blended_views == 0,
+        "nonresident partner was masked"
+    );
+    let after = read()?;
+    for (i, p) in mixed.iter().enumerate() {
+        let transposed = (i as u32 % SIDE) * SIDE + i as u32 / SIDE;
+        let coarse = owns(transposed, (32768 << 16) | ((73 << 1) ^ 0xd132), 0);
+        ensure!(
+            p[0] == if coarse { after[i][0] } else { before[i][0] },
+            "incorrect level depth at {i}"
+        );
+    }
+    ensure!(
+        (sky(&after) - coarse_sky).abs() < 0.025,
+        "eviction left a hole"
+    );
     println!("Cold start, upload deferral, refinement and pressure eviction passed.");
     app.world_mut().entity_mut(camera).remove::<NormalPrepass>();
     app.update();
@@ -530,11 +622,14 @@ fn main() -> Result<()> {
 }
 
 // Independent reference for the integer mask used by both shader paths.
-fn far_at(i: u32, tag: u32) -> bool {
+fn owns(i: u32, tag: u32, phase: u32) -> bool {
     let (x, y) = (i % SIDE, i / SIDE);
     let key = (x / 8 + 65537 * (y / 8)) ^ ((tag & 65534).wrapping_mul(0xda3e39cb));
     let state = key.wrapping_mul(747796405).wrapping_add(2891336453);
     let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277803737);
-    let rank = ((word ^ (word >> 22)).wrapping_add(49497 * x + 37373 * y)) & 65535;
+    let rank = ((word ^ (word >> 22))
+        .wrapping_add(49497 * x + 37373 * y)
+        .wrapping_add(phase.wrapping_mul(25033)))
+        & 65535;
     rank < (tag >> 16)
 }

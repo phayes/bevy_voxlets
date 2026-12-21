@@ -125,13 +125,25 @@ fn normal(hit:Hit,item:Instance,seed:u32)->vec3f {
 fn pixel_key(p:vec2f,seed:u32)->u32 {
     return (u32(p.x)+65537u*u32(p.y))^(seed*0xda3e39cbu);
 }
+// Bits 16..31 select near vs volume. Bits 1..14 encode an independent
+// cross-level threshold and bit 15 selects its complement. Bit 0 is the fit.
+fn owns(item:Instance, p:vec2f, phase:u32)->bool {
+    let salt=((item.seed ^ (item.seed>>16u))<<1u)&65534u;
+    let tag=(item.flags & 0xffff0000u) | salt;
+    if !volume_pixel(p,tag,phase) {return false;}
+    let cut = (item.flags >> 1u) & 16383u;
+    if cut == 0u {return true;}
+    let level_tag=(cut << 18u) | (salt ^ 0xd132u);
+    let coarse=volume_pixel(p.yx,level_tag,phase*3u);
+    return coarse == ((item.flags&32768u)!=0u);
+}
 struct Output {
     @builtin(frag_depth) z:f32, @location(0) g:vec4u,
     @location(1) route:u32, @location(2) n:vec4f, @location(3) motion:vec2f,
 }
 @fragment fn camera(v:Vertex)->Output {
     let item=items[v.id];
-    if !volume_pixel(v.p.xy,item.flags) {discard;}
+    if !owns(item,v.p.xy,item.phase) {discard;}
     let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
     let hit=trace(item,v.p.xy,seed);
     if hit.offset==EMPTY {discard;}
@@ -142,12 +154,12 @@ struct Output {
     let n=normal(hit,item,seed);
     let base=unpack4x8unorm(blocks[hit.offset]).xyz;
     let g=vec4u(pack4x8unorm(vec4f(pow(base,vec3f(1./2.2)),0.82)),item.material.x,
-        item.material.y,oct(n)|(4u<<24u));
+        item.material.y,oct(n)|(6u<<24u));
     return Output(clip.z/clip.w,g,1u,vec4f(n*0.5+0.5,1.),velocity);
 }
 @fragment fn shadow(v:Vertex)->@builtin(frag_depth) f32 {
     let item=items[v.id];
-    if !volume_pixel(v.p.xy,item.flags) {discard;}
+    if !owns(item,v.p.xy,0u) {discard;}
     let hit=trace(item,v.p.xy,pixel_key(v.p.xy,item.seed)^0x81798ba7u);
     if hit.offset==EMPTY {discard;}
     let clip=view.clip*item.model*vec4f(hit.pos,1.);

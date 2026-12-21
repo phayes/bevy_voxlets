@@ -25,12 +25,14 @@ struct Placement {
     fade: u32,
     shadows: bool,
     error: f32,
+    blend: bool,
 }
 #[derive(Resource, Default)]
 pub(crate) struct Scene {
     frame: u32,
     settings: VoxletSettings,
     instances: Vec<Placement>,
+    poses: HashMap<(Entity, Id), Mat4>,
     assets: HashMap<Id, Arc<Voxels>>,
 }
 type Instances<'w, 's> = Query<
@@ -50,16 +52,14 @@ pub(crate) fn extract(
     assets: Extract<Res<Assets<VoxletAsset>>>,
     settings: Extract<Res<VoxletSettings>>,
 ) {
-    let last: HashMap<_, _> = scene
-        .instances
-        .drain(..)
-        .map(|v| ((v.entity, v.id), v.model))
-        .collect();
+    let last = std::mem::take(&mut scene.poses);
+    scene.poses.reserve(last.len());
+    scene.instances.clear();
     scene.assets.clear();
     scene.frame = scene.frame.wrapping_add(1);
     scene.settings = **settings;
     for (entity, vox, gt, vis, near) in &items {
-        if !vis.get() || near.is_some_and(|p| p.share == 0) {
+        if !vis.get() {
             continue;
         }
         let Some(asset) = assets.get(&vox.asset) else {
@@ -69,15 +69,21 @@ pub(crate) fn extract(
         if !model.is_finite() || model.determinant() == 0. {
             continue;
         }
+        // Keep last frame's matrix even when the near mesh owned every
+        // sample. The first volume hits must inherit the parent velocity.
+        let id = vox.asset.id();
+        scene.poses.insert((entity, id), model);
+        if near.is_some_and(|p| p.share == 0) {
+            continue;
+        }
         let inv = model.inverse();
         if !inv.is_finite() {
             continue;
         }
-        let id = vox.asset.id();
         scene.assets.entry(id).or_insert_with(|| asset.0.clone());
         let old = last.get(&(entity, id)).copied().unwrap_or(model);
         let seed = vox.instance_seed(entity);
-        let fade = near.map_or(0xffff0000, |p| NearFoliage::tag(p.share, seed));
+        let fade = u32::from(near.map_or(u16::MAX, |p| p.share)) << 16;
         scene.instances.push(Placement {
             entity,
             id,
@@ -88,6 +94,7 @@ pub(crate) fn extract(
             fade,
             shadows: vox.cast_shadows,
             error: vox.pixel_error.max(0.01),
+            blend: vox.blend_levels,
         });
     }
 }
@@ -141,6 +148,8 @@ pub struct VoxletStats {
     pub camera_level: Option<usize>,
     /// Finest level actually drawn across shadow views.
     pub shadow_level: Option<usize>,
+    /// Number of camera and light view-instance pairs drawing adjacent levels.
+    pub blended_views: usize,
 }
 
 fn buffer(d: &wgpu::Device, data: &[u8]) -> Buffer {
@@ -207,10 +216,37 @@ fn bounds(clip: Mat4, g: Grid, size: Vec2) -> Option<[f32; 4]> {
     min.cmplt(max).all().then_some([min.x, min.y, max.x, max.y])
 }
 
+// Blend ±20% around a transition. Meet neighbouring bands at their
+// geometric midpoint for irregularly spaced grids. Never need three levels.
+fn blend(count: usize, edge: impl Fn(usize) -> f32, scale: f32, error: f32) -> (usize, u32) {
+    for coarse in (1..count).rev() {
+        let ratio = edge(coarse) * scale / error;
+        let lo = if coarse + 1 == count {
+            0.8
+        } else {
+            0.8_f32.max((edge(coarse) / edge(coarse + 1)).sqrt())
+        };
+        let hi = 1.2_f32.min((edge(coarse) / edge(coarse - 1)).sqrt());
+        if ratio <= lo {
+            return (coarse, 0);
+        }
+        if ratio < hi {
+            let t = (hi - ratio) / (hi - lo);
+            let cut = (16384. * t * t * (3. - 2. * t)).round() as u32;
+            if cut >= 16384 {
+                return (coarse, 0);
+            }
+            return (coarse - 1, cut);
+        }
+    }
+    (0, 0)
+}
+
 struct Request {
     index: usize,
     view: Entity,
     requested: usize,
+    cut: u32,
     shadow: bool,
     clip: Mat4,
     size: Vec2,
@@ -224,6 +260,7 @@ type Views<'w, 's> = Query<
 
 pub(crate) fn prepare(
     scene: Res<Scene>,
+    frame: Res<bevy::diagnostic::FrameCount>,
     mut cache: ResMut<Cache>,
     mut stats: ResMut<VoxletStats>,
     device: Res<RenderDevice>,
@@ -269,22 +306,33 @@ pub(crate) fn prepare(
                 .max(clip.row(1).truncate().length() * size.y)
                 / (2. * depth);
             let choice = (view.retained_view_entity, item.entity);
-            let requested = select(
-                levels.iter().map(|l| l.grid().edge),
-                scale,
-                item.error,
-                old.get(&choice).copied(),
-            );
+            let (requested, cut) = if item.blend {
+                blend(levels.len(), |i| levels[i].grid().edge, scale, item.error)
+            } else {
+                (
+                    select(
+                        levels.iter().map(|l| l.grid().edge),
+                        scale,
+                        item.error,
+                        old.get(&choice).copied(),
+                    ),
+                    0,
+                )
+            };
             if bounds(clip, levels[requested].grid(), size).is_none() {
                 continue;
             }
             cache.choices.insert(choice, requested);
             pins.insert((item.id, levels.len() - 1));
             wanted.insert((item.id, requested));
+            if cut > 0 {
+                wanted.insert((item.id, requested + 1));
+            }
             requests.push(Request {
                 index,
                 view: view_id,
                 requested,
+                cut,
                 shadow,
                 clip,
                 size,
@@ -372,43 +420,55 @@ pub(crate) fn prepare(
             stats.missing_instances += 1;
             continue;
         };
-        let l = &levels[k];
-        if k != r.requested {
+        // Never dither a missing partner. A delayed upload or an eviction
+        // promotes the available level to full coverage immediately.
+        let dual = r.cut != 0 && k == r.requested && cache.buffers.contains_key(&(item.id, k + 1));
+        if k != r.requested || (r.cut != 0 && !dual) {
             stats.fallback_instances += 1;
         }
-        let g = l.grid();
-        let Some(rect) = bounds(r.clip, g, r.size) else {
-            continue;
-        };
-        let level = if r.shadow {
-            &mut stats.shadow_level
-        } else {
-            &mut stats.camera_level
-        };
-        *level = Some(level.map_or(k, |old| old.min(k)));
-        batches
-            .entry((r.view, (item.id, k)))
-            .or_default()
-            .push(GpuInstance {
-                model: item.model.to_cols_array(),
-                inv: item.inv.to_cols_array(),
-                old: item.old.to_cols_array(),
-                rect,
-                lower: g.lower.to_array(),
-                edge: g.edge,
-                dims: g.dims.to_array(),
-                flags: item.fade | l.fit() as u32,
-                seed: item.seed,
-                phase: if scene.settings.temporal_sampling {
-                    scene.frame
-                } else {
-                    0
-                },
-                // Keep both words in the instance. The Metal check caught
-                // corrupt emission with literal middle G-buffer channels.
-                // RGB9E5 emission, then reflectance, metallic, occlusion and clearcoat.
-                material: [0, 0x00ff004d],
-            });
+        stats.blended_views += usize::from(dual);
+        for coarse in 0..=usize::from(dual) {
+            let k = k + coarse;
+            let l = &levels[k];
+            let mix = if dual {
+                (r.cut << 1) | ((coarse as u32) << 15)
+            } else {
+                0
+            };
+            let g = l.grid();
+            let Some(rect) = bounds(r.clip, g, r.size) else {
+                continue;
+            };
+            let level = if r.shadow {
+                &mut stats.shadow_level
+            } else {
+                &mut stats.camera_level
+            };
+            *level = Some(level.map_or(k, |old| old.min(k)));
+            batches
+                .entry((r.view, (item.id, k)))
+                .or_default()
+                .push(GpuInstance {
+                    model: item.model.to_cols_array(),
+                    inv: item.inv.to_cols_array(),
+                    old: item.old.to_cols_array(),
+                    rect,
+                    lower: g.lower.to_array(),
+                    edge: g.edge,
+                    dims: g.dims.to_array(),
+                    flags: item.fade | mix | l.fit() as u32,
+                    seed: item.seed,
+                    phase: if scene.settings.temporal_sampling {
+                        frame.0
+                    } else {
+                        0
+                    },
+                    // Keep both words in the instance. The Metal check caught
+                    // corrupt emission with literal middle G-buffer channels.
+                    // RGB9E5 emission, then reflectance, metallic, occlusion and clearcoat.
+                    material: [0, 0x00ff004d],
+                });
+        }
     }
     for ((view, key), items) in batches {
         let max = dev.limits().max_storage_buffer_binding_size as usize / size_of::<GpuInstance>();
@@ -431,6 +491,26 @@ pub(crate) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adjacent_levels_have_continuous_coverage() {
+        let edges = [0.25, 0.5, 1.];
+        let choose = |scale| blend(3, |i| edges[i], scale, 1.);
+        assert_eq!(choose(0.8), (2, 0));
+        assert_eq!(choose(1.), (1, 8192));
+        assert_eq!(choose(1.2), (1, 0));
+        assert_eq!(choose(2.), (0, 8192));
+        assert_eq!(choose(2.4), (0, 0));
+        for edges in [[0.25, 0.5, 1.], [1., 1.04, 1.09]] {
+            let mut last = 2.;
+            for step in 1..=5000 {
+                let (level, cut) = blend(3, |i| edges[i], step as f32 / 1000., 1.);
+                let weight = level as f32 + cut as f32 / 16384.;
+                assert!(weight <= last && last - weight < 0.05);
+                last = weight;
+            }
+        }
+    }
+
     #[test]
     fn hysteresis() {
         let level = |scale, old| select([0.25, 0.5, 1.].into_iter(), scale, 1., old);
