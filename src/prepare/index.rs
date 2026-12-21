@@ -6,8 +6,11 @@ use wgpu as w;
 
 const TILE: u32 = 16;
 const SCRATCH_LIMIT: usize = 64 * 1024 * 1024;
+const AUTO_MIN_INSTANCES: usize = 1024;
 pub(crate) struct ViewIndex {
     pub words: Buffer,
+    pub masks: Option<[u32; 2]>,
+    pub visibility: Option<w::TextureView>,
     pub tiles: u32,
     pub bins: Option<Buffer>,
     pub order_grid: Option<[u32; 2]>,
@@ -17,6 +20,7 @@ pub(crate) struct ViewIndex {
 #[derive(Default)]
 pub(super) struct Storage {
     bins: HashMap<Entity, Buffer>,
+    visibility: HashMap<Entity, w::TextureView>,
     cube: Option<w::Blas>,
     recycled: HashMap<Entity, w::Tlas>,
 }
@@ -25,8 +29,12 @@ impl Storage {
     pub(super) fn recycle(&mut self, draws: &mut HashMap<Entity, Vec<Batch>>) {
         self.recycled.clear();
         self.bins.clear();
+        self.visibility.clear();
         for (&view, batches) in draws.iter_mut() {
             if let Some(i) = batches.first_mut().and_then(|b| b.index.as_mut()) {
+                if let Some(target) = i.visibility.take() {
+                    self.visibility.insert(view, target);
+                }
                 if let Some(tlas) = i.tlas.take() {
                     self.recycled.insert(view, tlas);
                 }
@@ -171,7 +179,7 @@ fn ray_mask(items: &[(u32, GpuInstance)], size: UVec2, limit: usize) -> Option<(
 pub(super) fn dense_lists(method: VoxletTraversal, count: usize, area: f32) -> bool {
     area >= 8.
         && (method == VoxletTraversal::TileLists
-            || (method == VoxletTraversal::Auto && count >= 1024))
+            || (method == VoxletTraversal::Auto && count >= AUTO_MIN_INSTANCES))
 }
 
 fn gpu_bins(
@@ -205,10 +213,98 @@ fn gpu_bins(
     Some((bins, n.max(count), grid.to_array()))
 }
 
+// A group handles one instance, including its eight output words. The
+// final dispatch row may be partial. Check before extending the offset table.
+fn mask_grid(count: u32, max_groups: u32, limit: usize) -> Option<[u32; 2]> {
+    if count == 0 || max_groups == 0 || 4 + u64::from(count) * 36 > limit as u64 {
+        return None;
+    }
+    let y = count.div_ceil(max_groups);
+    (y <= max_groups).then(|| [count.div_ceil(y), y])
+}
+
+// An ordered list already passed the projected overlap test. Explicit
+// lists can be ordered for just a few large objects, where a full-screen
+// resolve and an extra attachment are unlikely to pay for themselves.
+fn split_camera(
+    passes: Option<VoxletPassExperiment>,
+    ordered: bool,
+    count: usize,
+    viewport: UVec2,
+    target: UVec2,
+) -> bool {
+    passes.map_or_else(
+        || ordered && count >= AUTO_MIN_INSTANCES && viewport == target,
+        |p| p.split_visibility,
+    )
+}
+
+// Estimate the cost once per resident batch. The mask dispatch scans
+// every brick header, including empty ones. Thin fields (e.g. gratings)
+// can cover the entire mask while requiring a very short ray walk.
+#[derive(Default)]
+struct MaskWork {
+    headers: u64,
+    volume_entries: usize,
+}
+
+impl MaskWork {
+    fn add(&mut self, dims: UVec3, count: usize) {
+        self.headers += u64::from(dims.element_product() / 64) * count as u64;
+        if dims.min_element() >= 16 {
+            self.volume_entries += count;
+        }
+    }
+
+    fn worthwhile(&self, count: usize, size: UVec2) -> bool {
+        // Require a majority with at least one cell per mask bin on
+        // every axis. Bound the scan even in extreme depth complexity.
+        self.volume_entries > count / 2
+            && self.headers <= 16 * u64::from(size.x) * u64::from(size.y)
+    }
+}
+
+fn fits_visibility(size: UVec2) -> bool {
+    size.min_element() > 0 && u64::from(size.x) * u64::from(size.y) <= SCRATCH_LIMIT as u64 / 8
+}
+
+fn visibility_target(
+    dev: &w::Device,
+    old: Option<w::TextureView>,
+    size: UVec2,
+) -> Option<w::TextureView> {
+    // Match the live depth attachment, including custom viewport origins.
+    if !fits_visibility(size) {
+        return None;
+    }
+    let size = w::Extent3d {
+        width: size.x,
+        height: size.y,
+        depth_or_array_layers: 1,
+    };
+    Some(
+        old.filter(|v| v.texture().size() == size)
+            .unwrap_or_else(|| {
+                dev.create_texture(&w::TextureDescriptor {
+                    label: Some("Voxlets visibility"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: w::TextureDimension::D2,
+                    format: w::TextureFormat::Rg32Uint,
+                    usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&default())
+            }),
+    )
+}
+
 pub(super) fn prepare(
     cache: &mut Cache,
     batches: &mut HashMap<(Entity, Key), Vec<GpuInstance>>,
     views: &Views,
+    (passes, cameras): (Option<VoxletPassExperiment>, &Query<&ExtractedCamera>),
     stats: &mut VoxletStats,
     dev: &w::Device,
     queue: &w::Queue,
@@ -244,9 +340,14 @@ pub(super) fn prepare(
             continue;
         }
         let ray = cache.settings.for_view(shadow) == VoxletTraversal::RayQuery;
+        let camera_list = !ray && !shadow;
         let mut data = Vec::new();
+        let mut mask_work = MaskWork::default();
         for (&(v, key), entries) in batches.iter() {
             if v == view_id {
+                if camera_list && let Some(item) = entries.first() {
+                    mask_work.add(UVec3::from_array(item.dims), entries.len());
+                }
                 let base = (cache.buffers[&key].buffer.offset / 4) as u32;
                 data.extend(entries.iter().map(|i| (base, *i)));
             }
@@ -262,7 +363,7 @@ pub(super) fn prepare(
         {
             continue;
         }
-        let (words, tiles, bins, order_grid) = if ray {
+        let (mut words, tiles, bins, order_grid) = if ray {
             let Some((words, tiles)) = ray_mask(&data, view.viewport.zw(), limit) else {
                 continue;
             };
@@ -281,7 +382,7 @@ pub(super) fn prepare(
             // Dispatch likely occluders first. Atomics may still publish IDs
             // in any order, so only an accepted depth can reject another box.
             data.sort_by_cached_key(|(_, i)| std::cmp::Reverse(i.nearest.to_bits()));
-            let words = std::iter::once(0)
+            let words: Vec<u32> = std::iter::once(0)
                 .chain(data.iter().map(|(base, _)| *base))
                 .collect();
             let order_grid = cache.dense_lists.contains(&view_id).then_some(grid);
@@ -293,11 +394,70 @@ pub(super) fn prepare(
             stats.query_instances += count;
             tlas(dev, cube, cache.index.recycled.remove(&view_id), &items)
         });
+        let visibility = if camera_list {
+            cameras
+                .get(view_id)
+                .ok()
+                .and_then(|c| c.physical_target_size)
+                .filter(|&size| {
+                    split_camera(
+                        passes,
+                        order_grid.is_some(),
+                        count,
+                        view.viewport.zw(),
+                        size,
+                    )
+                })
+                .and_then(|size| {
+                    visibility_target(dev, cache.index.visibility.remove(&view_id), size)
+                })
+        } else {
+            None
+        };
+        if let Some(v) = &visibility {
+            let size = v.texture().size();
+            stats.visibility_bytes += size.width as usize * size.height as usize * 8;
+        }
+        let masked = !ray
+            && passes.map_or_else(
+                || visibility.is_some() && mask_work.worthwhile(count, view.viewport.zw()),
+                |p| {
+                    if shadow {
+                        p.shadow_masks
+                    } else {
+                        p.camera_masks
+                    }
+                },
+            );
+        let masks = masked
+            .then(|| {
+                mask_grid(
+                    count as u32,
+                    limits.max_compute_workgroups_per_dimension,
+                    limit,
+                )
+            })
+            .flatten();
+        if masks.is_some() {
+            words.resize(words.len() + count * 8, 0);
+            if shadow {
+                stats.shadow_mask_bytes += count * 32;
+            } else {
+                stats.camera_mask_bytes += count * 32;
+            }
+        }
+        let forced_split = camera_list && passes.is_some_and(|p| p.split_visibility);
+        stats.pass_fallback_views += usize::from(
+            (passes.is_some() && masked && masks.is_none())
+                || (forced_split && visibility.is_none()),
+        );
         stats.index_bytes += words.len() * 4;
         stats.indexed_views += 1;
         stats.index_fallback_views -= 1;
         let index = ViewIndex {
             words: buffer(dev, bytemuck::cast_slice(&words)),
+            masks,
+            visibility,
             tiles,
             bins,
             order_grid,
@@ -359,6 +519,49 @@ mod tests {
         assert!(ray_mask(&items, UVec2::ZERO, 64).is_none());
         assert!(ray_mask(&items, UVec2::splat(4096), 64).is_none());
     }
+    #[test]
+    fn split_visibility_requires_a_dense_full_camera_unless_overridden() {
+        let size = UVec2::new(1920, 1080);
+        assert!(split_camera(None, true, 1024, size, size));
+        assert!(!split_camera(None, true, 1023, size, size));
+        assert!(!split_camera(None, false, 4096, size, size));
+        assert!(!split_camera(None, true, 4096, size / 2, size));
+        let mut forced = VoxletPassExperiment::default();
+        assert!(!split_camera(Some(forced), true, 4096, size, size));
+        forced.split_visibility = true;
+        assert!(split_camera(Some(forced), false, 1, size / 2, size));
+        assert!(fits_visibility(UVec2::new(3840, 2160)));
+        assert!(fits_visibility(UVec2::new(4096, 2048)));
+        assert!(!fits_visibility(UVec2::new(4096, 2049)));
+        assert!(!fits_visibility(UVec2::splat(u32::MAX)));
+        assert!(!fits_visibility(UVec2::ZERO));
+    }
+
+    #[test]
+    fn automatic_masks_account_for_grid_depth_and_total_header_scan() {
+        let size = UVec2::new(1920, 1080);
+        let mut work = MaskWork::default();
+        work.add(UVec3::new(64, 64, 8), 1024);
+        assert!(!work.worthwhile(1024, size));
+        work.add(UVec3::new(28, 28, 20), 1024);
+        assert!(!work.worthwhile(2048, size));
+        work.add(UVec3::new(28, 28, 20), 1);
+        assert!(work.worthwhile(2049, size));
+        let mut work = MaskWork::default();
+        work.add(UVec3::splat(64), 1024);
+        assert!(work.worthwhile(1024, UVec2::splat(512)));
+        assert!(!work.worthwhile(1024, UVec2::new(511, 512)));
+    }
+
+    #[test]
+    fn projected_masks_include_offsets_and_fit_both_dispatch_axes() {
+        assert_eq!(mask_grid(17, 16, 616), Some([9, 2]));
+        assert_eq!(mask_grid(17, 16, 615), None);
+        assert_eq!(mask_grid(256, 16, 10000), Some([16, 16]));
+        assert_eq!(mask_grid(257, 16, 10000), None);
+        assert_eq!(mask_grid(0, 16, 10000), None);
+    }
+
     #[test]
     fn dense_list_ordering_respects_method_count_and_overlap() {
         use VoxletTraversal::{Auto, PerInstance, RayQuery, TileLists};

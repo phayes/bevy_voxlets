@@ -8,7 +8,7 @@ pub mod bake;
 mod cluster_table;
 mod cull;
 mod experiment;
-pub use experiment::VoxletExperiment;
+pub use experiment::{VoxletExperiment, VoxletPassExperiment};
 mod near;
 pub use near::{FoliageFade, FoliageMaterial};
 mod prepare;
@@ -242,6 +242,10 @@ impl NearFoliage {
 
 /// Scene traversal policy. All paths accept the same baked fields and
 /// use the same ownership, shading, motion and first-hit contract.
+/// Dense list views can separate camera visibility and shading, using
+/// eight temporary bytes per target pixel up to 64 MiB per camera.
+/// Eligible split views also build camera occupancy masks (32 bytes
+/// per submitted instance and mip). Shadow masks require an override.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VoxletTraversal {
     /// Choose GPU tile lists for large overlapping views, direct draws elsewhere.

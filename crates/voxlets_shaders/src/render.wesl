@@ -446,7 +446,17 @@ fn shade(item:Instance,hit:Hit,seed:u32,field:u32)->Output {
     let pos=item.model*vec4f(hit.pos,1.);
     let clip=view.clip*pos;
     if clip.z<0. || clip.z>clip.w {discard;}
-    let velocity=screen(view.stable*pos)-screen(previous.stable*vec4f(vec4f(hit.pos,1.)*item.old,1.));
+    let velocity=motion(item,hit,pos);
+    let surface=material(item,hit,seed,field);
+    return Output(clip.z/clip.w,surface.g,surface.route,surface.n,velocity);
+}
+fn motion(item:Instance,hit:Hit,pos:vec4f)->vec2f {
+    return screen(view.stable*pos)-screen(previous.stable*vec4f(vec4f(hit.pos,1.)*item.old,1.));
+}
+struct Surface {
+    @location(0) g:vec4u, @location(1) route:u32, @location(2) n:vec4f,
+}
+fn material(item:Instance,hit:Hit,seed:u32,field:u32)->Surface {
     var flags=0u;
     if PACKED { flags=word(field); }
     let n=sample_normal(hit,item,seed,flags,0u);
@@ -454,7 +464,7 @@ fn shade(item:Instance,hit:Hit,seed:u32,field:u32)->Output {
     let base=unpack4x8unorm(word(color)).xyz;
     let g=vec4u(pack4x8unorm(vec4f(pow(base,vec3f(1./2.2)),0.82)),item.material.x,
         item.material.y,oct(n)|(6u<<24u));
-    return Output(clip.z/clip.w,g,1u,vec4f(n*0.5+0.5,1.),velocity);
+    return Surface(g,1u,vec4f(n*0.5+0.5,1.));
 }
 @fragment fn camera(v:Vertex)->Output {
     let item=items[v.id];
@@ -581,6 +591,17 @@ fn candidate_hit(id:u32,p:vec2f,light:bool,limit:f32)->Winner {
     return Winner(id,seed,z,hit);
 }
 
+// The compute pass appends eight words (16x16 bits) per instance to the
+// field offsets. Unmasked lists keep their original allocation and bindings.
+@if(voxlet_index && !voxlet_ray) @id(4) override PROJECTED_MASKS:bool=false;
+@if(voxlet_index && !voxlet_ray)
+fn projected(id:u32,r:vec4f,ndc:vec2f)->bool {
+    let p=vec2u(clamp((ndc-r.xy)*16./(r.zw-r.xy),vec2f(0.),vec2f(15.)));
+    let bit=p.x+p.y*16u;
+    let base=1u+arrayLength(&items)+id*8u;
+    return (index_words[base+bit/32u]&(1u<<(bit%32u)))!=0u;
+}
+
 @if(voxlet_index)
 fn nearest(v:Vertex,light:bool,stop:f32)->Winner {
     let p=v.p.xy;
@@ -621,6 +642,7 @@ fn nearest(v:Vertex,light:bool,stop:f32)->Winner {
             if items[id].nearest<best.z {continue;}
             let r=items[id].rect;
             if any(ndc<r.xy)||any(ndc>r.zw) {continue;}
+            if PROJECTED_MASKS && !projected(id,r,ndc) {continue;}
             let next=candidate_hit(id,p,light,best.z);
             if next.id!=EMPTY && (best.id==EMPTY || next.z>best.z || id>best.id) {best=next;}
         }
@@ -642,4 +664,43 @@ fn nearest(v:Vertex,light:bool,stop:f32)->Winner {
     let winner=nearest(v,false,0.);
     if winner.id==EMPTY {discard;}
     return shade(items[winner.id],winner.hit,winner.seed,index_words[1u+winner.id]);
+}
+
+// This pass owns the live depth test, including the per-instance fallback
+// on tile pool exhaustion. Zero is a miss even if the first record wins.
+@if(voxlet_index && !voxlet_ray) struct Visible {
+    @builtin(frag_depth) z:f32, @location(0) record:vec2u, @location(1) velocity:vec2f,
+}
+@if(voxlet_index && !voxlet_ray)
+fn visibility(v:Vertex,stop:f32)->Visible {
+    let w=nearest(v,false,stop);
+    if w.id==EMPTY {discard;}
+    // Preserve motion at Bevy's RG16Float precision while we have the
+    // original hit. Reconstructing the point later changes small velocities.
+    let item=items[w.id];
+    let pos=item.model*vec4f(w.hit.pos,1.);
+    let clip=view.clip*pos;
+    return Visible(clip.z/clip.w,vec2u(w.id+1u,w.hit.offset),motion(item,w.hit,pos));
+}
+@if(voxlet_index && !voxlet_ray) @fragment fn clipped_visibility(v:Vertex)->Visible {
+    return visibility(v,textureLoad(previous_depth,vec2i(v.p.xy),0));
+}
+@if(voxlet_index && !voxlet_ray) @fragment fn scene_visibility(v:Vertex)->Visible {
+    return visibility(v,0.);
+}
+
+@if(voxlet_index && !voxlet_ray) @group(0) @binding(13) var visible:texture_2d<u32>;
+@if(voxlet_index && !voxlet_ray) @vertex
+fn resolve_bounds(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
+    return quad(vec4f(-1.,-1.,1.,1.),i);
+}
+@if(voxlet_index && !voxlet_ray) @fragment
+fn resolve_visible(@builtin(position) p:vec4f)->Surface {
+    let w=textureLoad(visible,vec2i(p.xy),0);
+    if w.x==0u {discard;}
+    let id=w.x-1u;
+    let item=items[id];
+    // Only the incident direction and record address enter the material.
+    let hit=Hit(vec3f(0.),w.y,local_ray(item,p.xy).d);
+    return material(item,hit,sample_key(item,p.xy,false),index_words[1u+id]);
 }

@@ -42,6 +42,14 @@ In the forest, **T** cycles camera methods and **D** toggles clipping.
 **Space** pauses and the arrow keys scrub. The older `tiles` control
 compacts per-object rectangles. `lists` shares a nearest hit across objects.
 
+Dense full-target list cameras automatically [separate visibility and
+shading](visibility-masks.md). The temporary attachment costs 8 bytes per
+pixel up to 64 MiB per camera. Smaller workloads and oversized targets keep
+the single pass. Split views can also skip empty space using projected
+camera masks when the submitted grids have enough depth and a bounded
+scan cost. Light masks remain a research control. Use `--baseline-passes`
+to compare with both optimizations disabled.
+
 `Cuts` keeps the original mip at the default `cut_tolerance = 0.0`.
 Set `--cluster-error 0.05` to permit approximate replacements. The
 error setting deliberately changes the representation. There is no

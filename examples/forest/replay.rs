@@ -95,7 +95,7 @@ pub fn run(app: &mut App, a: &Args) -> Result<()> {
     let mut log = BufWriter::new(fs::File::create(a.csv.as_ref().unwrap())?);
     writeln!(
         log,
-        "frame,near,fade,far,resident_bytes,baseline_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms,indexed_views,query_instances,packed_bytes,index_bytes,index_prepare_us"
+        "frame,near,fade,far,resident_bytes,baseline_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms,indexed_views,query_instances,packed_bytes,index_bytes,index_prepare_us,visibility_ms,camera_mask_ms,shadow0_mask_ms,shadow1_mask_ms,visibility_bytes,camera_mask_bytes,shadow_mask_bytes"
     )?;
     let period = app.world().resource::<RenderQueue>().get_timestamp_period();
     let probe = if a.profile {
@@ -153,15 +153,17 @@ pub fn run(app: &mut App, a: &Args) -> Result<()> {
                 "{i},{near},{fade},{far},{},{baseline},{elapsed},{delta}",
                 stats(app).resident_bytes
             )?;
-            if let Some(p) = &probe {
-                let [camera, s0, s1, copy, _] = measure::pass_times(d, p, period)?;
+            let extra = if let Some(p) = &probe {
+                let ([camera, s0, s1, copy, _], extra) = measure::pass_details(d, p, period)?;
                 write!(log, ",{camera},{s0},{s1},{copy}")?;
+                Some(extra)
             } else {
                 write!(log, ",,,,")?;
-            }
+                None
+            };
             let s = stats(app);
             a.experiment.verify(s)?;
-            writeln!(
+            write!(
                 log,
                 ",{},{},{},{},{}",
                 s.indexed_views,
@@ -169,6 +171,16 @@ pub fn run(app: &mut App, a: &Args) -> Result<()> {
                 s.packed_bytes,
                 s.index_bytes,
                 s.index_prepare_us
+            )?;
+            if let Some([vis, cm, sm0, sm1]) = extra {
+                write!(log, ",{vis},{cm},{sm0},{sm1}")?;
+            } else {
+                write!(log, ",,,,")?;
+            }
+            writeln!(
+                log,
+                ",{},{},{}",
+                s.visibility_bytes, s.camera_mask_bytes, s.shadow_mask_bytes
             )?;
         }
     }

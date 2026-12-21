@@ -11,6 +11,7 @@ fn main() {
     for name in [
         "bake",
         "bin",
+        "masks",
         "composite",
         "packet_check",
         "render",

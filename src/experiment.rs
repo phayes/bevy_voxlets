@@ -3,6 +3,21 @@
 use super::*;
 use std::borrow::Cow;
 
+/// Optional override for tile-list passes. Without this resource, dense
+/// cameras can split shading and use projected masks automatically. Inserting
+/// `VoxletPassExperiment::default()` forces the single-pass baseline.
+/// Remove the resource to restore the production policy. This override
+/// never changes the traversal method selected for a camera or light.
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoxletPassExperiment {
+    /// Write the winning camera sample to an integer texture, then shade it.
+    pub split_visibility: bool,
+    /// Reject camera candidates outside projected occupied cells.
+    pub camera_masks: bool,
+    /// Rebuild a separate occupancy mask in each light view.
+    pub shadow_masks: bool,
+}
+
 /// Optional research controls. Leave this resource at Off to use the
 /// traversal and clipping policies in [`VoxletSettings`].
 #[derive(Resource, Default, Clone, Copy, Debug, PartialEq)]

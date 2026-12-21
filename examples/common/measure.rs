@@ -314,6 +314,16 @@ pub fn pass_times(
     p: &bevy_voxlets::VoxletPassProbe,
     period: f32,
 ) -> Result<[f64; 5]> {
+    Ok(pass_details(device, p, period)?.0)
+}
+
+/// Also include visibility, camera mask and two light mask intervals.
+/// In split mode the first camera pair covers only the material resolve.
+pub fn pass_details(
+    device: &w::Device,
+    p: &bevy_voxlets::VoxletPassProbe,
+    period: f32,
+) -> Result<([f64; 5], [f64; 4])> {
     let bytes = read(device, p.readback())?;
     let t = bytes
         .as_chunks::<8>()
@@ -327,5 +337,8 @@ pub fn pass_times(
         "no voxlet camera timestamps {t:?}"
     );
     let ms = |a: usize, b: usize| t[b].saturating_sub(t[a]) as f64 * period as f64 * 1e-6;
-    Ok([ms(0, 1), ms(6, 7), ms(8, 9), ms(3, 4), ms(10, 11)])
+    Ok((
+        [ms(0, 1), ms(6, 7), ms(8, 9), ms(3, 4), ms(10, 11)],
+        [ms(12, 13), ms(14, 15), ms(16, 17), ms(18, 19)],
+    ))
 }

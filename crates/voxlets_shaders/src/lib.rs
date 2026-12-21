@@ -6,6 +6,7 @@ fn shaders_validate() {
     for source in [
         BAKE,
         BIN,
+        MASKS,
         COMPOSITE,
         include_str!(concat!(env!("OUT_DIR"), "/packet_check.wgsl")),
         RENDER,
@@ -37,6 +38,7 @@ fn shaders_validate() {
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
     }
 }
+pub const MASKS: &str = include_str!(concat!(env!("OUT_DIR"), "/masks.wgsl"));
 pub const BIN: &str = include_str!(concat!(env!("OUT_DIR"), "/bin.wgsl"));
 pub const COMPOSITE: &str = include_str!(concat!(env!("OUT_DIR"), "/composite.wgsl"));
 pub const RENDER: &str = include_str!(concat!(env!("OUT_DIR"), "/render.wgsl"));

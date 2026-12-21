@@ -5,6 +5,7 @@ use bevy::{
     pbr::ShadowView,
     render::{
         Extract,
+        camera::ExtractedCamera,
         renderer::RenderDevice,
         view::{ExtractedView, RetainedViewEntity},
     },
@@ -42,6 +43,7 @@ pub(crate) struct Scene {
     poses: HashMap<(Entity, Id), Mat4>,
     assets: HashMap<Id, VoxletAsset>,
     method: VoxletExperiment,
+    passes: Option<VoxletPassExperiment>,
 }
 type Instances<'w, 's> = Query<
     'w,
@@ -60,6 +62,7 @@ pub(crate) fn extract(
     assets: Extract<Res<Assets<VoxletAsset>>>,
     settings: Extract<Res<VoxletSettings>>,
     method: Extract<Res<VoxletExperiment>>,
+    passes: Extract<Option<Res<VoxletPassExperiment>>>,
 ) {
     let last = std::mem::take(&mut scene.poses);
     scene.poses.reserve(last.len());
@@ -68,6 +71,7 @@ pub(crate) fn extract(
     scene.frame = scene.frame.wrapping_add(1);
     scene.settings = **settings;
     scene.method = **method;
+    scene.passes = passes.as_deref().copied();
     for (entity, vox, gt, vis, near) in &items {
         if !vis.get() {
             continue;
@@ -234,6 +238,13 @@ pub struct VoxletStats {
     pub peak_field_bytes: usize,
     /// Tile headers, offsets and candidate lists across views, excluding driver memory.
     pub index_bytes: usize,
+    /// Additional storage for the split camera pass, separate from index_bytes.
+    pub visibility_bytes: usize,
+    /// Projected masks included in index_bytes, grouped by view type.
+    pub camera_mask_bytes: usize,
+    pub shadow_mask_bytes: usize,
+    /// Tile list views that could not allocate an explicitly requested pass.
+    pub pass_fallback_views: usize,
     /// Number of procedural boxes submitted across views.
     pub query_instances: usize,
     /// CPU time spent preparing scene indices, excluding GPU builds.
@@ -444,7 +455,7 @@ pub(crate) fn prepare(
     mut cache: ResMut<Cache>,
     mut stats: ResMut<VoxletStats>,
     (device, queue): (Res<RenderDevice>, Res<bevy::render::renderer::RenderQueue>),
-    views: Views,
+    (views, cameras): (Views, Query<&ExtractedCamera>),
     #[cfg(feature = "cut-study")] trial: Option<ResMut<study::CutTrial>>,
 ) {
     let dev = device.wgpu_device();
@@ -866,7 +877,15 @@ pub(crate) fn prepare(
     cache
         .shadows
         .prepare(&scene, &views, &mut batches, &mut stats, dev);
-    index::prepare(cache, &mut batches, &views, &mut stats, dev, &queue);
+    index::prepare(
+        cache,
+        &mut batches,
+        &views,
+        (scene.passes, &cameras),
+        &mut stats,
+        dev,
+        &queue,
+    );
     for ((view, key), items) in batches {
         let resident = &cache.buffers[&key];
         let occupied = resident.asset.data().levels()[key.1].occupied() as u32;

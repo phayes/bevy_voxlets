@@ -1,4 +1,5 @@
 //! Headless regression check using Bevy's actual prepasses and shadow maps.
+mod passes;
 use anyhow::{Result, ensure};
 use bevy::{
     app::PluginsState,
@@ -21,6 +22,7 @@ use bevy::{
     winit::WinitPlugin,
 };
 use bevy_voxlets::*;
+use passes::check_passes;
 use wgpu::{self as w, BufferUsages as U};
 
 const SIDE: u32 = 128;
@@ -47,7 +49,7 @@ impl Probe {
         let buffer = |usage| {
             d.create_buffer(&w::BufferDescriptor {
                 label: Some("probe"),
-                size: (SIDE * SIDE * 32) as u64,
+                size: (SIDE * SIDE * 64) as u64,
                 usage,
                 mapped_at_creation: false,
             })
@@ -59,16 +61,27 @@ impl Probe {
         }
     }
     fn pixels(&self, d: &w::Device) -> Result<Vec<[f32; 8]>> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.read.slice(..).map_async(w::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        d.poll(w::PollType::wait_indefinitely())?;
-        rx.recv()??;
-        let frame = bytemuck::cast_slice(&self.read.slice(..).get_mapped_range()?).to_vec();
-        self.read.unmap();
-        Ok(frame)
+        Ok(self
+            .raw(d)?
+            .into_iter()
+            .map(|p| std::array::from_fn(|i| f32::from_bits(p[i])))
+            .collect())
     }
+    fn raw(&self, d: &w::Device) -> Result<Vec<[u32; 16]>> {
+        read_words(d, &self.read)
+    }
+}
+
+fn read_words(d: &w::Device, buffer: &w::Buffer) -> Result<Vec<[u32; 16]>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer.slice(..).map_async(w::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    d.poll(w::PollType::wait_indefinitely())?;
+    rx.recv()??;
+    let frame = bytemuck::cast_slice(&buffer.slice(..).get_mapped_range()?).to_vec();
+    buffer.unmap();
+    Ok(frame)
 }
 fn capture(
     camera: ViewQuery<(&ViewLightEntities, &ViewPrepassTextures)>,
@@ -78,6 +91,10 @@ fn capture(
     mut ctx: RenderContext,
 ) {
     let (lights, pre) = camera.into_inner();
+    // The final compatibility check deliberately removes this prepass.
+    let Some(normal) = pre.normal_view() else {
+        return;
+    };
     let Some(shadow) = lights.lights.iter().find_map(|&e| shadows.get(e).ok()) else {
         return;
     };
@@ -107,6 +124,10 @@ fn capture(
     entries.push(w::BindGroupEntry {
         binding: 5,
         resource: probe.output.as_entire_binding(),
+    });
+    entries.push(w::BindGroupEntry {
+        binding: 6,
+        resource: w::BindingResource::TextureView(normal),
     });
     let group = d.wgpu_device().create_bind_group(&w::BindGroupDescriptor {
         label: Some("probe"),
@@ -459,10 +480,12 @@ fn main() -> Result<()> {
                 .all(|(x, y)| x[..4] == y[..4] && x[5..] == y[5..]),
             "tile spill or overflow lost a hit at {n} copies"
         );
+        check_passes(&mut app, &probe, true, &[7])?;
     }
     for id in dense {
         app.world_mut().despawn(id);
     }
+    passes::check_automatic_split(&mut app, &probe)?;
     println!("Anchored pan, cached shadows, independent light LOD and GPU list overflow passed.");
     for m in indexed.iter().copied().chain([VoxletTraversal::Auto]) {
         select(&mut app, m, true);
@@ -553,6 +576,9 @@ fn main() -> Result<()> {
     app.update();
     app.update();
     let overlap = read()?;
+    for clip in [true, false] {
+        check_passes(&mut app, &probe, clip, &[1, 2, 3, 4, 5, 6, 7])?;
+    }
     let cuts = VoxletTraversal::Cuts;
     let policies = indexed
         .iter()
@@ -645,6 +671,9 @@ fn main() -> Result<()> {
         app.update();
         app.update();
         let expected = read()?;
+        for clip in [true, false] {
+            check_passes(&mut app, &probe, clip, &[1, 6, 7])?;
+        }
         for method in indexed
             .iter()
             .copied()
@@ -704,6 +733,7 @@ fn main() -> Result<()> {
     app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = sparse;
     for sign in [-1., 1.] {
         app.world_mut().get_mut::<Transform>(c).unwrap().scale.z = sign;
+        check_passes(&mut app, &probe, true, &[1, 6, 7])?;
         app.update();
         for (i, pixel) in read()?.iter().enumerate() {
             let x = (i as u32 % SIDE) * 32 / SIDE;
@@ -716,7 +746,7 @@ fn main() -> Result<()> {
             );
         }
     }
-    println!("Sparse brick traversal passed in both directions.");
+    passes::check_projection(&mut app, &probe, camera, c, opaque)?;
     let sheets = app
         .world_mut()
         .resource_mut::<Assets<VoxletAsset>>()
@@ -855,7 +885,11 @@ fn main() -> Result<()> {
                     "{format:?} changed {different} first hits"
                 );
                 if format == VoxletEncoding::Lossless {
-                    ensure!(&pixels == expected);
+                    ensure!(
+                        &pixels == expected,
+                        "{mode:?} lossless mismatch {:?}",
+                        pixels.iter().zip(expected).find(|(a, b)| a != b)
+                    );
                 }
                 flat = Some(pixels);
             }
@@ -1029,6 +1063,7 @@ fn main() -> Result<()> {
             last = Some(mixed);
         }
     }
+    check_passes(&mut app, &probe, true, &[1, 6, 7])?;
     // Animated coverage ownership must match the exact frame Bevy uses
     // in the mesh prepass. Shadows stay fixed for a static light.
     app.world_mut()
@@ -1082,6 +1117,34 @@ fn main() -> Result<()> {
                 .all(|p| p[0] == 0. || (p[1] - 0.125).abs() < 0.001),
         "parent motion lost on first visible voxel frame"
     );
+    // Replay the parent movement with both passes active.
+    let saved = *app.world().resource::<VoxletSettings>();
+    select(&mut app, VoxletTraversal::TileLists, true);
+    app.insert_resource(VoxletPassExperiment {
+        split_visibility: true,
+        camera_masks: true,
+        shadow_masks: true,
+    });
+    app.world_mut()
+        .get_mut::<Transform>(parent)
+        .unwrap()
+        .translation
+        .x = -0.125;
+    app.world_mut().get_mut::<NearFoliage>(c).unwrap().mode = FoliageMode::Mesh;
+    app.update();
+    app.world_mut()
+        .get_mut::<Transform>(parent)
+        .unwrap()
+        .translation
+        .x = 0.;
+    app.world_mut().get_mut::<NearFoliage>(c).unwrap().mode = FoliageMode::Voxels;
+    app.update();
+    ensure!(
+        status(&app).visibility_bytes > 0 && read()? == moved,
+        "split pass changed handoff motion"
+    );
+    app.insert_resource(saved);
+    app.world_mut().remove_resource::<VoxletPassExperiment>();
     app.world_mut().entity_mut(c).remove::<ChildOf>();
     app.world_mut().despawn(parent);
     *app.world_mut().get_mut::<Transform>(c).unwrap() = original;

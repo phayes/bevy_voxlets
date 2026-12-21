@@ -410,11 +410,13 @@ fn main() -> Result<()> {
             if i >= 48 {
                 let period = queue.get_timestamp_period();
                 samples.push(timer.time(device.wgpu_device(), period)?);
-                if let Some(p) = probe.as_ref().filter(|_| enabled) {
-                    passes.push(measure::pass_times(device.wgpu_device(), p, period)?);
+                if enabled {
                     let stats = *app.sub_app(RenderApp).world().resource::<VoxletStats>();
                     a.experiment.verify(stats)?;
-                    indices.push(stats);
+                    if let Some(p) = &probe {
+                        passes.push(measure::pass_details(device.wgpu_device(), p, period)?);
+                        indices.push(stats);
+                    }
                 }
             }
         }
@@ -432,20 +434,25 @@ fn main() -> Result<()> {
             let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
             writeln!(
                 f,
-                "frame,empty_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms,occlusion_ms,indexed_views,query_instances,packed_bytes,index_bytes,index_prepare_us"
+                "frame,empty_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms,occlusion_ms,indexed_views,query_instances,packed_bytes,index_bytes,index_prepare_us,visibility_ms,camera_mask_ms,shadow0_mask_ms,shadow1_mask_ms,visibility_bytes,camera_mask_bytes,shadow_mask_bytes"
             )?;
-            for (i, [camera, s0, s1, copy, occlusion]) in passes.into_iter().enumerate() {
+            for (i, ([camera, s0, s1, copy, occlusion], [vis, cm, sm0, sm1])) in
+                passes.into_iter().enumerate()
+            {
                 let (empty, full) = (results[0][i], results[1][i]);
                 let s = indices[i];
                 writeln!(
                     f,
-                    "{i},{empty},{full},{},{camera},{s0},{s1},{copy},{occlusion},{},{},{},{},{}",
+                    "{i},{empty},{full},{},{camera},{s0},{s1},{copy},{occlusion},{},{},{},{},{},{vis},{cm},{sm0},{sm1},{},{},{}",
                     full - empty,
                     s.indexed_views,
                     s.query_instances,
                     s.packed_bytes,
                     s.index_bytes,
-                    s.index_prepare_us
+                    s.index_prepare_us,
+                    s.visibility_bytes,
+                    s.camera_mask_bytes,
+                    s.shadow_mask_bytes
                 )?;
             }
             f.flush()?;

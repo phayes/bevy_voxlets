@@ -53,12 +53,12 @@ fn boundary(){
             query: d.create_query_set(&w::QuerySetDescriptor {
                 label: Some("Voxlets passes"),
                 ty: w::QueryType::Timestamp,
-                count: 12,
+                count: 20,
             }),
             marker,
             scratch: buffer(4, U::STORAGE),
             resolve: buffer(256 + 32, U::QUERY_RESOLVE | U::COPY_SRC),
-            read: buffer(96, U::MAP_READ | U::COPY_DST),
+            read: buffer(160, U::MAP_READ | U::COPY_DST),
         })
     }
     pub(crate) fn stamp(&self, i: u32) -> w::RenderPassTimestampWrites<'_> {
@@ -114,7 +114,21 @@ fn boundary(){
             end_of_pass_write_index: Some(11),
         }
     }
-    pub(crate) fn finish(&self, e: &mut w::CommandEncoder, shadows: u32, tiles: bool) {
+    pub(crate) fn mask_stamp(&self, slot: u32) -> w::ComputePassTimestampWrites<'_> {
+        let i = 12 + 2 * slot;
+        w::ComputePassTimestampWrites {
+            query_set: &self.query,
+            beginning_of_pass_write_index: Some(i),
+            end_of_pass_write_index: Some(i + 1),
+        }
+    }
+    pub(crate) fn finish(
+        &self,
+        e: &mut w::CommandEncoder,
+        shadows: u32,
+        tiles: bool,
+        extra: [bool; 4],
+    ) {
         e.resolve_query_set(
             &self.query,
             4..if tiles { 12 } else { 10 },
@@ -130,9 +144,17 @@ fn boundary(){
             e.resolve_query_set(&self.query, 0..shadows * 2, &self.resolve, 256);
             e.copy_buffer_to_buffer(&self.resolve, 256, &self.read, 48, 16 * shadows as u64);
         }
+        for (slot, used) in extra.into_iter().enumerate() {
+            if used {
+                let i = 12 + 2 * slot as u32;
+                e.resolve_query_set(&self.query, i..i + 2, &self.resolve, 0);
+                e.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 96 + 16 * slot as u64, 16);
+            }
+        }
     }
-    /// Twelve native-endian u64 ticks. Camera pair, two depth copy boundary
-    /// pairs, up to two shadow pairs in Bevy's order and a tile compute pair.
+    /// Twenty native-endian u64 ticks. Camera (resolve if split), two depth
+    /// copy boundaries, two shadow pairs, tile compute, visibility and three
+    /// mask builds (camera and first two lights). Unused pairs are zero.
     pub fn readback(&self) -> &w::Buffer {
         &self.read
     }

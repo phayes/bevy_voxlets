@@ -44,13 +44,16 @@ enum Selection {
     PerStep,
     PerRegion,
     Table,
-    List,
+    List { masked: bool },
+    Visibility { masked: bool },
+    Resolve,
     Query,
 }
 #[derive(Resource)]
 struct Pipelines {
     shader: w::ShaderModule,
-    render: [[OnceLock<w::RenderPipeline>; 21 + 3 * cfg!(feature = "cut-study") as usize]; 3],
+    render: [[OnceLock<w::RenderPipeline>; 32]; 3],
+    masks: [OnceLock<w::ComputePipeline>; 3],
     #[cfg(feature = "cut-study")]
     hierarchy: OnceLock<w::ShaderModule>,
     cuts: OnceLock<w::ShaderModule>,
@@ -73,6 +76,7 @@ fn init(mut commands: Commands, d: Res<RenderDevice>) {
         table: default(),
         table_source: voxlets_shaders::TABLE,
         render: default(),
+        masks: default(),
         indexed: default(),
         counted: false,
         cuts: default(),
@@ -111,21 +115,40 @@ impl Pipelines {
         selection: Selection,
     ) -> &w::RenderPipeline {
         let (index, vertex, name) = match (layout, camera) {
-            (Layout::Regular, _) if matches!(selection, Selection::List | Selection::Query) => (
-                if camera && !clip {
-                    18 + usize::from(selection == Selection::Query)
-                } else {
-                    12 + usize::from(!camera) + 2 * usize::from(selection == Selection::Query)
-                },
+            (Layout::Regular, true) if selection == Selection::Resolve => {
+                (31, "resolve_bounds", "resolve_visible")
+            }
+            (Layout::Regular, true) if matches!(selection, Selection::Visibility { .. }) => (
+                27 + 2 * usize::from(selection == Selection::Visibility { masked: true })
+                    + usize::from(clip),
                 "scene_bounds",
-                if camera && !clip {
-                    "unclipped_scene_camera"
-                } else if camera {
-                    "scene_camera"
+                if clip {
+                    "clipped_visibility"
                 } else {
-                    "scene_shadow"
+                    "scene_visibility"
                 },
             ),
+            (Layout::Regular, _)
+                if matches!(selection, Selection::List { .. } | Selection::Query) =>
+            {
+                (
+                    if matches!(selection, Selection::List { masked: true }) {
+                        24 + usize::from(!camera) + 2 * usize::from(camera && !clip)
+                    } else if camera && !clip {
+                        18 + usize::from(selection == Selection::Query)
+                    } else {
+                        12 + usize::from(!camera) + 2 * usize::from(selection == Selection::Query)
+                    },
+                    "scene_bounds",
+                    if camera && !clip {
+                        "unclipped_scene_camera"
+                    } else if camera {
+                        "scene_camera"
+                    } else {
+                        "scene_shadow"
+                    },
+                )
+            }
             (Layout::Regular, true) if tiles => (0, "tile_bounds", "clipped"),
             (Layout::Regular, true) if clip => (1, "bounds", "clipped"),
             (Layout::Regular, true) => (2, "bounds", "camera"),
@@ -171,7 +194,13 @@ impl Pipelines {
                 )),
                 _ => None,
             };
-            let shader = if matches!(selection, Selection::List | Selection::Query) {
+            let shader = if matches!(
+                selection,
+                Selection::List { .. }
+                    | Selection::Visibility { .. }
+                    | Selection::Resolve
+                    | Selection::Query
+            ) {
                 let query = selection == Selection::Query;
                 self.indexed[usize::from(query)].get_or_init(|| {
                     let source = match (query, self.counted) {
@@ -211,7 +240,21 @@ impl Pipelines {
             } else {
                 &self.shader
             };
-            let (depth, formats): (F, &[F]) = if camera {
+            let (depth, formats): (F, &[F]) = if matches!(selection, Selection::Visibility { .. }) {
+                (
+                    CORE_3D_DEPTH_FORMAT,
+                    &[F::Rg32Uint, MOTION_VECTOR_PREPASS_FORMAT],
+                )
+            } else if selection == Selection::Resolve {
+                (
+                    CORE_3D_DEPTH_FORMAT,
+                    &[
+                        DEFERRED_PREPASS_FORMAT,
+                        DEFERRED_LIGHTING_PASS_ID_FORMAT,
+                        NORMAL_PREPASS_FORMAT,
+                    ],
+                )
+            } else if camera {
                 (
                     CORE_3D_DEPTH_FORMAT,
                     &[
@@ -234,6 +277,19 @@ impl Pipelines {
                     })
                 })
                 .collect();
+            let mut constants = decoder_constants(decoder).to_vec();
+            if matches!(
+                selection,
+                Selection::List { masked: true } | Selection::Visibility { masked: true }
+            ) {
+                constants.push(("4", 1.));
+            }
+            if matches!(layout, Layout::Clusters(_)) {
+                constants.push(("0", 1.));
+                if selection == Selection::PerRegion {
+                    constants.push(("1", 1.));
+                }
+            }
             dev.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some(name),
                 layout: None,
@@ -247,23 +303,13 @@ impl Pipelines {
                     module: shader,
                     entry_point: Some(name),
                     compilation_options: w::PipelineCompilationOptions {
-                        constants: if decoder == 2 {
-                            &[("2", 1.), ("3", 1.)]
-                        } else if decoder == 1 {
-                            &[("2", 1.)]
-                        } else if selection == Selection::PerRegion {
-                            &[("0", 1.), ("1", 1.)]
-                        } else if matches!(layout, Layout::Clusters(_)) {
-                            &[("0", 1.)]
-                        } else {
-                            &[]
-                        },
+                        constants: &constants,
                         ..default()
                     },
                     targets: &targets,
                 }),
                 primitive: default(),
-                depth_stencil: Some(w::DepthStencilState {
+                depth_stencil: (selection != Selection::Resolve).then_some(w::DepthStencilState {
                     format: depth,
                     depth_write_enabled: Some(true),
                     depth_compare: Some(w::CompareFunction::GreaterEqual),
@@ -278,7 +324,24 @@ impl Pipelines {
     }
 }
 
+fn decoder_constants(decoder: usize) -> &'static [(&'static str, f64)] {
+    match decoder {
+        2 => &[("2", 1.), ("3", 1.)],
+        1 => &[("2", 1.)],
+        _ => &[],
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CameraPass<'a> {
+    Combined,
+    Visibility,
+    Resolve(&'a w::TextureView),
+}
+
+#[derive(Clone, Copy)]
 struct CameraBindings<'a> {
+    pass: CameraPass<'a>,
     previous: &'a w::Buffer,
     offset: u32,
     depth: Option<&'a w::TextureView>,
@@ -414,16 +477,77 @@ impl Draw<'_> {
             pass.dispatch_workgroups(x, y, 1);
         }
     }
+    fn project_masks(
+        &self,
+        e: &mut w::CommandEncoder,
+        offset: u32,
+        batch: &Batch,
+        words: &w::Buffer,
+        [x, y]: [u32; 2],
+        stamp: Option<w::ComputePassTimestampWrites>,
+    ) {
+        let dev = self.device;
+        let pipeline = self.pipelines.masks[batch.decoder].get_or_init(|| {
+            let module = dev.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("Voxlets occupancy"),
+                source: w::ShaderSource::Wgsl(voxlets_shaders::MASKS.into()),
+            });
+            dev.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some("Voxlets project occupancy"),
+                layout: None,
+                module: &module,
+                entry_point: Some("project_masks"),
+                compilation_options: w::PipelineCompilationOptions {
+                    constants: decoder_constants(batch.decoder),
+                    ..default()
+                },
+                cache: None,
+            })
+        });
+        let group = dev.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("Voxlets occupancy"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform(self.views, offset, 496),
+                },
+                w::BindGroupEntry {
+                    binding: 2,
+                    resource: batch.instances.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 3,
+                    resource: batch.field.binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 9,
+                    resource: words.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
+            label: Some("Voxlets project occupancy"),
+            timestamp_writes: stamp,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(x, y, 1);
+    }
     fn prepare_view(
         &self,
         e: &mut w::CommandEncoder,
         offset: u32,
         items: &[Batch],
         camera: bool,
+        mask_stamp: Option<w::ComputePassTimestampWrites>,
     ) -> Option<Vec<Option<w::Buffer>>> {
         if let Some(batch) = items.first()
             && let Some(index) = &batch.index
         {
+            if let Some(grid) = index.masks {
+                self.project_masks(e, offset, batch, &index.words, grid, mask_stamp);
+            }
             if let Some(tlas) = &index.tlas {
                 e.build_acceleration_structures([], [tlas]);
             }
@@ -462,9 +586,16 @@ impl Draw<'_> {
             let depth = camera.as_ref().and_then(|c| c.depth);
             let tile = camera.as_ref().and_then(|c| c.tiles).map(|v| &v[i]);
             let table = tables.and_then(|t| t[i].as_ref());
+            let masked = item.index.as_ref().is_some_and(|i| i.masks.is_some());
             let selection = match (item.layout, self.method, table) {
+                _ if matches!(camera.map(|c| c.pass), Some(CameraPass::Visibility)) => {
+                    Selection::Visibility { masked }
+                }
+                _ if matches!(camera.map(|c| c.pass), Some(CameraPass::Resolve(_))) => {
+                    Selection::Resolve
+                }
                 _ if item.index.as_ref().is_some_and(|i| i.tlas.is_some()) => Selection::Query,
-                _ if item.index.is_some() => Selection::List,
+                _ if item.index.is_some() => Selection::List { masked },
                 (_, _, Some(_)) => Selection::Table,
                 (
                     Layout::Clusters(_),
@@ -497,7 +628,9 @@ impl Draw<'_> {
                     resource: item.field.binding(),
                 },
             ];
-            if let Some(c) = &camera {
+            if let Some(c) = &camera
+                && !matches!(c.pass, CameraPass::Resolve(_))
+            {
                 entries.push(w::BindGroupEntry {
                     binding: 1,
                     resource: uniform(c.previous, c.offset, 192),
@@ -526,7 +659,12 @@ impl Draw<'_> {
                     binding: 9,
                     resource: index.words.as_entire_binding(),
                 });
-                if let Some(bins) = &index.bins {
+                if let Some(CameraPass::Resolve(texture)) = camera.map(|c| c.pass) {
+                    entries.push(w::BindGroupEntry {
+                        binding: 13,
+                        resource: w::BindingResource::TextureView(texture),
+                    });
+                } else if let Some(bins) = &index.bins {
                     entries.push(w::BindGroupEntry {
                         binding: 17,
                         resource: bins.as_entire_binding(),
@@ -557,7 +695,9 @@ impl Draw<'_> {
                     resource: cuts.as_entire_binding(),
                 });
             }
-            if let Some(c) = self.counters {
+            if let Some(c) = self.counters
+                && selection != Selection::Resolve
+            {
                 let buf = if camera.is_some() {
                     &c.camera
                 } else {
@@ -574,7 +714,9 @@ impl Draw<'_> {
                 entries: &entries,
             });
             pass.set_bind_group(0, &group, &[]);
-            if let Some(index) = &item.index {
+            if selection == Selection::Resolve {
+                pass.draw(0..6, 0..1);
+            } else if let Some(index) = &item.index {
                 pass.draw(0..6, 0..index.tiles);
             } else if let Some(t) = tile {
                 pass.draw_indirect(&t.args, 0);
@@ -655,6 +797,19 @@ fn draw(
     }
     let probe = resources.probe.as_deref();
     let mut shadow_pairs = 0;
+    let mut extra = [false; 4];
+    let mask_stamp = |batches: &[Batch], slot: usize, recorded: &mut [bool; 4]| {
+        if slot >= recorded.len()
+            || !batches
+                .first()
+                .and_then(|b| b.index.as_ref())
+                .is_some_and(|i| i.masks.is_some())
+        {
+            return None;
+        }
+        recorded[slot] = true;
+        probe.map(|p| p.mask_stamp(slot as u32))
+    };
     // Shadow visibility is independent of camera visibility.
     for &light in lights.into_iter().flat_map(|l| &l.lights) {
         let Ok((sv, offset, light_view)) = shadows.get(light) else {
@@ -668,10 +823,11 @@ fn draw(
         let stamp = probe
             .filter(|_| shadow_pairs < 2)
             .map(|p| p.stamp(2 * shadow_pairs));
+        let mask = items.and_then(|b| mask_stamp(b, 2 + shadow_pairs as usize, &mut extra));
         shadow_pairs = (shadow_pairs + 1).min(2);
         if let Some(layer) = layer {
             if let Some(items) = items {
-                let tables = state.prepare_view(e, offset.offset, items, false);
+                let tables = state.prepare_view(e, offset.offset, items, false, mask);
                 let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                     label: Some("Voxlets store static shadow layer"),
                     color_attachments: &[],
@@ -709,7 +865,7 @@ fn draw(
             pass.set_scissor_rect(x, y, width, height);
             state.composite(&mut pass, &layer.depth, light_view);
         } else if let Some(items) = items {
-            let tables = state.prepare_view(e, offset.offset, items, false);
+            let tables = state.prepare_view(e, offset.offset, items, false, mask);
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("Voxlets shadow"),
                 timestamp_writes: stamp,
@@ -761,19 +917,56 @@ fn draw(
                 items,
             )
         });
-    let tables = state.prepare_view(e, off.offset, items, true);
+    let tables = state.prepare_view(e, off.offset, items, true, mask_stamp(items, 1, &mut extra));
+    let mut bindings = CameraBindings {
+        pass: CameraPass::Combined,
+        previous: old,
+        offset: prev.offset,
+        depth: stop,
+        tiles: tiles.as_deref(),
+    };
+    if let Some(target) = items
+        .first()
+        .and_then(|b| b.index.as_ref())
+        .and_then(|i| i.visibility.as_ref())
+    {
+        extra[0] = true;
+        let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("Voxlets visibility"),
+            timestamp_writes: probe.map(|p| p.stamp(12)),
+            color_attachments: &[
+                Some(w::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations {
+                        load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                        store: w::StoreOp::Store,
+                    },
+                }),
+                Some(motion.get_attachment()),
+            ],
+            depth_stencil_attachment: Some(depth.get_attachment(w::StoreOp::Store)),
+            ..default()
+        });
+        bindings.pass = CameraPass::Visibility;
+        state.batches(&mut pass, items, view, off.offset, Some(bindings), None);
+        bindings.pass = CameraPass::Resolve(target);
+        bindings.depth = None;
+    }
+    let resolve = matches!(bindings.pass, CameraPass::Resolve(_));
     let colors = [
         Some(deferred.get_attachment()),
         Some(route.get_attachment()),
         Some(normal.get_attachment()),
-        Some(motion.get_attachment()),
+        (!resolve).then(|| motion.get_attachment()),
     ];
     {
         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("Voxlets camera"),
             timestamp_writes: probe.map(|p| p.stamp(4)),
-            color_attachments: &colors,
-            depth_stencil_attachment: Some(depth.get_attachment(w::StoreOp::Store)),
+            color_attachments: if resolve { &colors[..3] } else { &colors },
+            depth_stencil_attachment: (!resolve).then(|| depth.get_attachment(w::StoreOp::Store)),
             ..default()
         });
         state.batches(
@@ -781,12 +974,7 @@ fn draw(
             items,
             view,
             off.offset,
-            Some(CameraBindings {
-                previous: old,
-                offset: prev.offset,
-                depth: stop,
-                tiles: tiles.as_deref(),
-            }),
+            Some(bindings),
             tables.as_deref(),
         );
     }
@@ -801,7 +989,7 @@ fn draw(
     );
     if let Some(p) = probe {
         p.boundary(state.device, e, pre, 8);
-        p.finish(e, shadow_pairs, tiles.is_some());
+        p.finish(e, shadow_pairs, tiles.is_some(), extra);
     }
     if let Some(c) = state.counters {
         let n = VoxletWorkProbe::SIZE;
@@ -842,6 +1030,7 @@ impl VoxletWorkProbe {
                 table: default(),
                 table_source: voxlets_shaders::TABLE_COUNTED,
                 render: default(),
+                masks: default(),
                 indexed: default(),
                 counted: true,
                 cuts: default(),
