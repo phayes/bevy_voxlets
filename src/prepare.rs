@@ -22,6 +22,7 @@ struct Placement {
     inv: Mat4,
     old: Mat4,
     seed: u32,
+    fade: u32,
     shadows: bool,
     error: f32,
 }
@@ -58,15 +59,13 @@ pub(crate) fn extract(
     scene.frame = scene.frame.wrapping_add(1);
     scene.settings = **settings;
     for (entity, vox, gt, vis, near) in &items {
-        if !vis.get() || near.is_some_and(NearFoliage::showing_near) {
+        if !vis.get() || near.is_some_and(|p| p.share == 0) {
             continue;
         }
         let Some(asset) = assets.get(&vox.asset) else {
             continue;
         };
-        let mut bend = Mat4::IDENTITY;
-        bend.y_axis.x = vox.bend;
-        let model = gt.to_matrix() * bend;
+        let model = gt.to_matrix();
         if !model.is_finite() || model.determinant() == 0. {
             continue;
         }
@@ -77,8 +76,8 @@ pub(crate) fn extract(
         let id = vox.asset.id();
         scene.assets.entry(id).or_insert_with(|| asset.0.clone());
         let old = last.get(&(entity, id)).copied().unwrap_or(model);
-        let bits = entity.to_bits();
-        let seed = vox.seed.unwrap_or((bits ^ (bits >> 32)) as u32);
+        let seed = vox.instance_seed(entity);
+        let fade = near.map_or(0xffff0000, |p| NearFoliage::tag(p.share, seed));
         scene.instances.push(Placement {
             entity,
             id,
@@ -86,6 +85,7 @@ pub(crate) fn extract(
             inv,
             old,
             seed,
+            fade,
             shadows: vox.cast_shadows,
             error: vox.pixel_error.max(0.01),
         });
@@ -101,7 +101,7 @@ struct GpuInstance {
     lower: [f32; 3],
     edge: f32,
     dims: [u32; 3],
-    directional: u32,
+    flags: u32,
     seed: u32,
     phase: u32,
     material: [u32; 2],
@@ -137,6 +137,10 @@ pub struct VoxletStats {
     pub batches: usize,
     pub fallback_instances: usize,
     pub instance_bytes: usize,
+    /// Finest level actually drawn across camera views. Zero is finest.
+    pub camera_level: Option<usize>,
+    /// Finest level actually drawn across shadow views.
+    pub shadow_level: Option<usize>,
 }
 
 fn buffer(d: &wgpu::Device, data: &[u8]) -> Buffer {
@@ -207,6 +211,7 @@ struct Request {
     index: usize,
     view: Entity,
     requested: usize,
+    shadow: bool,
     clip: Mat4,
     size: Vec2,
 }
@@ -280,6 +285,7 @@ pub(crate) fn prepare(
                 index,
                 view: view_id,
                 requested,
+                shadow,
                 clip,
                 size,
             });
@@ -374,6 +380,12 @@ pub(crate) fn prepare(
         let Some(rect) = bounds(r.clip, g, r.size) else {
             continue;
         };
+        let level = if r.shadow {
+            &mut stats.shadow_level
+        } else {
+            &mut stats.camera_level
+        };
+        *level = Some(level.map_or(k, |old| old.min(k)));
         batches
             .entry((r.view, (item.id, k)))
             .or_default()
@@ -385,7 +397,7 @@ pub(crate) fn prepare(
                 lower: g.lower.to_array(),
                 edge: g.edge,
                 dims: g.dims.to_array(),
-                directional: l.fit() as u32,
+                flags: item.fade | l.fit() as u32,
                 seed: item.seed,
                 phase: if scene.settings.temporal_sampling {
                     scene.frame

@@ -42,6 +42,54 @@ cargo run --release --locked -p voxlets_cli -- assets/local/cards/single.json \
 The CLI's GLB reader targets the RAMI fixtures, filters wood by material
 and uses a fixed linear green. Use the library for other inputs.
 
+Substitute `cross.json` → `cross.voxlets` or `branch.json` → `branch.voxlets`
+to bake the crossed maple or the fir branch. Use matching `--mip` arguments
+for the baker and viewer.
+
+## Interactive viewer
+
+```sh
+cargo run --release --locked --example tree -- --specimen TICO5
+cargo run --release --locked --example tree -- --specimen PISY5 --mode voxels
+cargo run --release --locked --example tree -- --specimen single --isolated
+```
+
+See the [controls](../README.md#interactive-tree-viewer). The HUD reports
+the projected bounding sphere diameter, the fraction of samples assigned
+to each representation, the finest resident level actually drawn for the
+camera and shadows, and total resident field bytes. The counters come from
+the last completed render preparation. Pass `--timings` to display smoothed
+GPU time for the whole 3D view on adapters with timestamp queries. It uses
+asynchronous readback. Use the paired stand replay below to measure
+incremental foliage cost.
+
+`--pixels` sets the starting diameter. The default fits the specimen to
+the window. The example starts with `--switch 240 --fade 120`, so mesh
+coverage is complete above 300 px and voxels take over below 180 px.
+These are inspection settings. The best crossover depends on the asset
+and hardware. Use `--fade 0` for the hard switch with hysteresis.
+`--cell-pixels` controls the level selection within the baked asset.
+
+For a repeatable inspection, set the angle, light and framing once. Run
+these commands from the repository root. The images use the same 1440 × 900
+camera. Add `--show-ui` to record the HUD. `--isolated` hides wood and
+ground and centres the camera on the foliage. Use `--bake PATH` to try an
+alternate bake of the same model.
+
+```sh
+for mode in mesh auto voxels; do
+  cargo run --locked --release --example tree -- --specimen TICO5 \
+    --pixels 240 --mode "$mode" --angle 18 --sun 53 --capture "$mode.png"
+done
+```
+
+The near path shares the RAMI shoot meshes and preserves both transform
+nodes for each pine shoot. It keeps wood in a separate Bevy hierarchy.
+Sway lives in [example code](../examples/common/sway.rs). Two transforms
+compose to an affine shear around the base. The mesh, wood and voxel
+entities inherit the same movement. The renderer simply consumes Bevy's
+`GlobalTransform` and the previous matrix for motion vectors.
+
 ## Add to a Bevy app
 
 Install `VoxletsPlugin` after `DefaultPlugins`. Enable the normal Bevy PBR
@@ -85,7 +133,7 @@ fn setup(mut commands: Commands, assets: Res<AssetServer>) {
 }
 ```
 
-Each placement uses its own transform, optional bend, shadow flag, pixel
+Each placement uses its own transform, shadow flag, pixel
 error and random identity. The default seed comes from the entity. For
 repeatable scenes set `Voxlet::seed` to a distinct stable value per copy.
 Sharing a seed between overlapping copies biases their joint coverage.
@@ -97,6 +145,35 @@ near leaves or masked cards. Keep wood outside both. It uses projected
 bounding-sphere diameter and a 10% hysteresis band. A missing CPU asset
 keeps the near draw. For multiple cameras or an existing LOD chain, let the
 host manage the switch. The plugin does not inject a meshlet visibility pass.
+
+For a complementary fade, give **every** near foliage mesh a
+`MeshMaterial3d<FoliageMaterial>`. This extends Bevy's `StandardMaterial`
+and supports both opaque leaves and alpha-masked cards. Put all parts
+under the near entity. Keep both that entity and the voxlet under a common
+animated parent. The plugin manages `MeshTag` for the fading meshes, so
+reserve it for that purpose. Ordinary materials retain a hard switch.
+
+```rust
+let handle = materials.add(FoliageMaterial {
+    base: StandardMaterial {
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    },
+    ..default()
+});
+let near = commands.spawn((Mesh3d(mesh), MeshMaterial3d(handle), ChildOf(parent))).id();
+commands.spawn((
+    Voxlet::new(bake),
+    NearFoliage::new(camera, near, 240.).with_fade(120.),
+    ChildOf(parent),
+));
+```
+
+The mesh and volume evaluate the same integer test before writing depth,
+including in the shadow pass. If the volume owns a sample and misses, it
+leaves a real hole. `FoliageMode` can force either endpoint for comparison.
+The hard switch remains the default for `NearFoliage::new`.
 
 ## Bake from application data
 
@@ -282,8 +359,8 @@ are outside the GPU interval.
   Test independent light quality settings and a larger variety of assets.
   Keep continuous integration in the lab for checking the expectation.
 - Exercise real-world wind, camera cuts, multi-camera switching, streaming
-  pressure and GPU-only procedural sources. The current wind is a per-tree
-  shear. The CPU loader reads all levels before GPU residency management.
+  pressure and GPU-only procedural sources. The examples apply a shared
+  transform per tree. The CPU loader reads all levels before GPU residency management.
 - Qualify other graphics backends. The current compatibility code targets
   the Bevy 0.20.1 deferred layout. Forward rendering, MSAA and direct meshlet
   visibility writes are outside this implementation.

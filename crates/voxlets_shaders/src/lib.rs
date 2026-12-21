@@ -15,3 +15,6 @@ fn shaders_validate() {
     }
 }
 pub const RENDER: &str = include_str!(concat!(env!("OUT_DIR"), "/render.wgsl"));
+
+/// Shared integer coverage test for the matching Bevy material.
+pub const FADE: &str = include_str!("fade.wesl");

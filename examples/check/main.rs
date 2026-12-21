@@ -350,6 +350,95 @@ fn main() -> Result<()> {
             );
         }
     }
+    // Match every pixel to its actual endpoint, including through holes.
+    // An opaque red mesh in front of the 50% slab makes stale depth visible.
+    app.world_mut().entity_mut(pole).insert(Visibility::Hidden);
+    let original = *app.world().get::<Transform>(c).unwrap();
+    *app.world_mut().get_mut::<Transform>(c).unwrap() = Transform::IDENTITY;
+    let near = app
+        .world_mut()
+        .spawn((Transform::IDENTITY, Visibility::Inherited))
+        .id();
+    let shape = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Cuboid::new(1.1, 1.1, 0.05));
+    let material = app
+        .world_mut()
+        .resource_mut::<Assets<FoliageMaterial>>()
+        .add(FoliageMaterial {
+            base: StandardMaterial {
+                base_color: Color::srgb(1., 0., 0.),
+                ..default()
+            },
+            ..default()
+        });
+    let leaf = app
+        .world_mut()
+        .spawn((
+            Mesh3d(shape),
+            MeshMaterial3d(material),
+            Transform::from_xyz(0., 0., 0.7),
+            ChildOf(near),
+        ))
+        .id();
+    let mut fade = NearFoliage::new(camera, near, 1.).with_fade(128.);
+    fade.mode = FoliageMode::Mesh;
+    app.world_mut().entity_mut(c).insert(fade);
+    for _ in 0..8 {
+        app.update();
+    }
+    let red = read()?;
+    ensure!(red.iter().all(|p| p[6] > 0.95), "missing near material");
+    app.world_mut().get_mut::<NearFoliage>(c).unwrap().mode = FoliageMode::Voxels;
+    app.update();
+    let far = read()?;
+    ensure!((sky(&far) - 0.5).abs() < 0.02);
+    let mut last = None;
+    for offset in [-32., 0., 32., 0.] {
+        {
+            let mut pair = app.world_mut().get_mut::<NearFoliage>(c).unwrap();
+            pair.mode = FoliageMode::Auto;
+            pair.switch_pixels = pair.projected_pixels().unwrap() + offset;
+        }
+        app.update();
+        let mixed = read()?;
+        let share = app.world().get::<NearFoliage>(c).unwrap().voxel_share();
+        let tag = app.world().get::<bevy::mesh::MeshTag>(leaf).unwrap().value;
+        let mut shadow_far = 0;
+        let mut shadow_near = 0;
+        for (i, p) in mixed.iter().enumerate() {
+            let expected = if far_at(i as u32, tag) {
+                shadow_far += usize::from(far[i][4] != red[i][4]);
+                far[i]
+            } else {
+                shadow_near += usize::from(far[i][4] != red[i][4]);
+                red[i]
+            };
+            ensure!(
+                p[0] == expected[0] && p[6] == expected[6],
+                "wrong camera ownership at {i} {p:?} vs {expected:?}"
+            );
+            ensure!(
+                p[4] == expected[4],
+                "wrong shadow ownership at {i} {p:?} vs {expected:?}"
+            );
+        }
+        ensure!(shadow_far > 0 && shadow_near > 0, "shadow fade untested");
+        ensure!(
+            (sky(&mixed) - 0.5 * share).abs() < 0.02,
+            "coverage bias during handoff"
+        );
+        if offset == 0. {
+            if let Some(prev) = last {
+                ensure!(mixed == prev, "fade changed on reversal");
+            }
+            last = Some(mixed);
+        }
+    }
+    app.world_mut().despawn(near);
+    *app.world_mut().get_mut::<Transform>(c).unwrap() = original;
+    println!("Complementary camera and shadow fades match both endpoints through a zoom reversal.");
     // The near hook owns only this sibling. Make both sides of the handoff
     // visible in the counters, including the no-resident-asset fallback.
     app.world_mut()
@@ -438,4 +527,14 @@ fn main() -> Result<()> {
     );
     println!("Missing camera prepass preserves the near draw.");
     Ok(())
+}
+
+// Independent reference for the integer mask used by both shader paths.
+fn far_at(i: u32, tag: u32) -> bool {
+    let (x, y) = (i % SIDE, i / SIDE);
+    let key = (x / 8 + 65537 * (y / 8)) ^ ((tag & 65534).wrapping_mul(0xda3e39cb));
+    let state = key.wrapping_mul(747796405).wrapping_add(2891336453);
+    let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277803737);
+    let rank = ((word ^ (word >> 22)).wrapping_add(49497 * x + 37373 * y)) & 65535;
+    rank < (tag >> 16)
 }

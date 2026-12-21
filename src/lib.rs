@@ -1,16 +1,19 @@
 //! Shared sparse foliage LODs for Bevy's desktop deferred renderer.
 //!
-//! Add [`VoxletsPlugin`] after the normal Bevy plugins. See the `grove`
+//! Add [`VoxletsPlugin`] after the normal Bevy plugins. See the `tree`
 //! example for the camera's required prepasses. Assets can be supplied by
 //! handle, loaded from `.voxlets` or built with the separate `voxlets_bake` crate.
 #[cfg(feature = "bake")]
 pub mod bake;
+mod near;
+pub use near::{FoliageFade, FoliageMaterial};
 mod prepare;
 mod render;
 use bevy::{
     asset::{AssetLoader, LoadContext, io::Reader},
     camera::visibility::VisibilitySystems,
     core_pipeline::prepass::{DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass},
+    mesh::MeshTag,
     prelude::*,
     render::{ExtractSchedule, Render, RenderApp, RenderSystems},
     transform::TransformSystems,
@@ -54,27 +57,39 @@ impl AssetLoader for Loader {
 
 /// A specimen placement. Share the handle freely. Set distinct seeds when
 /// reproducing the same random sequence across entity lifetimes is important.
+/// The renderer uses the full propagated `GlobalTransform`, including shear.
+/// Parent sibling representations to a common transform to animate them together.
 #[derive(Component, Clone)]
 #[require(Transform, Visibility)]
 pub struct Voxlet {
     pub asset: Handle<VoxletAsset>,
     pub seed: Option<u32>,
-    /// Model-space lateral displacement per unit of local height.
-    pub bend: f32,
     pub cast_shadows: bool,
     /// Maximum projected cell edge in pixels. Smaller requests finer grids.
     pub pixel_error: f32,
 }
 impl Voxlet {
+    fn instance_seed(&self, entity: Entity) -> u32 {
+        let bits = entity.to_bits();
+        self.seed.unwrap_or((bits ^ (bits >> 32)) as u32)
+    }
     pub fn new(asset: Handle<VoxletAsset>) -> Self {
         Self {
             asset,
             seed: None,
-            bend: 0.,
             cast_shadows: true,
             pixel_error: 1.5,
         }
     }
+}
+
+/// Override a single-camera handoff for side-by-side comparisons.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoliageMode {
+    #[default]
+    Auto,
+    Mesh,
+    Voxels,
 }
 
 /// Optional single-camera near handoff. Put this component on the voxlet.
@@ -87,7 +102,12 @@ pub struct NearFoliage {
     /// Projected diameter of the specimen's bounding sphere in physical pixels.
     pub switch_pixels: f32,
     pub hysteresis: f32,
-    showing_near: bool,
+    /// Full width of the transition, centred on `switch_pixels`. Zero uses
+    /// a hard switch with hysteresis. A fade requires `FoliageMaterial`.
+    pub fade_pixels: f32,
+    pub mode: FoliageMode,
+    share: u16,
+    projected: Option<f32>,
 }
 impl NearFoliage {
     pub fn new(camera: Entity, near: Entity, switch_pixels: f32) -> Self {
@@ -96,11 +116,49 @@ impl NearFoliage {
             near,
             switch_pixels,
             hysteresis: 0.1,
-            showing_near: true,
+            fade_pixels: 0.,
+            mode: FoliageMode::Auto,
+            share: 0,
+            projected: None,
         }
     }
+    pub fn with_fade(mut self, pixels: f32) -> Self {
+        self.fade_pixels = pixels;
+        self
+    }
+    /// True when the near mesh participates, including during the transition.
     pub fn showing_near(&self) -> bool {
-        self.showing_near
+        self.share < u16::MAX
+    }
+    pub fn voxel_share(&self) -> f32 {
+        self.share as f32 / u16::MAX as f32
+    }
+    pub fn projected_pixels(&self) -> Option<f32> {
+        self.projected
+    }
+    fn tag(share: u16, seed: u32) -> u32 {
+        ((share as u32) << 16) | ((seed ^ (seed >> 16)) << 1 & 0xfffe)
+    }
+    fn choose(&self, fade: bool) -> u16 {
+        let Some(px) = self.projected else { return 0 };
+        match self.mode {
+            FoliageMode::Mesh => 0,
+            FoliageMode::Voxels => u16::MAX,
+            FoliageMode::Auto if fade && self.fade_pixels > 0. => {
+                let t = (0.5 + (self.switch_pixels - px) / self.fade_pixels).clamp(0., 1.);
+                (t * t * (3. - 2. * t) * u16::MAX as f32).round() as u16
+            }
+            FoliageMode::Auto => {
+                let margin = self.hysteresis.clamp(0., 0.95);
+                let limit = self.switch_pixels
+                    * if self.showing_near() {
+                        1. - margin
+                    } else {
+                        1. + margin
+                    };
+                if px >= limit { 0 } else { u16::MAX }
+            }
+        }
     }
 }
 
@@ -136,9 +194,11 @@ impl Plugin for VoxletsPlugin {
                     .after(TransformSystems::Propagate)
                     .before(VisibilitySystems::VisibilityPropagate),
             );
-        let Some(render) = app.get_sub_app_mut(RenderApp) else {
+        if app.get_sub_app(RenderApp).is_none() {
             return;
-        };
+        }
+        near::install(app);
+        let render = app.sub_app_mut(RenderApp);
         render
             .init_resource::<prepare::Scene>()
             .init_resource::<prepare::Cache>()
@@ -165,15 +225,29 @@ type HandoffCameras<'w, 's> = Query<
     ),
 >;
 
+type FadingMeshes<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Has<MeshMaterial3d<FoliageMaterial>>,
+        Option<&'static mut MeshTag>,
+    ),
+    With<Mesh3d>,
+>;
+
 fn handoff(
-    mut pairs: Query<(&Voxlet, &GlobalTransform, &mut NearFoliage)>,
+    mut pairs: Query<(Entity, &Voxlet, &GlobalTransform, &mut NearFoliage)>,
+    children: Query<&Children>,
+    mut meshes: FadingMeshes,
+    mut commands: Commands,
     cameras: HandoffCameras,
     assets: Res<Assets<VoxletAsset>>,
     mut visibility: Query<&mut Visibility>,
 ) {
-    for (vox, gt, mut pair) in &mut pairs {
+    for (entity, vox, gt, mut pair) in &mut pairs {
         let Ok(mut near) = visibility.get_mut(pair.near) else {
-            pair.showing_near = false;
+            pair.share = u16::MAX;
+            pair.projected = None;
             continue;
         };
         let projected = (|| {
@@ -192,21 +266,82 @@ fn handoff(
             }
             Some((hi - lo).length() * clip.row(1).truncate().length() * size.y as f32 / (2. * w))
         })();
-        let margin = pair.hysteresis.clamp(0., 0.95);
-        let limit = pair.switch_pixels
-            * if pair.showing_near {
-                1. - margin
+        pair.projected = projected;
+        let mut share = pair.choose(true);
+        let partial = |value| value != 0 && value != u16::MAX;
+        // A subtree must relinquish depth as a unit. Keep the existing hard
+        // switch if even one ordinary mesh lacks the complementary material.
+        if partial(share) || partial(pair.share) {
+            let members = || std::iter::once(pair.near).chain(children.iter_descendants(pair.near));
+            if members().any(|id| matches!(meshes.get(id), Ok((false, _)))) {
+                share = pair.choose(false);
+            }
+            let tag = if partial(share) {
+                NearFoliage::tag(share, vox.instance_seed(entity))
             } else {
-                1. + margin
+                0
             };
-        pair.showing_near = projected.is_none_or(|pixels| pixels >= limit);
-        let next = if pair.showing_near {
+            for id in members() {
+                if let Ok((true, slot)) = meshes.get_mut(id) {
+                    match slot {
+                        Some(mut old) => {
+                            if old.value != tag {
+                                old.value = tag;
+                            }
+                        }
+                        None => {
+                            commands
+                                .entity(id)
+                                .insert(MeshTag::with_type::<FoliageFade>(tag));
+                        }
+                    }
+                }
+            }
+        }
+        pair.share = share;
+        let next = if pair.showing_near() {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         };
         if *near != next {
             *near = next;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fade_has_exact_endpoints_and_reverses() {
+        let mut p =
+            NearFoliage::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER, 240.).with_fade(120.);
+        for (pixels, want) in [
+            (300., 0),
+            (240., 32768),
+            (180., 65535),
+            (140., 65535),
+            (240., 32768),
+            (400., 0),
+        ] {
+            p.projected = Some(pixels);
+            p.share = p.choose(true);
+            assert_eq!(p.share, want);
+        }
+        p.mode = FoliageMode::Voxels;
+        assert_eq!(p.choose(true), 65535);
+        p.projected = None;
+        assert_eq!(p.choose(true), 0);
+    }
+    #[test]
+    fn ordinary_mesh_keeps_hysteresis() {
+        let mut p = NearFoliage::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER, 200.).with_fade(80.);
+        for (pixels, want) in [(185., 0), (179., 65535), (215., 65535), (221., 0)] {
+            p.projected = Some(pixels);
+            p.share = p.choose(false);
+            assert_eq!(p.share, want);
         }
     }
 }

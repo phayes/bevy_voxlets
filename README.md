@@ -11,25 +11,114 @@ and alpha-masked cards.
 limitations, timing results and reproduction commands. The render path
 targets desktop deferred cameras with TAA. It has no meshlet dependency.
 
-## Run the plugin
+## Run the examples
 
-Check the renderer on a native GPU with no external assets.
+Start with [`tree`](examples/tree/main.rs). It uses the production plugin
+to switch between full geometry and voxels while keeping the trunk and
+branches visible. On a fresh checkout, [bake the trees](#bake-the-trees)
+first. The [GPU check](#gpu-check) works without external assets.
+
+### Interactive tree viewer
+
+Run from the repository root. The default is the RAMI linden.
+
+```sh
+cargo run --release --locked --example tree
+```
+
+Zoom out with **S** and back in with **W**. Use **1** for the source
+geometry, **2** for voxels and **3** for automatic LOD. The coloured bar
+shows the fraction of camera samples assigned to voxels.
+
+| Controls | Action |
+| --- | --- |
+| Left drag or arrows · right drag | Orbit · pan |
+| Wheel or W/S | Zoom |
+| A/D · Q/E | Rotate the sun · change sun elevation |
+| Space · B · G | Toggle wind · wood · ground |
+| [ and ] · F | Adjust the transition size · toggle the fade |
+| − and + | Change the projected voxel size limit |
+| R · H · Esc | Reset · hide controls · exit |
+
+```sh
+cargo run --release --locked --example tree -- --specimen PISY5
+cargo run --release --locked --example tree -- --specimen single --wind
+cargo run --release --locked --example tree -- --pixels 240 --capture linden.png
+```
+
+The pine has 125 million needle triangles. Expect slow frames in mesh
+and fade views. Use `--mode voxels` to inspect it from a distance.
+The card fixtures `single`, `cross` and `branch` require the corresponding
+[card bakes](docs/implementation.md#try-it). See the
+[viewer guide](docs/implementation.md#interactive-viewer) for matching
+captures, GPU timing and the transition settings.
+
+### Voxel stands with `grove`
+
+[`grove`](examples/grove/main.rs) shows animated voxel crowns with
+directional shadows. The [Stage 4 comparison](#stage-4-comparison)
+is still useful for comparing earlier reconstruction methods.
+
+#### Linden and pine side by side
+
+Compare the broad leaves of the linden (`TICO5`) with the needles of the
+Scots pine (`PISY5`). This close view magnifies the voxels for inspection.
+
+```sh
+cargo run --release --locked --example grove -- \
+  bakes/production/linden.voxlets bakes/production/pine.voxlets \
+  --count 2 --pixels 640 --spacing 0.8
+```
+
+#### Single linden
+
+```sh
+cargo run --release --locked --example grove -- \
+  bakes/production/linden.voxlets --count 1 --pixels 640
+```
+
+#### 64-tree stand
+
+The defaults place 64 crowns at a nominal size of 108 pixels each.
+Use `--pixels 43` for smaller crowns or `--spacing 0.42` for more overlap.
+Append `--pairs 300` to run the
+[headless GPU benchmark](docs/implementation.md#release-gpu-replay).
+
+```sh
+cargo run --release --locked --example grove -- \
+  bakes/production/linden.voxlets bakes/production/pine.voxlets
+```
+
+#### Maple cards
+
+After [baking the Procgena maple card](docs/implementation.md#try-it),
+view the same alpha-masked branch at three angles.
+
+```sh
+cargo run --release --locked --example grove -- \
+  bakes/production/maple.voxlets --count 3 --pixels 546 --spacing 0.9
+```
+
+### GPU check
+
+[`check`](examples/check/main.rs) tests the renderer on a native GPU
+without opening a window or loading external assets.
 
 ```sh
 cargo run --release --locked --example check
 ```
 
-With the [RAMI fixtures](docs/test-assets.md) installed, bake two trees
-and view a stand. Omit `--gpu` for the CPU baker. Use `--compare` with
-`--gpu` to check against CPU results.
+### Bake the trees
+
+Prepare the [RAMI models](docs/test-assets.md#rebuild-the-pair) once,
+then bake the files used by `grove`. Omit `--gpu` for the CPU baker or
+add `--compare` to check the WESL GPU bake against CPU results.
 
 ```sh
 cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \
   bakes/production/linden.voxlets --gpu --edges 0.1,0.2,0.4
 cargo run --release --locked -p voxlets_cli -- assets/local/rami/PISY5.glb \
   bakes/production/pine.voxlets --gpu --edges 0.05,0.1,0.2
-cargo run --release --locked --example grove -- \
-  bakes/production/linden.voxlets bakes/production/pine.voxlets
 ```
 
 ## Roadmap
@@ -85,16 +174,17 @@ The lab plugin runs a compute visibility pass and compares its result with
 CPU replay. The [lit scene](docs/stage4.md) adds deferred camera hits,
 continuous compositing, SGGX, shadows, temporal replay and Procgena cards.
 
-## Run the lit scene
+## Stage 4 comparison
 
-With the RAMI assets available, start the interactive comparison with
+Use this earlier experiment to compare full geometry and voxel methods
+interactively. It uses separate [lab bakes](tools/stage4/README.md#inputs)
+that take several GiB. With the RAMI models available, run
 
 ```sh
 sh tools/stage4/bakes.sh
 cargo run --locked --manifest-path tools/stage4/Cargo.toml -- --specimen TICO5
 ```
 
-Keys 1–4 select geometry, continuous integration, sampled hits and frozen
-occupancy. See the [lab instructions](tools/stage4/README.md) for the full
-controls, optional inputs and headless replay. The [Stage 5 decisions](docs/stage5.md)
-set the implementation direction and validation targets.
+Use the arrow keys to orbit and W/S to move through the fade. Keys 1–4
+select geometry, continuous integration, sampled hits and frozen occupancy.
+See the [lab controls](tools/stage4/README.md#interactive-scene) for more.

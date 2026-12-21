@@ -1,5 +1,8 @@
 //! Interactive foliage viewer and a repeatable 1080p headless stand benchmark.
-mod measure;
+#[path = "../common/measure.rs"]
+pub mod measure;
+#[path = "../common/sway.rs"]
+mod sway;
 use anyhow::{Result, ensure};
 use bevy::{
     anti_alias::taa::TemporalAntiAliasing,
@@ -23,6 +26,7 @@ use bevy::{
 use bevy_voxlets::*;
 use clap::Parser;
 use std::path::PathBuf;
+use sway::Sway;
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
@@ -58,12 +62,12 @@ fn pose(i: usize, t: f32) -> f32 {
 }
 fn update(
     time: Res<Time>,
-    mut trees: Query<(&Tree, &mut Voxlet)>,
+    mut trees: Query<(&Tree, &mut Sway)>,
     mut cameras: Query<&mut Transform, With<Camera3d>>,
 ) {
     let t = time.elapsed_secs();
-    for (tree, mut vox) in &mut trees {
-        vox.bend = pose(tree.0, t);
+    for (tree, mut sway) in &mut trees {
+        sway.0 = pose(tree.0, t);
     }
     for mut camera in &mut cameras {
         camera.translation.x = 1.4 * (t * 0.23).sin();
@@ -107,7 +111,11 @@ fn main() -> Result<()> {
     }
     app.insert_resource(DefaultOpaqueRendererMethod::deferred())
         .add_plugins(plugins)
-        .add_plugins(VoxletsPlugin);
+        .add_plugins(VoxletsPlugin)
+        .add_systems(
+            PostUpdate,
+            sway::apply.before(bevy::transform::TransformSystems::Propagate),
+        );
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
@@ -201,7 +209,10 @@ fn main() -> Result<()> {
             rotation,
             scale: Vec3::splat(scale),
         };
-        trees.push(w.spawn((Tree(i), vox, placement)).id());
+        let (joint, tip) = sway::spawn(w, placement);
+        w.entity_mut(joint).insert(Tree(i));
+        w.spawn((vox, ChildOf(tip)));
+        trees.push(joint);
     }
     if !headless {
         app.add_systems(Update, update);
@@ -229,7 +240,7 @@ fn main() -> Result<()> {
         for i in 0..(48 + a.pairs) {
             let t = i as f32 / 60.;
             for (j, &id) in trees.iter().enumerate() {
-                app.world_mut().get_mut::<Voxlet>(id).unwrap().bend = pose(j, t);
+                app.world_mut().get_mut::<Sway>(id).unwrap().0 = pose(j, t);
             }
             app.world_mut()
                 .get_mut::<Transform>(camera)

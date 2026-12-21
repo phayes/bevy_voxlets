@@ -1,0 +1,45 @@
+//! Opt-in complementary visibility for ordinary Bevy meshes and masked cards.
+use bevy::{
+    asset::uuid_handle,
+    pbr::{ExtendedMaterial, MaterialExtension},
+    prelude::*,
+    render::render_resource::AsBindGroup,
+    shader::ShaderRef,
+};
+
+/// Standard opaque or masked material that yields camera and shadow samples
+/// to an associated voxel draw. The plugin owns `MeshTag` on these meshes.
+pub type FoliageMaterial = ExtendedMaterial<StandardMaterial, FoliageFade>;
+
+#[derive(Asset, AsBindGroup, Reflect, Clone, Default, Debug)]
+pub struct FoliageFade {}
+
+const NEAR: Handle<Shader> = uuid_handle!("2c72f7af-4e71-4e79-b520-2000fe56209a");
+
+impl MaterialExtension for FoliageFade {
+    fn alpha_mode() -> Option<AlphaMode> {
+        // Force a fragment stage even in depth-only shadow passes. The base
+        // StandardMaterial still supplies its own mask flag and actual cutoff.
+        Some(AlphaMode::Mask(0.5))
+    }
+
+    fn deferred_fragment_shader() -> ShaderRef {
+        NEAR.into()
+    }
+
+    fn prepass_fragment_shader() -> ShaderRef {
+        NEAR.into()
+    }
+}
+
+pub(crate) fn install(app: &mut App) {
+    let source = format!("{}\n{}", include_str!("near.wesl"), voxlets_shaders::FADE);
+    app.world_mut()
+        .resource_mut::<Assets<Shader>>()
+        .insert(
+            NEAR.id(),
+            Shader::from_wesl(source, "embedded://bevy_voxlets/near.wesl"),
+        )
+        .unwrap();
+    app.add_plugins(MaterialPlugin::<FoliageMaterial>::default());
+}

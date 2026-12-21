@@ -1,3 +1,4 @@
+import package::fade::volume_pixel;
 import nibe_gpu::bits::rank::mask_rank_u64;
 import nibe_gpu::math::integer::wide::U64;
 import nibe_gpu::rand::sample::cosine_hemisphere_direction;
@@ -12,7 +13,7 @@ struct View {
 struct Previous { eye:mat4x4f, clip:mat4x4f, stable:mat4x4f }
 struct Instance {
     model:mat4x4f, inv:mat4x4f, old:mat4x4f,
-    rect:vec4f, lower:vec3f, edge:f32, dims:vec3u, directional:u32,
+    rect:vec4f, lower:vec3f, edge:f32, dims:vec3u, flags:u32,
     seed:u32, phase:u32, material:vec2u,
 }
 @group(0) @binding(0) var<uniform> view:View;
@@ -66,7 +67,7 @@ fn trace(item:Instance,pixel:vec2f,seed:u32)->Hit {
     let step=vec3i(sign(d));
     let blocks_dim=item.dims/4u;
     let payload=3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
-    let stride=5u+item.directional;
+    let stride=5u+(item.flags & 1u);
     var budget=-log(1.-draw(seed));
     for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
         let c=vec3u(cell);
@@ -85,7 +86,7 @@ fn trace(item:Instance,pixel:vec2f,seed:u32)->Hit {
         if found.present && exit>entry {
             let i=payload+stride*(blocks[header+2u]+found.rank);
             var k=bitcast<f32>(blocks[i+4u]);
-            if item.directional!=0u {
+            if (item.flags & 1u)!=0u {
                 let rates=vec3f(unpack2x16float(blocks[i+4u]),unpack2x16float(blocks[i+5u]).x);
                 k=length(rates*d);
             }
@@ -130,6 +131,7 @@ struct Output {
 }
 @fragment fn camera(v:Vertex)->Output {
     let item=items[v.id];
+    if !volume_pixel(v.p.xy,item.flags) {discard;}
     let seed=pixel_key(v.p.xy,item.seed)^(item.phase*0x9e3779b9u);
     let hit=trace(item,v.p.xy,seed);
     if hit.offset==EMPTY {discard;}
@@ -145,6 +147,7 @@ struct Output {
 }
 @fragment fn shadow(v:Vertex)->@builtin(frag_depth) f32 {
     let item=items[v.id];
+    if !volume_pixel(v.p.xy,item.flags) {discard;}
     let hit=trace(item,v.p.xy,pixel_key(v.p.xy,item.seed)^0x81798ba7u);
     if hit.offset==EMPTY {discard;}
     let clip=view.clip*item.model*vec4f(hit.pos,1.);
