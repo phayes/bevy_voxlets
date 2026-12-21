@@ -13,6 +13,12 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    // The loader currently admits only two-sided opaque primitives. A future
+    // cutout test here must use the same UV and cutoff rules on both paths.
+    fn accepts(&self, _hit: Hit) -> bool {
+        true
+    }
+
     pub fn quad(layer: Layer, p: DVec3, u: DVec3, v: DVec3) -> Self {
         Self {
             layer,
@@ -89,10 +95,23 @@ impl Scene {
         }
     }
 
-    /// A rejected intersection cannot update the depth limit. The predicate
-    /// gets the triangle and barycentrics for eventual UV mask evaluation.
-    pub fn first_hit(&self, ray: Ray, accept: impl Fn(&Mesh, Hit) -> bool) -> Option<Hit> {
-        let mut best: Option<Hit> = None;
+    pub fn bounds(&self) -> Option<Bounds> {
+        self.instance_tree.root()
+    }
+
+    pub fn mesh(&self, hit: Hit) -> &Mesh {
+        &self.meshes[self.instances[hit.instance].mesh]
+    }
+
+    pub fn geometric_normal(&self, hit: Hit) -> DVec3 {
+        let [a, b, c] = self.mesh(hit).triangle(hit.face);
+        let m = self.instances[hit.instance].local_to_world.matrix3;
+        (m * (b - a)).cross(m * (c - a)).normalize()
+    }
+
+    // Both the camera and the baker visit the same intersections. Only the
+    // camera shrinks the search interval after an accepted surface.
+    fn visit(&self, ray: Ray, mut process: impl FnMut(&Mesh, Hit, &mut f64)) {
         let mut limit = ray.far;
         self.instance_tree.visit(ray, &mut limit, |id, limit| {
             let mesh_id = self.instances[id].mesh;
@@ -114,23 +133,49 @@ impl Scene {
                 ) else {
                     return;
                 };
-                // Resolve exact ties by stable source order, independent of traversal.
-                if let Some(old) = best
-                    && intersection.distance == *limit
-                    && (id, face) >= (old.instance, old.face)
-                {
-                    return;
-                }
-                let hit = Hit {
-                    instance: id,
-                    face,
-                    intersection,
-                };
-                if accept(mesh, hit) {
-                    *limit = intersection.distance;
-                    best = Some(hit);
-                }
+                process(
+                    mesh,
+                    Hit {
+                        instance: id,
+                        face,
+                        intersection,
+                    },
+                    limit,
+                );
             });
+        });
+    }
+
+    pub fn hits(&self, ray: Ray, output: &mut Vec<Hit>) {
+        output.clear();
+        self.visit(ray, |mesh, hit, _| {
+            if mesh.accepts(hit) {
+                output.push(hit);
+            }
+        });
+        output.sort_unstable_by(|a, b| {
+            a.intersection
+                .distance
+                .total_cmp(&b.intersection.distance)
+                .then((a.instance, a.face).cmp(&(b.instance, b.face)))
+        });
+    }
+
+    /// A rejected intersection cannot update the depth limit. The predicate
+    /// gets the triangle and barycentrics for eventual UV mask evaluation.
+    pub fn first_hit(&self, ray: Ray, accept: impl Fn(&Mesh, Hit) -> bool) -> Option<Hit> {
+        let mut best: Option<Hit> = None;
+        self.visit(ray, |mesh, hit, limit| {
+            if let Some(old) = best
+                && hit.intersection.distance == *limit
+                && (hit.instance, hit.face) >= (old.instance, old.face)
+            {
+                return;
+            }
+            if mesh.accepts(hit) && accept(mesh, hit) {
+                *limit = hit.intersection.distance;
+                best = Some(hit);
+            }
         });
         best
     }

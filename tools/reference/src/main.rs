@@ -9,6 +9,7 @@ mod scene;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod voxel;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -22,6 +23,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
+    /// Bake uncompressed shared line observations from a RAMI GLB.
+    Bake(voxel::bake::Bake),
     /// Render a controlled branch rotation with known projected cover.
     Branch {
         #[arg(long, default_value = "bakes/reference/branch")]
@@ -38,6 +41,7 @@ enum Task {
 
 fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
+        Task::Bake(args) => args.run(),
         Task::Branch { out } => branch::run(&out),
         Task::Analytic { out } => analytic::run(&out),
         Task::Tree(tree) => tree.run(),
