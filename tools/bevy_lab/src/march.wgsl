@@ -136,9 +136,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let origin = config.eye.xyz + offset.x*config.right.xyz - offset.y*config.up.xyz;
     var far = config.eye.w;
     // Three screen-space strips at the front, middle and back of the grid.
-    let band = (10u * id.x) / config.image.x;
-    if config.size.w!=0u && (band==2u || band==5u || band==7u) {
-        far = min(far,select(select(config.up.w,0.,band==5u),-config.up.w,band==2u));
+    let band = (21u * id.x) / config.image.x;
+    if config.size.w!=0u && (band==8u || band==10u || band==12u) {
+        far = min(far,select(select(config.up.w,0.,band==10u),-config.up.w,band==8u));
     }
     var p = trace(origin,far,key);
     if far<config.eye.w {

@@ -197,11 +197,11 @@ impl Probe {
     fn replay(&self, mut ray: Ray, id: u64, field: &Field<f32>, mask: &Mask) -> (Sample, u32) {
         let [w, _, kind, seed] = self.params.image;
         if self.params.size[3] == 1 {
-            let band = (10 * (id as u32 % w)) / w;
+            let band = (21 * (id as u32 % w)) / w;
             ray.far = match band {
-                2 => self.centre - self.radius,
-                5 => self.centre,
-                7 => self.centre + self.radius,
+                8 => self.centre - self.radius,
+                10 => self.centre,
+                12 => self.centre + self.radius,
                 _ => ray.far,
             };
         }
@@ -224,6 +224,55 @@ impl Probe {
         };
         (Sample::Weighted(p), n)
     }
+}
+
+/// Compare two GPU outputs independently of the CPU replay. Empty strips
+/// could otherwise pass the depth test even if no foliage was clipped.
+fn check_strips(open: &[[f32; 4]], with: &Frame) -> Result<Value> {
+    let width = with.grid.width as usize;
+    let mut before = [0.; 3];
+    let mut after = [0.; 3];
+    let mut counts = [0_usize; 3];
+    for (i, (&raw, p)) in open.iter().zip(&with.pixels).enumerate() {
+        let band = 21 * (i % width) / width;
+        let q = pixel(raw)?;
+        let a = q.coverage.foliage + q.coverage.rear;
+        let b = p.coverage.foliage + p.coverage.rear;
+        let strip = match band {
+            8 => 0,
+            10 => 1,
+            12 => 2,
+            _ => {
+                ensure!(
+                    q.coverage.channels() == p.coverage.channels()
+                        && q.mean_hit_depth == p.mean_hit_depth,
+                    "uncovered pixel changed"
+                );
+                continue;
+            }
+        };
+        ensure!(
+            p.coverage.sky == 0. && p.mean_hit_depth.is_some(),
+            "sky remains at strip"
+        );
+        match strip {
+            0 => ensure!(b == 0., "front strip left visible foliage"),
+            1 => ensure!(b <= a + 1e-5, "internal strip added foliage"),
+            _ => ensure!((b - a).abs() < 1e-5, "back strip removed foliage"),
+        }
+        before[strip] += a;
+        after[strip] += b;
+        counts[strip] += 1;
+    }
+    ensure!(
+        before.iter().all(|&v| v > 0.),
+        "strip misses the foliage, change test framing"
+    );
+    ensure!(
+        after[1] > 0. && after[1] < before[1],
+        "middle strip must split the foliage"
+    );
+    Ok(json!({"rays":counts,"unclipped_foliage_mass":before,"clipped_foliage_mass":after}))
 }
 
 fn main() -> Result<()> {
@@ -309,7 +358,12 @@ fn main() -> Result<()> {
         let dir = args.out.join(name);
         let binned = bin(&gpu, args.scale);
         let mut method = capture::save(&dir, probe.camera, &binned)?;
-        if !args.poles {
+        if args.poles {
+            let mut open = probe.params;
+            open.size[3] = 0;
+            let control = pass.measure(device, queue, &open, words, 1)?;
+            method["strips"] = check_strips(&control.pixels, &gpu)?;
+        } else {
             method["vs_geometry"] = capture::comparison(&dir, &binned, &reference.sky)?;
         }
         let mut times = result.timings_ms;
@@ -353,6 +407,31 @@ mod tests {
             assert!(v > 0. && v < 1. && v == f64::from(v as f32));
         }
     }
+    #[test]
+    fn empty_or_ineffective_strips_are_rejected() {
+        let mut raw = vec![[1., 0., 0., -1.]; 21];
+        let mut gpu = Frame {
+            grid: Grid {
+                width: 21,
+                height: 1,
+                samples_per_axis: 1,
+            },
+            pixels: vec![hit(Sample::Sky); 21],
+        };
+        for (i, depth) in [(8, 1.), (10, 2.), (12, 3.)] {
+            gpu.pixels[i] = clip(gpu.pixels[i], depth);
+        }
+        assert!(check_strips(&raw, &gpu).is_err());
+        for i in [8, 10, 12] {
+            raw[i] = [0.25, 0., 0., 1.5];
+        }
+        gpu.pixels[12] = clip(pixel(raw[12]).unwrap(), 3.);
+        assert!(check_strips(&raw, &gpu).is_err());
+        gpu.pixels[10] = clip(pixel([0.5, 0., 0., 1.]).unwrap(), 2.);
+        let stats = check_strips(&raw, &gpu).unwrap();
+        assert_eq!(stats["clipped_foliage_mass"], json!([0., 0.5, 0.75]));
+    }
+
     #[test]
     fn pole_receives_only_transmitted_mass() {
         let p = pixel([0.25, 0., 0., 1.]).unwrap();
