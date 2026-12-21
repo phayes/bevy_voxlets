@@ -10,6 +10,7 @@ pub(crate) struct ViewIndex {
     pub words: Buffer,
     pub tiles: u32,
     pub bins: Option<Buffer>,
+    pub order_grid: Option<[u32; 2]>,
     pub tlas: Option<w::Tlas>,
 }
 
@@ -164,10 +165,13 @@ fn ray_mask(items: &[(u32, GpuInstance)], size: UVec2, limit: usize) -> Option<(
     Some((words, active as u32))
 }
 
-// Auto requires many placements AND substantial projected overlap. Small
-// views and a few large proxies rarely amortize a whole-view compute pass.
-pub(super) fn auto_lists(count: usize, area: f32) -> bool {
-    count >= 1024 && area >= 8.
+// Auto uses lists only with many placements and substantial overlap.
+// Explicit lists still work below that threshold. Order their inline IDs
+// whenever overlap alone can amortize the extra dispatch.
+pub(super) fn dense_lists(method: VoxletTraversal, count: usize, area: f32) -> bool {
+    area >= 8.
+        && (method == VoxletTraversal::TileLists
+            || (method == VoxletTraversal::Auto && count >= 1024))
 }
 
 fn gpu_bins(
@@ -176,7 +180,7 @@ fn gpu_bins(
     size: UVec2,
     count: u32,
     limit: usize,
-) -> Option<(Buffer, u32)> {
+) -> Option<(Buffer, u32, [u32; 2])> {
     use voxlets_core::tiles::{INLINE, TILE, buffer_bytes};
     let grid = UVec2::new(size.x.div_ceil(TILE), size.y.div_ceil(TILE));
     let n = grid.x.checked_mul(grid.y)?;
@@ -184,6 +188,7 @@ fn gpu_bins(
     // inline buckets must always fit, even if there are no extra nodes.
     let bytes = buffer_bytes(size.x, size.y).min(limit as u64 & !7);
     if n == 0
+        || grid.max_element() > dev.limits().max_compute_workgroups_per_dimension
         || 8 + u64::from(n) * (2 + INLINE) * 4 > bytes
         || count.div_ceil(64) > dev.limits().max_compute_workgroups_per_dimension
     {
@@ -197,7 +202,7 @@ fn gpu_bins(
             mapped_at_creation: false,
         })
     });
-    Some((bins, n.max(count)))
+    Some((bins, n.max(count), grid.to_array()))
 }
 
 pub(super) fn prepare(
@@ -209,7 +214,7 @@ pub(super) fn prepare(
     queue: &w::Queue,
 ) {
     let indexed = |view: Entity, shadow| {
-        cache.auto_lists.contains(&view)
+        cache.dense_lists.contains(&view)
             || matches!(
                 cache.settings.for_view(shadow),
                 VoxletTraversal::TileLists | VoxletTraversal::RayQuery
@@ -257,13 +262,13 @@ pub(super) fn prepare(
         {
             continue;
         }
-        let (words, tiles, bins) = if ray {
+        let (words, tiles, bins, order_grid) = if ray {
             let Some((words, tiles)) = ray_mask(&data, view.viewport.zw(), limit) else {
                 continue;
             };
-            (words, tiles, None)
+            (words, tiles, None, None)
         } else {
-            let Some((bins, tiles)) = gpu_bins(
+            let Some((bins, tiles, grid)) = gpu_bins(
                 dev,
                 cache.index.bins.remove(&view_id),
                 view.viewport.zw(),
@@ -279,7 +284,8 @@ pub(super) fn prepare(
             let words = std::iter::once(0)
                 .chain(data.iter().map(|(base, _)| *base))
                 .collect();
-            (words, tiles, Some(bins))
+            let order_grid = cache.dense_lists.contains(&view_id).then_some(grid);
+            (words, tiles, Some(bins), order_grid)
         };
         let items: Vec<_> = data.into_iter().map(|(_, i)| i).collect();
         let tlas = ray.then(|| {
@@ -294,6 +300,7 @@ pub(super) fn prepare(
             words: buffer(dev, bytemuck::cast_slice(&words)),
             tiles,
             bins,
+            order_grid,
             tlas,
         };
         let instances = buffer(dev, bytemuck::cast_slice(&items));
@@ -353,10 +360,15 @@ mod tests {
         assert!(ray_mask(&items, UVec2::splat(4096), 64).is_none());
     }
     #[test]
-    fn automatic_lists_require_count_and_overlap() {
-        assert!(!auto_lists(16, 14.));
-        assert!(!auto_lists(100_000, 0.9));
-        assert!(!auto_lists(4096, 5.));
-        assert!(auto_lists(1024, 8.));
+    fn dense_list_ordering_respects_method_count_and_overlap() {
+        use VoxletTraversal::{Auto, PerInstance, RayQuery, TileLists};
+        assert!(!dense_lists(TileLists, 4096, 3.));
+        assert!(dense_lists(TileLists, 40, 8.));
+        assert!(!dense_lists(PerInstance, 4096, 12.));
+        assert!(!dense_lists(RayQuery, 4096, 12.));
+        assert!(!dense_lists(Auto, 16, 14.));
+        assert!(!dense_lists(Auto, 100_000, 0.9));
+        assert!(!dense_lists(Auto, 4096, 5.));
+        assert!(dense_lists(Auto, 1024, 8.));
     }
 }

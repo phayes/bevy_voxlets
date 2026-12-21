@@ -198,7 +198,7 @@ struct Resident {
 pub(crate) struct Cache {
     index: index::Storage,
     pub shadows: shadow::Shadows,
-    auto_lists: HashSet<Entity>,
+    dense_lists: HashSet<Entity>,
     arena: Option<storage::Arena>,
     pub method: VoxletExperiment,
     pub settings: VoxletSettings,
@@ -450,7 +450,7 @@ pub(crate) fn prepare(
     let dev = device.wgpu_device();
     let cache = &mut *cache;
     cache.index.recycle(&mut cache.draws);
-    cache.auto_lists.clear();
+    cache.dense_lists.clear();
     cache.method = scene.method;
     cache.settings = scene.settings;
     #[cfg(feature = "cut-study")]
@@ -510,8 +510,7 @@ pub(crate) fn prepare(
         if size.min_element() <= 0. {
             continue;
         }
-        let automatic = scene.method == VoxletExperiment::Off
-            && scene.settings.for_view(shadow) == VoxletTraversal::Auto;
+        let traversal = scene.settings.for_view(shadow);
         let first = requests.len();
         let mut area = 0.;
         let (phase, anchored) = sample_mode(scene.settings, shadow, jitter, phase);
@@ -592,8 +591,10 @@ pub(crate) fn prepare(
             });
         }
         stats.max_projected_layers = stats.max_projected_layers.max(area);
-        if automatic && index::auto_lists(requests.len() - first, area) {
-            cache.auto_lists.insert(view_id);
+        if scene.method == VoxletExperiment::Off
+            && index::dense_lists(traversal, requests.len() - first, area)
+        {
+            cache.dense_lists.insert(view_id);
         }
     }
     // Coarse fallbacks are mandatory. Admit refinement by increasing cost,

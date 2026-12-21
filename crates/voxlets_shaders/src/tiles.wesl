@@ -43,3 +43,23 @@ fn candidate(k:u32,j:u32,node:ptr<function,u32>)->u32 {
     *node = bins[i+1u];
     return bins[i];
 }
+
+// Sort the inline prefix of one bucket. Dispatch CAP lanes per tile.
+// Each active lane reads its own slot and supplies a conservative entry
+// depth (smaller is nearer). All lanes must call, including unused slots.
+// Keep the original ID for stochastic keys, material lookup and depth ties.
+var<workgroup> entry_depth: array<f32,CAP>;
+fn order_inline(k:u32, lane:u32, count:u32, id:u32, depth:f32) {
+    let n = min(count,CAP);
+    if lane < n {entry_depth[lane]=depth;}
+    workgroupBarrier();
+    // Finish reading the original IDs before overwriting any inline slot.
+    storageBarrier();
+    if lane >= n {return;}
+    var rank=0u;
+    for (var i=0u; i<n; i++) {
+        let z=entry_depth[i];
+        rank+=u32(z<depth || (z==depth && i<lane));
+    }
+    atomicStore(&write_bins[k+2u+rank],id);
+}

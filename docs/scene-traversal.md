@@ -48,6 +48,22 @@ error setting deliberately changes the representation. There is no
 automatic relaxation when changing methods. See the [cut study](mip-cuts.md)
 for the memory, quality and multi-level results.
 
+## Using the shared walk from a forward renderer
+
+`render::packet` traces four stratified thresholds on one centre ray.
+For orthographic views, a host can transform the ray basis once per
+instance and pass a local, unit-length `Ray` to `render::packet_ray`.
+The `RayBounds` box encloses occupied cell faces relative to `item.lower`,
+in local units. Its `stop` is a distance from the supplied ray origin.
+Use the farthest surviving depth across the four samples, converted to
+local distance, and test each returned event against its own depth.
+The camera and light can keep independent clipping and mip policies.
+
+`tiles::order_inline` takes one workgroup of `CAP` lanes per tile between
+insertion and traversal. Each lane supplies its original ID and a depth
+where smaller means nearer. Negate reverse Z for this comparison.
+All lanes must participate in the barriers, even in a partial tile.
+
 ## Where a shared hit helps
 
 A box intersection is only a candidate. Apply the original fade ownership,
@@ -59,8 +75,12 @@ depth. No sampled hit persists as an occluder for the next frame.
 
 - **Lists.** Collect visible bounds across assets and both LOD fade
   partners. Sort by nearest possible reverse depth. A compute pass
-  scatters IDs into 8×8 tiles. Each tile holds
-  32 inline IDs and borrows additional nodes from a shared pool sized
+  scatters IDs into 8×8 tiles. Atomic insertion can scramble that order.
+  With at least eight layers of projected overlap, a second dispatch
+  orders each tile's first 32 IDs by their nearest possible depth,
+  including with explicit `TileLists`. Every overflow node still takes
+  part in the search. Original IDs decide ties and stochastic keys.
+  Each tile borrows additional nodes from a shared pool sized
   for up to 48 extra IDs per tile on average. At 1080p this costs about
   16 MiB. A large viewport can have a smaller pool. If allocation fails
   on the GPU the whole view draws per instance in the same frame.
@@ -89,7 +109,7 @@ keeps the indexed submission and uses its direct-draw branch.
 
 ## When GPU lists pay off
 
-The `grove` replay used the production linden at 1920×1080 on an M1 Max
+The original `grove` replay used the production linden at 1920×1080 on an M1 Max
 on AC power. The camera moved and the instances swayed. Shadows were
 disabled to isolate camera traversal. Each time is the median additional
 GPU cost in milliseconds over an empty replay, including list construction
@@ -118,6 +138,30 @@ cargo run --release --locked --all-features --example grove -- \
 These short runs motivate a conservative threshold. Hardware, coverage
 and shading cost can move the crossover. Four-sample forward hosts also
 amortize traversal across lanes, which changes that comparison.
+
+### Ordering the inline candidates
+
+In a separate M1 Max replay, the command above with `--method auto`
+and `--pairs 32` selected lists for all four runs. The original renderer
+(`d39620f`) took 43.23 and 42.41 ms at the median. The updated walk
+and ordered lists took 31.21 and 29.71 ms. These are additional GPU
+times over the empty replay. Run order was original, updated, updated,
+original. This comparison includes the extra compute dispatch.
+
+A separate control forced lists and changed only the ordering dispatch,
+holding the improved occupancy lookup fixed. The two runs at each
+setting showed a consistent gain in both dense stands. In the sparse
+stand the ranges overlap. This is why the ordering dispatch follows the
+existing projected overlap threshold.
+
+| Layers | Unordered inline IDs, ms | Ordered inline IDs, ms |
+| ---: | ---: | ---: |
+| 3.1 | 10.94 and 9.16 | 10.26 and 10.49 |
+| 10.2 | 39.53 and 42.29 | 30.44 and 29.70 |
+| 10.1 | 53.95 and 50.99 | 48.89 and 44.31 |
+
+The 10.2-layer control used 42 frame pairs per run. The other controls
+used 32. The camera and clip policy matched the first replay.
 
 ### Counted work after opaque clipping
 

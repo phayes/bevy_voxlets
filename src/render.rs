@@ -60,7 +60,7 @@ struct Pipelines {
     table: OnceLock<ClusterTable>,
     table_source: &'static str,
     cull: OnceLock<Culling>,
-    bin: OnceLock<w::ComputePipeline>,
+    bin: OnceLock<[w::ComputePipeline; 2]>,
     composite: OnceLock<w::RenderPipeline>,
 }
 fn init(mut commands: Commands, d: Res<RenderDevice>) {
@@ -361,48 +361,58 @@ impl Draw<'_> {
         offset: u32,
         batch: &Batch,
         bins: &w::Buffer,
+        order_grid: Option<[u32; 2]>,
     ) {
         let dev = self.device;
-        let pipeline = self.pipelines.bin.get_or_init(|| {
+        let [bin, order] = self.pipelines.bin.get_or_init(|| {
             let module = dev.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("Voxlets tile lists"),
                 source: w::ShaderSource::Wgsl(voxlets_shaders::BIN.into()),
             });
-            dev.create_compute_pipeline(&w::ComputePipelineDescriptor {
-                label: Some("Voxlets bin visible instances"),
-                layout: None,
-                module: &module,
-                entry_point: Some("bin_instances"),
-                compilation_options: default(),
-                cache: None,
+            ["bin_instances", "order_tiles"].map(|entry| {
+                dev.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: default(),
+                    cache: None,
+                })
             })
         });
-        let group = dev.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("Voxlets tile lists"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                w::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform(self.views, offset, 496),
-                },
-                w::BindGroupEntry {
-                    binding: 2,
-                    resource: batch.instances.as_entire_binding(),
-                },
-                w::BindGroupEntry {
-                    binding: 15,
-                    resource: bins.as_entire_binding(),
-                },
-            ],
-        });
+        let group = |pipeline: &w::ComputePipeline| {
+            dev.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("Voxlets tile lists"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    w::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform(self.views, offset, 496),
+                    },
+                    w::BindGroupEntry {
+                        binding: 2,
+                        resource: batch.instances.as_entire_binding(),
+                    },
+                    w::BindGroupEntry {
+                        binding: 15,
+                        resource: bins.as_entire_binding(),
+                    },
+                ],
+            })
+        };
         e.clear_buffer(bins, 0, None);
         let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
             label: Some("Voxlets tile lists"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_pipeline(bin);
+        pass.set_bind_group(0, &group(bin), &[]);
         pass.dispatch_workgroups(batch.count.div_ceil(64), 1, 1);
+        if let Some([x, y]) = order_grid {
+            pass.set_pipeline(order);
+            pass.set_bind_group(0, &group(order), &[]);
+            pass.dispatch_workgroups(x, y, 1);
+        }
     }
     fn prepare_view(
         &self,
@@ -418,7 +428,7 @@ impl Draw<'_> {
                 e.build_acceleration_structures([], [tlas]);
             }
             if let Some(bins) = &index.bins {
-                self.bin_instances(e, offset, batch, bins);
+                self.bin_instances(e, offset, batch, bins, index.order_grid);
             }
         }
         if !matches!(self.method, VoxletExperiment::ClusterTable { .. })

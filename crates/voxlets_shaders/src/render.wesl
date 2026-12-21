@@ -1,6 +1,6 @@
 import package::tiles::{bins, TILE, bucket, candidate, tile_grid};
 import package::fade::volume_pixel;
-import nibe_gpu::bits::rank::mask_rank_u64;
+import nibe_gpu::bits::rank::{mask_rank_u32, mask_rank_u64};
 import nibe_gpu::math::integer::wide::U64;
 import nibe_gpu::rand::sample::cosine_hemisphere_direction;
 import nibe_gpu::transforms::frame::orthonormal_basis;
@@ -179,32 +179,37 @@ fn select_regions(@builtin(global_invocation_id) tid:vec3u){
 // Each lane keeps its own first event. A scalar pass uses the exact same
 // intervals and decoding, with only lane zero live after specialization.
 struct Events { offsets:vec4u, distances:vec4f }
-fn walk(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32,
-        multi:bool, events:ptr<function,Events>)->Hit {
+// A local ray has unit direction. Bounds are relative to item.lower.
+// stop is a distance from ray.o in those same units, including for shear.
+struct RayBounds { lo:vec3f, hi:vec3f, stop:f32 }
+fn full_bounds(item:Instance,pixel:vec2f,ray:Ray,stop_z:f32)->RayBounds {
+    var dist=1e20;
+    if stop_z>0. {
+        let stop=(item.inv*vec4f(world(pixel,stop_z),1.)).xyz;
+        dist=dot(stop-ray.o,ray.d);
+    }
+    return RayBounds(vec3f(0.),vec3f(item.dims)*item.edge,dist);
+}
+
+fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,field:u32,
+        multi:bool,events:ptr<function,Events>)->Hit {
     @if(voxlet_counts) atomicAdd(&counts[0],1u);
     let miss=Hit(vec3f(0.),EMPTY,vec3f(0.));
-    let ray=local_ray(item,pixel);
     let o=ray.o;
     let d=ray.d;
     let origin=o-item.lower;
     let h=item.edge;
-    let hi=vec3f(item.dims)*h;
     let parallel=abs(d)<vec3f(1e-8);
-    if any(parallel & ((origin<vec3f(0.))|(origin>=hi))){return miss;}
+    if any(parallel & ((origin<region_bounds.lo)|(origin>=region_bounds.hi))){return miss;}
     let inv=1./select(d,vec3f(1.),parallel);
-    let a=select(-origin*inv,vec3f(-1e20),parallel);
-    let b=select((hi-origin)*inv,vec3f(1e20),parallel);
+    let a=select((region_bounds.lo-origin)*inv,vec3f(-1e20),parallel);
+    let b=select((region_bounds.hi-origin)*inv,vec3f(1e20),parallel);
     let lo=min(a,b);
     let up=max(a,b);
     var entry=max(0.,max(lo.x,max(lo.y,lo.z)));
-    var end=min(up.x,min(up.y,up.z));
-    if stop_z>0. {
-        let stop=(item.inv*vec4f(world(pixel,stop_z),1.)).xyz;
-        let dist=dot(stop-o,d);
-        // Only avoid work safely beyond the foreground. The hardware depth
-        // test still decides ties and sub-cell contacts.
-        end=min(end,dist+max(h*0.001,abs(dist)*0.00002));
-    }
+    // The caller still tests exact depth for ties and sub-cell contacts.
+    let limit=region_bounds.stop+max(h*0.001,abs(region_bounds.stop)*0.00002);
+    let end=min(limit,min(up.x,min(up.y,up.z)));
     if entry>=end {return miss;}
     let dims=vec3i(item.dims);
     var cell=clamp(vec3i(floor((origin+d*entry)/h)),vec3i(0),dims-1);
@@ -302,9 +307,13 @@ fn walk(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32,
         let exit=min(end,min(next.x,min(next.y,next.z)));
         let sub=local%4u;
         let bit=sub.x+4u*sub.y+16u*sub.z;
-        let found=mask_rank_u64(U64(mask),bit);
+        // Test just the half containing this cell. A high-half hit
+        // also counts all occupied cells in the low half of the brick.
+        let high=bit>=32u;
+        let found=mask_rank_u32(select(mask.x,mask.y,high),bit&31u);
         if found.present && exit>entry {
-            let rank=word(header+2u)+found.rank;
+            let within=found.rank+select(0u,countOneBits(mask.x),high);
+            let rank=word(header+2u)+within;
             var i=0u;
             var k=0.;
             if PACKED {
@@ -313,18 +322,19 @@ fn walk(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32,
                 k=compact_rate(i,rank,base,info,item,d);
             } else {
                 @if(!voxlet_hierarchy) i=select(payload,PARENT+3u*count,coarse)+stride*rank;
-                @if(voxlet_hierarchy) i=word(header+2u)+stride*found.rank;
+                @if(voxlet_hierarchy) i=word(header+2u)+stride*within;
                 k=rate(i,item,d);
             }
             let tau=k*(exit-entry);
             if multi {
-                if k>0. {
-                    let won=((*events).offsets==vec4u(EMPTY)) & (lanes<vec4f(tau));
-                    (*events).offsets=select((*events).offsets,vec4u(i),won);
-                    (*events).distances=select((*events).distances,entry+lanes/k,won);
-                    if all((*events).offsets!=vec4u(EMPTY)) {break;}
-                    lanes-=vec4f(tau);
-                }
+                // A zero rate cannot win. Keep division finite even for
+                // lanes whose tentative distance will be discarded.
+                let won=((*events).offsets==vec4u(EMPTY)) & (lanes<vec4f(tau));
+                (*events).offsets=select((*events).offsets,vec4u(i),won);
+                let distance=entry+lanes/select(1.,k,k>0.);
+                (*events).distances=select((*events).distances,distance,won);
+                if all((*events).offsets!=vec4u(EMPTY)) {break;}
+                lanes-=vec4f(tau);
             } else {
                 if budget<tau {return Hit(o+d*(entry+budget/k),i,d);}
                 budget-=tau;
@@ -334,21 +344,29 @@ fn walk(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32,
         let crossed=next<=vec3f(exit);
         let along=clamp(vec3i(floor((origin+d*exit)/h)),block_min,block_min+4*jump-1);
         cell=select(select(cell,along,empty||coarse),boundary+forward-1,crossed);
-        if any(cell<vec3i(0))||any(cell>=dims){break;}
+        // Negative coordinates wrap beyond the grid on conversion.
+        if any(vec3u(cell)>=item.dims){break;}
         entry=max(entry,exit);
     }
     return miss;
 }
 fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->Hit {
     var unused:Events;
-    return walk(instance,item,pixel,seed,stop_z,field,false,&unused);
+    let ray=local_ray(item,pixel);
+    return walk(instance,item,ray,full_bounds(item,pixel,ray,stop_z),seed,field,false,&unused);
+}
+// A caller with a prepared ray can restrict the walk to conservative
+// occupied cell faces. This never changes the grid or the optical samples.
+fn packet_ray(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,field:u32)->Events {
+    var events=Events(vec4u(EMPTY),vec4f(0.));
+    _ = walk(instance,item,ray,region_bounds,seed,field,true,&events);
+    return events;
 }
 // Four stratified optical samples along a common centre ray. For per-lane
 // depth tests pass the farthest reverse-Z limit, then test each hit.
 fn packet(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->Events {
-    var events=Events(vec4u(EMPTY),vec4f(0.));
-    _ = walk(instance,item,pixel,seed,stop_z,field,true,&events);
-    return events;
+    let ray=local_ray(item,pixel);
+    return packet_ray(instance,item,ray,full_bounds(item,pixel,ray,stop_z),seed,field);
 }
 fn screen(p:vec4f)->vec2f{return p.xy/p.w*vec2f(0.5,-0.5)+0.5;}
 fn oct(n:vec3f)->u32{
@@ -369,13 +387,18 @@ fn factor(i:u32,flags:u32)->mat3x3f {
     let c=unpack2x16float(word(i+3u));
     return mat3x3f(vec3f(a,b.x),vec3f(0.,b.y,c.x),vec3f(0.,0.,c.y));
 }
-fn sample_normal(hit:Hit,item:Instance,seed:u32,flags:u32,lane:u32)->vec3f {
-    let l=factor(hit.offset,flags);
+// Return the sampled vector before normalizing. Apply the inverse
+// transpose and normalize once in the caller's shading space.
+fn local_normal_vector(record:u32,dir:vec3f,seed:u32,flags:u32,lane:u32)->vec3f {
+    let l=factor(record,flags);
     // Nibe's SGGX visible-normal construction with a pre-factored matrix.
-    let basis=orthonormal_basis(normalize((-hit.dir)*l));
+    let basis=orthonormal_basis(normalize((-dir)*l));
     let u=vec2f(draw(seed^0x723de134u),draw(seed^0xe729ab11u));
     let offset=vec2f(0.5*f32(lane&1u),0.25*f32(lane));
-    let local=l*(basis*cosine_hemisphere_direction(fract(u+offset)));
+    return l*(basis*cosine_hemisphere_direction(fract(u+offset)));
+}
+fn sample_normal(hit:Hit,item:Instance,seed:u32,flags:u32,lane:u32)->vec3f {
+    let local=local_normal_vector(hit.offset,hit.dir,seed,flags,lane);
     return normalize((vec4f(local,0.)*item.inv).xyz);
 }
 fn pixel_key(p:vec2f,seed:u32)->u32 {

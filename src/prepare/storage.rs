@@ -59,7 +59,7 @@ fn allocate(d: &wgpu::Device, size: u64) -> Buffer {
 pub(super) fn wants_index(cache: &Cache, d: &wgpu::Device) -> bool {
     let settings = cache.settings;
     cache.method == VoxletExperiment::Off
-        && (!cache.auto_lists.is_empty()
+        && (!cache.dense_lists.is_empty()
             || [false, true]
                 .into_iter()
                 .any(|s| match settings.for_view(s) {
