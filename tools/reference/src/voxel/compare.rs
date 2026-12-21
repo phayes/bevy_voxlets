@@ -1,4 +1,5 @@
 //! Compare a bake to the recorded geometry rays. Never refit on the test view.
+use super::stochastic::varying;
 use super::{
     bake::Observations,
     field::{Field, Rate},
@@ -33,6 +34,8 @@ pub struct Compare {
     /// Also emit the complete first-hit density for each integrated ray.
     #[arg(long)]
     distributions: bool,
+    #[arg(long, default_value_t = 17)]
+    seed: u32,
 }
 
 #[derive(Args)]
@@ -298,9 +301,14 @@ impl Compare {
             root: &self.out,
         };
         let scalar = Field::<f32>::new(&obs);
-        let (_, a) = run.integrated("scalar", &scalar, self.distributions)?;
+        let (integral, a) = run.integrated("scalar", &scalar, self.distributions)?;
         let (_, b) = run.integrated("axial", &Field::<[f32; 3]>::new(&obs), self.distributions)?;
-        report["methods"] = json!({"scalar":a,"axial":b});
+        let (random, mut c) = run.render("random", scalar.bytes(), |ray, id| {
+            scalar.sample(ray, varying(self.seed, 0, id))
+        })?;
+        c["vs_integral"] = metrics(&random, &integral);
+        report["seed"] = json!(self.seed);
+        report["methods"] = json!({"scalar":a,"axial":b,"random":c});
         capture::save_json(&self.out.join("comparison.json"), &report)
     }
 }

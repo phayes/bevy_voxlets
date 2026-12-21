@@ -122,7 +122,7 @@ impl Accumulator {
         }
     }
 
-    pub fn finish(self, count: u64) -> Pixel {
+    pub fn finish(&self, count: u64) -> Pixel {
         let n = count as f64;
         Pixel {
             coverage: Coverage {

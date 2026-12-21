@@ -217,3 +217,79 @@ fn weighted_depth_counts_only_hit_mass() {
     close(p.coverage.sky, 2. / 3.);
     close(p.mean_hit_depth.unwrap(), 1.5);
 }
+
+use super::stochastic::{anchored, varying};
+use crate::film::{Accumulator, Sample};
+#[test]
+fn one_optical_budget_recovers_both_layers_and_depth() {
+    let (obs, _) = layers()
+        .collect(&Case::Aligned.scene(), std::io::sink())
+        .unwrap();
+    let f = Field::<[f32; 3]>::new(&obs);
+    let ray = analytic::CAMERA.ray(0.5, 0.5);
+    let (expected, _) = f.integrate(ray, |_| {});
+    let mut sum = Accumulator::default();
+    for i in 0..131072 {
+        let (s, n) = f.sample(ray, varying(17, 0, i));
+        if let Sample::Surface { depth, layer } = s {
+            assert!((0.5..2.5).contains(&depth));
+            assert_eq!(n == 1, layer == Layer::Foliage);
+            assert_eq!(depth >= 1.5, layer == Layer::Rear);
+        }
+        sum.add(s);
+    }
+    let actual = sum.finish(131072);
+    for (a, b) in actual
+        .coverage
+        .channels()
+        .into_iter()
+        .zip(expected.coverage.channels())
+    {
+        assert!((a - b).abs() < 0.005);
+    }
+    assert!((actual.mean_hit_depth.unwrap() - expected.mean_hit_depth.unwrap()).abs() < 0.005);
+}
+
+#[test]
+fn fixed_line_and_budget_survive_translation_clipping_and_subdivision() {
+    let ray = Ray {
+        origin: DVec3::new(0.25, 0.64, 2.),
+        direction: -DVec3::Z,
+        far: 5.,
+    };
+    let offset = Ray {
+        origin: ray.origin + 13. * ray.direction,
+        ..ray
+    };
+    assert_eq!(anchored(unit(1), ray, 33), anchored(unit(1), offset, 33));
+    assert_ne!(
+        anchored(unit(1), ray, 33),
+        anchored(
+            unit(1),
+            Ray {
+                origin: ray.origin + DVec3::X * 0.01,
+                ..ray
+            },
+            33
+        )
+    );
+    let f = |n| Field {
+        grid: unit(n),
+        data: vec![(1.5_f32, 0.3); unit(n).len()],
+    };
+    let (single, many) = (f(1), f(11));
+    for key in 0..1024 {
+        let a = single.sample(ray, key).0;
+        let b = many.sample(ray, key).0;
+        let clipped = many.sample(Ray { far: 1.4, ..ray }, key).0;
+        match (a, b) {
+            (Sample::Sky, Sample::Sky) => assert!(matches!(clipped, Sample::Sky)),
+            (Sample::Surface { layer, depth }, Sample::Surface { layer: l, depth: d }) => {
+                assert_eq!(l, layer);
+                close(d, depth);
+                assert_eq!(depth >= 1.4, matches!(clipped, Sample::Sky));
+            }
+            _ => panic!("inconsistent subdivision"),
+        }
+    }
+}

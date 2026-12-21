@@ -27,6 +27,8 @@ enum Task {
     Bake(voxel::bake::Bake),
     /// Compare voxel reconstructions with a saved geometry capture.
     Compare(voxel::compare::Compare),
+    /// Check convergence and reprojected noise under a moving foreground.
+    Temporal(voxel::temporal::Temporal),
     /// Render a controlled branch rotation with known projected cover.
     Branch {
         #[arg(long, default_value = "bakes/reference/branch")]
@@ -44,6 +46,7 @@ enum Task {
 fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Task::Compare(args) => args.run(),
+        Task::Temporal(args) => args.run(),
         Task::Bake(args) => args.run(),
         Task::Branch { out } => branch::run(&out),
         Task::Analytic { out } => analytic::run(&out),
