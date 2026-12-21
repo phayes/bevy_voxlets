@@ -127,6 +127,24 @@ fn gpu_matches_cpu() {
     eprintln!("adapter {:?}", adapter.get_info().name);
     let (d, q) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let gpu = GpuBaker::new(&d, &q).unwrap();
+    let (options, tags) = recipe();
+    for x in [0., 1.] {
+        let mut src = cards(true, false);
+        src.placements[1].transform = Mat4::from_translation(Vec3::X * x);
+        let plan = options.prepare(&src, &tags).unwrap();
+        let cpu = plan.bake().unwrap();
+        let device = plan.bake_gpu(&gpu).unwrap();
+        assert_eq!(cpu.source_hash(), device.source_hash());
+        for (a, b) in cpu.levels().iter().zip(device.levels()) {
+            assert_eq!(a.grid(), b.grid());
+            for i in 0..a.grid().cells() {
+                let c = a.grid().coords(i);
+                for dir in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::ONE.normalize()] {
+                    assert!((a.rate(c, dir) - b.rate(c, dir)).abs() < 0.002);
+                }
+            }
+        }
+    }
     let mut rotated = cards(true, true);
     rotated.placements.push(Placement {
         mesh: 0,
@@ -168,4 +186,145 @@ fn gpu_matches_cpu() {
             }
         }
     }
+}
+
+fn recipe() -> (BakeOptions, BakeTags) {
+    let options = BakeOptions {
+        edges: vec![0.25, 0.5],
+        defaults: TagOptions {
+            include: Some(false),
+            fit: Some(Fit::Scalar),
+        },
+        tags: [
+            (
+                "scrim".into(),
+                TagOptions {
+                    include: Some(true),
+                    fit: Some(Fit::Directional),
+                },
+            ),
+            (
+                "post".into(),
+                TagOptions {
+                    include: Some(true),
+                    fit: None,
+                },
+            ),
+        ]
+        .into(),
+        ..BakeOptions::default()
+    };
+    let tags = BakeTags {
+        materials: [(0, "scrim".into()), (1, "post".into())].into(),
+        ..BakeTags::default()
+    };
+    (options, tags)
+}
+
+#[test]
+fn inclusion_filters_bounds_materials_and_cache_keys() {
+    let (options, mut tags) = recipe();
+    let mut src = cards(true, false);
+    src.placements[1].transform = Mat4::from_translation(Vec3::X * 500.);
+    tags.meshes.insert(1, "omit".into());
+    let baked = options.prepare(&src, &tags).unwrap().bake().unwrap();
+    // Unused geometry, even a bad texture, must never enter the GPU upload.
+    src.materials[1].texels.clear();
+    src.meshes[1].faces.clear();
+    assert_eq!(options.prepare(&src, &tags).unwrap().bake().unwrap(), baked);
+    src.materials.truncate(1);
+    src.meshes.truncate(1);
+    src.placements.truncate(1);
+    let direct = src
+        .prepare()
+        .unwrap()
+        .bake(&options.edges, settings())
+        .unwrap();
+    assert_eq!(direct, baked);
+    assert!(options.prepare(&src, &tags).is_err());
+    assert!(options.prepare(&src, &BakeTags::default()).is_err());
+}
+
+#[test]
+fn tagged_fits_follow_first_hits_and_primitive_precedence() {
+    let (options, mut tags) = recipe();
+    let mut src = cards(true, false);
+    let union = options
+        .prepare(&src, &tags)
+        .unwrap()
+        .cpu_level(grid())
+        .unwrap();
+    let direct = src
+        .prepare()
+        .unwrap()
+        .cpu_level(grid(), settings())
+        .unwrap();
+    assert_eq!(union, direct);
+    // Both tags use the same material but the second mesh overrides it.
+    src.meshes[1].material = 0;
+    tags.meshes.insert(1, "post".into());
+    src.placements[1].transform = Mat4::from_translation(Vec3::X);
+    let plan = options.prepare(&src, &tags).unwrap();
+    let level = plan.cpu_level(grid()).unwrap();
+    assert_eq!(level.fit(), Fit::Directional);
+    assert_eq!(level.rate(UVec3::ZERO, Vec3::X), 0.);
+    let k = level.rate(UVec3::X, Vec3::X);
+    assert!(k > 0.);
+    assert_eq!(k, level.rate(UVec3::X, Vec3::Z));
+    assert!((k - level.rate(UVec3::X, Vec3::ONE.normalize())).abs() < 1e-6);
+    let hash = plan.bake().unwrap().source_hash();
+    tags.meshes.clear();
+    assert_ne!(
+        hash,
+        options
+            .prepare(&src, &tags)
+            .unwrap()
+            .bake()
+            .unwrap()
+            .source_hash()
+    );
+    // A fully rejected directional card cannot change the scalar fit behind it.
+    let mut rejected = cards(true, false);
+    for t in &mut rejected.materials[0].texels {
+        t.rgba.w = 0.;
+    }
+    let only_post = options
+        .prepare(&rejected, &tags)
+        .unwrap()
+        .cpu_level(grid())
+        .unwrap();
+    assert!((only_post.rate(UVec3::ZERO, Vec3::X) - 1.5f32.ln()).abs() < 0.001);
+    assert_eq!(
+        only_post.rate(UVec3::ZERO, Vec3::X),
+        only_post.rate(UVec3::ZERO, Vec3::Z)
+    );
+}
+
+#[test]
+fn tagged_bakes_validate_the_recipe_and_custom_grid() {
+    let (mut options, mut tags) = recipe();
+    let src = cards(true, false);
+    let plan = options.prepare(&src, &tags).unwrap();
+    // The maximum directional rate fits, but a replicated scalar would overflow.
+    let tiny = Grid {
+        edge: 0.00008,
+        ..grid()
+    };
+    assert!(plan.cpu_level(tiny).is_err());
+    tags.meshes.insert(1, "scrim".into());
+    assert!(
+        options
+            .prepare(&src, &tags)
+            .unwrap()
+            .cpu_level(tiny)
+            .is_ok()
+    );
+    tags.meshes.insert(1, " ".into());
+    assert!(options.prepare(&src, &tags).is_err());
+    tags.meshes.clear();
+    options.edges.reverse();
+    assert!(options.prepare(&src, &tags).is_err());
+    options.edges.reverse();
+    options.samples_per_axis = 0;
+    assert!(options.prepare(&src, &tags).is_err());
 }

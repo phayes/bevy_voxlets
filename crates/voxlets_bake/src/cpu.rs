@@ -44,6 +44,7 @@ struct Hit {
     normal: Vec3,
     color: Vec3,
     weight: f32,
+    directional: bool,
 }
 
 impl Prepared {
@@ -104,7 +105,7 @@ impl Prepared {
                 base,
                 count,
                 flip,
-                ..
+                force_scalar,
             } = self.instances[inst_id as usize];
             let local = Ray {
                 o: inv.transform_point3(ray.o),
@@ -162,6 +163,7 @@ impl Prepared {
                     winner: (inst_id, id),
                     color: tex.rgba.truncate(),
                     normal: normal(n),
+                    directional: force_scalar == 0,
                     weight,
                 };
             });
@@ -176,6 +178,7 @@ impl Prepared {
     }
     fn cell(&self, grid: Grid, s: Settings, id: u32) -> [u32; 6] {
         let mut hits = [0u32; 3];
+        let mut directional = false;
         let mut color = Vec3::ZERO;
         let mut diag = Vec3::ZERO;
         let mut off = Vec3::ZERO;
@@ -205,6 +208,7 @@ impl Prepared {
                 continue;
             }
             hits[axis] += 1;
+            directional |= hit.directional;
             let n = hit.normal;
             weight += hit.weight;
             color += hit.color * hit.weight;
@@ -247,7 +251,13 @@ impl Prepared {
         match s.fit {
             Fit::Scalar => out[4] = rate(hits.iter().sum(), count * 3).to_bits(),
             Fit::Directional => {
-                let [x, y, z] = hits.map(|n| rate(n, count));
+                // Fit the union of accepted first hits. A directional contributor
+                // requests the three-axis fit for this cell.
+                let [x, y, z] = if directional {
+                    hits.map(|n| rate(n, count))
+                } else {
+                    [rate(hits.iter().sum(), count * 3); 3]
+                };
                 out[4] = pair(x, y);
                 out[5] = pair(z, 0.);
             }

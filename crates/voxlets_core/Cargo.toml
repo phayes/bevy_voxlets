@@ -8,3 +8,4 @@ publish = false
 glam.workspace = true
 half.workspace = true
 thiserror = "2"
+serde = { version = "1", optional = true, features = ["derive"] }

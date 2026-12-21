@@ -16,13 +16,19 @@ use voxlets_bake::*;
 struct Args {
     input: PathBuf,
     output: PathBuf,
-    /// Voxel sizes, finest first, separated by commas.
-    #[arg(long, value_delimiter = ',', required = true)]
-    edges: Vec<f32>,
-    #[arg(long, default_value_t = 8)]
-    samples: u32,
-    #[arg(long, default_value_t = 1)]
-    seed: u32,
+    /// YAML recipe. Explicit command line values take precedence.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Voxel sizes, finest first, separated by commas. Can also come from the recipe.
+    #[arg(long, value_delimiter = ',', required_unless_present = "config")]
+    edges: Option<Vec<f32>>,
+    #[arg(long)]
+    samples: Option<u32>,
+    #[arg(long)]
+    seed: Option<u32>,
+    /// Include the RAMI wood material as well as foliage.
+    #[arg(long)]
+    include_wood: bool,
     /// Use the WESL compute path on the default adapter.
     #[arg(long)]
     gpu: bool,
@@ -39,8 +45,50 @@ struct Args {
     #[arg(long,value_parser=["scalar","directional"])]
     fit: Option<String>,
 }
+impl Args {
+    fn options(&self, card: bool, mut config: BakeOptions) -> Result<BakeOptions> {
+        if let Some(edges) = &self.edges {
+            config.edges.clone_from(edges);
+        }
+        ensure!(
+            !config.edges.is_empty(),
+            "supply --edges or a recipe with edges"
+        );
+        if let Some(n) = self.samples {
+            config.samples_per_axis = n;
+        }
+        if let Some(seed) = self.seed {
+            config.seed = seed;
+        }
+        if let Some(fit) = self.fit.as_deref() {
+            config.defaults.fit = Some(if fit == "directional" {
+                Fit::Directional
+            } else {
+                Fit::Scalar
+            });
+            for rule in config.tags.values_mut() {
+                rule.fit = None;
+            }
+        }
+        if card {
+            ensure!(!self.include_wood, "--include-wood requires a RAMI tree");
+            config.defaults.fit.get_or_insert(Fit::Directional);
+        } else {
+            // Fixture defaults live here, outside the generic baker.
+            let wood = config.tags.entry("wood".into()).or_default();
+            if self.include_wood {
+                wood.include = Some(true);
+            } else if config.defaults.include.is_none() {
+                wood.include.get_or_insert(false);
+            }
+        }
+        Ok(config)
+    }
+}
+
 fn tree(path: &Path) -> Result<Source> {
-    let scene = voxlets_reference::tree::load(&fs::read(path)?, false)?;
+    use voxlets_reference::film::Layer;
+    let scene = voxlets_reference::tree::load(&fs::read(path)?, true)?;
     let meshes = scene
         .meshes
         .into_iter()
@@ -51,7 +99,7 @@ fn tree(path: &Path) -> Result<Source> {
                 .map(|v| Vertex::at(v.as_vec3().to_array().into()))
                 .collect(),
             faces: m.faces,
-            material: 0,
+            material: usize::from(m.layer == Layer::Wood),
         })
         .collect();
     let placements = scene
@@ -67,7 +115,11 @@ fn tree(path: &Path) -> Result<Source> {
     Ok(Source {
         meshes,
         placements,
-        materials: vec![Material::opaque(Vec3::new(0.105, 0.32, 0.045))],
+        materials: vec![
+            Material::opaque(Vec3::new(0.105, 0.32, 0.045)),
+            // Same sRGB bark as the viewer, converted to linear.
+            Material::opaque(Vec3::new(0.39, 0.29, 0.205).map(|c| ((c + 0.055) / 1.055).powf(2.4))),
+        ],
     })
 }
 #[derive(Deserialize)]
@@ -152,39 +204,59 @@ fn main() -> Result<()> {
         "choose a separate .voxlets output"
     );
     let card = a.input.extension().is_some_and(|ext| ext == "json");
-    let settings = Settings {
-        samples: a.samples,
-        seed: a.seed,
-        fit: match a.fit.as_deref() {
-            Some("directional") => Fit::Directional,
-            None if card => Fit::Directional,
-            _ => Fit::Scalar,
-        },
+    let config = if let Some(path) = &a.config {
+        ensure!(path != &a.output, "choose a separate output file");
+        yaml_serde::from_slice(&fs::read(path)?)
+            .with_context(|| format!("invalid recipe {}", path.display()))?
+    } else {
+        BakeOptions::default()
     };
+    let options = a.options(card, config)?;
     let start = Instant::now();
-    let data = if card { cards(&a)? } else { tree(&a.input)? }.prepare()?;
+    let tags = BakeTags {
+        materials: if card {
+            [(0, "card".into())].into()
+        } else {
+            [(0, "foliage".into()), (1, "wood".into())].into()
+        },
+        ..BakeTags::default()
+    };
+    let source = if card { cards(&a)? } else { tree(&a.input)? };
+    let plan = options.prepare(&source, &tags)?;
+    drop(source);
     println!(
         "Prepared {:?} field in {:.3}s",
-        settings.fit,
+        plan.fit(),
         start.elapsed().as_secs_f32()
     );
     let gpu = if a.gpu {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
         println!("GPU {}", adapter.get_info().name);
-        let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        // Whole trees can exceed wgpu's portable 128 MiB binding limit.
+        // Request just the adapter's buffer limits, keeping the other defaults.
+        let supported = adapter.limits();
+        let device = wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
+                max_buffer_size: supported.max_buffer_size,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (d, q) = pollster::block_on(adapter.request_device(&device))?;
         Some(GpuBaker::new(&d, &q)?)
     } else {
         None
     };
     let now = Instant::now();
     let asset = match gpu {
-        Some(b) => b.bake(&data, &a.edges, settings)?,
-        None => data.bake(&a.edges, settings)?,
+        Some(b) => plan.bake_gpu(&b)?,
+        None => plan.bake()?,
     };
     println!(
         "Baked {} levels in {:.3}s",
-        a.edges.len(),
+        options.edges.len(),
         now.elapsed().as_secs_f32()
     );
     for l in asset.levels() {
@@ -198,7 +270,7 @@ fn main() -> Result<()> {
         );
         if a.compare {
             let now = Instant::now();
-            let cpu = data.cpu_level(g, settings)?;
+            let cpu = plan.cpu_level(g)?;
             let (mut different, mut count, mut sum, mut peak) = (0, 0, 0f64, 0f32);
             for i in 0..g.cells() {
                 let c = g.coords(i);
@@ -234,4 +306,58 @@ fn main() -> Result<()> {
         "asset round trip"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recipe_and_cli_precedence() {
+        let args = |extra: &[&str]| {
+            Args::try_parse_from(
+                ["bake", "x.glb", "x.voxlets", "--config", "config.yaml"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+            .unwrap()
+        };
+        let config = || yaml_serde::from_str(include_str!("../foliage-only.yaml")).unwrap();
+        let a = args(&[]).options(false, config()).unwrap();
+        assert_eq!(a.resolve(Some("wood")), None);
+        assert_eq!(a.resolve(Some("foliage")), Some(Fit::Scalar));
+        assert_eq!(a.resolve(Some("card")), Some(Fit::Directional));
+        let b = args(&[
+            "--include-wood",
+            "--fit",
+            "scalar",
+            "--edges",
+            "0.4,0.8",
+            "--samples",
+            "5",
+            "--seed",
+            "9",
+        ])
+        .options(false, config())
+        .unwrap();
+        assert_eq!(b.resolve(Some("wood")), Some(Fit::Scalar));
+        assert_eq!(b.resolve(Some("card")), Some(Fit::Scalar));
+        assert_eq!(b.edges, [0.4, 0.8]);
+        assert_eq!((b.samples_per_axis, b.seed), (5, 9));
+        let tree = yaml_serde::from_str(include_str!("../whole-tree.yaml")).unwrap();
+        assert_eq!(
+            args(&[])
+                .options(false, tree)
+                .unwrap()
+                .resolve(Some("wood")),
+            Some(Fit::Scalar)
+        );
+        for input in [
+            "edges: [0.1]\ndefaults: {fit: auto}",
+            "tags: { pine: {edge: 0.2} }",
+            "samples: 3",
+        ] {
+            assert!(yaml_serde::from_str::<BakeOptions>(input).is_err());
+        }
+    }
 }

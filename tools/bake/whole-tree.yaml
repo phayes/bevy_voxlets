@@ -1,0 +1,8 @@
+# RAMI viewer fixture. Keep bark and leaves in the same object-space grid.
+edges: [0.10, 0.20, 0.40]
+samples_per_axis: 8
+seed: 1
+defaults: { include: true, fit: scalar }
+tags:
+  foliage: {}
+  wood: { include: true }

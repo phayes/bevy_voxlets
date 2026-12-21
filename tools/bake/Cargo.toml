@@ -6,12 +6,13 @@ publish = false
 
 [dependencies]
 voxlets_reference = { path = "../reference" }
-voxlets_bake = { workspace = true, features = ["gpu"] }
+voxlets_bake = { workspace = true, features = ["gpu", "serde"] }
 glam.workspace = true
 clap = { version = "4", features = ["derive"] }
 anyhow.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+yaml_serde = "0.10.7"
 image = { version = "0.25", default-features = false, features = ["png"] }
 pollster.workspace = true
 wgpu.workspace = true

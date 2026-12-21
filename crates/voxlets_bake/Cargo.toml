@@ -6,6 +6,7 @@ publish = false
 
 [features]
 default = ["gpu"]
+serde = ["dep:serde", "voxlets_core/serde"]
 gpu = ["dep:wgpu", "dep:voxlets_shaders"]
 
 [dependencies]
@@ -17,6 +18,7 @@ half.workspace = true
 bytemuck.workspace = true
 rayon = "1"
 sha2 = "0.10"
+serde = { version = "1", optional = true, features = ["derive"] }
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]

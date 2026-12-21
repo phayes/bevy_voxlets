@@ -1,0 +1,6 @@
+# Exclude everything except the selected source tags.
+edges: [0.10, 0.20, 0.40]
+defaults: { include: false, fit: scalar }
+tags:
+  foliage: { include: true }
+  card: { include: true, fit: directional }

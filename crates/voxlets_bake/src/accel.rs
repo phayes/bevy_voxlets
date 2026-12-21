@@ -21,7 +21,7 @@ pub(crate) struct Instance {
     pub base: u32,
     pub count: u32,
     pub flip: u32,
-    pub reserved: u32,
+    pub force_scalar: u32,
 }
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -108,15 +108,28 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    pub(crate) fn build(src: &Source) -> Result<Self> {
-        ensure!(!src.placements.is_empty(), "no foliage placements");
+    pub(crate) fn build(src: &Source, selection: Option<(&[Option<Fit>], Fit)>) -> Result<Self> {
+        ensure!(!src.placements.is_empty(), "no placements");
+        let included = |i: usize| selection.is_none_or(|(fits, _)| fits[i].is_some());
+        // Drop unused materials before validation, upload and cache hashing.
+        // Preserve original ordering among the included meshes and surfaces.
+        let mut used = vec![selection.is_none(); src.materials.len()];
+        for (i, mesh) in src.meshes.iter().enumerate().filter(|(i, _)| included(*i)) {
+            ensure!(mesh.material < used.len(), "missing material on mesh {i}");
+            used[mesh.material] = true;
+        }
+        let mut remap = vec![0u32; used.len()];
         let mut vertices = Vec::new();
         let mut faces = Vec::new();
         let mut instances = Vec::new();
         let mut nodes = Vec::new();
         let mut surfaces = Vec::new();
         let mut texels = Vec::new();
-        for m in &src.materials {
+        for (i, m) in src.materials.iter().enumerate() {
+            if !used[i] {
+                continue;
+            }
+            remap[i] = surfaces.len().try_into()?;
             ensure!(
                 m.width > 0
                     && m.height > 0
@@ -140,11 +153,13 @@ impl Prepared {
         }
         let mut roots = vec![];
         let mut boxes = vec![];
-        for mesh in &src.meshes {
-            ensure!(
-                mesh.material < surfaces.len() && !mesh.faces.is_empty(),
-                "empty mesh or missing material"
-            );
+        for (idx, mesh) in src.meshes.iter().enumerate() {
+            if !included(idx) {
+                roots.push(None);
+                boxes.push(Vec::new());
+                continue;
+            }
+            ensure!(!mesh.faces.is_empty(), "empty mesh");
             ensure!(
                 mesh.vertices.iter().all(|v| v.position.is_finite()
                     && v.normal.is_finite()
@@ -167,17 +182,24 @@ impl Prepared {
                     base + face[0],
                     base + face[1],
                     base + face[2],
-                    mesh.material as u32,
+                    remap[mesh.material],
                 ]);
             }
             boxes.push(entries.iter().map(|x| x.0).collect::<Vec<_>>());
-            roots.push(tree(&mut nodes, entries));
+            roots.push(Some(tree(&mut nodes, entries)));
         }
         let mut top = vec![];
         let mut candidates = vec![];
+        let count_kept = src
+            .placements
+            .iter()
+            .filter(|p| p.mesh < roots.len() && included(p.mesh))
+            .count();
         for p in &src.placements {
             ensure!(p.mesh < roots.len(), "missing mesh");
-            let (base, count, bb) = roots[p.mesh];
+            let Some((base, count, bb)) = roots[p.mesh] else {
+                continue;
+            };
             let m = p.transform;
             ensure!(
                 m.is_finite() && m.row(3) == Vec4::W && m.determinant() != 0.,
@@ -192,10 +214,12 @@ impl Prepared {
                 base,
                 count,
                 flip: u32::from(m.determinant() < 0.),
-                reserved: 0,
+                force_scalar: u32::from(selection.is_some_and(|(fits, layout)| {
+                    layout == Fit::Directional && fits[p.mesh] == Some(Fit::Scalar)
+                })),
             });
             // Large instanced shoots stay instanced through both traversal and culling.
-            if src.placements.len().saturating_mul(count as usize) < 1_000_000 {
+            if count_kept.saturating_mul(count as usize) < 1_000_000 {
                 candidates.extend(boxes[p.mesh].iter().map(|bb| bb.transform(m)));
             } else {
                 candidates.push(b);

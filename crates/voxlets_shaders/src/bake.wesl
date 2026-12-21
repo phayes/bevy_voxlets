@@ -8,7 +8,7 @@ struct Params {
     dims: vec3u, root: u32,
     count: u32, samples: u32, seed: u32, directional: u32,
 }
-struct Instance { inv: mat4x4f, base: u32, count: u32, flip: u32, reserved: u32 }
+struct Instance { inv: mat4x4f, base: u32, count: u32, flip: u32, force_scalar: u32 }
 struct Vertex { p: vec3f, u: f32, v_n: vec4f, t: vec4f }
 struct Surface { base: u32, width: u32, height: u32, flags: u32, cutoff: f32, a: u32, b: u32, c: u32 }
 struct Texel { rgba: vec4f, normal: vec3f, pad: f32 }
@@ -40,7 +40,7 @@ fn texel(m:Surface,uv:vec2f)->Texel {
     let b=blend(load(m,base+vec2i(0,1)),load(m,base+vec2i(1,1)),f.x);
     return blend(a,b,f.y);
 }
-struct Hit { color:vec3f, weight:f32, normal:vec3f }
+struct Hit { color:vec3f, weight:f32, normal:vec3f, directional:u32 }
 fn unit_or(n:vec3f,fallback:vec3f)->vec3f {
     if dot(n,n)>1e-20 {return normalize(n);}
     return fallback;
@@ -83,7 +83,7 @@ fn trace(o:vec3f,d:vec3f,reversed:bool)->Hit {
             }
             let inv=mat3x3f(item.inv[0].xyz,item.inv[1].xyz,item.inv[2].xyz);
             let g=normalize(geometric*inv);
-            result=Hit(sample.rgba.xyz,1./dot(abs(g),vec3f(1.)),normalize(n*inv));
+            result=Hit(sample.rgba.xyz,1./dot(abs(g),vec3f(1.)),normalize(n*inv),1u-item.force_scalar);
             winner=vec2u(scene.id,mesh.id);
             depth=hit.t;
         }
@@ -98,7 +98,7 @@ fn jitter(key:u32)->f32 {
     x=x^(x>>16u);
     return (f32(x&65535u)+0.5)/65536.;
 }
-struct Accum { hits:vec3u, weight:f32, color:vec3f, diag:vec3f, off:vec3f }
+struct Accum { hits:vec3u, weight:f32, color:vec3f, diag:vec3f, off:vec3f, directional:u32 }
 var<workgroup> sums: array<Accum,64>;
 fn rate(n:u32,total:u32)->f32 {
     if n==0u {return 0.;}
@@ -120,8 +120,14 @@ fn encode(s:Accum,trials:u32)->Cell {
     result.ce=pack2x16float(vec2f(c,e));
     result.fg=pack2x16float(vec2f(f,g));
     if cfg.directional!=0u {
-        result.k=pack2x16float(vec2f(rate(s.hits.x,trials),rate(s.hits.y,trials)));
-        result.z=pack2x16float(vec2f(rate(s.hits.z,trials),0.));
+        var rates:vec3f;
+        if s.directional!=0u {
+            rates=vec3f(rate(s.hits.x,trials),rate(s.hits.y,trials),rate(s.hits.z,trials));
+        } else {
+            rates=vec3f(rate(s.hits.x+s.hits.y+s.hits.z,trials*3u));
+        }
+        result.k=pack2x16float(rates.xy);
+        result.z=pack2x16float(vec2f(rates.z,0.));
     } else {
         result.k=bitcast<u32>(rate(s.hits.x+s.hits.y+s.hits.z,trials*3u));
     }
@@ -150,6 +156,7 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
         let hit=trace(lower+p*cfg.edge,d,reversed);
         if hit.weight>0. {
             sum.hits[axis]+=1u;
+            sum.directional|=hit.directional;
             sum.weight+=hit.weight;
             sum.color+=hit.color*hit.weight;
             let n=hit.normal;
@@ -163,6 +170,7 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
         if lane<width {
             let other=sums[lane+width];
             sums[lane].hits+=other.hits;
+            sums[lane].directional|=other.directional;
             sums[lane].weight+=other.weight;
             sums[lane].color+=other.color;
             sums[lane].diag+=other.diag;

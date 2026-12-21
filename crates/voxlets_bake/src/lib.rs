@@ -2,6 +2,8 @@
 //! Both backends use the same input, candidate cells, sampling sequence and asset format.
 mod accel;
 mod cpu;
+mod options;
+pub use options::{BakeOptions, BakePlan, BakeTags, TagOptions};
 #[cfg(feature = "gpu")]
 mod gpu;
 pub use accel::Prepared;
@@ -102,7 +104,7 @@ impl Source {
         }
     }
     pub fn prepare(&self) -> Result<Prepared> {
-        Prepared::build(self)
+        Prepared::build(self, None)
     }
 }
 
@@ -137,6 +139,17 @@ impl Settings {
     }
 }
 
+fn validate_edges(edges: &[f32]) -> Result<()> {
+    ensure!(
+        !edges.is_empty()
+            && edges.len() <= voxlets_core::MAX_LEVELS
+            && edges.iter().all(|e| e.is_finite() && *e > 0.)
+            && edges.windows(2).all(|w| w[0] < w[1]),
+        "expected increasing level sizes"
+    );
+    Ok(())
+}
+
 impl Prepared {
     pub fn grid(&self, edge: f32) -> Result<Grid> {
         Ok(Grid::covering(self.bounds.0, self.bounds.1, edge)?)
@@ -151,12 +164,7 @@ impl Prepared {
         mut bake: impl FnMut(Grid) -> Result<Level>,
     ) -> Result<Voxels> {
         use sha2::{Digest, Sha256};
-        ensure!(
-            !edges.is_empty()
-                && edges.len() <= voxlets_core::MAX_LEVELS
-                && edges.windows(2).all(|w| w[0] < w[1]),
-            "expected increasing level sizes"
-        );
+        validate_edges(edges)?;
         let mut key = Sha256::new();
         key.update(b"bevy_voxlets/bake/1");
         key.update(self.hash);
