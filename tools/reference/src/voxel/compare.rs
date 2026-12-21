@@ -93,6 +93,14 @@ fn decode(bytes: &[u8]) -> Result<Pixel> {
 }
 
 impl View {
+    pub(super) fn at(reference: PathBuf, frame: usize, bin: u32) -> Self {
+        Self {
+            reference,
+            frame,
+            bin,
+        }
+    }
+
     pub fn load(&self, bake: &Value) -> Result<Reference> {
         let src = &self.reference;
         let bytes = fs::read(src.join("report.json")).context("read geometry report")?;

@@ -18,6 +18,8 @@ enum Task {
     Compare(voxel::compare::Compare),
     /// Check convergence and reprojected noise under a moving foreground.
     Temporal(voxel::temporal::Temporal),
+    /// Compare hard and complementary transitions through a zoom reversal.
+    Transition(voxel::transition::Transition),
     /// Render a controlled branch rotation with known projected cover.
     Branch {
         #[arg(long, default_value = "bakes/reference/branch")]
@@ -36,6 +38,7 @@ fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Task::Compare(args) => args.run(),
         Task::Temporal(args) => args.run(),
+        Task::Transition(args) => args.run(),
         Task::Bake(args) => args.run(),
         Task::Branch { out } => branch::run(&out),
         Task::Analytic { out } => analytic::run(&out),

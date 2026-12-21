@@ -56,6 +56,8 @@ for code in TICO5 PISY5; do
     compare coarser-reference patch-20 0 10 16
     "$exe" temporal "$dir" --reference "$geometry/$code/patch-40" --bin 5 --out "$dir/temporal"
 
+    "$exe" transition "$dir" --reference "$geometry/$code/zoom" --out "$dir/transition"
+
     for edge in "$binary" "$packed"; do
         dir="$output/$code/h$edge-offset0-n8-seed1"
         "$exe" bake "assets/local/rami/$code.glb" --edge "$edge" --out "$dir"
