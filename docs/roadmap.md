@@ -4,9 +4,10 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Implement the [Stage 5 decisions](stage5.md). Start with a shared
-voxel asset, CPU and WESL GPU bakers and independently moving instances.
-Validate the renderer against the continuous reference.
+**Next up.** Profile the [first implementation](implementation.md) against
+the Stage 5 GPU target and validate the visual limits on held-out scenes.
+The CPU and WESL GPU bakers, shared instance rendering, near handoff and
+GPU level residency are available for testing.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
@@ -15,7 +16,7 @@ Validate the renderer against the continuous reference.
 | [2. Stochastic first hits](#2-stochastic-first-hits) | CPU review | [First hits and motion](experiments.md#2-stochastic-first-hits) |
 | [3. Fixed binary occupancy](#3-fixed-binary-occupancy) | CPU review | [Masks and storage](experiments.md#3-fixed-binary-occupancy) |
 | [4. Side-by-side Bevy evaluation](#4-side-by-side-bevy-evaluation) | Reviewed on Metal | [Lit comparison](stage4.md) · [GPU probe](gpu.md) · [Zoom reversal](experiments.md#4-zoom-reversal-control) |
-| [5. Production decision](#5-production-decision) | Direction accepted | [Decisions and validation targets](stage5.md) |
+| [5. Production decision](#5-production-decision) | Implementing | [Decisions](stage5.md) · [First results](implementation.md) |
 
 After each experiment, pause for review. Use the [review template](#review-template)
 to record the result, link it in the table, and update **Next up**. An
@@ -219,8 +220,11 @@ original alpha-masked mesh. This path stays independent of
   including tradeoffs and tests that could change the decision.
 - [x] Agree on the target renderer, reference scene, quality limits,
   frame-time allocation and memory budget.
-- [ ] Verify independent instances against the summed extinction model.
-  Repeat the camera and shadow comparison at target resolution with
+- [x] Check independent hits against analytic transmittance for 1, 2, 4
+  and 9 layers, including mirrored and scaled placements.
+- [x] Compare CPU and WESL GPU bakes on both RAMI specimens and a masked card.
+- [x] Exercise the 1080p camera and two cascades on independent instances.
+- [ ] Repeat the camera and shadow comparison at target resolution with
   overlapping trees, rotated cards, filtered mips and the host's near LODs.
 - [ ] Validate sampled camera and shadow hits against the agreed targets.
   Revisit continuous self-shadow if the benefit survives the combined cost.

@@ -1,0 +1,23 @@
+[package]
+name = "voxlets_bake"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:voxlets_shaders"]
+
+[dependencies]
+voxlets_core.workspace = true
+voxlets_shaders = { workspace = true, optional = true }
+anyhow.workspace = true
+glam.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+rayon = "1"
+sha2 = "0.10"
+wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+pollster.workspace = true

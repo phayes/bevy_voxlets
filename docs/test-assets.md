@@ -2,7 +2,7 @@
 
 Use the linden to test overlapping broad leaves and the pine to test gaps
 between needles and between shoots. Both trees use explicit geometry.
-[Card validation](roadmap.md#foliage-card-validation) comes later.
+The [card fixtures](stage4.md#the-card-result-changes-the-bake) exercise the same baking contract.
 
 | Model | Individual geometry | Top above origin | Foliage triangles in the scene |
 | --- | --- | ---: | ---: |

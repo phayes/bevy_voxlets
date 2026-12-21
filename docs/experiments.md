@@ -35,12 +35,12 @@ embeds its data and only uses Python's standard library to build.
 To reproduce one comparison using an existing geometry capture, run
 
 ```sh
-cargo run --release --locked -- bake assets/local/rami/PISY5.glb \
+cargo run --release --locked -p voxlets_reference -- bake assets/local/rami/PISY5.glb \
   --edge 0.05 --samples 8 --out bakes/example
-cargo run --release --locked -- compare bakes/example \
+cargo run --release --locked -p voxlets_reference -- compare bakes/example \
   --reference bakes/reference/PISY5/patch-40 --bin 10 --samples 16 \
   --out bakes/example/patch --sparse
-cargo run --release --locked -- temporal bakes/example \
+cargo run --release --locked -p voxlets_reference -- temporal bakes/example \
   --reference bakes/reference/PISY5/patch-40 --bin 5 --out bakes/example/temporal
 ```
 

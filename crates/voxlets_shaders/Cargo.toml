@@ -1,0 +1,13 @@
+[package]
+name = "voxlets_shaders"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "7f15e0dc098c0e19a126f5e4e6bc375d1d24fccc" }
+workgroup = "0.1"
+wesl = "=0.6.0"
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }

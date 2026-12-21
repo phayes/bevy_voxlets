@@ -1,0 +1,302 @@
+# Voxlets · First production implementation
+
+**Working today** · The Bevy 0.20.1 plugin renders independent moving
+crowns into a deferred camera and directional shadow cascades. CPU and
+WESL GPU bakers produce the same versioned asset type. The cost still
+exceeds the [Stage 5 target](stage5.md) at 108 px on the test Mac.
+
+## Try it
+
+Run these commands at the repository root. The first check creates a
+synthetic field in memory and uses a native GPU with no window.
+
+```sh
+cargo run --release --locked --example check
+```
+
+With the [two RAMI trees](test-assets.md) available, build the assets and
+open the viewer. The `--compare` option measures differences against CPU
+baking at each level and checks the file round trip. Omit `--gpu --compare`
+to write an asset using only CPU ray tracing.
+
+```sh
+cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \
+  bakes/production/linden.voxlets --gpu --compare --edges 0.1,0.2,0.4
+cargo run --release --locked -p voxlets_cli -- assets/local/rami/PISY5.glb \
+  bakes/production/pine.voxlets --gpu --compare --edges 0.05,0.1,0.2
+cargo run --release --locked --example grove -- \
+  bakes/production/linden.voxlets bakes/production/pine.voxlets
+```
+
+For Procgena, prepare the [Stage 4 card fixtures](../tools/stage4/README.md)
+first. The CLI understands the exported `single`, `cross` and `branch`
+fixtures and their adjacent PNG maps. Match the cutoff to the source material.
+Use `--mip` to select an authored mip. The default filter is nearest.
+
+```sh
+cargo run --release --locked -p voxlets_cli -- assets/local/cards/single.json \
+  bakes/production/maple.voxlets --gpu --compare --edges 0.025,0.05,0.1 \
+  --cutoff 0.5 --bilinear
+```
+
+The CLI's GLB reader targets the RAMI fixtures, filters wood by material
+and uses a fixed linear green. Use the library for other inputs.
+
+## Add to a Bevy app
+
+Install `VoxletsPlugin` after `DefaultPlugins`. Enable the normal Bevy PBR
+and anti-aliasing features in the host. Put a baked asset under the host's
+asset root, for example `assets/trees/linden.voxlets`.
+
+```rust
+use bevy::{
+    anti_alias::taa::TemporalAntiAliasing,
+    camera::Hdr,
+    core_pipeline::prepass::{
+        DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass,
+    },
+    pbr::DefaultOpaqueRendererMethod,
+    prelude::*,
+};
+use bevy_voxlets::{Voxlet, VoxletAsset, VoxletsPlugin};
+
+fn main() {
+    App::new()
+        .insert_resource(DefaultOpaqueRendererMethod::deferred())
+        .add_plugins((DefaultPlugins, VoxletsPlugin))
+        .add_systems(Startup, setup)
+        .run();
+}
+
+fn setup(mut commands: Commands, assets: Res<AssetServer>) {
+    commands.spawn((
+        Camera3d::default(), Hdr, Msaa::Off, DepthPrepass, DeferredPrepass,
+        NormalPrepass, MotionVectorPrepass, TemporalAntiAliasing::default(),
+        Transform::from_xyz(0., 12., 65.).looking_at(Vec3::Y * 13., Vec3::Y),
+    ));
+    commands.spawn((
+        DirectionalLight { shadow_maps_enabled: true, ..default() },
+        Transform::from_xyz(1., 2., 1.).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    let tree: Handle<VoxletAsset> = assets.load("trees/linden.voxlets");
+    for x in [-4., 4.] {
+        commands.spawn((Voxlet::new(tree.clone()), Transform::from_xyz(x, 0., 0.)));
+    }
+}
+```
+
+Each placement uses its own transform, optional bend, shadow flag, pixel
+error and random identity. The default seed comes from the entity. For
+repeatable scenes set `Voxlet::seed` to a distinct stable value per copy.
+Sharing a seed between overlapping copies biases their joint coverage.
+
+For a single-camera near transition, add
+`NearFoliage::new(camera, near_entity, switch_pixels)` to the voxel entity.
+The plugin manages the visibility of a **separate sibling** holding the
+near leaves or masked cards. Keep wood outside both. It uses projected
+bounding-sphere diameter and a 10% hysteresis band. A missing CPU asset
+keeps the near draw. For multiple cameras or an existing LOD chain, let the
+host manage the switch. The plugin does not inject a meshlet visibility pass.
+
+## Bake from application data
+
+The default plugin needs no baker at runtime. Enable the `bake` feature for
+Bevy mesh and image adapters or `gpu-bake` for both backends. The standalone
+`voxlets_bake` crate also works without Bevy. Both paths accept `Source`,
+a set of triangle meshes, materials and affine placements.
+
+```rust
+use bevy::prelude::*;
+use bevy_voxlets::{bake, VoxletAsset};
+
+fn prepare(mesh: &Mesh, albedo: &Image, normal: &Image)
+    -> anyhow::Result<bake::Prepared>
+{
+    let card = bake::card(albedo, Some(normal), 0, 0.5, true, true)?;
+    bake::Source {
+        materials: vec![card],
+        meshes: vec![bake::mesh(mesh, 0)?],
+        placements: vec![bake::Placement { mesh: 0, transform: Mat4::IDENTITY }],
+    }.prepare()
+}
+
+fn bake_card(source: &bake::Prepared, gpu: &bake::GpuBaker)
+    -> anyhow::Result<VoxletAsset>
+{
+    let settings = bake::Settings { fit: bake::Fit::Directional, ..default() };
+    let field = gpu.bake(source, &[0.025, 0.05, 0.1], settings)?;
+    Ok(field.into())
+}
+```
+
+Create `GpuBaker::new(render_device.wgpu_device(), &render_queue)` once
+and reuse it. For CPU baking call `source.bake(edges, settings)`. Add the
+result to `Assets<VoxletAsset>` directly or use `Voxels::write` with a
+buffered writer. Baking waits for readback. Run it offline or on a worker,
+away from the render schedule. Inputs must still have their CPU data.
+Card maps are single-layer RGBA8, linear or sRGB for colour and linear for
+normals. Supply UV0, normals and tangents for mapped cards. This pass supports
+clamped nearest and bilinear sampling at an explicit mip. Continuous mip
+selection, wrapping and GPU-only source buffers remain open.
+
+### Data flow
+
+1. Build a two-level BVH on the CPU. Each mesh has one triangle tree.
+   Placements reference that tree through their inverse transforms. A
+   conservative bounds pass selects candidate cells per grid. This keeps
+   repeated pine shoots instanced through the bake.
+2. For every requested edge, trace the original geometry again. A WESL
+   workgroup of 64 threads processes one candidate cell. The shader uses
+   Nibe's stackless BVH steps and triangle intersection. Each axis gets an
+   8 × 8 jittered grid by default. Rejected texels leave the ray open.
+   Accepted hits supply projected-area-corrected colour and normal moments.
+   Geometry determines visibility independently of shading normals.
+3. The GPU reduces the observations, fits scalar or three-axis extinction,
+   factors the regularised SGGX moment and packs the cell. The host reads
+   bounded batches, drops empty cells and builds the sparse block directory.
+   CPU baking uses Rayon and a separate intersection implementation. The
+   two estimators can differ on edge hits and floating-point rounding.
+4. A `.voxlets` file starts with `VOXLETS`, version byte 1, a 32-byte source
+   and settings digest and a little-endian level count. Each 36-byte entry
+   carries origin, edge, dimensions, fit and payload word count. The following
+   payloads run from finest to coarsest. Each 4³ block has two mask words
+   and a base record offset. Active cells occupy 20 or 24 bytes. Presence
+   only skips empty space. Visibility comes from the rate.
+5. Bevy loads the asset into CPU memory. The render world coalesces camera
+   and light requests and uploads complete levels per unique asset. It
+   pins the active coarse fallbacks and caches unused levels for up to
+   120 frames. The default 4 MiB upload and 128 MiB field budgets are soft
+   for coarse fallbacks. A single large refinement can progress on an
+   otherwise idle frame. `VoxletStats` in the render world reports pinned
+   excess, unavailable bindings, fallback draws, field and instance bytes.
+6. The renderer batches screen rectangles by view, handle and level. Each
+   instance draws one independent optical-depth sample along the local
+   ray. Traversal skips empty blocks and uses exact segment lengths inside
+   active blocks. The nearest surviving hit supplies reverse depth, native
+   PBR material, normal and velocity. Cascades have their own projected
+   cell sizes and light-space samples. The plugin updates the sampled depth
+   copy before deferred lighting.
+
+WESL compilation uses the pinned Nibe dependency in `voxlets_shaders`.
+The camera uses Nibe's mask rank, orthonormal basis and cosine sampling
+with the stored Cholesky factor. No sibling checkout is required.
+
+## Evidence and limits
+
+### Bevy integration
+
+On the Apple M1 Max, `check` read back a 128 × 128 orthographic camera,
+normalised motion, the deferred material, pass ID, depth snapshot and a
+directional shadow. Identical 50%-transmitting layers have an analytic
+sky fraction of `0.5^n` when sampled independently.
+
+| Layers | Expected sky | Measured sky |
+| ---: | ---: | ---: |
+| 1 | 50% | 49.90% |
+| 2 | 25% | 25.05% |
+| 4 | 6.25% | 6.00% |
+| 9 | 0.195% | 0.13% |
+
+Reversing creation order preserved camera and shadow depth. Mirroring
+and local depth scaling preserved the expected distribution. A 0.125
+screen-width translation moved 7,183 foreground hits by the expected
+amount. The foreground mesh retained depth and colour. The test also
+covers near switching, missing assets, cold uploads, delayed refinement
+and eviction under a reduced field budget.
+
+An early Metal capture showed unintended emissive values. The renderer
+now passes both middle G-buffer words through the instance record. A
+diagnostic readback verified zero emission and the intended material
+properties across all 130,202 hits in one 64-tree frame. The headless
+check tests the packed words on every covered pixel.
+
+### Bake comparison
+
+The CLI compares the three axis transmittances `exp(−k h)` across the
+union of nonempty cells. These are CPU versus GPU implementation checks.
+Agreement alone cannot establish that the field matches the original tree.
+
+| Specimen | Edges in cm | Occupancy disagreements by level | Largest mean absolute difference across levels |
+| --- | --- | --- | ---: |
+| Linden | 10, 20, 40 | 0, 0, 0 | 0.0000030 |
+| Pine | 5, 10, 20 | 3, 0, 0 | 0.0000857 |
+| Maple card with bilinear filtering, mip 0 | 2.5, 5, 10 | 0, 0, 0 | < 0.0000001 |
+
+The bilinear card sweep included the single maple, crossed pair and fir
+branch at authored mips 0, 3 and 6. All 27 grid comparisons agreed on
+occupancy. The largest mean absolute transmittance difference was
+0.0000118 on the crossed pair. Its peak individual difference was 0.0155642.
+
+The finest pine had 15,266 occupied GPU cells. Its largest individual
+axis discrepancy was 0.0156251. Keep tolerances for edge hits and half
+precision. The analytic tests also compare albedo and all six packed
+Cholesky coefficients, including a mirrored, rotated card.
+
+### Release GPU replay
+
+```sh
+cargo run --release --locked --example grove -- \
+  bakes/production/linden.voxlets bakes/production/pine.voxlets \
+  --pairs 300 --capture bakes/production/grove.png
+```
+
+Metal on an Apple M1 Max, Bevy 0.20.1, 1920 × 1080, TAA and two
+1024² directional cascades. The scene is a diagnostic array of 64 moving
+crowns sharing two assets. Size denotes the nominal maximum projected
+grid extent at the initial pose. Each empty and populated replay gets
+48 warmup frames. The GPU interval starts before the Core3d prepass and shadows and
+ends after postprocessing. The optional image capture uses an extra
+frame. Values below are median / p95 milliseconds. Incremental values use
+the 300 paired differences, with frames paired by trajectory position.
+
+| Run | Empty view | With foliage | Incremental | Resident field bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 150 px | 1.411 / 2.793 | 6.980 / 8.268 | **5.533 / 6.849** | 1,453,072 |
+| 108 px | 1.384 / 2.561 | 4.352 / 5.840 | **2.941 / 4.535** | 1,453,072 |
+| 108 px, `--spacing 0.42` | 1.346 / 2.416 | 4.549 / 6.007 | **3.153 / 4.593** | 1,453,072 |
+| 108 px, `--no-shadows` | 1.341 / 2.161 | 3.383 / 4.598 | **2.018 / 3.305** | 1,164,504 |
+| 108 px, `--cell-pixels 3` | 1.333 / 2.117 | 3.358 / 4.703 | **2.010 / 3.285** | 350,944 |
+| 43 px | 1.395 / 3.919 | 1.688 / 2.959 | **0.286 / 1.600** | 167,520 |
+| 16 px | 1.327 / 2.327 | 1.504 / 2.903 | **0.174 / 1.578** | 62,376 |
+
+The **2 ms incremental p95 target remains open at 108 px**. The 43 and
+16 px runs met it in this scene. Disabling foliage shadows still missed at
+108 px. A coarser grid reduced cost, but needs a matched quality check
+before changing the default. The empty view itself had variable tail
+latency. Repeat on target hardware before adopting a switch threshold.
+
+The 108 px run used 49,152 bytes of instance records in addition to its
+six shared level buffers. The counters cover logical buffer sizes. They
+exclude driver allocations, transient copies, common Bevy render targets
+and pipeline storage. Neither peak memory nor the full application frame
+budget has been certified. CPU work and a GPU wait for reading timestamps
+are outside the GPU interval.
+
+### Next checks
+
+- Compare held-out foliage gaps, shadows, backlighting, noise and motion
+  trails against supersampled geometry. Check a mixed crown and the host's
+  actual lower mesh or impostor at the crossover. Assess live meshlet
+  handoff on capable hardware.
+- Profile primary traversal, shadow traversal and the refreshed depth copy.
+  Test independent light quality settings and a larger variety of assets.
+  Keep continuous integration in the lab for checking the expectation.
+- Exercise real-world wind, camera cuts, multi-camera switching, streaming
+  pressure and GPU-only procedural sources. The current wind is a per-tree
+  shear. The CPU loader reads all levels before GPU residency management.
+- Qualify other graphics backends. The current compatibility code targets
+  the Bevy 0.20.1 deferred layout. Forward rendering, MSAA and direct meshlet
+  visibility writes are outside this implementation.
+
+## Validation commands
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+cargo test --locked --workspace --all-features
+cargo test --locked --workspace --all-features -- --include-ignored
+cargo run --release --locked --example check
+```
+
+The ignored tests need both RAMI fixtures and a native compute adapter.
+The GPU regression uses a 64-thread workgroup and eight storage bindings.

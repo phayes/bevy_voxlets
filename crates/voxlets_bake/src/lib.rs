@@ -1,0 +1,186 @@
+//! Bake reusable, object-space foliage LODs from indexed geometry.
+//! Both backends use the same input, candidate cells, sampling sequence and asset format.
+mod accel;
+mod cpu;
+#[cfg(feature = "gpu")]
+mod gpu;
+pub use accel::Prepared;
+use anyhow::{Result, ensure};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec2, Vec3, Vec4};
+#[cfg(feature = "gpu")]
+pub use gpu::GpuBaker;
+pub use voxlets_core::{Fit, Grid, Level, Voxels};
+
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[repr(C)]
+pub struct Vertex {
+    pub position: Vec3,
+    pub uv: Vec2,
+    /// Zero selects the geometric normal.
+    pub normal: Vec3,
+    pub tangent: Vec4,
+}
+impl Vertex {
+    pub fn at(position: Vec3) -> Self {
+        Self {
+            position,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub struct Texel {
+    /// Linear RGB and straight alpha, all in [0,1].
+    pub rgba: Vec4,
+    /// Decoded tangent space normal. Zero disables perturbation.
+    pub normal: Vec3,
+    _pad: f32,
+}
+impl Texel {
+    pub fn new(rgba: Vec4, normal: Vec3) -> Self {
+        Self {
+            rgba,
+            normal,
+            _pad: 0.,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Material {
+    pub width: u32,
+    pub height: u32,
+    /// Provide the mip appropriate for this specimen or bake scale.
+    pub texels: Vec<Texel>,
+    pub cutoff: f32,
+    pub bilinear: bool,
+    pub double_sided: bool,
+}
+impl Material {
+    pub fn opaque(color: Vec3) -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            texels: vec![Texel::new(color.extend(1.), Vec3::ZERO)],
+            cutoff: 0.,
+            bilinear: false,
+            double_sided: true,
+        }
+    }
+}
+
+pub struct Mesh {
+    pub vertices: Vec<Vertex>,
+    pub faces: Vec<[u32; 3]>,
+    pub material: usize,
+}
+#[derive(Clone, Copy)]
+pub struct Placement {
+    pub mesh: usize,
+    pub transform: Mat4,
+}
+pub struct Source {
+    pub materials: Vec<Material>,
+    pub meshes: Vec<Mesh>,
+    pub placements: Vec<Placement>,
+}
+impl Source {
+    pub fn single(vertices: Vec<Vertex>, faces: Vec<[u32; 3]>, material: Material) -> Self {
+        Self {
+            materials: vec![material],
+            meshes: vec![Mesh {
+                vertices,
+                faces,
+                material: 0,
+            }],
+            placements: vec![Placement {
+                mesh: 0,
+                transform: Mat4::IDENTITY,
+            }],
+        }
+    }
+    pub fn prepare(&self) -> Result<Prepared> {
+        Prepared::build(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    pub fit: Fit,
+    /// Strata per axis. Each cell receives 3 × samples² rays.
+    pub samples: u32,
+    pub seed: u32,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            fit: Fit::Scalar,
+            samples: 8,
+            seed: 1,
+        }
+    }
+}
+impl Settings {
+    fn validate(self, grid: Grid) -> Result<()> {
+        grid.validate()?;
+        ensure!(
+            (1..=32).contains(&self.samples),
+            "samples must be in 1..=32"
+        );
+        if self.fit == Fit::Directional {
+            let peak = (2. * (self.samples * self.samples) as f32).ln() / grid.edge;
+            ensure!(peak <= 65504., "extinction would overflow half precision");
+        }
+        Ok(())
+    }
+}
+
+impl Prepared {
+    pub fn grid(&self, edge: f32) -> Result<Grid> {
+        Ok(Grid::covering(self.bounds.0, self.bounds.1, edge)?)
+    }
+    pub fn bake(&self, edges: &[f32], settings: Settings) -> Result<Voxels> {
+        self.levels(edges, settings, |grid| self.cpu_level(grid, settings))
+    }
+    fn levels(
+        &self,
+        edges: &[f32],
+        s: Settings,
+        mut bake: impl FnMut(Grid) -> Result<Level>,
+    ) -> Result<Voxels> {
+        use sha2::{Digest, Sha256};
+        ensure!(
+            !edges.is_empty()
+                && edges.len() <= voxlets_core::MAX_LEVELS
+                && edges.windows(2).all(|w| w[0] < w[1]),
+            "expected increasing level sizes"
+        );
+        let mut key = Sha256::new();
+        key.update(b"bevy_voxlets/bake/1");
+        key.update(self.hash);
+        for word in [s.fit as u32, s.samples, s.seed]
+            .into_iter()
+            .chain(edges.iter().map(|e| e.to_bits()))
+        {
+            key.update(word.to_le_bytes());
+        }
+        let levels = edges
+            .iter()
+            .map(|&e| bake(self.grid(e)?))
+            .collect::<Result<_>>()?;
+        Ok(Voxels::new(key.finalize().into(), levels)?)
+    }
+    fn pack(grid: Grid, s: Settings, ids: &[u32], records: &[[u32; 6]]) -> Result<Level> {
+        ensure!(ids.len() == records.len(), "incomplete bake result");
+        Ok(Level::pack(
+            grid,
+            s.fit,
+            ids.iter()
+                .copied()
+                .zip(records.iter().copied())
+                .filter(|(_, w)| w[4] != 0 || w[5] != 0),
+        )?)
+    }
+}

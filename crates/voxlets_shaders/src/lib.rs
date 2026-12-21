@@ -1,0 +1,17 @@
+//! WESL modules linked with a pinned Nibe revision at compile time.
+pub const BAKE: &str = include_str!(concat!(env!("OUT_DIR"), "/bake.wgsl"));
+
+#[test]
+fn shaders_validate() {
+    for source in [BAKE, RENDER] {
+        let shader = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        )
+        .validate(&shader)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+    }
+}
+pub const RENDER: &str = include_str!(concat!(env!("OUT_DIR"), "/render.wgsl"));

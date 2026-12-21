@@ -10,8 +10,8 @@ Run from the repository root with a current stable Rust toolchain.
 
 ```sh
 cargo test --locked --workspace
-cargo run --release --locked -- analytic
-cargo run --release --locked -- branch
+cargo run --release --locked -p voxlets_reference -- analytic
+cargo run --release --locked -p voxlets_reference -- branch
 ```
 
 The default test suite needs no external data. It skips one test that uses
@@ -112,7 +112,7 @@ the projected shadow footprint. They contain no material lighting or receiver
 shading. This command reproduces the lower-density pine patch.
 
 ```sh
-cargo run --release --locked -- tree assets/local/rami/PISY5.glb \
+cargo run --release --locked -p voxlets_reference -- tree assets/local/rami/PISY5.glb \
   --centre 0.17,13.9,0 --span 1 --width 300 --height 200 --samples 10 \
   --out bakes/reference/PISY5/patch-10
 ```

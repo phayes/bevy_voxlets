@@ -1,0 +1,257 @@
+use super::*;
+use accel::{Instance, Surface};
+use glam::IVec2;
+use half::f16;
+use rayon::prelude::*;
+
+fn jitter(mut x: u32) -> f32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846ca68b);
+    x ^= x >> 16;
+    ((x & 0xffff) as f32 + 0.5) / 65536.
+}
+
+#[derive(Clone, Copy)]
+struct Ray {
+    o: Vec3,
+    d: Vec3,
+    end: f32,
+}
+impl Ray {
+    fn intersects(self, lo: Vec3, hi: Vec3) -> bool {
+        let (mut a, mut b) = (0f32, self.end);
+        for k in 0..3 {
+            if self.d[k] == 0. {
+                if self.o[k] < lo[k] || self.o[k] > hi[k] {
+                    return false;
+                }
+            } else {
+                let t = (lo[k] - self.o[k]) / self.d[k];
+                let u = (hi[k] - self.o[k]) / self.d[k];
+                a = a.max(t.min(u));
+                b = b.min(t.max(u));
+            }
+        }
+        a <= b
+    }
+}
+#[derive(Default)]
+struct Hit {
+    depth: f32,
+    winner: (u32, u32),
+    normal: Vec3,
+    color: Vec3,
+    weight: f32,
+}
+
+impl Prepared {
+    fn query(&self, base: u32, count: u32, ray: Ray, mut leaf: impl FnMut(u32)) {
+        // The median split bounds the pending stack by log2(count) + 1.
+        let mut stack = [0u32; 34];
+        let mut n = 1;
+        while n > 0 {
+            n -= 1;
+            let node = self.nodes[(base + stack[n]) as usize];
+            for (flag, index, lo, hi) in [
+                (1, node.left, node.lo, node.hi),
+                (2, node.right, node.rlo, node.rhi),
+            ] {
+                if flag == 2 && count == 1 {
+                    continue;
+                }
+                if !ray.intersects(lo, hi) {
+                    continue;
+                }
+                if node.flags & flag != 0 {
+                    leaf(index);
+                } else {
+                    stack[n] = index;
+                    n += 1;
+                }
+            }
+        }
+    }
+    fn texel(&self, m: Surface, uv: Vec2) -> Texel {
+        let size = IVec2::new(m.width as i32, m.height as i32);
+        let load = |p: IVec2| {
+            let xy = p.clamp(IVec2::ZERO, size - IVec2::ONE);
+            self.texels[(m.base + xy.y as u32 * m.width + xy.x as u32) as usize]
+        };
+        let st = uv.clamp(Vec2::ZERO, Vec2::ONE) * size.as_vec2();
+        if m.flags & 2 == 0 {
+            return load(st.as_ivec2());
+        }
+        let p = st - 0.5;
+        let base = p.floor().as_ivec2();
+        let f = p - p.floor();
+        let mix = |a: Texel, b: Texel, t: f32| {
+            Texel::new(a.rgba.lerp(b.rgba, t), a.normal.lerp(b.normal, t))
+        };
+        let row = |p| mix(load(p), load(p + IVec2::X), f.x);
+        mix(row(base), row(base + IVec2::Y), f.y)
+    }
+    fn hit(&self, ray: Ray, reversed: bool) -> Hit {
+        let mut best = Hit {
+            depth: ray.end,
+            winner: (u32::MAX, u32::MAX),
+            ..Default::default()
+        };
+        self.query(self.root, self.instances.len() as u32, ray, |inst_id| {
+            let Instance {
+                inv,
+                base,
+                count,
+                flip,
+                ..
+            } = self.instances[inst_id as usize];
+            let local = Ray {
+                o: inv.transform_point3(ray.o),
+                d: inv.transform_vector3(ray.d),
+                end: ray.end,
+            };
+            self.query(base, count, local, |id| {
+                let [i, j, k, mat] = self.faces[id as usize];
+                let [a, b, c] = [i, j, k].map(|x| self.vertices[x as usize]);
+                let u = b.position - a.position;
+                let v = c.position - a.position;
+                let cross = local.d.cross(v);
+                let det = u.dot(cross);
+                let m = self.surfaces[mat as usize];
+                if det == 0. || (m.flags & 1 == 0 && ((det > 0.) == (flip != 0))) {
+                    return;
+                }
+                let delta = local.o - a.position;
+                let wb = delta.dot(cross) / det;
+                let wc = local.d.dot(delta.cross(u)) / det;
+                if wb < 0. || wc < 0. || wb + wc > 1. {
+                    return;
+                }
+                let t = v.dot(delta.cross(u)) / det;
+                if t < 0.
+                    || t > best.depth
+                    || (t == best.depth && (inst_id, id) >= best.winner)
+                    || if reversed { t == 0. } else { t == ray.end }
+                {
+                    return;
+                }
+                let wa = 1. - wb - wc;
+                let tex = self.texel(m, a.uv * wa + b.uv * wb + c.uv * wc);
+                if tex.rgba.w < m.cutoff {
+                    return;
+                }
+                let geometric = u.cross(v).normalize();
+                let mut n = (a.normal * wa + b.normal * wb + c.normal * wc)
+                    .try_normalize()
+                    .unwrap_or(geometric);
+                let t4 = a.tangent * wa + b.tangent * wb + c.tangent * wc;
+                let tangent = t4.truncate() - n * t4.truncate().dot(n);
+                if tex.normal.length_squared() > 0.
+                    && let Some(x) = tangent.try_normalize()
+                {
+                    let map = tex.normal;
+                    n = (x * map.x + n.cross(x) * t4.w.signum() * map.y + n * map.z)
+                        .try_normalize()
+                        .unwrap_or(n);
+                }
+                let normal = |n| inv.transpose().transform_vector3(n).normalize();
+                let weight = 1. / normal(geometric).abs().element_sum();
+                best = Hit {
+                    depth: t,
+                    winner: (inst_id, id),
+                    color: tex.rgba.truncate(),
+                    normal: normal(n),
+                    weight,
+                };
+            });
+        });
+        best
+    }
+    pub fn cpu_level(&self, grid: Grid, s: Settings) -> Result<Level> {
+        s.validate(grid)?;
+        let ids = self.active(grid);
+        let cells: Vec<_> = ids.par_iter().map(|&id| self.cell(grid, s, id)).collect();
+        Self::pack(grid, s, &ids, &cells)
+    }
+    fn cell(&self, grid: Grid, s: Settings, id: u32) -> [u32; 6] {
+        let mut hits = [0u32; 3];
+        let mut color = Vec3::ZERO;
+        let mut diag = Vec3::ZERO;
+        let mut off = Vec3::ZERO;
+        let mut weight = 0.;
+        let count = s.samples * s.samples;
+        let lower = grid.lower + grid.coords(id).as_vec3() * grid.edge;
+        for i in 0..3 * count {
+            let key = s.seed ^ id.wrapping_mul(0x9e3779b9) ^ i.wrapping_mul(0x85ebca6b);
+            let axis = (i / count) as usize;
+            let reversed = !(i % count).is_multiple_of(2);
+            let mut p = Vec3::ZERO;
+            p[axis] = u32::from(reversed) as f32;
+            p[(axis + 1) % 3] = ((i % s.samples) as f32 + jitter(key)) / s.samples as f32;
+            p[(axis + 2) % 3] =
+                ((i % count / s.samples) as f32 + jitter(key ^ 0x71ad81d1)) / s.samples as f32;
+            let mut d = Vec3::ZERO;
+            d[axis] = if reversed { -1. } else { 1. };
+            let hit = self.hit(
+                Ray {
+                    o: lower + p * grid.edge,
+                    d,
+                    end: grid.edge,
+                },
+                reversed,
+            );
+            if hit.weight == 0. {
+                continue;
+            }
+            hits[axis] += 1;
+            let n = hit.normal;
+            weight += hit.weight;
+            color += hit.color * hit.weight;
+            diag += n * n * hit.weight;
+            off += Vec3::new(n.x * n.y, n.x * n.z, n.y * n.z) * hit.weight;
+        }
+        if weight == 0. {
+            return [0; 6];
+        }
+        let d = diag / weight + Vec3::splat(0.005);
+        let [xy, xz, yz] = (off / weight).to_array();
+        let a = d.x.sqrt();
+        let b = xy / a;
+        let c = xz / a;
+        let e = (d.y - b * b).max(0.00001).sqrt();
+        let f = (yz - b * c) / e;
+        let g = (d.z - c * c - f * f).max(0.00001).sqrt();
+        let pair = |x, y| {
+            u32::from(f16::from_f32(x).to_bits()) | (u32::from(f16::from_f32(y).to_bits()) << 16)
+        };
+        let rgb = (color / weight * 255.).round().as_uvec3();
+        let mut out = [
+            rgb.x | (rgb.y << 8) | (rgb.z << 16),
+            pair(a, b),
+            pair(c, e),
+            pair(f, g),
+            0,
+            0,
+        ];
+        let rate = |n: u32, total: u32| {
+            if n == 0 {
+                0.
+            } else {
+                -((total - n) as f32 / total as f32)
+                    .max(0.5 / total as f32)
+                    .ln()
+                    / grid.edge
+            }
+        };
+        match s.fit {
+            Fit::Scalar => out[4] = rate(hits.iter().sum(), count * 3).to_bits(),
+            Fit::Directional => {
+                let [x, y, z] = hits.map(|n| rate(n, count));
+                out[4] = pair(x, y);
+                out[5] = pair(z, 0.);
+            }
+        }
+        out
+    }
+}

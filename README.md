@@ -1,18 +1,41 @@
 # bevy_voxlets
 
-An experimental, standalone [Bevy](https://bevy.org/) plugin project for
-volumetric level of detail (LOD) in foliage.
+A standalone Bevy 0.20.1 plugin for distant foliage. Bake one sparse
+voxel asset for a tree, then reuse it across moving instances. The
+renderer samples opaque hits into Bevy's deferred prepass and shadow
+maps. The CPU and WESL GPU bakers both support explicit leaves, needles
+and alpha-masked cards.
 
-A tree can lose much of its silhouette when mesh simplification removes
-individual leaves and needles. The goal is to preserve how much sky shows
-through the crown and how the foliage responds to light as the camera moves
-away.
+**Status** · The first implementation runs on Metal. See the
+[implementation guide and measurements](docs/implementation.md) for
+limitations, timing results and reproduction commands. The render path
+targets desktop deferred cameras with TAA. It has no meshlet dependency.
+
+## Run the plugin
+
+Check the renderer on a native GPU with no external assets.
+
+```sh
+cargo run --release --locked --example check
+```
+
+With the [RAMI fixtures](docs/test-assets.md) installed, bake two trees
+and view a stand. Omit `--gpu` for the CPU baker. Use `--compare` with
+`--gpu` to check against CPU results.
+
+```sh
+cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \
+  bakes/production/linden.voxlets --gpu --edges 0.1,0.2,0.4
+cargo run --release --locked -p voxlets_cli -- assets/local/rami/PISY5.glb \
+  bakes/production/pine.voxlets --gpu --edges 0.05,0.1,0.2
+cargo run --release --locked --example grove -- \
+  bakes/production/linden.voxlets bakes/production/pine.voxlets
+```
 
 ## Roadmap
 
-We compare continuous volume integration, stochastic first hits and
-fixed binary occupancy against the same full-detail trees. Each experiment
-gets a review before we choose a production implementation.
+The [Stage 5 decisions](docs/stage5.md) select sampled camera and shadow
+hits. The earlier comparisons and full-detail reference remain runnable.
 
 - [Roadmap and experiment reviews](docs/roadmap.md)
 - [Research notes and prior art](docs/ideas.md)
@@ -27,7 +50,7 @@ gets a review before we choose a production implementation.
 
 ```sh
 cargo test --locked --workspace
-cargo run --release --locked -- analytic
+cargo run --release --locked -p voxlets_reference -- analytic
 ```
 
 The CPU renderer checks six scenes with known coverage. It writes images
