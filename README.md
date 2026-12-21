@@ -76,6 +76,27 @@ commands to build the offline comparison gallery. The fade softens
 the largest brightness jumps. Shadow accuracy and moving brightness
 still need work.
 
+### Walk through the mixed forest
+
+Use [`forest`](examples/forest/main.rs) to see mesh-to-voxel fades over
+rolling terrain, with nearby rocks, understory and two shadow cascades.
+Prepare the [RAMI assets](docs/test-assets.md) first. The bake step is
+only needed once. The replay scripts check power on macOS.
+
+```sh
+cargo build --release --locked -p voxlets_cli
+sh tools/quality/forest.sh bake
+cargo run --release --locked --example forest -- --method depth
+```
+
+**Space** pauses the walk. **Left/Right** scrub the path. **D** toggles
+camera depth clipping. Look for a change in cost while the hill hides the
+valley. The two views should look the same. Only the lindens cross the
+mesh threshold. The distant pine needles stay in voxels.
+
+See the [forest results](docs/forest.md) for matched GPU replays, cluster
+selection variants and the optional `--check-queries` device check.
+
 ### Voxel stands with `grove`
 
 [`grove`](examples/grove/main.rs) shows animated voxel crowns with
@@ -138,6 +159,9 @@ cargo run --release --locked --example tree -- --method splat --midpoint --wind
 For error-based LOD, bake a matching `.clusters` companion. Each
 8³ region chooses between its original cells and a coarser source-ray
 bake. `--cluster-error 0` holds every region at its original resolution.
+Compare `--method clusters` (one choice per step), `--method cached`
+(one per region visited by a ray) and `--method table` (precomputed
+for each instance and view). All three read the same companion bake.
 
 ```sh
 cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \

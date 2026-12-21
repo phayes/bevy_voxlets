@@ -1,7 +1,10 @@
 # Local voxel LOD, GPU occlusion and splatting
 
-**Keep stochastic traversal as the default. Try depth clipping next in a
-scene with near geometry and fades.** It preserved the two diagnostic
+**Keep stochastic traversal as the default.** See the [mixed forest
+follow-up](forest.md) for the depth test with near geometry and fades,
+and the two attempts to amortize cluster selection.
+
+In the original stand, depth clipping preserved the two diagnostic
 frames exactly and cut median incremental GPU time by about 40% behind
 opaque barriers. The 108 px stand still missed the [Stage 5](stage5.md)
 2 ms p95 target in every configuration.

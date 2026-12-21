@@ -4,9 +4,10 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Review the [local LOD, occlusion and splat results](performance-experiments.md).
-Test camera depth clipping in a mixed scene with terrain, nearby meshes
-and fading trees. The Stage 5 quality and GPU targets remain open.
+**Next up.** Review the [forest and overlap measurements](forest.md).
+Compare scene traversal on a target GPU with dedicated ray hardware.
+Use depth-clipped traversal as the software control. The Stage 5 quality
+and GPU targets remain open.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
@@ -234,6 +235,13 @@ original alpha-masked mesh. This path stays independent of
 - [x] Profile camera, cascades and depth refresh. Compare [error-based
   cluster LOD, GPU occlusion and splats](performance-experiments.md) with
   the same traversal control. Keep each path available for replay.
+- [x] Replay a [mixed forest](forest.md) with terrain, mesh fades and
+  independent shadow views. Compare a per-ray region cache and a shared
+  selection table against recalculating the cluster choice at every step.
+- [x] Check procedural block queries against a CPU reference. Estimate
+  the remaining opportunity for one nearest-hit query after depth clipping.
+- [ ] Test shared traversal on dedicated ray hardware, including instance
+  updates, scratch memory, motion, disocclusion and off-camera casters.
 - [ ] Repeat the camera and shadow comparison at target resolution with
   overlapping trees, rotated cards, filtered mips and the host's near LODs.
 - [ ] Validate sampled camera and shadow hits against the agreed targets.
