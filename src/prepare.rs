@@ -301,10 +301,7 @@ pub(crate) fn prepare(
             let levels = scene.assets[&item.id].levels();
             let grid = levels[0].grid();
             let centre = (grid.lower + grid.upper()) * 0.5;
-            let depth = (clip * centre.extend(1.)).w.abs().max(1e-5);
-            let scale = (clip.row(0).truncate().length() * size.x)
-                .max(clip.row(1).truncate().length() * size.y)
-                / (2. * depth);
+            let scale = pixel_scale(clip, size, (clip * centre.extend(1.)).w);
             let choice = (view.retained_view_entity, item.entity);
             let (requested, cut) = if item.blend {
                 blend(levels.len(), |i| levels[i].grid().edge, scale, item.error)

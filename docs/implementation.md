@@ -39,8 +39,11 @@ cargo run --release --locked -p voxlets_cli -- assets/local/cards/single.json \
   --cutoff 0.5 --bilinear
 ```
 
-The CLI's GLB reader targets the RAMI fixtures, filters wood by material
-and uses a fixed linear green. Use the library for other inputs.
+The CLI labels RAMI materials `foliage` and `wood`, and the Procgena
+fixture `card`. Without a recipe, it bakes only the RAMI foliage with a
+scalar fit or a card with a directional fit. Add `--include-wood` for the
+whole RAMI tree. The colours match the viewer's fixed green and brown.
+Use the [library](#tagged-bake-options) for other sources and tag names.
 
 Substitute `cross.json` → `cross.voxlets` or `branch.json` → `branch.voxlets`
 to bake the crossed maple or the fir branch. Use matching `--mip` arguments
@@ -55,7 +58,7 @@ cargo run --release --locked --example tree -- --specimen single --isolated
 ```
 
 See the [controls](../README.md#interactive-tree-viewer). The HUD reports
-the projected bounding sphere diameter, the fraction of samples assigned
+the projected diameter and finest voxel size, the fraction of samples assigned
 to each representation, the finest resident level actually drawn for the
 camera and shadows, and total resident field bytes. The counters come from
 the last completed render preparation. Pass `--timings` to display smoothed
@@ -63,12 +66,18 @@ GPU time for the whole 3D view on adapters with timestamp queries. It uses
 asynchronous readback. Use the paired stand replay below to measure
 incremental foliage cost.
 
-`--pixels` sets the starting diameter. The default fits the specimen to
-the window. The example starts with `--switch 240 --fade 120`, so mesh
-coverage is complete above 300 px and voxels take over below 180 px.
-These are inspection settings. The best crossover depends on the asset
-and hardware. Use `--fade 0` for the hard switch with hysteresis.
-`--cell-pixels` controls the level selection within the baked asset.
+The default framing fits the specimen to the window. `--pixels` sets the
+starting diameter and `--midpoint` starts halfway through the fade.
+The viewer defaults to `--voxel-switch 1 --fade 0.5`. Above 1.25 physical
+pixels per finest baked cell the mesh owns every sample. Below 0.75 px
+the voxels do. The 10 cm linden crown reaches the midpoint at a projected
+diameter of 146 px, the whole linden at 220 px and the 2.5 cm maple
+card at 62 px. A finer bake allows a closer handoff.
+
+`--switch 240` selects the previous diameter policy with a 120 px fade.
+`--fade` specifies the full width in the chosen metric, defaulting to
+half the midpoint. Set it to zero for a hard switch with hysteresis.
+`--cell-pixels` independently selects the level within the voxel asset.
 Use **L** or `--blend-levels` to try a second fade between adjacent voxel
 levels. **F** controls the mesh transition independently. The
 [visual quality report](visual-quality.md) gives the tradeoffs and
@@ -83,12 +92,16 @@ alternate bake of the same model.
 ```sh
 for mode in mesh auto voxels; do
   cargo run --locked --release --example tree -- --specimen TICO5 \
-    --pixels 240 --mode "$mode" --angle 18 --sun 53 --capture "$mode.png"
+    --midpoint --mode "$mode" --angle 18 --sun 53 --capture "$mode.png"
 done
 ```
 
 The near path shares the RAMI shoot meshes and preserves both transform
-nodes for each pine shoot. It keeps wood in a separate Bevy hierarchy.
+nodes for each pine shoot. By default wood remains in a separate Bevy
+hierarchy. Use `--whole-tree --bake PATH` with a [matching whole-tree bake](../README.md#bake-the-trees)
+to include wood in the fade. In this mode **B** is disabled and
+`--isolated` hides only the ground. The file carries no tag names, so
+the host must pair the correct near geometry with each bake.
 Sway lives in [example code](../examples/common/sway.rs). Two transforms
 compose to an affine shear around the base. The mesh, wood and voxel
 entities inherit the same movement. The renderer simply consumes Bevy's
@@ -143,14 +156,22 @@ repeatable scenes set `Voxlet::seed` to a distinct stable value per copy.
 Sharing a seed between overlapping copies biases their joint coverage.
 
 For a single-camera near transition, add
-`NearFoliage::new(camera, near_entity, switch_pixels)` to the voxel entity.
-The plugin manages the visibility of a **separate sibling** holding the
-near leaves or masked cards. Keep wood outside both. It uses projected
-bounding-sphere diameter and a 10% hysteresis band. A missing CPU asset
-keeps the near draw. For multiple cameras or an existing LOD chain, let the
-host manage the switch. The plugin does not inject a meshlet visibility pass.
+`NearFoliage::for_camera(camera, near_entity)` to the voxel entity.
+The plugin manages a **separate sibling** holding exactly the geometry
+in the bake. Persistent parts such as unbaked trunks stay outside both.
+The default is a hard switch at one physical pixel with ±10% hysteresis.
+Projection uses the finest **baked** cell at the grid centre and the
+larger horizontal or vertical pixel scale in the camera viewport. Zoom,
+resolution and inherited affine transforms affect it. Residency changes
+and `Voxlet::pixel_error` never move the mesh boundary.
 
-For a complementary fade, give **every** near foliage mesh a
+Adjust `switch_pixels` to change that threshold. For a fixed projected
+bounding sphere diameter use `NearFoliage::new(camera, near_entity, 240.)`.
+`projected_pixels()` still reports the diameter and `projected_voxel_pixels()`
+reports the finest cell. A missing CPU asset keeps the near draw. For
+multiple cameras or an existing LOD chain, let the host manage the switch.
+
+For a complementary fade, give **every** mesh in the near subtree a
 `MeshMaterial3d<FoliageMaterial>`. This extends Bevy's `StandardMaterial`
 and supports both opaque leaves and alpha-masked cards. Put all parts
 under the near entity. Keep both that entity and the voxlet under a common
@@ -169,7 +190,7 @@ let handle = materials.add(FoliageMaterial {
 let near = commands.spawn((Mesh3d(mesh), MeshMaterial3d(handle), ChildOf(parent))).id();
 commands.spawn((
     Voxlet::new(bake),
-    NearFoliage::new(camera, near, 240.).with_fade(120.),
+    NearFoliage::for_camera(camera, near).with_fade(0.5),
     ChildOf(parent),
 ));
 ```
@@ -177,7 +198,7 @@ commands.spawn((
 The mesh and volume evaluate the same integer test before writing depth,
 including in the shadow pass. If the volume owns a sample and misses, it
 leaves a real hole. `FoliageMode` can force either endpoint for comparison.
-The hard switch remains the default for `NearFoliage::new`.
+Both constructors use hysteresis until you opt into a fade.
 
 With `VoxletSettings::temporal_sampling` enabled, the mesh and voxel
 camera passes advance the same dither pattern from Bevy's frame counter.
@@ -231,6 +252,57 @@ Card maps are single-layer RGBA8, linear or sRGB for colour and linear for
 normals. Supply UV0, normals and tangents for mapped cards. This pass supports
 clamped nearest and bilinear sampling at an explicit mip. Continuous mip
 selection, wrapping and GPU-only source buffers remain open.
+
+### Tagged bake options
+
+Use `BakeOptions` to share one policy between CPU and WESL. Choose
+project-specific names and bind them by index in the input `Source`.
+For example, exclude the material at index 0 except for the mesh at
+index 3, a masked primitive that gets a directional fit.
+
+```rust
+use bevy_voxlets::bake::{BakeOptions, BakeTags, Fit, TagOptions};
+
+let mut tags = BakeTags::default();
+tags.materials.insert(0, "frame".into());
+tags.meshes.insert(3, "screen".into());
+
+let mut options = BakeOptions {
+    edges: vec![0.025, 0.05, 0.1],
+    ..Default::default()
+};
+options.tags.insert("frame".into(), TagOptions {
+    include: Some(false), ..Default::default()
+});
+options.tags.insert("screen".into(), TagOptions {
+    fit: Some(Fit::Directional), ..Default::default()
+});
+let plan = options.prepare(&source, &tags)?;
+let cpu = plan.bake()?;
+let gpu = plan.bake_gpu(&gpu_baker)?; // gpu-bake feature
+```
+
+- The library includes all geometry and uses a scalar fit by default.
+  An explicit mesh tag replaces the material tag. Each unset field
+  inherits `options.defaults`. Unbound and unknown names use the defaults.
+  Tags only affect the bake and are independent of Bevy's `MeshTag`.
+- `edges` (finest first), `samples_per_axis` and `seed` apply to the
+  entire asset. The default 8 × 8 pattern on three axes gives 192 rays
+  per candidate cell. Excluded primitives contribute nothing to bounds,
+  acceleration structures, upload or cache identity.
+- A cell has one fit. Any accepted nearest hit requesting a directional
+  fit selects three axis rates for the combined geometry. Masked-out
+  hits have no vote. A purely scalar asset uses 20 bytes per occupied
+  cell. A directional or mixed asset uses 24, repeating the scalar rate
+  in all three lanes where appropriate. The file format is unchanged.
+  Automatic fit selection, gap adjustment and split channels remain open.
+
+The CLI reads `--config` YAML via the optional `voxlets_bake/serde`
+feature. Start with [foliage only](../tools/bake/foliage-only.yaml) or
+[whole tree](../tools/bake/whole-tree.yaml). Explicit `--edges`, `--samples`,
+`--seed` and `--include-wood` override the recipe. `--fit scalar` or
+`--fit directional` forces that fit for every included tag. Unrecognised
+fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
 
 ### Data flow
 
@@ -316,6 +388,9 @@ Agreement alone cannot establish that the field matches the original tree.
 | --- | --- | --- | ---: |
 | Linden | 10, 20, 40 | 0, 0, 0 | 0.0000030 |
 | Pine | 5, 10, 20 | 3, 0, 0 | 0.0000857 |
+| Whole linden, scalar | 10, 20, 40 | 0, 0, 0 | 0.0000078 |
+| Whole linden, directional leaves and scalar wood | 10, 20, 40 | 0, 0, 0 | 0.0000078 |
+| Whole pine, scalar | 5, 10, 20 | 1, 0, 0 | 0.0000572 |
 | Maple card with bilinear filtering, mip 0 | 2.5, 5, 10 | 0, 0, 0 | < 0.0000001 |
 
 The bilinear card sweep included the single maple, crossed pair and fir
@@ -323,7 +398,11 @@ branch at authored mips 0, 3 and 6. All 27 grid comparisons agreed on
 occupancy. The largest mean absolute transmittance difference was
 0.0000118 on the crossed pair. Its peak individual difference was 0.0155642.
 
-The finest pine had 15,266 occupied GPU cells. Its largest individual
+For the whole pine the GPU alone accepted one ray of 192 in finest
+cell `(47, 256, 31)`, giving 23,220 occupied cells versus 23,219 on CPU.
+The peak absolute axis difference across that level was 0.0208333.
+
+The foliage-only pine had 15,266 occupied GPU cells on its finest grid. Its largest individual
 axis discrepancy was 0.0156251. Keep tolerances for edge hits and half
 precision. The analytic tests also compare albedo and all six packed
 Cholesky coefficients, including a mirrored, rotated card.

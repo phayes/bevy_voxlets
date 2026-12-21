@@ -18,10 +18,12 @@ Follow the [asset preparation instructions](implementation.md#try-it).
 In the [tree viewer](../README.md#interactive-tree-viewer), **1**, **2**
 and **3** select geometry, voxels and automatic LOD. Zoom with **W/S**,
 toggle the mesh fade with **F**, voxel level blending with **L** and
-wind with **Space**. The tree starts halfway through the fade here.
+wind with **Space**. The measurements here use a fixed 240 px diameter
+at the midpoint of the fade. The viewer now defaults to a one-pixel
+finest voxel. Leave out `--switch 240` to try the new policy.
 
 ```sh
-cargo run --release --locked --example tree -- --pixels 240 --wind
+cargo run --release --locked --example tree -- --switch 240 --midpoint --wind
 ```
 
 Wind lives in the examples. An animated Bevy hierarchy moves the wood,
@@ -163,7 +165,7 @@ multiple of eight to align the jitter pattern.
 
 ```sh
 cargo run --release --locked --example tree -- --specimen TICO5 \
-  --review bakes/quality/motion-linden --motion --frames 16
+  --switch 240 --review bakes/quality/motion-linden --motion --frames 16
 ```
 
 For all 22 runs, prepare both RAMI GLBs and the three Procgena card

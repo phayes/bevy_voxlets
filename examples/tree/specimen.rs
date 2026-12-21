@@ -63,8 +63,12 @@ struct Primitive {
     triangles: usize,
 }
 
+enum Bark {
+    Persistent(Handle<StandardMaterial>),
+    Paired(Handle<FoliageMaterial>),
+}
 struct Materials {
-    bark: Handle<StandardMaterial>,
+    bark: Bark,
     leaves: Handle<FoliageMaterial>,
 }
 
@@ -138,7 +142,15 @@ fn attach(
         for p in &parts[mesh.index()] {
             let shape = Mesh3d(p.mesh.clone());
             if p.wood {
-                w.spawn((shape, MeshMaterial3d(mat.bark.clone()), ChildOf(ids[1])));
+                match &mat.bark {
+                    Bark::Persistent(handle) => {
+                        w.spawn((shape, MeshMaterial3d(handle.clone()), ChildOf(ids[1])));
+                    }
+                    Bark::Paired(handle) => {
+                        w.spawn((shape, MeshMaterial3d(handle.clone()), ChildOf(ids[0])));
+                        count += p.triangles;
+                    }
+                }
             } else {
                 w.spawn((shape, MeshMaterial3d(mat.leaves.clone()), ChildOf(ids[0])));
                 count += p.triangles;
@@ -151,7 +163,7 @@ fn attach(
     count
 }
 
-fn rami(w: &mut World, path: &Path, near: Entity, wood: Entity) -> Result<usize> {
+fn rami(w: &mut World, path: &Path, near: Entity, wood: Entity, whole: bool) -> Result<usize> {
     let file = gltf::Gltf::open(path)
         .with_context(|| format!("Load {} using docs/test-assets.md", path.display()))?;
     let bytes = file.blob.as_deref().context("Expected GLB")?;
@@ -181,16 +193,25 @@ fn rami(w: &mut World, path: &Path, near: Entity, wood: Entity) -> Result<usize>
         }
         parts.push(row);
     }
+    let bark = StandardMaterial {
+        base_color: Color::srgb(0.39, 0.29, 0.205),
+        perceptual_roughness: 0.93,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    };
     let mat = Materials {
-        bark: w
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(StandardMaterial {
-                base_color: Color::srgb(0.39, 0.29, 0.205),
-                perceptual_roughness: 0.93,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
+        bark: if whole {
+            Bark::Paired(
+                w.resource_mut::<Assets<FoliageMaterial>>()
+                    .add(FoliageMaterial {
+                        base: bark,
+                        ..default()
+                    }),
+            )
+        } else {
+            Bark::Persistent(w.resource_mut::<Assets<StandardMaterial>>().add(bark))
+        },
         leaves: leaves(
             w,
             StandardMaterial {
@@ -272,8 +293,8 @@ pub fn load(w: &mut World, args: &Options, tip: Entity) -> Result<Model> {
     let wood = branch(w, tip, Transform::IDENTITY);
     let base = args.root.join("assets/local");
     let count = match s {
-        Specimen::Linden => rami(w, &base.join("rami/TICO5.glb"), near, wood)?,
-        Specimen::Pine => rami(w, &base.join("rami/PISY5.glb"), near, wood)?,
+        Specimen::Linden => rami(w, &base.join("rami/TICO5.glb"), near, wood, args.whole_tree)?,
+        Specimen::Pine => rami(w, &base.join("rami/PISY5.glb"), near, wood, args.whole_tree)?,
         _ => card(w, &base.join("cards"), s, near, args.mip)?,
     };
     Ok(Model {

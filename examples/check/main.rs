@@ -547,10 +547,24 @@ fn main() -> Result<()> {
         .resource_mut::<Assets<VoxletAsset>>()
         .add(lod);
     app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = lod;
+    // The 128 px fine cell is below the threshold, while the 256 px
+    // coarse replacement would switch the mesh back on if consulted.
+    let mut by_voxel = NearFoliage::for_camera(camera, pole);
+    by_voxel.switch_pixels = SIDE as f32 * 1.5;
+    app.world_mut().entity_mut(c).insert(by_voxel);
+    let check_handoff = |app: &App| {
+        let pair = app.world().get::<NearFoliage>(c).unwrap();
+        ensure!(
+            !pair.showing_near() && pair.projected_voxel_pixels() == Some(SIDE as f32),
+            "handoff changed with residency"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
     app.world_mut()
         .resource_mut::<VoxletSettings>()
         .upload_bytes_per_frame = 0;
     app.update();
+    check_handoff(&app)?;
     ensure!(
         stats(&app).resident_levels == 1
             && stats(&app).fallback_instances >= 1
@@ -560,6 +574,7 @@ fn main() -> Result<()> {
         .resource_mut::<VoxletSettings>()
         .upload_bytes_per_frame = 64;
     app.update();
+    check_handoff(&app)?;
     ensure!(stats(&app).resident_levels == 2 && stats(&app).fallback_instances == 0);
     // Both levels cover this orthographic camera. Their complementary
     // partition must retain the endpoint coverage, even during eviction.
@@ -596,6 +611,7 @@ fn main() -> Result<()> {
         stats(&app).blended_views == 0,
         "nonresident partner was masked"
     );
+    check_handoff(&app)?;
     let after = read()?;
     for (i, p) in mixed.iter().enumerate() {
         let transposed = (i as u32 % SIDE) * SIDE + i as u32 / SIDE;

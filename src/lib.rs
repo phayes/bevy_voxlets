@@ -96,14 +96,57 @@ pub enum FoliageMode {
     Voxels,
 }
 
+/// The physical pixel measurement used for both transition midpoint and width.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffMetric {
+    /// Project the finest baked cell at the centre of the asset. Independent of residency.
+    #[default]
+    FinestVoxel,
+    /// Project the diameter of the finest grid's bounding sphere.
+    Diameter,
+}
+
+/// Maximum screen-space scale in pixels per specimen unit at the grid centre.
+/// Match the render world's level selection even with shear or nonuniform scaling.
+fn pixel_scale(clip: Mat4, viewport: Vec2, depth: f32) -> f32 {
+    (clip.row(0).truncate().length() * viewport.x).max(clip.row(1).truncate().length() * viewport.y)
+        / (2. * depth.abs().max(1e-5))
+}
+
+#[derive(Clone, Copy)]
+struct ProjectionSize {
+    diameter: f32,
+    voxel: f32,
+}
+impl ProjectionSize {
+    fn measure(grid: Grid, clip: Mat4, viewport: Vec2) -> Self {
+        let lo = grid.lower;
+        let hi = grid.upper();
+        let w = (clip * ((lo + hi) * 0.5).extend(1.)).w;
+        if w <= 0. {
+            return Self {
+                diameter: f32::INFINITY,
+                voxel: f32::INFINITY,
+            };
+        }
+        Self {
+            // Keep the original vertical diameter convention for explicit overrides.
+            diameter: (hi - lo).length() * clip.row(1).truncate().length() * viewport.y / (2. * w),
+            voxel: grid.edge * pixel_scale(clip, viewport, w),
+        }
+    }
+}
+
 /// Optional single-camera near handoff. Put this component on the voxlet.
-/// `near` is a separate sibling containing only the near foliage. Its
-/// Visibility is managed by the plugin. Keep trunks and shared parents separate.
+/// `near` is a sibling containing the geometry represented by the asset.
+/// The plugin manages its visibility. Keep shared parents and any persistent
+/// geometry outside this subtree. See [`Self::for_camera`].
 #[derive(Component)]
 pub struct NearFoliage {
     pub camera: Entity,
     pub near: Entity,
-    /// Projected diameter of the specimen's bounding sphere in physical pixels.
+    pub metric: HandoffMetric,
+    /// Transition midpoint in the selected metric, in physical pixels.
     pub switch_pixels: f32,
     pub hysteresis: f32,
     /// Full width of the transition, centred on `switch_pixels`. Zero uses
@@ -111,14 +154,16 @@ pub struct NearFoliage {
     pub fade_pixels: f32,
     pub mode: FoliageMode,
     share: u16,
-    projected: Option<f32>,
+    projected: Option<ProjectionSize>,
 }
 impl NearFoliage {
-    pub fn new(camera: Entity, near: Entity, switch_pixels: f32) -> Self {
+    /// Automatic handoff at a one-pixel finest voxel, with 10% hysteresis.
+    pub fn for_camera(camera: Entity, near: Entity) -> Self {
         Self {
             camera,
             near,
-            switch_pixels,
+            metric: HandoffMetric::FinestVoxel,
+            switch_pixels: 1.,
             hysteresis: 0.1,
             fade_pixels: 0.,
             mode: FoliageMode::Auto,
@@ -126,6 +171,15 @@ impl NearFoliage {
             projected: None,
         }
     }
+    /// Explicit projected diameter override, in physical pixels.
+    pub fn new(camera: Entity, near: Entity, switch_pixels: f32) -> Self {
+        Self {
+            metric: HandoffMetric::Diameter,
+            switch_pixels,
+            ..Self::for_camera(camera, near)
+        }
+    }
+    /// Set the full transition width in the same units as the midpoint.
     pub fn with_fade(mut self, pixels: f32) -> Self {
         self.fade_pixels = pixels;
         self
@@ -137,14 +191,23 @@ impl NearFoliage {
     pub fn voxel_share(&self) -> f32 {
         self.share as f32 / u16::MAX as f32
     }
+    /// Projected bounding sphere diameter, regardless of the selected metric.
     pub fn projected_pixels(&self) -> Option<f32> {
-        self.projected
+        self.projected.map(|s| s.diameter)
+    }
+    /// Projected edge of the finest baked cell, even while the mesh owns the view.
+    pub fn projected_voxel_pixels(&self) -> Option<f32> {
+        self.projected.map(|s| s.voxel)
     }
     fn tag(share: u16, seed: u32) -> u32 {
         ((share as u32) << 16) | ((seed ^ (seed >> 16)) << 1 & 0xfffe)
     }
     fn choose(&self, fade: bool) -> u16 {
-        let Some(px) = self.projected else { return 0 };
+        let Some(size) = self.projected else { return 0 };
+        let px = match self.metric {
+            HandoffMetric::FinestVoxel => size.voxel,
+            HandoffMetric::Diameter => size.diameter,
+        };
         match self.mode {
             FoliageMode::Mesh => 0,
             FoliageMode::Voxels => u16::MAX,
@@ -271,14 +334,8 @@ fn handoff(
             }
             let size = camera.physical_viewport_size()?;
             let grid = assets.get(&vox.asset)?.data().levels()[0].grid();
-            let lo = grid.lower;
-            let hi = grid.upper();
             let clip = camera.clip_from_view() * cam.to_matrix().inverse() * gt.to_matrix();
-            let w = (clip * ((lo + hi) * 0.5).extend(1.)).w;
-            if w <= 0. {
-                return Some(f32::INFINITY);
-            }
-            Some((hi - lo).length() * clip.row(1).truncate().length() * size.y as f32 / (2. * w))
+            Some(ProjectionSize::measure(grid, clip, size.as_vec2()))
         })();
         pair.projected = projected;
         let mut share = pair.choose(true);
@@ -330,6 +387,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_handoff_uses_the_finest_cell() {
+        let mut p = NearFoliage::for_camera(Entity::PLACEHOLDER, Entity::PLACEHOLDER);
+        let grid = Grid {
+            lower: Vec3::splat(-0.5),
+            edge: 0.25,
+            dims: UVec3::splat(4),
+        };
+        let project = |scale: f32| {
+            ProjectionSize::measure(grid, Mat4::from_scale(Vec3::splat(scale)), Vec2::splat(8.))
+        };
+        for (scale, near) in [(1., true), (0.89, false), (1.08, false), (1.11, true)] {
+            p.projected = Some(project(scale));
+            p.share = p.choose(true);
+            assert_eq!(p.showing_near(), near);
+        }
+        p = p.with_fade(0.5);
+        for (scale, share) in [(1.25, 0), (1., 32768), (0.75, 65535)] {
+            p.projected = Some(project(scale));
+            assert_eq!(p.choose(true), share);
+        }
+        assert_eq!(p.projected_voxel_pixels(), Some(0.75));
+        assert!(p.projected_pixels().unwrap() > 5.);
+        p.projected = None;
+        assert_eq!(p.choose(true), 0);
+    }
+
+    #[test]
+    fn physical_voxel_size_tracks_projection_scale_and_resolution() {
+        let g = Grid {
+            lower: Vec3::splat(-0.5),
+            edge: 0.25,
+            dims: UVec3::splat(4),
+        };
+        let view = Mat4::from_translation(-Vec3::Z * 100.);
+        use bevy::camera::CameraProjection;
+        let perspective = |fov| {
+            PerspectiveProjection {
+                fov,
+                aspect_ratio: 2.,
+                ..default()
+            }
+            .get_clip_from_view()
+        };
+        let projection = perspective(std::f32::consts::FRAC_PI_2);
+        let size = Vec2::new(1600., 800.);
+        let base = projection * view;
+        let px = |clip, viewport| ProjectionSize::measure(g, clip, viewport).voxel;
+        assert!((px(base, size) - 1.).abs() < 1e-5);
+        assert!((px(base, size * 2.) - 2.).abs() < 1e-5);
+        let mut affine = Mat4::from_scale(Vec3::new(-2., 1., 1.));
+        affine.y_axis.x = 1.;
+        assert!((px(base * affine, size) - 5f32.sqrt()).abs() < 1e-5);
+        let zoom = perspective(0.7);
+        assert!(px(zoom * view, size) > 2.);
+        assert!(px(projection * view.inverse(), size).is_infinite());
+    }
+
+    #[test]
     fn fade_has_exact_endpoints_and_reverses() {
         let mut p =
             NearFoliage::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER, 240.).with_fade(120.);
@@ -341,7 +456,10 @@ mod tests {
             (240., 32768),
             (400., 0),
         ] {
-            p.projected = Some(pixels);
+            p.projected = Some(ProjectionSize {
+                diameter: pixels,
+                voxel: 0.,
+            });
             p.share = p.choose(true);
             assert_eq!(p.share, want);
         }
@@ -354,7 +472,10 @@ mod tests {
     fn ordinary_mesh_keeps_hysteresis() {
         let mut p = NearFoliage::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER, 200.).with_fade(80.);
         for (pixels, want) in [(185., 0), (179., 65535), (215., 65535), (221., 0)] {
-            p.projected = Some(pixels);
+            p.projected = Some(ProjectionSize {
+                diameter: pixels,
+                voxel: 0.,
+            });
             p.share = p.choose(false);
             assert_eq!(p.share, want);
         }

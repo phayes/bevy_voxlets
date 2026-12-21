@@ -4,10 +4,10 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Review the [viewer and quality results](visual-quality.md)
-before changing the API or optimising the renderer. The [tree viewer](../README.md#interactive-tree-viewer)
-and replay cover the mesh handoff, motion, shadows and voxel levels.
-The Stage 5 quality and GPU targets remain open.
+**Next up.** Review the [performance proposals](further-ideas.md#from-prior-art)
+against the [GPU measurements](implementation.md#release-gpu-replay) and
+[visual results](visual-quality.md). The Stage 5 quality and GPU targets
+remain open.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
@@ -228,6 +228,10 @@ original alpha-masked mesh. This path stays independent of
   hierarchy. Compare a hard switch and a complementary fade.
 - [x] Replay both RAMI trees at 240, 108 and 43 px. Check rotated and
   filtered cards, a zoom reversal with sway and a voxel level sweep.
+- [x] Add [project-defined bake tags and partial overrides](implementation.md#tagged-bake-options)
+  to both bakers. Exercise whole trees and mixed fits with one fit per cell.
+- [x] Switch using the projected finest baked voxel size. Keep explicit
+  diameter settings for repeatable comparisons and test residency changes.
 - [ ] Repeat the camera and shadow comparison at target resolution with
   overlapping trees, rotated cards, filtered mips and the host's near LODs.
 - [ ] Validate sampled camera and shadow hits against the agreed targets.

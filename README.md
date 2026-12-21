@@ -41,11 +41,16 @@ shows the fraction of camera samples assigned to voxels.
 | R · H · Esc | Reset · hide controls · exit |
 
 ```sh
-cargo run --release --locked --example tree -- --pixels 240 --wind
+cargo run --release --locked --example tree -- --midpoint --wind
 cargo run --release --locked --example tree -- --specimen PISY5
 cargo run --release --locked --example tree -- --specimen single --wind
-cargo run --release --locked --example tree -- --pixels 240 --capture linden.png
+cargo run --release --locked --example tree -- --midpoint --capture linden.png
 ```
+
+The viewer fades at **one physical pixel per finest baked voxel**.
+Use `--midpoint` to start at the crossover, `--voxel-switch 1.5` to
+try a closer handoff or `--switch 240` to specify a projected diameter.
+Use `--fade 0` for a hard switch with hysteresis.
 
 The pine has 125 million needle triangles. Expect slow frames in mesh
 and fade views. Use `--mode voxels` to inspect it from a distance.
@@ -62,7 +67,7 @@ directory you supply.
 
 ```sh
 cargo run --release --locked --example tree -- --specimen TICO5 \
-  --review bakes/quality/motion-linden --motion --frames 16
+  --review bakes/quality/voxel-linden --motion --frames 16
 ```
 
 See the [visual quality report](docs/visual-quality.md) for the zoom
@@ -138,6 +143,20 @@ cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \
 cargo run --release --locked -p voxlets_cli -- assets/local/rami/PISY5.glb \
   bakes/production/pine.voxlets --gpu --edges 0.05,0.1,0.2
 ```
+
+By default the RAMI example keeps wood as geometry. To switch the entire
+tree together, use the [whole-tree recipe](tools/bake/whole-tree.yaml)
+and match it to the near subtree in the viewer.
+
+```sh
+cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \
+  bakes/production/linden-whole.voxlets --gpu --config tools/bake/whole-tree.yaml
+cargo run --release --locked --example tree -- --whole-tree \
+  --bake bakes/production/linden-whole.voxlets --midpoint
+```
+
+The [baker API](docs/implementation.md#tagged-bake-options) accepts
+project-defined tags, defaults and partial overrides for both backends.
 
 ## Roadmap
 

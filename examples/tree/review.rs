@@ -229,12 +229,8 @@ pub fn run(app: &mut App, opts: &Options, folder: &Path, d: &gpu::Device) -> Res
     let start = app.world().resource::<Rig>().start;
     let tile = (start.pixels * if opts.motion { 1.45 } else { 1.1 } / 16.).ceil() as u32;
     ensure!(
-        !opts.motion || (start.pixels == start.switch && start.fade > 0.),
-        "motion requires the default framing at the fade midpoint"
-    );
-    ensure!(
         (1..=48).contains(&tile),
-        "inspection area must fit the viewport. Reduce --pixels or --switch"
+        "inspection area must fit the viewport. Reduce --pixels, --voxel-switch or --switch"
     );
     let run = Run {
         device: d,
@@ -333,7 +329,7 @@ impl Run<'_> {
             mode,
             fade,
             wind: true,
-            pixels: start.switch * 1.35,
+            pixels: start.pixels * 1.35,
             ..start
         };
         reset(app, initial);
@@ -357,7 +353,7 @@ impl Run<'_> {
             };
             {
                 let mut rig = app.world_mut().resource_mut::<Rig>();
-                rig.current.pixels = start.switch * zoom;
+                rig.current.pixels = start.pixels * zoom;
                 rig.current.angle = start.angle + 3. * t;
                 rig.phase = 0.5 * t;
             }

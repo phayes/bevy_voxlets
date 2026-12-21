@@ -26,6 +26,8 @@ for mip in 3 6; do
     bake cards/branch.json "branch-$mip" 0.025,0.05,0.1 --bilinear --mip "$mip"
 done
 
+# The published comparison uses a fixed projected diameter for every bake.
+diameter=240
 review() {
     name=$1
     specimen=$2
@@ -36,7 +38,7 @@ review() {
         frames=8
     fi
     cargo run --quiet --release --locked --example tree -- \
-        --review "$out/$name" --frames "$frames" --specimen "$specimen" \
+        --review "$out/$name" --switch "$diameter" --frames "$frames" --specimen "$specimen" \
         --bake "$assets/$asset.voxlets" "$@"
 }
 
@@ -61,12 +63,9 @@ for tree in linden pine; do
         species=PISY5
     fi
     for pixels in 108 43; do
-        width=54
-        if [ "$pixels" = 43 ]; then
-            width=21.5
-        fi
-        review "$tree-$pixels" "$species" "$tree" --switch "$pixels" --fade "$width"
-        review "$tree-$pixels-fine" "$species" "$tree" --switch "$pixels" --fade "$width" --cell-pixels 0.5
+        diameter=$pixels
+        review "$tree-$pixels" "$species" "$tree"
+        review "$tree-$pixels-fine" "$species" "$tree" --cell-pixels 0.5
     done
 done
 

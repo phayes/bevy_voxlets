@@ -71,12 +71,23 @@ struct Options {
     /// Initial projected diameter of the foliage bounding sphere.
     #[arg(long)]
     pixels: Option<f32>,
-    /// Fade midpoint in physical pixels.
-    #[arg(long, default_value_t = 240.)]
-    switch: f32,
-    /// Transition width in physical pixels. Set to zero for hysteresis.
-    #[arg(long, default_value_t = 120.)]
-    fade: f32,
+    /// Frame the specimen at the selected switch point.
+    #[arg(long, conflicts_with = "pixels")]
+    midpoint: bool,
+    /// Override the handoff with a projected bounding diameter in physical pixels.
+    #[arg(long, conflicts_with = "voxel_switch")]
+    switch: Option<f32>,
+    /// Handoff at this projected finest voxel edge in pixels (default 1).
+    #[arg(long)]
+    voxel_switch: Option<f32>,
+    /// Full fade width in the selected metric. Defaults to half the midpoint.
+    /// Zero selects a hard switch with hysteresis.
+    #[arg(long)]
+    fade: Option<f32>,
+    /// Pair wood and leaves with a RAMI bake that includes both.
+    #[arg(long, requires = "bake")]
+    whole_tree: bool,
+    /// Limit on cell size for level selection within the volume.
     #[arg(long, default_value_t = 1.5)]
     cell_pixels: f32,
     /// Dither between adjacent voxel levels as well as between mesh and voxels.
@@ -94,7 +105,7 @@ struct Options {
     sun_height: f32,
     #[arg(long)]
     wind: bool,
-    /// Hide the ground and all wood to inspect foliage gaps.
+    /// Hide ground and separate wood. A whole-tree bake retains the trunk.
     #[arg(long)]
     isolated: bool,
     /// Display nonblocking Core3d GPU time when timestamps are supported.
@@ -117,18 +128,27 @@ struct Options {
     frames: u32,
 }
 impl Options {
+    fn handoff(&self) -> (HandoffMetric, f32, f32) {
+        let (metric, switch) = match self.switch {
+            Some(px) => (HandoffMetric::Diameter, px),
+            None => (HandoffMetric::FinestVoxel, self.voxel_switch.unwrap_or(1.)),
+        };
+        (metric, switch, self.fade.unwrap_or(switch * 0.5))
+    }
     fn validate(&self) -> Result<()> {
-        for x in [self.pixels.unwrap_or(1.), self.switch, self.cell_pixels] {
+        let (_, switch, fade) = self.handoff();
+        ensure!(
+            !self.whole_tree || self.specimen.tree(),
+            "--whole-tree requires a RAMI specimen"
+        );
+        for x in [self.pixels.unwrap_or(1.), switch, self.cell_pixels] {
             ensure!(
                 x.is_finite() && x > 0.,
                 "pixel sizes must be positive and finite"
             );
         }
         ensure!(
-            self.frames >= 1
-                && self.fade.is_finite()
-                && self.fade >= 0.
-                && self.fade < 2. * self.switch,
+            self.frames >= 1 && fade.is_finite() && fade >= 0. && fade < 2. * switch,
             "fade must be smaller than twice the switch size, and frames must be positive"
         );
         ensure!(
@@ -156,6 +176,7 @@ struct Pose {
     height: f32,
     pixels: f32,
     offset: Vec3,
+    metric: HandoffMetric,
     switch: f32,
     fade: f32,
     cell: f32,
@@ -173,6 +194,7 @@ struct Rig {
     light: Entity,
     joint: Entity,
     wood: Entity,
+    whole_tree: bool,
     ground: Entity,
     field: Entity,
     centre: Vec3,
@@ -312,7 +334,20 @@ fn setup(w: &mut World, a: &Options, headless: bool) -> Result<Rig> {
         .id();
     let mut vox = Voxlet::new(model.handle);
     vox.seed = Some(73);
-    let near = NearFoliage::new(camera, model.near, a.switch).with_fade(a.fade);
+    let (metric, switch, fade) = a.handoff();
+    let mut near = NearFoliage::for_camera(camera, model.near).with_fade(fade);
+    near.metric = metric;
+    near.switch_pixels = switch;
+    let midpoint = match metric {
+        HandoffMetric::FinestVoxel => switch * diameter / g.edge,
+        HandoffMetric::Diameter => switch,
+    };
+    if a.motion {
+        ensure!(
+            a.pixels.is_none_or(|px| (px - midpoint).abs() < 0.001) && fade > 0.,
+            "motion requires midpoint framing and a positive fade width"
+        );
+    }
     let field = w.spawn((vox, near, ChildOf(tip))).id();
     let start = Pose {
         angle: a.angle,
@@ -320,15 +355,18 @@ fn setup(w: &mut World, a: &Options, headless: bool) -> Result<Rig> {
         sun: a.sun,
         height: a.sun_height,
         pixels: a.pixels.unwrap_or_else(|| {
-            if a.specimen.tree() && !a.isolated {
+            if a.midpoint || a.review.is_some() {
+                midpoint
+            } else if a.specimen.tree() && !a.isolated {
                 0.74 * HEIGHT as f32 * diameter / span
             } else {
                 0.78 * HEIGHT as f32
             }
         }),
         offset: Vec3::ZERO,
-        switch: a.switch,
-        fade: a.fade,
+        metric,
+        switch,
+        fade,
         cell: a.cell_pixels,
         blend: a.blend_levels,
         mode: a.mode.into(),
@@ -342,6 +380,7 @@ fn setup(w: &mut World, a: &Options, headless: bool) -> Result<Rig> {
         light,
         joint,
         wood: model.wood,
+        whole_tree: a.whole_tree,
         ground,
         field,
         centre,
@@ -398,7 +437,7 @@ fn input(
     if hit(KeyL) {
         p.blend = !p.blend;
     }
-    if hit(KeyB) {
+    if hit(KeyB) && !rig.whole_tree {
         p.wood = !p.wood;
     }
     if hit(KeyF) {
@@ -429,9 +468,16 @@ fn input(
     }
     p.sun += dt * 72. * axis(KeyD, KeyA);
     p.height = (p.height + dt * 44. * axis(KeyE, KeyQ)).clamp(1., 89.);
-    let next = (p.switch * (dt * axis(BracketRight, BracketLeft)).exp()).clamp(8., 5000.);
-    p.fade *= next / p.switch;
-    p.switch = next;
+    let adjust = axis(BracketRight, BracketLeft);
+    if adjust != 0. {
+        let (lo, hi) = match p.metric {
+            HandoffMetric::Diameter => (8., 5000.),
+            HandoffMetric::FinestVoxel => (0.05, 32.),
+        };
+        let next = (p.switch * (dt * adjust).exp()).clamp(lo, hi);
+        p.fade *= next / p.switch;
+        p.switch = next;
+    }
     p.cell = (p.cell * (dt * axis(Equal, Minus)).exp()).clamp(0.25, 12.);
     rig.current = p;
     rig.phase += dt;
@@ -506,7 +552,6 @@ fn main() -> Result<()> {
     args.validate()?;
     if args.review.is_some() {
         args.isolated = true;
-        args.pixels.get_or_insert(args.switch);
         ensure!(
             args.frames.is_multiple_of(8),
             "use multiples of eight frames for the jitter cycle"
@@ -549,7 +594,7 @@ fn main() -> Result<()> {
     app.finish();
     let rig = setup(app.world_mut(), &args, headless)?;
     println!(
-        "{}   {} foliage triangles   levels {:?} m",
+        "{}   {} source triangles   levels {:?} m",
         args.specimen.label(),
         rig.triangles,
         rig.edges
@@ -601,8 +646,9 @@ fn main() -> Result<()> {
         let pair = app.world().get::<NearFoliage>(rig.field).unwrap();
         let stats = app.sub_app(RenderApp).world().resource::<VoxletStats>();
         println!(
-            "Projected {:.1} px   voxels {:.1}%   {stats:?}",
+            "Projected {:.1} px   finest voxel {:.3} px   voxels {:.1}%   {stats:?}",
             pair.projected_pixels().unwrap_or(0.),
+            pair.projected_voxel_pixels().unwrap_or(0.),
             100. * pair.voxel_share()
         );
         ensure!(
@@ -633,6 +679,7 @@ mod tests {
             height: 45.,
             pixels: 240.,
             offset: Vec3::ZERO,
+            metric: HandoffMetric::Diameter,
             switch: 240.,
             fade: 120.,
             cell: 1.5,
@@ -650,6 +697,7 @@ mod tests {
             camera,
             light: Entity::PLACEHOLDER,
             wood: Entity::PLACEHOLDER,
+            whole_tree: false,
             joint: Entity::PLACEHOLDER,
             field: Entity::PLACEHOLDER,
             ground: Entity::PLACEHOLDER,
@@ -716,6 +764,23 @@ mod tests {
     fn command_line() {
         use clap::CommandFactory;
         Options::command().debug_assert();
+        let parse =
+            |a: &[&str]| Options::try_parse_from(["tree"].into_iter().chain(a.iter().copied()));
+        assert_eq!(
+            parse(&[]).unwrap().handoff(),
+            (HandoffMetric::FinestVoxel, 1., 0.5)
+        );
+        assert_eq!(
+            parse(&["--voxel-switch", "1.5"]).unwrap().handoff(),
+            (HandoffMetric::FinestVoxel, 1.5, 0.75)
+        );
+        assert_eq!(
+            parse(&["--switch", "240"]).unwrap().handoff(),
+            (HandoffMetric::Diameter, 240., 120.)
+        );
+        assert!(parse(&["--switch", "240", "--voxel-switch", "1"]).is_err());
+        assert!(parse(&["--midpoint", "--pixels", "180"]).is_err());
+        assert!(parse(&["--whole-tree"]).is_err());
         for name in [
             "TICO5", "PISY5", "single", "cross", "branch", "pine", "linden", "maple",
         ] {
@@ -735,6 +800,7 @@ mod tests {
             ("--pixels", "0"),
             ("--fade", "500"),
             ("--switch", "NaN"),
+            ("--voxel-switch", "0"),
             ("--frames", "0"),
         ] {
             let args = Options::try_parse_from(["tree", key, v]).unwrap();

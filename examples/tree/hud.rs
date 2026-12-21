@@ -59,6 +59,9 @@ fn setup(mut commands: Commands, rig: Res<Rig>) {
         .with_children(|p| {
             p.spawn(label("V O X L E T S     /     INSPECT", 12., accent));
             p.spawn(label(rig.specimen.label(), 18., white));
+            if rig.whole_tree {
+                p.spawn(label("Whole tree", 14., accent));
+            }
             p.spawn((ModeText, label("", 14., accent)));
             p.spawn((
                 Node {
@@ -80,13 +83,14 @@ fn setup(mut commands: Commands, rig: Res<Rig>) {
             p.spawn((Readout, label("", 14., white)));
             p.spawn(label("1  Mesh    2  Voxels    3  Auto", 13., grey));
         });
+    let wood = if rig.whole_tree { "" } else { "B  Wood     " };
     commands.spawn((panel(),Node{
         position_type:PositionType::Absolute,bottom:px(22),left:px(24),
         padding:UiRect::axes(px(18),px(12)),row_gap:px(5),max_width:percent(95),
         flex_direction:FlexDirection::Column,border_radius:BorderRadius::all(px(10)),..default()
     })).with_children(|p|{
         p.spawn(label("Drag  Orbit     Right drag  Pan     Wheel or W/S  Zoom     Space  Wind     A/D Q/E  Sun",13.,white));
-        p.spawn(label("[ ]  Switch     F  Fade   L  Levels   -/+  Cell     B  Wood     G  Ground     R  Reset     H  Hide",13.,grey));
+        p.spawn(label(format!("[ ]  Switch     F  Fade   L  Levels   -/+  Cell     {wood}G  Ground     R  Reset     H  Hide"),13.,grey));
     });
 }
 
@@ -157,11 +161,17 @@ fn update(
         Some(_) => "View GPU       waiting".into(),
         None => format!("Source faces   {}", rig.triangles),
     };
+    let voxel = pair.projected_voxel_pixels().unwrap_or(0.);
+    let metric = match p.metric {
+        HandoffMetric::Diameter => "diameter",
+        HandoffMetric::FinestVoxel => "voxel",
+    };
     let text = format!(
-        "Crown          {camera:.0} px
-Switch         {:.0} px
-Fade width     {:.0} px
-Cell limit     {:.2} px
+        "Diameter       {camera:.0} px
+Finest voxel   {voxel:.2} px
+Switch         {:.2} px {metric}
+Fade width     {:.2} px
+LOD limit      {:.2} px
 Level change   {policy}
 
 Camera         {}
