@@ -463,7 +463,6 @@ impl Draw<'_> {
                 ],
             })
         };
-        e.clear_buffer(bins, 0, None);
         let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
             label: Some("Voxlets tile lists"),
             timestamp_writes: None,
@@ -552,7 +551,8 @@ impl Draw<'_> {
                 e.build_acceleration_structures([], [tlas]);
             }
             if let Some(bins) = &index.bins {
-                self.bin_instances(e, offset, batch, bins, index.order_grid);
+                e.clear_buffer(&bins.buffer, 0, Some(bins.clear_bytes));
+                self.bin_instances(e, offset, batch, &bins.buffer, index.order_grid);
             }
         }
         if !matches!(self.method, VoxletExperiment::ClusterTable { .. })
@@ -667,7 +667,7 @@ impl Draw<'_> {
                 } else if let Some(bins) = &index.bins {
                     entries.push(w::BindGroupEntry {
                         binding: 17,
-                        resource: bins.as_entire_binding(),
+                        resource: bins.buffer.as_entire_binding(),
                     });
                 }
                 if let Some(tlas) = &index.tlas {

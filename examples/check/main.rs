@@ -460,7 +460,11 @@ fn main() -> Result<()> {
     // Exercise the inline boundary, the shared spill pool and then
     // the same-frame fallback. Both existing slabs are also visible.
     let inline = voxlets_core::tiles::INLINE as usize;
-    let pool = voxlets_core::tiles::POOL_PER_TILE as usize;
+    let camera_bins = voxlets_core::tiles::Layout::Linked
+        .camera(SIDE, SIDE, u64::MAX)
+        .unwrap();
+    let tiles = u64::from(SIDE.div_ceil(voxlets_core::tiles::TILE)).pow(2);
+    let pool = ((camera_bins.bytes - camera_bins.clear_bytes) / 8 / tiles) as usize;
     let mut dense = vec![];
     for n in [inline - 2, inline + 1, inline + pool + 16] {
         while dense.len() < n {

@@ -7,12 +7,17 @@ use wgpu as w;
 const TILE: u32 = 16;
 const SCRATCH_LIMIT: usize = 64 * 1024 * 1024;
 const AUTO_MIN_INSTANCES: usize = 1024;
+pub(crate) struct Bins {
+    pub buffer: Buffer,
+    pub clear_bytes: u64,
+}
+
 pub(crate) struct ViewIndex {
     pub words: Buffer,
     pub masks: Option<[u32; 2]>,
     pub visibility: Option<w::TextureView>,
     pub tiles: u32,
-    pub bins: Option<Buffer>,
+    pub bins: Option<Bins>,
     pub order_grid: Option<[u32; 2]>,
     pub tlas: Option<w::Tlas>,
 }
@@ -39,7 +44,7 @@ impl Storage {
                     self.recycled.insert(view, tlas);
                 }
                 if let Some(bins) = i.bins.take() {
-                    self.bins.insert(view, bins);
+                    self.bins.insert(view, bins.buffer);
                 }
             }
         }
@@ -187,21 +192,26 @@ fn gpu_bins(
     old: Option<Buffer>,
     size: UVec2,
     count: u32,
-    limit: usize,
-) -> Option<(Buffer, u32, [u32; 2])> {
-    use voxlets_core::tiles::{INLINE, TILE, buffer_bytes};
+    shadow: bool,
+) -> Option<(Bins, u32, [u32; 2])> {
+    use voxlets_core::tiles::{self, TILE};
     let grid = UVec2::new(size.x.div_ceil(TILE), size.y.div_ceil(TILE));
     let n = grid.x.checked_mul(grid.y)?;
-    // Allow a smaller overflow pool at high resolutions. The flag and
-    // inline buckets must always fit, even if there are no extra nodes.
-    let bytes = buffer_bytes(size.x, size.y).min(limit as u64 & !7);
-    if n == 0
-        || grid.max_element() > dev.limits().max_compute_workgroups_per_dimension
-        || 8 + u64::from(n) * (2 + INLINE) * 4 > bytes
-        || count.div_ceil(64) > dev.limits().max_compute_workgroups_per_dimension
+    let limits = dev.limits();
+    let limit = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    let allocation = if shadow {
+        tiles::shadow(size.x, size.y, limit.min(SCRATCH_LIMIT as u64))?
+    } else {
+        tiles::Layout::Linked.camera(size.x, size.y, limit)?
+    };
+    if grid.max_element() > limits.max_compute_workgroups_per_dimension
+        || count.div_ceil(64) > limits.max_compute_workgroups_per_dimension
     {
         return None;
     }
+    let bytes = allocation.bytes;
     let bins = old.filter(|b| b.size() == bytes).unwrap_or_else(|| {
         dev.create_buffer(&w::BufferDescriptor {
             label: Some("Voxlets view tile lists"),
@@ -210,6 +220,10 @@ fn gpu_bins(
             mapped_at_creation: false,
         })
     });
+    let bins = Bins {
+        buffer: bins,
+        clear_bytes: allocation.clear_bytes,
+    };
     Some((bins, n.max(count), grid.to_array()))
 }
 
@@ -374,11 +388,11 @@ pub(super) fn prepare(
                 cache.index.bins.remove(&view_id),
                 view.viewport.zw(),
                 count as u32,
-                limit,
+                shadow,
             ) else {
                 continue;
             };
-            stats.index_bytes += bins.size() as usize;
+            stats.index_bytes += bins.buffer.size() as usize;
             // Dispatch likely occluders first. Atomics may still publish IDs
             // in any order, so only an accepted depth can reject another box.
             data.sort_by_cached_key(|(_, i)| std::cmp::Reverse(i.nearest.to_bits()));

@@ -72,6 +72,107 @@ insertion and traversal. Each lane supplies its original ID and a depth
 where smaller means nearer. Negate reverse Z for this comparison.
 All lanes must participate in the barriers, even in a partial tile.
 
+### Tile storage per view
+
+Size the camera list with `voxlets_core::tiles::Layout`. Pass the actual
+rendered width and height, and the smaller of the device's maximum
+buffer and storage binding sizes. The result includes all headers and
+IDs. The budget scales by pixel count from **128 MiB at 3840×2160**.
+Round up to eight bytes and allow for partial tiles. Device limits can
+reduce the pool. If the required headers cannot fit, use ordinary draws.
+
+| Camera pixels | Total per camera | Contiguous IDs | Linked spill nodes beyond the inline 64 |
+| --- | ---: | ---: | ---: |
+| 1920×1080 | 32.00 MiB | 8,291,406 | 3,125,103 |
+| 1600×1440 | 35.56 MiB | 9,212,674 | 3,472,337 |
+| 2560×1440 | 56.89 MiB | 14,740,280 | 5,555,740 |
+| 3840×2160 | 128.00 MiB | 33,165,630 | 12,500,415 |
+
+Count each simultaneous indexed camera separately. Two UHD camera lists
+can use 256 MiB in total, plus visibility, instances and masks. Linked
+shadow cascades use up to 32 spill nodes per tile on average and retain
+a separate 64 MiB cap per cascade. `VoxletStats::index_bytes` counts the
+active index allocations across Bevy views.
+
+The shared `Allocation` gives the total `bytes` and the `clear_bytes`
+prefix to reset each frame. The linked prefix includes inline IDs.
+Both formats overwrite all referenced entries in the shared pool.
+At 1600×1440 this clears 9,504,008 bytes for linked lists or 432,008
+for contiguous lists. The remaining storage costs no per-frame clear.
+
+### Contiguous lists for forward renderers
+
+Use `tiles::Layout::Contiguous.camera(width, height, limit)`. Each tile
+has three header words for its count, the offset of its first ID and a
+scatter cursor. Each candidate uses one word. A single busy tile can
+use as much of the shared pool as it needs.
+
+1. Clear `allocation.clear_bytes`, including the two global words.
+   Call `count_rect` for each projected rectangle.
+2. Dispatch `reserve_list` once per tile. Each occupied tile reserves
+   its full range in one atomic operation.
+3. In a separate dispatch, call `fill_rect` with the same rectangles
+   and the original instance IDs. Exclude stale placements when reusing
+   an allocation. If the overflow flag in `bins[0]` is set,
+   use the direct fallback for the entire view.
+4. At `k = list_header(tile, size)`, read the count from `bins[k]` and
+   the first ID offset from `bins[k+1]`. An optional `order_range`
+   dispatch orders the first `CAP` entries using the same lane and depth
+   conventions as `order_inline`. Visit the remaining IDs too.
+   A renderer can sort successive blocks of `CAP` entries independently.
+   In that case a conservative depth bound can reject the rest of one
+   block. Resume at the next block, which can contain nearer candidates.
+   Preserve ties and synchronize lanes before reusing workgroup storage.
+
+Studio uses this path for its four optical samples along a single
+pixel-centre ray. It rounds each closed projected interval to the
+half-open pixel interval `[ceil(low - 0.5), floor(high - 0.5) + 1)`
+and skips empty intervals. That rounding assumes all samples share the
+pixel centre. The native Bevy passes use the inline and linked layout.
+
+### Regional forward replay
+
+Studio tested a 2.56 km scene with 104,234 point instances on an Apple
+M1 Max using Metal, 1600×1440 pixels, four samples and AC power. All
+point instances used Voxlets. Terrain and ground cover remained in the
+scene. Four paths rotated through the same camera poses in 12 blocks of
+32 measured frames per path per view. The table compares medians for
+the original linked path and the selected contiguous path.
+
+| View | Voxel GPU passes (ms) | Offscreen frame (ms) |
+| --- | ---: | ---: |
+| Overview | 3.51 → 3.45 | 21.41 → 21.31 |
+| Pan | 9.74 → 8.81 | 29.63 → 28.61 |
+| Close | 15.01 → 11.02 | 33.87 → 29.96 |
+
+GPU time includes binning, traversal, lighting and sample resolve.
+The frame includes CPU submission and a GPU wait. Live loading and
+editor UI were excluded. The overview frame difference was within
+run-to-run variation. Pan and close medians improved in all 12 blocks.
+Longer uninterrupted pan runs had clusters of slow frames, so the
+effect on tail latency is less certain. Native Bevy throughput needs
+separate measurement.
+
+At overview, sorting the first 64 IDs was cheaper than sorting every
+block. Studio switches to ordering all blocks when the region projects
+to more than twice the shorter viewport dimension. Both paths use
+8×8 tiles. The smaller 4×4 and 2×2 tiles increased GPU time. Raising
+the mip thresholds from 16/8 to 32/16 px saved 0.08 ms in the repeat
+and changed the hit status of 4.41% of the foreground union. Adding
+a geometry-baked 4³ level saved only 0.3% of traversal steps. Neither
+change justified coarser sampling. Chunk filtering retained all 248
+chunks at overview and gave no consistent win in closer views.
+
+A separate stress test translated nine copies of the same placements
+across the original terrain. At close range the largest captured list
+used 5.77 million IDs. A 64 MiB UHD-equivalent pool overflowed here,
+raising median frame time to 606 ms. The 96, 128 and 256 MiB equivalents
+kept tiled traversal active at 49–53 ms. The 128 MiB budget leaves
+about 60% room above that measured demand and had no consistent
+disadvantage in the single region. This stress test measures pool
+exhaustion. It does not measure the cost of generating or streaming
+additional regions.
+
 ## Where a shared hit helps
 
 A box intersection is only a candidate. Apply the original fade ownership,
@@ -88,13 +189,8 @@ depth. No sampled hit persists as an occluder for the next frame.
   orders each tile's first 64 IDs by their nearest possible depth,
   including with explicit `TileLists`. Every overflow node still takes
   part in the search. Original IDs decide ties and stochastic keys.
-  Each tile borrows additional nodes from a shared pool sized
-  for up to 32 extra IDs per tile on average. The 64 inline IDs
-  and 32 two-word spill nodes use the same 128 words as the previous
-  32 inline IDs and 48 nodes. This gives depth ordering a longer
-  prefix, with less shared capacity for very concentrated overlap.
-  Including tile headers, the index costs about 16 MiB at 1080p.
-  A large viewport can have a smaller pool. If allocation fails
+  The linked layout stores 64 inline IDs per tile and borrows
+  two-word nodes from the shared pool as needed. If allocation fails
   on the GPU the whole view draws per instance in the same frame.
   No CPU readback is required. Each pixel checks the precise rectangle
   before tracing and shades only the nearest winner.
@@ -111,7 +207,8 @@ depth. No sampled hit persists as an occluder for the next frame.
 - **Limits.** A missing ray-query feature, device limits or an oversized
   binding keeps the ordinary draws for the affected views. Today the
   [shared field allocation](memory.md) uses the device binding and
-  residency limits. Index scratch retains a 64 MiB limit. Inspect
+  residency limits. Instance and mask scratch retain their own 64 MiB
+  limits separately from the camera tile budget. Inspect
   `VoxletStats::index_fallback_views`. Headless indexed replays reject
   a fallback. The normal plugin does not require ray support.
 
