@@ -10,12 +10,14 @@ away.
 
 ## Roadmap
 
-We will compare continuous volume integration, stochastic first hits and
+We compare continuous volume integration, stochastic first hits and
 fixed binary occupancy against the same full-detail trees. Each experiment
 gets a review before we choose a production implementation.
 
 - [Roadmap and experiment reviews](docs/roadmap.md)
 - [Research notes and prior art](docs/ideas.md)
+- [Voxel bake, coverage, storage and transition results](docs/experiments.md)
+- [Bevy GPU measurements](docs/gpu.md)
 - [Interactive coverage example](docs/coverage.html) (open locally in a browser)
 
 ## Run the Stage 0 reference
@@ -31,15 +33,28 @@ cases need no downloads. See the [reference results and commands](docs/reference
 for the rotating branch, [local tree models](docs/test-assets.md) and
 sampling checks.
 
-## First voxel experiment
+## Compare the voxel reconstructions
 
-Render a tree at full detail and compare it with a voxel approximation from
-several angles and distances. Measure the difference in canopy coverage,
-then change the light direction to see which details matter for shading.
+After [preparing the local models](docs/test-assets.md), run
 
-The starting idea is to bake opacity and colour from the original geometry
-and capture the distribution of leaf and needle normals in each voxel.
-The representation, storage format, and integration with Bevy's renderer
-are open questions.
+```sh
+sh tools/reference/captures.sh
+sh tools/reference/bakes.sh
+sh tools/reference/experiments.sh
+python3 tools/reference/review.py
+```
 
-This project is in the research stage. There is no runnable plugin yet.
+Open `bakes/experiments/index.html` to compare the same canopy in geometry
+and voxels, examine errors under a common memory budget, and replay motion
+and LOD transitions. The local captures use several GiB.
+
+For the optional headless Bevy experiment, run
+
+```sh
+sh tools/bevy_lab/probes.sh
+python3 tools/reference/review.py --gpu bakes/gpu
+```
+
+The lab plugin runs a compute visibility pass and compares its result with
+CPU replay. Integration with lit Bevy scenes, meshlets, SGGX shading and
+streaming remain [research questions](docs/roadmap.md).

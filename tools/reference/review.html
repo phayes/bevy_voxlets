@@ -52,10 +52,10 @@ header{padding:15px 0}header select{min-width:170px}
 h2{font-size:19px}figcaption{font-size:13px;display:grid;min-height:46px;gap:0}figcaption span{font-size:12px}
 select{width:100%;padding:7px 5px}th,td{padding:6px}p,.read{font-size:13px}.play{gap:7px}}
 </style>
-<header><div><div><div class="tag">Voxlets &nbsp; / &nbsp; CPU experiments</div><h1>Canopy visibility</h1></div>
+<header><div><div><div class="tag">Voxlets &nbsp; / &nbsp; Visibility experiments</div><h1>Canopy visibility</h1></div>
 <label>Reference tree<select id="species"><option value="TICO5">Small-leaved linden</option><option value="PISY5">Scots pine</option></select></label></div></header>
 <main>
-<nav><button id="a">Equal grid</button><button id="b">Memory budget</button><button id="c">First hits</button><button id="d">Motion</button></nav>
+<nav><button id="a">Equal grid</button><button id="b">Memory budget</button><button id="c">First hits</button><button id="d">Motion</button><button id="e">Zoom reversal</button><button id="f" hidden>Bevy GPU</button></nav>
 <section id="study">
 <div class="box">
 <div class="controls">
@@ -90,7 +90,22 @@ select{width:100%;padding:7px 5px}th,td{padding:6px}p,.read{font-size:13px}.play
 <div class="read" id="change"></div></div>
 <div class="box"><h2>How to read this test</h2><p class="note">Reprojection is exact for integer pixel pans. Watch the centre after frame 15. A persistent random pattern can survive averaging unchanged. Fresh samples trade that pattern for flicker. The third panel visualizes the sky channel, so a solid foreground appears green there.</p><p class="note" id="history"></p></div>
 </section>
-<footer>RAMI-V · Järvselja &nbsp; / &nbsp; Foliage only &nbsp; / &nbsp; Flat colours, orthographic rays &nbsp; / &nbsp; Local review copy<br>Light views show the projected shadow footprint. All results here use the CPU reference tool.</footer>
+<section id="zoom" hidden><div class="box">
+<div class="row"><h2>Switching between geometry and voxels</h2>
+<label>Distant foliage<select id="zoomMethod"><option value="scalar">Continuous</option><option value="random">First hit</option><option value="hashed">Frozen random</option></select></label></div>
+<p>Follow the camera in and back out. Hysteresis switches the whole image at different distances in each direction. The complementary fade assigns each pixel to exactly one path.</p>
+<div class="play"><button id="zplay">Play</button><input type="range" min="0" max="64" value="19" id="ztime" aria-label="Zoom frame"><span id="zframe"></span></div>
+<div class="gallery"><figure><figcaption>Geometry</figcaption><img id="zgeom" alt="Geometry reference"></figure><figure><figcaption>Hard switch <span id="znear"></span></figcaption><img id="zhard" alt="Hard switch with hysteresis"></figure><figure><figcaption>Complementary <span id="zweight"></span></figcaption><img id="zdither" alt="Complementary fade"></figure></div>
+<div class="read" id="zchange"></div></div>
+<div class="box"><h2>Isolating the switch</h2><p class="note" id="zmax"></p><p class="note">Both choices use the current camera position. The switch metric measures the mean absolute change caused by the LOD selection alone. Geometry and voxels use the same 8 × 8 subpixel grid. The CPU applies one threshold per output pixel after averaging.</p></div></section>
+<section id="gpu" hidden><div class="box">
+<div class="row"><h2>Bevy visibility pass</h2><label>Capture<select id="gpuView"><option value="below">Below the crown</option><option value="front">Front</option><option value="oblique">Oblique light</option><option value="strips">Foreground strips</option><option value="budget">Oblique at matched ceilings</option></select></label></div>
+<p id="adapter"></p>
+<div class="gallery"><figure><figcaption>Continuous</figcaption><img id="gpu0" alt="GPU continuous result"></figure><figure><figcaption>First hit</figcaption><img id="gpu1" alt="GPU stochastic result"></figure><figure><figcaption>Frozen random</figcaption><img id="gpu2" alt="GPU mask result"></figure></div>
+<div class="scroll"><table><thead><tr><th>Method</th><th>Cell</th><th>Bytes</th><th>Median</th><th>p95</th><th>Sky MAE</th><th>Depth Δ p95</th><th>Δ &gt; 1 cm</th></tr></thead><tbody id="gpuTable"></tbody></table></div>
+<p class="note">Sky error uses full-detail geometry. Depth differences compare GPU hit distance with double-precision replay of the same volume. The three opaque strips test clipping against the CPU and have no geometry score.</p></div>
+<div class="box"><h2>What the timing covers</h2><p class="note">GPU timestamps cover cell traversal, reconstruction and the output write. They exclude upload, readback, lighting, temporal filtering and other scene passes. The render device runs headlessly. The strips simulate depth in front of, within and behind the crown.</p></div></section>
+<footer>RAMI-V · Järvselja &nbsp; / &nbsp; Foliage only &nbsp; / &nbsp; Flat colours, orthographic rays &nbsp; / &nbsp; Local review copy<br>Light views show the projected shadow footprint. Geometry comes from the CPU reference tool.</footer>
 </main>
 <script>
 const db=__CAPTURES__;
@@ -161,16 +176,38 @@ function motion(){
   $('change').textContent=(a.compared?'Mean reprojected change   ·   Raw '+a.reprojected_change_pp[0].toFixed(2)+' pp   ·   Filtered '+a.reprojected_change_pp[1].toFixed(2)+' pp':'First frame')+'   ·   '+a.revealed+' pixels revealed';
   $('history').textContent='This frame’s mean difference between the two histories over visible pixels is '+a.unchecked_history_delta_pp.toFixed(2)+' pp. The largest difference is '+a.worst_unchecked_delta_pp.toFixed(2)+' pp.';
 }
-function render(){if(tab==='c')still();else if(tab==='d')motion();else study()}
-function stop(){clearInterval(timer);timer=null;$('play').textContent='Play'}
-for(let id of ['a','b','c','d'])$(id).onclick=()=>{
+function zoom(){
+ const t=tree(), n=+$('ztime').value, k=$('zoomMethod').value, a=t.zoom[n], v=a[k];
+ $('zframe').textContent='Frame '+n+' / 64   ·   '+a.span.toFixed(2)+' m span';
+ $('znear').textContent=a.near?'Geometry':'Voxels';$('zweight').textContent=Math.round(100*a.weight)+'% near weight';
+ png('zgeom',t.images[a.geometry]);png('zhard',t.images[v[0].image]);png('zdither',t.images[v[1].image]);
+ $('zchange').textContent='Change from selection only   ·   Hard '+v[0].change.toFixed(2)+' pp   ·   Dither '+v[1].change.toFixed(2)+' pp';
+ const max=i=>Math.max(...t.zoom.map(f=>f[k][i].change)).toFixed(2);
+ $('zmax').textContent='Peak change across this sequence was '+max(0)+' pp with hysteresis and '+max(1)+' pp with dithering. Current error against geometry is '+v[0].error.toFixed(2)+' and '+v[1].error.toFixed(2)+' pp respectively.';
+}
+function gpu(){
+ const v=tree().gpu[$('gpuView').value];
+ $('adapter').textContent=v.device+' · '+v.backend+' · '+v.rays.width+' × '+v.rays.height+' rays · '+v.runs+' timed passes after 5 warmups';
+ const time=x=>x==null?'—':x.toFixed(3)+' ms';
+ $('gpuTable').replaceChildren();
+ ['scalar','random','hashed'].forEach((k,i)=>{
+  const a=v.panels[k];png('gpu'+i,a.image);
+  const row=$('gpuTable').insertRow();
+  for(let field of [names[k],cm(a.cell),a.size.toLocaleString(),time(a.median),time(a.p95),a.mae==null?'—':a.mae.toFixed(2)+' pp',a.delta==null?'—':(a.delta*1000).toFixed(4)+' mm',a.outliers])row.insertCell().textContent=field;
+ });
+}
+function render(){if(tab==='e')zoom();else if(tab==='f')gpu();else if(tab==='c')still();else if(tab==='d')motion();else study()}
+function stop(){clearInterval(timer);timer=null;$('play').textContent='Play';$('zplay').textContent='Play'}
+$('f').hidden=!tree().gpu;
+for(let id of ['a','b','c','d','e','f'])$(id).onclick=()=>{
   stop();tab=id;
   document.querySelectorAll('nav button').forEach(btn=>btn.setAttribute('aria-pressed',btn.id===tab));
-  $('study').hidden=tab==='c'||tab==='d';$('motion').hidden=tab!=='d';$('still').hidden=tab!=='c';reset();
+  $('study').hidden=tab!=='a'&&tab!=='b';$('zoom').hidden=tab!=='e';$('gpu').hidden=tab!=='f';$('motion').hidden=tab!=='d';$('still').hidden=tab!=='c';reset();
 };
 $('play').onclick=()=>{if(timer){stop();return}$('play').textContent='Pause';timer=setInterval(()=>{$('time').value=(+$('time').value+1)%40;motion()},150)};
+$('zplay').onclick=()=>{if(timer){stop();return}$('zplay').textContent='Pause';timer=setInterval(()=>{$('ztime').value=(+$('ztime').value+1)%65;zoom()},125)};
 $('species').onchange=reset;
-for(let k of ['cell','method','shift','view','scale','samples','sequence','time'])$(k).oninput=render;
+for(let k of ['cell','method','shift','view','scale','samples','sequence','time','ztime','zoomMethod','gpuView'])$(k).oninput=render;
 for(let canvas of document.querySelectorAll('canvas'))canvas.onpointermove=canvas.onclick=e=>{
  const r=canvas.getBoundingClientRect(),{w,h}=active;
  const x=Math.min(w-1,Math.max(0,Math.floor((e.clientX-r.left)/r.width*w))),y=Math.min(h-1,Math.max(0,Math.floor((e.clientY-r.top)/r.height*h)));

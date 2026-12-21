@@ -145,7 +145,7 @@ Try fetching only the extinction field during traversal, then fetch appearance a
 
 ## Bevy and Nibe
 
-These are design implications from reading Bevy `5c485c424` (0.20.0-dev) and the local Nibe checkout. Verify against the version we eventually target. The Bevy integration has yet to be tested.
+These are design implications from reading Bevy `5c485c424` (0.20.0-dev) and the local Nibe checkout. Verify against the version we eventually target. The [headless Bevy 0.20.1 probe](gpu.md) now tests packed visibility. The deferred and meshlet interactions below still need a scene test.
 
 ### One opaque result per pixel
 

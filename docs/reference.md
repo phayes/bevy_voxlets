@@ -140,6 +140,6 @@ limit unchanged so the ray can hit a surface behind it.
   signed error. Red means too much sky and blue means too little. The error
   display saturates at ±2 pp. The report uses unquantised measurements.
 
-These results calibrate geometry visibility. The next [roadmap](roadmap.md)
-work is to retain ray observations for the voxel bake and compare candidates
-against the same reference views.
+The [voxel experiments](experiments.md) use these camera records and
+visibility fractions to compare integrated extinction, first-hit sampling
+and fixed masks. The [roadmap](roadmap.md) tracks the remaining tests.

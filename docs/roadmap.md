@@ -4,17 +4,19 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Use the [calibrated reference renderer](reference.md) to collect
-shared ray observations for the first uncompressed bake. We will implement
-and assess all three approaches before choosing a production design.
+**Next up.** Put the [measured visibility paths](gpu.md) in a lit Bevy
+scene with ordinary near meshes. Test the depth snapshot, complementary
+fade and first-hit material output. Preserve the integrated path as the
+visibility expectation and the geometry as the accuracy reference.
+Production decisions stay open.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
-| [0. Reference scenes and bake](#0-reference-scenes-and-bake) | In progress | [Coverage calibration](reference.md) · [Trees](test-assets.md) |
-| [1. Continuous volume integration](#1-continuous-volume-integration) | Planned | — |
-| [2. Stochastic first hits](#2-stochastic-first-hits) | Planned | — |
-| [3. Fixed binary occupancy](#3-fixed-binary-occupancy) | Planned | — |
-| [4. Side-by-side Bevy evaluation](#4-side-by-side-bevy-evaluation) | Planned | — |
+| [0. Reference scenes and bake](#0-reference-scenes-and-bake) | Reviewed | [Calibration](reference.md) · [Trees](test-assets.md) · [Bake](experiments.md#0-shared-observations) |
+| [1. Continuous volume integration](#1-continuous-volume-integration) | CPU review | [Continuous integration](experiments.md#1-continuous-integration) |
+| [2. Stochastic first hits](#2-stochastic-first-hits) | CPU review | [First hits and motion](experiments.md#2-stochastic-first-hits) |
+| [3. Fixed binary occupancy](#3-fixed-binary-occupancy) | CPU review | [Masks and storage](experiments.md#3-fixed-binary-occupancy) |
+| [4. Side-by-side Bevy evaluation](#4-side-by-side-bevy-evaluation) | In progress | [GPU probe](gpu.md) · [Zoom reversal](experiments.md#4-zoom-reversal-control) |
 | [5. Production decision](#5-production-decision) | Open | — |
 
 After each experiment, pause for review. Use the [review template](#review-template)
@@ -63,12 +65,12 @@ requiring the runtime voxels to store card textures or UVs.
   and light directions. Include a camera orbit, an orthographic zoom and a
   rotating test branch. Hold back an off-axis view from below the crown and
   a zoom reversal for evaluation.
-- [ ] Bake small, uncompressed voxel levels from the original geometry.
+- [x] Bake small, uncompressed voxel levels from the original geometry.
   Run the empty grid and slab through the same traversal. Save hit counts,
   ray lengths and directions, first-hit depths, materials and normals.
   Preserve shared ray identities across cells for a sample of difficult
   patches. Derive all three baselines from these observations.
-- [ ] Make a repeatable comparison that shows the reference, candidate and
+- [x] Make a repeatable comparison that shows the reference, candidate and
   error image together. Record the scene, camera, seed, grid, renderer
   revision, device and settings with each run.
 
@@ -88,13 +90,13 @@ before ranking results. Where budgets are unknown, report curves.
 **Question.** How accurately can a smooth extinction field reproduce canopy
 visibility when we remove first-hit sampling noise?
 
-- [ ] Fit scalar extinction from the measured ray lengths and hit rates.
+- [x] Fit scalar extinction from the measured ray lengths and hit rates.
   Integrate transmittance front to back using the actual distance travelled
   inside each voxel. Clip at the nearest opaque surface.
-- [ ] Start with flat colours. Save sky fraction, layer contributions and
+- [x] Start with flat colours. Save sky fraction, layer contributions and
   the distribution of first-hit depth along each ray. Verify that splitting
   a constant segment preserves transmittance.
-- [ ] Compare several voxel sizes and a half-cell shift of the bake origin.
+- [x] Compare several voxel sizes and a half-cell shift of the bake origin.
   Save the largest errors against the original tree, including aligned gaps,
   grazing views and dense clumps.
 
@@ -108,12 +110,12 @@ remains the accuracy reference for all three experiments.
 **Question.** Can we retain that expected appearance while giving Bevy one
 opaque depth and material per sample?
 
-- [ ] Reuse experiment 1’s extinction field, ray intervals and flat colours.
+- [x] Reuse experiment 1’s extinction field, ray intervals and flat colours.
   Draw one optical-depth budget per ray. Return the first hit at its
   sampled depth, or leave the background untouched on a miss.
-- [ ] Compare many independent samples with experiment 1 for hit frequency,
+- [x] Compare many independent samples with experiment 1 for hit frequency,
   depth and mean linear colour. Inspect single frames separately.
-- [ ] Compare a stable object-space hash with temporally varying samples.
+- [x] Compare a stable object-space hash with temporally varying samples.
   Run still, moving and disoccluded views with temporal accumulation off,
   then on. Keep the normal fixed during this test.
 
@@ -128,15 +130,15 @@ visible flicker or ghosting.
 **Question.** Can persistent occupied cells give stable, convincing foliage
 at lower cost?
 
-- [ ] Build one mask with a fixed threshold and another with a reproducible
+- [x] Build one mask with a fixed threshold and another with a reproducible
   per-cell threshold. Freeze each mask at bake time. Keep material and
   normal choices matched to the earlier experiments.
-- [ ] Traverse to the nearest occupied cell. Compare depth, coverage and
+- [x] Traverse to the nearest occupied cell. Compare depth, coverage and
   shadow silhouettes against geometry. Repeat across grid offsets, LOD
   changes and bake seeds to distinguish persistent errors from unlucky masks.
-- [ ] Test a packed 4³ mask with attributes stored only for occupied cells.
+- [x] Test a packed 4³ mask with attributes stored only for occupied cells.
   Spend the measured memory savings on finer resolution and repeat the
-  comparison at equal resident bytes.
+  comparison under a common byte ceiling. Report actual bytes and slack.
 
 **Review.** Inspect permanent holes, thickened silhouettes and popping between
 levels. Record whether stability survives motion and whether finer masks
@@ -146,6 +148,10 @@ recover enough detail to justify the storage and traversal cost.
 
 **Question.** Which tradeoffs survive a moving camera, dynamic lighting and
 a forest of overlapping trees?
+
+The [headless probe](gpu.md) covers single-tree visibility, including the
+held-out view from below. The [zoom control](experiments.md#4-zoom-reversal-control)
+uses recorded near images. Neither measures total cost in a lit scene.
 
 Replay all three implementations on the same scenes and held-out views.
 First match grid resolution to isolate reconstruction differences. Then
@@ -206,7 +212,7 @@ mesh as the near view and reference. Keep this path independent of
 
 ## 5. Production decision
 
-- [ ] All three experiment reviews are linked above, including reproducible
+- [x] All three experiment reviews are linked above, including reproducible
   failures and unresolved questions.
 - [ ] All candidates have comparable held-out captures and cost measurements.
   Separate measured results from projections and mark missing data explicitly.
