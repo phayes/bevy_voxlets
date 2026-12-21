@@ -312,10 +312,13 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
 1. Build a two-level BVH on the CPU. Each mesh has one triangle tree.
    Placements reference that tree through their inverse transforms. A
    conservative bounds pass selects candidate cells per grid. This keeps
-   repeated pine shoots instanced through the bake.
+   repeated pine shoots instanced through the bake. The placement tree
+   and reused mesh trees use binned surface-area splits with a bounded
+   depth. Singly placed meshes retain the cheaper median splits.
 2. For every requested edge, trace the original geometry again. A WESL
-   workgroup of 64 threads processes one candidate cell. The shader uses
-   Nibe's stackless BVH steps and triangle intersection. Each axis gets an
+   overlap pass lists up to 32 candidate faces per cell. An overflow
+   uses the full BVH. A workgroup of 64 threads processes one candidate
+   cell using Nibe's triangle intersection. Each axis gets an
    8 × 8 jittered grid by default. Rejected texels leave the ray open.
    Accepted hits supply projected-area-corrected colour and normal moments.
    Geometry determines visibility independently of shading normals.
@@ -326,9 +329,11 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
    two estimators can differ on edge hits and floating-point rounding.
 4. Each level covers its predecessor with a shared lower corner and
    twice the cell edge. Round up to whole 4³ blocks on the upper faces.
-   The CPU compares adjacent levels against new oblique source rays,
-   including alpha tests. The [mip experiment](mip-cuts.md) explains the
-   resulting error scores and measured tradeoffs.
+   Both bakers compare adjacent levels against new oblique source rays,
+   including alpha tests. The GPU path reads back one score per parent
+   block and uses CPU scoring when a pair exceeds the device limits.
+   See [GPU baker performance](baker-performance.md) and the
+   [shared-mip experiment](mip-cuts.md).
    A `.voxlets` file starts with `VOXLETS`, version byte 3, a 32-byte
    source and settings digest and a little-endian level count. Each
    36-byte directory entry holds origin, edge, dimensions, fit and word

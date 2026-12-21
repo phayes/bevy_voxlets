@@ -362,3 +362,62 @@ fn aligned_mips_retrace_source_and_score_only_adjacent_pairs() {
     let other = recipe.prepare(&src, &bindings).unwrap();
     assert_ne!(other.bake().unwrap().source_hash(), base.source_hash());
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_dense_overflow_and_partial_blocks() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (d, q) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuBaker::new(&d, &q).unwrap();
+    // Repeated transparent layers must never hide a later solid hit, even
+    // when the set of possible triangles exceeds the short-list capacity.
+    let mut source = cards(true, false);
+    for texel in &mut source.materials[0].texels {
+        texel.rgba.w = 0.;
+    }
+    for i in 0..48 {
+        source.placements.push(Placement {
+            mesh: 0,
+            transform: Mat4::from_translation(Vec3::Z * (i as f32 * 0.007)),
+        });
+    }
+    let p = source.prepare().unwrap();
+    for samples in [1, 3, 8, 12, 32] {
+        let s = Settings {
+            samples,
+            ..settings()
+        };
+        let cpu = p.cpu_level(grid(), s).unwrap();
+        let device = gpu.level(&p, grid(), s).unwrap();
+        assert_eq!(cpu.occupied(), 1);
+        assert_eq!(device.occupied(), 1);
+        assert_eq!(device.record(UVec3::ZERO).unwrap()[0], 0xff00);
+        assert!((device.rate(UVec3::ZERO, Vec3::Z) - cpu.rate(UVec3::ZERO, Vec3::Z)).abs() < 0.002);
+    }
+    // Exercise a submission tail, upper padding, scalar and directional
+    // scoring and both empty and occupied parents in the same dispatch.
+    let mut source = cards(false, false);
+    source.placements.push(Placement {
+        mesh: 0,
+        transform: Mat4::from_translation(Vec3::new(1.2, 0.1, 0.6)),
+    });
+    let p = source.prepare().unwrap();
+    for fit in [Fit::Scalar, Fit::Directional] {
+        let s = Settings { fit, ..settings() };
+        let edges = [0.008, 0.016, 0.032, 0.064];
+        let a = p.bake(&edges, s).unwrap();
+        let b = gpu.bake(&p, &edges, s).unwrap();
+        assert_eq!(a.source_hash(), b.source_hash());
+        assert_eq!(a.levels()[0].occupied(), b.levels()[0].occupied());
+        for i in 0..edges.len() - 1 {
+            let left = a.cluster(i).unwrap().1;
+            let right = b.cluster(i).unwrap().1;
+            assert_eq!(left.len(), right.len());
+            for (j, (&x, &y)) in left.iter().zip(right).enumerate() {
+                assert!((x - y).abs() < 0.002, "mip {i} block {j}: {x} vs {y}");
+            }
+        }
+    }
+}

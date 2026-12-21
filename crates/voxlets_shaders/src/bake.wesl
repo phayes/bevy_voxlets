@@ -1,6 +1,9 @@
+import nibe_gpu::bits::rank::mask_rank_u64;
+import nibe_gpu::math::integer::wide::U64;
 // A workgroup traces stratified rays through one candidate cell. BVH links
 // are relative to each mesh root, so placements share their triangle data.
-import nibe_gpu::spatial::bvh::{BvhNode, bvh_view, bvh_ray, bvh_ray_step};
+import nibe_gpu::spatial::bvh::{BvhNode, bvh_view, bvh_ray, bvh_ray_step, bvh_ray_accept, bvh_overlap, bvh_overlap_step};
+import nibe_gpu::geom::box::Box_3d_f32;
 import nibe_gpu::geom::triangle::triangle_ray_intersection;
 
 struct Params {
@@ -45,50 +48,130 @@ fn unit_or(n:vec3f,fallback:vec3f)->vec3f {
     if dot(n,n)>1e-20 {return normalize(n);}
     return fallback;
 }
-fn trace(o:vec3f,d:vec3f,reversed:bool)->Hit {
-    var result:Hit;
-    var depth=cfg.edge;
-    var winner=vec2u(0xffffffffu);
-    var scene=bvh_ray(bvh_view(cfg.root,cfg.count),o,d,0.,depth);
+
+// One conservative BVH overlap per cell. Reuse short face lists for all
+// 3*N*N rays. Overflow falls back to the original per-ray BVH, so storage
+// and per-ray work stay bounded even on heavily instanced geometry.
+// The host specializes both passes with the same scratch capacity.
+@id(0) override CAP:u32=32u;
+fn bin_width()->u32 {return 2u+2u*CAP;}
+@group(0) @binding(9) var<storage,read_write> bins: array<u32>;
+fn cell_lower(id:u32)->vec3f {
+    let b=id/64u;
+    let dims=cfg.dims/4u;
+    let block=vec3u(b%dims.x,b/dims.x%dims.y,b/dims.x/dims.y);
+    let coords=block*4u+vec3u(id%4u,id/4u%4u,id/16u%4u);
+    return cfg.lower+vec3f(coords)*cfg.edge;
+}
+
+@compute @workgroup_size(64)
+fn prepare_cells(@builtin(global_invocation_id) tid:vec3u) {
+    if tid.x>=arrayLength(&active_cells) {return;}
+    let id=active_cells[tid.x];
+    let base=tid.x*bin_width();
+    bins[base]=id;
+    let low=cell_lower(id);
+    let high=low+cfg.edge;
+    // Include both faces. Account for the origin + edge evaluation and
+    // the affine transformation in the intersection path.
+    let pad=(abs(low)+cfg.edge+1.)*0.000002;
+    var count=0u;
+    var scene=bvh_overlap(bvh_view(cfg.root,cfg.count),Box_3d_f32(low-pad,high+pad));
+    while !scene.cursor.done {
+        if !bvh_overlap_step(&scene,nodes[scene.cursor.index]) {continue;}
+        let item=instances[scene.id];
+        let centre=(item.inv*vec4f(low+0.5*cfg.edge,1.)).xyz;
+        let axes=mat3x3f(abs(item.inv[0].xyz),abs(item.inv[1].xyz),abs(item.inv[2].xyz));
+        let extent=axes*(vec3f(cfg.edge*0.5)+pad*4.)+(abs(item.inv[3].xyz)+1.)*0.000008;
+        var mesh=bvh_overlap(bvh_view(item.base,item.count),Box_3d_f32(centre-extent,centre+extent));
+        while !mesh.cursor.done {
+            if !bvh_overlap_step(&mesh,nodes[mesh.cursor.index]) {continue;}
+            if count==CAP {
+                bins[base+1u]=CAP+1u;
+                return;
+            }
+            let at=base+2u+2u*count;
+            bins[at]=scene.id;
+            bins[at+1u]=mesh.id;
+            count++;
+        }
+    }
+    bins[base+1u]=count;
+}
+
+struct Closest { result:Hit, depth:f32, winner:vec2u }
+fn consider(best:ptr<function,Closest>,origin:vec3f,dir:vec3f,reversed:bool,length:f32,item:Instance,placement:u32,triangle:u32)->bool {
+    let face=faces[triangle];
+    let a=vertices[face.x];
+    let b=vertices[face.y];
+    let c=vertices[face.z];
+    let hit=triangle_ray_intersection(a.p,b.p,c.p,origin,dir,0.,(*best).depth);
+    if !hit.hit || hit.t==select(length,0.,reversed) {return false;}
+    if hit.t==(*best).depth && (placement>(*best).winner.x || (placement==(*best).winner.x && triangle>=(*best).winner.y)) {return false;}
+    let m=surfaces[face.w];
+    if (m.flags&1u)==0u && hit.front==(item.flip!=0u) {return false;}
+    let w=hit.weights;
+    let v_n=a.v_n*w.x+b.v_n*w.y+c.v_n*w.z;
+    let sample=texel(m,vec2f(dot(vec3f(a.u,b.u,c.u),w),v_n.x));
+    // A rejected texel must not shorten the intersection interval.
+    if sample.rgba.a<m.cutoff {return false;}
+    let geometric=normalize(cross(b.p-a.p,c.p-a.p));
+    var n=unit_or(v_n.yzw,geometric);
+    let t=a.t*w.x+b.t*w.y+c.t*w.z;
+    let tangent=t.xyz-n*dot(t.xyz,n);
+    if dot(sample.normal,sample.normal)>0. && dot(tangent,tangent)>1e-20 {
+        let x=normalize(tangent);
+        let y=cross(n,x)*select(-1.,1.,t.w>=0.);
+        n=unit_or(mat3x3f(x,y,n)*sample.normal,n);
+    }
+    let inv=mat3x3f(item.inv[0].xyz,item.inv[1].xyz,item.inv[2].xyz);
+    let g=normalize(geometric*inv);
+    (*best).result=Hit(sample.rgba.xyz,1./dot(abs(g),vec3f(1.)),normalize(n*inv),1u-item.force_scalar);
+    (*best).winner=vec2u(placement,triangle);
+    (*best).depth=hit.t;
+    return true;
+}
+fn trace(o:vec3f,d:vec3f,reversed:bool,base:u32)->Hit {
+    var best:Closest;
+    best.depth=cfg.edge;
+    best.winner=vec2u(0xffffffffu);
+    let count=active_cells[base+1u];
+    if count<=CAP {
+        for(var i=0u;i<count;i++){
+            let at=base+2u+2u*i;
+            let placement=active_cells[at];
+            let item=instances[placement];
+            let origin=(item.inv*vec4f(o,1.)).xyz;
+            let dir=(item.inv*vec4f(d,0.)).xyz;
+            _ = consider(&best,origin,dir,reversed,cfg.edge,item,placement,active_cells[at+1u]);
+        }
+        return best.result;
+    }
+    return closest(o,d,reversed,cfg.edge).result;
+}
+
+fn closest(o:vec3f,d:vec3f,reversed:bool,len:f32)->Closest {
+    var best:Closest;
+    best.depth=len;
+    best.winner=vec2u(0xffffffffu);
+    var scene=bvh_ray(bvh_view(cfg.root,cfg.count),o,d,0.,best.depth);
     while !scene.cursor.done {
         if !bvh_ray_step(&scene,nodes[scene.cursor.index]) {continue;}
         let item=instances[scene.id];
         let origin=(item.inv*vec4f(o,1.)).xyz;
         let dir=(item.inv*vec4f(d,0.)).xyz;
-        var mesh=bvh_ray(bvh_view(item.base,item.count),origin,dir,0.,depth);
+        var mesh=bvh_ray(bvh_view(item.base,item.count),origin,dir,0.,best.depth);
         while !mesh.cursor.done {
             if !bvh_ray_step(&mesh,nodes[mesh.cursor.index]) {continue;}
-            let face=faces[mesh.id];
-            let a=vertices[face.x];
-            let b=vertices[face.y];
-            let c=vertices[face.z];
-            let hit=triangle_ray_intersection(a.p,b.p,c.p,origin,dir,0.,depth);
-            if !hit.hit || hit.t==select(cfg.edge,0.,reversed) {continue;}
-            if hit.t==depth && (scene.id>winner.x || (scene.id==winner.x && mesh.id>=winner.y)) {continue;}
-            let m=surfaces[face.w];
-            if (m.flags&1u)==0u && hit.front==(item.flip!=0u) {continue;}
-            let w=hit.weights;
-            let v_n=a.v_n*w.x+b.v_n*w.y+c.v_n*w.z;
-            let sample=texel(m,vec2f(dot(vec3f(a.u,b.u,c.u),w),v_n.x));
-            // A rejected texel must not shorten the intersection interval.
-            if sample.rgba.a<m.cutoff {continue;}
-            let geometric=normalize(cross(b.p-a.p,c.p-a.p));
-            var n=unit_or(v_n.yzw,geometric);
-            let t=a.t*w.x+b.t*w.y+c.t*w.z;
-            let tangent=t.xyz-n*dot(t.xyz,n);
-            if dot(sample.normal,sample.normal)>0. && dot(tangent,tangent)>1e-20 {
-                let x=normalize(tangent);
-                let y=cross(n,x)*select(-1.,1.,t.w>=0.);
-                n=unit_or(mat3x3f(x,y,n)*sample.normal,n);
+            if consider(&best,origin,dir,reversed,len,item,scene.id,mesh.id) {
+                // Preserve ordering against the original interval while
+                // pruning farther boxes after a confirmed surface hit.
+                _ = bvh_ray_accept(&mesh,best.depth);
+                _ = bvh_ray_accept(&scene,best.depth);
             }
-            let inv=mat3x3f(item.inv[0].xyz,item.inv[1].xyz,item.inv[2].xyz);
-            let g=normalize(geometric*inv);
-            result=Hit(sample.rgba.xyz,1./dot(abs(g),vec3f(1.)),normalize(n*inv),1u-item.force_scalar);
-            winner=vec2u(scene.id,mesh.id);
-            depth=hit.t;
         }
     }
-    return result;
+    return best;
 }
 
 fn jitter(key:u32)->f32 {
@@ -135,15 +218,14 @@ fn encode(s:Accum,trials:u32)->Cell {
 }
 @compute @workgroup_size(64)
 fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
-    let id=active_cells[group.x];
-    let b=id/64u;
-    let dims=cfg.dims/4u;
-    let block=vec3u(b%dims.x,b/dims.x%dims.y,b/dims.x/dims.y);
-    let coords=block*4u+vec3u(id%4u,id/4u%4u,id/16u%4u);
-    let lower=cfg.lower+vec3f(coords)*cfg.edge;
+    let id=active_cells[group.x*bin_width()];
+    let lower=cell_lower(id);
     let trials=cfg.samples*cfg.samples;
     var sum:Accum;
-    for(var i=lane;i<3u*trials;i+=64u) {
+    // At 8 strata per axis, keep forward and reverse rays in separate
+    // groups of 32 lanes. Restore the original reduction order below.
+    let offset=select(lane,((lane&31u)<<1u)|(lane>>5u),trials==64u);
+    for(var i=offset;i<3u*trials;i+=64u) {
         let key=cfg.seed^(id*0x9e3779b9u)^(i*0x85ebca6bu);
         let axis=i/trials;
         let reversed=(i%trials)%2u!=0u;
@@ -153,7 +235,7 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
         p[axis]=select(0.,1.,reversed);
         p[(axis+1u)%3u]=(f32(i%cfg.samples)+jitter(key))/f32(cfg.samples);
         p[(axis+2u)%3u]=(f32(i%trials/cfg.samples)+jitter(key^0x71ad81d1u))/f32(cfg.samples);
-        let hit=trace(lower+p*cfg.edge,d,reversed);
+        let hit=trace(lower+p*cfg.edge,d,reversed,group.x*bin_width());
         if hit.weight>0. {
             sum.hits[axis]+=1u;
             sum.directional|=hit.directional;
@@ -164,7 +246,7 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
             sum.off+=n.xxy*n.yzz*hit.weight;
         }
     }
-    sums[lane]=sum;
+    sums[offset]=sum;
     for(var width=32u;width>0u;width/=2u) {
         workgroupBarrier();
         if lane<width {
@@ -178,4 +260,124 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
         }
     }
     if lane==0u { cells[group.x]=encode(sums[0],trials); }
+}
+
+// The two sparse fields use the same encoding as the runtime. Only the
+// trailer after the parent records is writable. Each workgroup owns one
+// parent block and traces the same 6 x 64 oblique rays as the CPU scorer.
+@group(0) @binding(10) var<storage,read> child_words:array<u32>;
+@group(0) @binding(11) var<storage,read_write> parent_words:array<u32>;
+var<workgroup> costs:array<vec2f,384>;
+var<workgroup> presence:u32;
+
+fn read_word(parent:bool,i:u32)->u32 {
+    if parent {return parent_words[i];}
+    return child_words[i];
+}
+fn cell_rate(parent:bool,pos:vec3u,dim:vec3u,d:vec3f)->f32 {
+    let blocks=dim/4u;
+    let b=pos/4u;
+    let header=3u*(b.x+blocks.x*(b.y+blocks.y*b.z));
+    let local=pos%4u;
+    let bit=local.x+4u*local.y+16u*local.z;
+    let mask=vec2u(read_word(parent,header),read_word(parent,header+1u));
+    let rank=mask_rank_u64(U64(mask),bit);
+    if !rank.present {return 0.;}
+    let start=3u*blocks.x*blocks.y*blocks.z;
+    let k=start+(5u+cfg.directional)*(read_word(parent,header+2u)+rank.rank)+4u;
+    let rate=read_word(parent,k);
+    if cfg.directional==0u {return bitcast<f32>(rate);}
+    let all_rates=vec3f(unpack2x16float(rate),unpack2x16float(read_word(parent,k+1u)).x);
+    return length(d*all_rates);
+}
+
+// Integrate exactly to the half chord and full chord in a single walk.
+// Every scoring direction has three nonzero components.
+fn visibility(parent:bool,o:vec3f,d:vec3f,len:f32)->vec2f {
+    let dims=select(cfg.dims,((cfg.dims+7u)/8u)*4u,parent);
+    let h=select(cfg.edge,2.*cfg.edge,parent);
+    let start=(o-cfg.lower)/h;
+    let delta=d*(len/h);
+    let positive=d>vec3f(0.);
+    let ahead=select(vec3i(0),vec3i(1),positive);
+    var cell=vec3i(floor(start));
+    var t=0.;
+    var tau=vec2f(0.);
+    for(var step=0u;step<28u;step++){
+        let face=(vec3f(cell+ahead)-start)/delta;
+        let next=min(1.,min(face.x,min(face.y,face.z)));
+        if next>t {
+            let c=vec3u(clamp(cell,vec3i(0),vec3i(dims)-1));
+            let k=cell_rate(parent,c,dims,d);
+            tau+=k*len*vec2f(min(next,0.5)-min(t,0.5),next-t);
+        }
+        if next>=1. {break;}
+        cell+=select(vec3i(0),2*ahead-1,face<=vec3f(next));
+        t=max(t,next);
+    }
+    return exp(-tau);
+}
+
+const PROBES=array<vec3f,6>(
+    vec3f(1.,0.23,-0.15),vec3f(-0.18,1.,0.37),vec3f(-0.31,0.19,1.),
+    vec3f(-1.,-0.74,0.41),vec3f(0.54,-1.,-0.68),vec3f(0.71,0.55,-1.));
+@compute @workgroup_size(64)
+fn calibrate(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
+    let id=group.x;
+    let b=(cfg.dims+7u)/8u;
+    let lo=8u*vec3u(id%b.x,id/b.x%b.y,id/(b.x*b.y));
+    let offset=arrayLength(&parent_words)-b.x*b.y*b.z+id;
+    if lane==0u {
+        let bits=parent_words[3u*id]|parent_words[3u*id+1u];
+        var fine=0u;
+        for(var k=0u;k<8u;k++){
+            let q=lo/4u+vec3u(k&1u,(k>>1u)&1u,k>>2u);
+            let blocks=cfg.dims/4u;
+            if all(q<blocks) {
+                let h=3u*(q.x+blocks.x*(q.y+blocks.y*q.z));
+                fine|=child_words[h]|child_words[h+1u];
+            }
+        }
+        presence=u32(fine!=0u)+u32(bits!=0u);
+    }
+    let both=workgroupUniformLoad(&presence);
+    if both!=2u {
+        if lane==0u {parent_words[offset]=select(0u,0x7f7fffffu,both==1u);}
+        return;
+    }
+    let lower=cfg.lower+vec3f(lo)*cfg.edge;
+    let size=vec3f(min(vec3u(8u),cfg.dims-lo))*cfg.edge;
+    for(var k=0u;k<6u;k++){
+        let d=normalize(PROBES[k]);
+        var uv=vec3f(0.5);
+        uv[(k+1u)%3u]=(f32(lane%8u)+0.37)/8.;
+        uv[(k+2u)%3u]=(f32(lane/8u)+0.61)/8.;
+        let p=uv*size;
+        let a=-p/d;
+        let z=(size-p)/d;
+        let near=min(a,z);
+        let far=max(a,z);
+        let t=max(near.x,max(near.y,near.z));
+        let len=min(far.x,min(far.y,far.z))-t;
+        let o=lower+(p+d*t);
+        let depth=closest(o,d,false,len).depth;
+        let truth=select(vec2f(0.),vec2f(1.),vec2f(depth)>=vec2f(len*0.5,len));
+        let f=visibility(false,o,d,len);
+        let c=visibility(true,o,d,len);
+        let error=(c-truth)*(c-truth)-(f-truth)*(f-truth);
+        costs[64u*k+lane]=vec2f(error.x+error.y,dot(abs(c-f),vec2f(1.)));
+    }
+    workgroupBarrier();
+    if lane==0u {
+        var total=0.;
+        var worst=0.;
+        for(var k=0u;k<6u;k++){
+            var loss=vec2f(0.);
+            for(var j=0u;j<64u;j++){loss+=costs[64u*k+j];}
+            let value=(max(0.,loss.x)+0.25*loss.y)/128.;
+            worst=max(worst,value);
+            total+=value;
+        }
+        parent_words[offset]=bitcast<u32>(0.5*(worst+total/6.));
+    }
 }

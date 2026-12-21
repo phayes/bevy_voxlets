@@ -155,7 +155,12 @@ impl Prepared {
         Ok(Grid::covering(self.bounds.0, self.bounds.1, edge)?)
     }
     pub fn bake(&self, edges: &[f32], settings: Settings) -> Result<Voxels> {
-        self.levels(edges, settings, |grid| self.cpu_level(grid, settings))
+        self.levels(
+            edges,
+            settings,
+            |grid| self.cpu_level(grid, settings),
+            |f, c| Ok(options::calibration::calibrate(self, f, c)),
+        )
     }
     fn source_key(&self, edges: &[f32], s: Settings) -> [u8; 32] {
         use sha2::{Digest, Sha256};
@@ -175,6 +180,7 @@ impl Prepared {
         edges: &[f32],
         s: Settings,
         mut bake: impl FnMut(Grid) -> Result<Level>,
+        mut calibrate: impl FnMut(&Level, &Level) -> Result<Vec<f32>>,
     ) -> Result<Voxels> {
         validate_edges(edges)?;
         let mut grid = self.grid(edges[0])?;
@@ -187,8 +193,8 @@ impl Prepared {
         }
         let errors = levels
             .windows(2)
-            .map(|pair| options::calibration::calibrate(self, &pair[0], &pair[1]))
-            .collect();
+            .map(|pair| calibrate(&pair[0], &pair[1]))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Voxels::from_calibrated(
             self.source_key(edges, s),
             levels,

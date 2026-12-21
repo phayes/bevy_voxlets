@@ -195,10 +195,15 @@ all traversal methods.
 
 ```sh
 cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \
-  bakes/production/linden.voxlets --gpu --edges 0.1,0.2,0.4
-cargo run --release --locked -p voxlets_cli -- assets/local/rami/PISY5.glb \
+  bakes/production/linden.voxlets --gpu --edges 0.1,0.2,0.4 \
+  --next assets/local/rami/PISY5.glb \
   bakes/production/pine.voxlets --gpu --edges 0.05,0.1,0.2
 ```
+
+`--next` starts a fresh recipe and shares one GPU device and pipelines
+across the batch. Repeat `--gpu` on each job that should run on the GPU.
+For measured times, CPU comparisons and scratch memory, see
+[GPU baker performance](docs/baker-performance.md).
 
 By default the RAMI example keeps wood as geometry. To switch the entire
 tree together, use the [whole-tree recipe](tools/bake/whole-tree.yaml)

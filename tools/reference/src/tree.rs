@@ -137,6 +137,13 @@ fn visit(
 }
 
 pub fn load(bytes: &[u8], wood: bool) -> Result<Scene> {
+    let (meshes, instances) = geometry(bytes, wood)?;
+    Ok(Scene::new(meshes, instances))
+}
+
+/// Decode the fixture without building the reference ray tracer's BVHs.
+/// Consumers such as the baker can use their own acceleration structures.
+pub fn geometry(bytes: &[u8], wood: bool) -> Result<(Vec<Mesh>, Vec<Instance>)> {
     let glb = gltf::Glb::from_slice(bytes)?;
     let doc = Gltf::from_slice(&glb.json)?;
     let placements: Placements = serde_json::from_slice(&glb.json)?;
@@ -201,7 +208,7 @@ pub fn load(bytes: &[u8], wood: bool) -> Result<Scene> {
         )?;
     }
     ensure!(!instances.is_empty(), "no selected surfaces");
-    Ok(Scene::new(meshes, instances))
+    Ok((meshes, instances))
 }
 
 impl Tree {

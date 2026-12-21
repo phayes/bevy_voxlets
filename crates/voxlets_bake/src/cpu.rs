@@ -49,8 +49,8 @@ struct Hit {
 
 impl Prepared {
     fn query(&self, base: u32, count: u32, ray: Ray, mut leaf: impl FnMut(u32)) {
-        // The median split bounds the pending stack by log2(count) + 1.
-        let mut stack = [0u32; 34];
+        // The builder reserves enough balanced splits to bound both trees.
+        let mut stack = [0u32; accel::MAX_DEPTH as usize + 1];
         let mut n = 1;
         while n > 0 {
             n -= 1;

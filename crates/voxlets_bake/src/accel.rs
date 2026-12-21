@@ -48,30 +48,110 @@ impl Bounds {
         Self(c - d, c + d)
     }
 }
+// Every subtree can finish with median splits within this depth. The
+// reference traverser sizes its pending stack from the same bound.
+pub(super) const MAX_DEPTH: u32 = u32::BITS;
 type Items = Vec<(Bounds, u32)>;
-fn tree(nodes: &mut Vec<Node>, mut items: Items) -> (u32, u32, Bounds) {
+// For a tree shared by many placements, pay the extra CPU build time
+// once to reduce the number of visited nodes for every ray. Compare
+// binned surface area on each axis. Fall back to the median if the
+// centroids coincide or the split would lead to deep recursion.
+fn split_sah(items: &mut [(Bounds, u32)]) -> Option<usize> {
+    const BINS: usize = 12;
+    let centre = |b: Bounds| (b.0 + b.1) * 0.5;
+    let mut low = Vec3::splat(f32::INFINITY);
+    let mut high = -low;
+    for (b, _) in items.iter() {
+        low = low.min(centre(*b));
+        high = high.max(centre(*b));
+    }
+    let empty = Bounds(Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    let area = |b: Bounds| {
+        let d = b.1 - b.0;
+        d.x * d.y + d.y * d.z + d.z * d.x
+    };
+    let bin = |b: Bounds, k: usize| {
+        let f = (centre(b)[k] - low[k]) / (high[k] - low[k]);
+        ((f * BINS as f32) as usize).min(BINS - 1)
+    };
+    let mut best = None;
+    let mut cost = f32::INFINITY;
+    for axis in 0..3 {
+        if high[axis] <= low[axis] {
+            continue;
+        }
+        let mut buckets = [(empty, 0usize); BINS];
+        for (b, _) in items.iter() {
+            let slot = &mut buckets[bin(*b, axis)];
+            slot.0 = slot.0.combine(*b);
+            slot.1 += 1;
+        }
+        let mut suffix = [empty; BINS];
+        suffix[BINS - 1] = buckets[BINS - 1].0;
+        for i in (0..BINS - 1).rev() {
+            suffix[i] = suffix[i + 1].combine(buckets[i].0);
+        }
+        let mut left = empty;
+        let mut count = 0;
+        for i in 0..BINS - 1 {
+            left = left.combine(buckets[i].0);
+            count += buckets[i].1;
+            let right = items.len() - count;
+            if count.min(right) < items.len().div_ceil(16) {
+                continue;
+            }
+            let score = area(left) * count as f32 + area(suffix[i + 1]) * right as f32;
+            if score < cost {
+                cost = score;
+                best = Some((axis, i));
+            }
+        }
+    }
+    let (axis, cut) = best?;
+    let mut n = 0;
+    for i in 0..items.len() {
+        if bin(items[i].0, axis) <= cut {
+            items.swap(n, i);
+            n += 1;
+        }
+    }
+    Some(n)
+}
+
+fn tree(nodes: &mut Vec<Node>, mut items: Items, sah: bool) -> (u32, u32, Bounds) {
     fn emit(
         nodes: &mut Vec<Node>,
         base: u32,
         items: &mut [(Bounds, u32)],
         parent: u32,
+        levels_left: u32,
     ) -> (u32, Bounds) {
         let index = nodes.len() as u32 - base;
         nodes.push(Node::default());
         let bounds = items.iter().map(|x| x.0).reduce(Bounds::combine).unwrap();
-        let axis = (bounds.1 - bounds.0).max_position();
-        let mid = items.len().div_ceil(2);
-        if items.len() > 2 {
-            items.select_nth_unstable_by(mid, |a, b| {
-                let key = |v: Bounds| v.0[axis] + v.1[axis];
-                key(a.0).total_cmp(&key(b.0)).then(a.1.cmp(&b.1))
-            });
-        }
+        // Reserve ceil(log2(n)) levels for a balanced finish. A single
+        // uneven split can cost at most one extra level.
+        let split = if items.len() >= 4 && (items.len() - 1).ilog2() + 1 < levels_left {
+            split_sah(items)
+        } else {
+            None
+        };
+        let mid = split.unwrap_or_else(|| {
+            let axis = (bounds.1 - bounds.0).max_position();
+            let mid = items.len().div_ceil(2);
+            if items.len() > 2 {
+                items.select_nth_unstable_by(mid, |a, b| {
+                    let key = |v: Bounds| v.0[axis] + v.1[axis];
+                    key(a.0).total_cmp(&key(b.0)).then(a.1.cmp(&b.1))
+                });
+            }
+            mid
+        });
         let (l, r) = items.split_at_mut(mid);
         let mut child = |chunk: &mut [(Bounds, u32)]| match chunk {
             [] => (0, Bounds(Vec3::ZERO, Vec3::ZERO)),
             [(box_, id)] => (*id, *box_),
-            _ => emit(nodes, base, chunk, index),
+            _ => emit(nodes, base, chunk, index, levels_left.saturating_sub(1)),
         };
         let (left, Bounds(lo, hi)) = child(l);
         let (right, Bounds(rlo, rhi)) = child(r);
@@ -89,7 +169,7 @@ fn tree(nodes: &mut Vec<Node>, mut items: Items) -> (u32, u32, Bounds) {
         (index, bounds)
     }
     let base = nodes.len() as u32;
-    let (_, bounds) = emit(nodes, base, &mut items, 0);
+    let (_, bounds) = emit(nodes, base, &mut items, 0, if sah { MAX_DEPTH } else { 0 });
     (base, items.len() as u32, bounds)
 }
 
@@ -151,6 +231,13 @@ impl Prepared {
             });
             texels.extend_from_slice(&m.texels);
         }
+        // Use the more expensive split for reused meshes and the top
+        // level. A single mesh placement keeps the cheap median build.
+        let mut uses = vec![0usize; src.meshes.len()];
+        for p in &src.placements {
+            ensure!(p.mesh < uses.len(), "missing mesh");
+            uses[p.mesh] += 1;
+        }
         let mut roots = vec![];
         let mut boxes = vec![];
         for (idx, mesh) in src.meshes.iter().enumerate() {
@@ -186,17 +273,17 @@ impl Prepared {
                 ]);
             }
             boxes.push(entries.iter().map(|x| x.0).collect::<Vec<_>>());
-            roots.push(Some(tree(&mut nodes, entries)));
+            roots.push(Some(tree(&mut nodes, entries, uses[idx] > 1)));
         }
         let mut top = vec![];
         let mut candidates = vec![];
-        let count_kept = src
-            .placements
+        let count_kept: usize = uses
             .iter()
-            .filter(|p| p.mesh < roots.len() && included(p.mesh))
-            .count();
+            .enumerate()
+            .filter(|(i, _)| included(*i))
+            .map(|(_, n)| *n)
+            .sum();
         for p in &src.placements {
-            ensure!(p.mesh < roots.len(), "missing mesh");
             let Some((base, count, bb)) = roots[p.mesh] else {
                 continue;
             };
@@ -225,7 +312,7 @@ impl Prepared {
                 candidates.push(b);
             }
         }
-        let (root, _, bounds) = tree(&mut nodes, top);
+        let (root, _, bounds) = tree(&mut nodes, top, true);
         let mut hash = Sha256::new();
         for bytes in [
             bytemuck::cast_slice::<_, u8>(&vertices),
@@ -278,5 +365,39 @@ impl Prepared {
             }
         }
         ids
+    }
+}
+
+#[test]
+fn bvh_depth_and_coverage() {
+    for coincident in [false, true] {
+        let items: Items = (0..4096)
+            .map(|i| {
+                let x = if coincident {
+                    0.
+                } else {
+                    (i as f32 / 48.).exp2()
+                };
+                let p = Vec3::new(x, 0., 0.);
+                (Bounds(p, p + Vec3::ONE), i)
+            })
+            .collect();
+        let mut nodes = Vec::new();
+        let (_, count, _) = tree(&mut nodes, items, true);
+        let mut ids = vec![false; count as usize];
+        let mut todo = vec![(0, 0)];
+        while let Some((idx, depth)) = todo.pop() {
+            assert!(depth < MAX_DEPTH);
+            let node = nodes[idx];
+            for (bit, child) in [(1, node.left), (2, node.right)] {
+                if node.flags & bit != 0 {
+                    assert!(!std::mem::replace(&mut ids[child as usize], true));
+                } else {
+                    assert_eq!(nodes[child as usize].parent, idx as u32);
+                    todo.push((child as usize, depth + 1));
+                }
+            }
+        }
+        assert!(ids.iter().all(|seen| *seen));
     }
 }

@@ -223,6 +223,8 @@ original alpha-masked mesh. This path stays independent of
 - [x] Check independent hits against analytic transmittance for 1, 2, 4
   and 9 layers, including mirrored and scaled placements.
 - [x] Compare CPU and WESL GPU bakes on both RAMI specimens and a masked card.
+- [x] [Optimize the WESL baker](baker-performance.md) and verify CPU
+  agreement, throughput, isolated startup and batched baking.
 - [x] Exercise the 1080p camera and two cascades on independent instances.
 - [x] Inspect the mesh and volume in one viewer with a shared transform
   hierarchy. Compare a hard switch and a complementary fade.

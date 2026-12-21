@@ -50,6 +50,9 @@ struct Args {
     /// Force a fit. Defaults to directional for cards and scalar for RAMI.
     #[arg(long,value_parser=["scalar","directional"])]
     fit: Option<String>,
+    /// Start another bake. Supply a new input, output and flags. GPU jobs share one device.
+    #[arg(long, value_name="ARGS", num_args=1.., allow_hyphen_values=true)]
+    next: Vec<std::ffi::OsString>,
 }
 impl Args {
     fn options(&self, card: bool, mut config: BakeOptions) -> Result<BakeOptions> {
@@ -92,11 +95,10 @@ impl Args {
     }
 }
 
-fn tree(path: &Path) -> Result<Source> {
+fn tree(path: &Path, wood: bool) -> Result<Source> {
     use voxlets_reference::film::Layer;
-    let scene = voxlets_reference::tree::load(&fs::read(path)?, true)?;
-    let meshes = scene
-        .meshes
+    let (meshes, instances) = voxlets_reference::tree::geometry(&fs::read(path)?, wood)?;
+    let meshes = meshes
         .into_iter()
         .map(|m| Mesh {
             vertices: m
@@ -108,8 +110,7 @@ fn tree(path: &Path) -> Result<Source> {
             material: usize::from(m.layer == Layer::Wood),
         })
         .collect();
-    let placements = scene
-        .instances
+    let placements = instances
         .into_iter()
         .map(|i| Placement {
             mesh: i.mesh,
@@ -203,12 +204,66 @@ fn cards(a: &Args) -> Result<Source> {
         },
     ))
 }
+fn init_gpu() -> Result<GpuBaker> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    println!("GPU {}", adapter.get_info().name);
+    // Whole trees can exceed wgpu's portable 128 MiB binding limit.
+    // Request just the adapter's buffer limits, keeping the other defaults.
+    let supported = adapter.limits();
+    let device = wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits {
+            max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
+            max_buffer_size: supported.max_buffer_size,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (d, q) = pollster::block_on(adapter.request_device(&device))?;
+    GpuBaker::new(&d, &q)
+}
+
+fn jobs(mut job: Args) -> Result<Vec<Args>> {
+    let mut jobs = Vec::new();
+    loop {
+        let rest = std::mem::take(&mut job.next);
+        jobs.push(job);
+        if rest.is_empty() {
+            break;
+        }
+        job = Args::parse_from(std::iter::once("voxlets_cli".into()).chain(rest));
+    }
+    let mut outputs = std::collections::HashSet::new();
+    for a in &jobs {
+        ensure!(
+            jobs.len() == 1 || !(a.study_cuts || a.cut_scores),
+            "cut analysis requires a single job"
+        );
+        ensure!(
+            a.output.extension().is_some_and(|e| e == "voxlets")
+                && outputs.insert(&a.output)
+                && jobs
+                    .iter()
+                    .all(|j| j.input != a.output && j.config.as_ref() != Some(&a.output)),
+            "choose a separate .voxlets output for each job"
+        );
+    }
+    Ok(jobs)
+}
+
 fn main() -> Result<()> {
-    let a = Args::parse();
-    ensure!(
-        a.input != a.output && a.output.extension().is_some_and(|e| e == "voxlets"),
-        "choose a separate .voxlets output"
-    );
+    let jobs = jobs(Args::parse())?;
+    let mut gpu = None;
+    for a in &jobs {
+        if jobs.len() > 1 {
+            println!("Baking {} to {}", a.input.display(), a.output.display());
+        }
+        bake_job(a, &mut gpu)?;
+    }
+    Ok(())
+}
+
+fn bake_job(a: &Args, shared: &mut Option<GpuBaker>) -> Result<()> {
     let card = a.input.extension().is_some_and(|ext| ext == "json");
     let config = if let Some(path) = &a.config {
         ensure!(path != &a.output, "choose a separate output file");
@@ -227,7 +282,11 @@ fn main() -> Result<()> {
         },
         ..BakeTags::default()
     };
-    let source = if card { cards(&a)? } else { tree(&a.input)? };
+    let source = if card {
+        cards(a)?
+    } else {
+        tree(&a.input, options.resolve(Some("wood")).is_some())?
+    };
     let plan = options.prepare(&source, &tags)?;
     drop(source);
     if a.cut_scores {
@@ -246,28 +305,12 @@ fn main() -> Result<()> {
         plan.fit(),
         start.elapsed().as_secs_f32()
     );
-    let gpu = if a.gpu {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-        println!("GPU {}", adapter.get_info().name);
-        // Whole trees can exceed wgpu's portable 128 MiB binding limit.
-        // Request just the adapter's buffer limits, keeping the other defaults.
-        let supported = adapter.limits();
-        let device = wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits {
-                max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
-                max_buffer_size: supported.max_buffer_size,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let (d, q) = pollster::block_on(adapter.request_device(&device))?;
-        Some(GpuBaker::new(&d, &q)?)
-    } else {
-        None
-    };
+    if a.gpu && shared.is_none() {
+        *shared = Some(init_gpu()?);
+    }
+    let gpu = shared.as_ref().filter(|_| a.gpu);
     let now = Instant::now();
-    let asset = match &gpu {
+    let asset = match gpu {
         Some(b) => plan.bake_gpu(b)?,
         None => plan.bake()?,
     };
@@ -346,6 +389,39 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_recipes_and_outputs() {
+        let batch = |other: &str| {
+            Args::try_parse_from([
+                "bake",
+                "a.glb",
+                "a.voxlets",
+                "--gpu",
+                "--edges",
+                "0.1",
+                "--next",
+                "b.glb",
+                other,
+                "--edges",
+                "0.2,0.4",
+                "--next",
+                "c.json",
+                "c.voxlets",
+                "--gpu",
+                "--edges",
+                "0.05",
+                "--bilinear",
+            ])
+            .unwrap()
+        };
+        let j = jobs(batch("b.voxlets")).unwrap();
+        assert_eq!(j.len(), 3);
+        assert!(j[0].gpu && !j[1].gpu && j[2].gpu);
+        assert_eq!(j[1].edges.as_deref(), Some([0.2, 0.4].as_slice()));
+        assert!(j[2].bilinear && !j[0].bilinear);
+        assert!(jobs(batch("a.voxlets")).is_err());
+    }
 
     #[test]
     fn recipe_and_cli_precedence() {
