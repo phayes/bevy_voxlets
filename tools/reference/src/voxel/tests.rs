@@ -145,7 +145,7 @@ fn empty_grid_and_uniform_slab_share_the_camera_traversal() {
     close(t, 0.5);
 }
 
-use super::field::Field;
+use super::field::{Field, Storage};
 
 #[test]
 fn fitted_axial_layers_drop_correlations_exactly_as_predicted() {
@@ -179,7 +179,7 @@ fn integrated_slab_depth_and_transmission_survive_clipping_and_subdivision() {
         for rate in [0., 1e-7_f32, 0.5, 1000.] {
             let f = Field {
                 grid,
-                data: vec![(rate, 0.25); grid.len()],
+                data: Storage::Dense(vec![(rate, 0.25); grid.len()]),
             };
             let (p, _) = f.integrate(ray, |_| {});
             let tau = 0.75 * f64::from(rate);
@@ -275,7 +275,7 @@ fn fixed_line_and_budget_survive_translation_clipping_and_subdivision() {
     );
     let f = |n| Field {
         grid: unit(n),
-        data: vec![(1.5_f32, 0.3); unit(n).len()],
+        data: Storage::Dense(vec![(1.5_f32, 0.3); unit(n).len()]),
     };
     let (single, many) = (f(1), f(11));
     for key in 0..1024 {
@@ -291,5 +291,120 @@ fn fixed_line_and_budget_survive_translation_clipping_and_subdivision() {
             }
             _ => panic!("inconsistent subdivision"),
         }
+    }
+}
+
+use super::{
+    bake::{Cell, Observations},
+    mask::Mask,
+};
+#[test]
+fn compact_rank_across_word_and_block_boundaries() {
+    let grid = unit(8);
+    let spec = Spec {
+        grid,
+        samples: 2,
+        seed: 1,
+    };
+    let mut obs = Observations {
+        spec,
+        cells: vec![Cell::default(); grid.len()],
+    };
+    for (p, rear) in [
+        ([0, 0, 0], 0),
+        ([3, 3, 1], 6),
+        ([0, 0, 2], 0),
+        ([3, 3, 3], 6),
+        ([4, 0, 0], 0),
+        ([7, 7, 7], 6),
+    ] {
+        obs.cells[grid.index(p.into())] = Cell {
+            count: UVec3::splat(2),
+            rear,
+        };
+    }
+    let m = Mask::new(&obs, None).unwrap();
+    assert_eq!(m.bytes(), 12 * 8 + 6 * 4);
+    for (i, c) in obs.cells.iter().enumerate() {
+        let expected = if c.count.x == 0 {
+            None
+        } else if c.rear == 0 {
+            Some(Layer::Foliage)
+        } else {
+            Some(Layer::Rear)
+        };
+        assert_eq!(m.material(grid.coords(i)), expected);
+    }
+    let ray = Ray {
+        origin: DVec3::new(0.01, 0.01, 2.),
+        direction: -DVec3::Z,
+        far: 4.,
+    };
+    assert!(matches!(
+        m.trace(ray),
+        (
+            Sample::Surface {
+                layer: Layer::Foliage,
+                depth: 1.625
+            },
+            6
+        )
+    ));
+    assert!(matches!(m.trace(Ray { far: 1.625, ..ray }).0, Sample::Sky));
+}
+
+#[test]
+fn frozen_threshold_uses_one_draw_per_cell_and_no_runtime_noise() {
+    let grid = unit(16);
+    let spec = Spec {
+        grid,
+        samples: 2,
+        seed: 1,
+    };
+    let obs = Observations {
+        spec,
+        cells: vec![
+            Cell {
+                count: UVec3::ONE,
+                rear: 0
+            };
+            grid.len()
+        ],
+    };
+    let a = Mask::new(&obs, Some(27)).unwrap();
+    let b = Mask::new(&obs, Some(27)).unwrap();
+    let c = Mask::new(&obs, Some(28)).unwrap();
+    assert_eq!(Mask::new(&obs, None).unwrap().occupied(), 0);
+    assert!((900..1150).contains(&a.occupied()));
+    let material = |m: &Mask| {
+        (0..grid.len())
+            .map(|i| m.material(grid.coords(i)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(material(&a), material(&b));
+    assert_ne!(material(&a), material(&c));
+}
+
+#[test]
+fn pack_preserves_fitted_coefficients_and_empty_voxels() {
+    let grid = unit(8);
+    let spec = Spec {
+        grid,
+        samples: 2,
+        seed: 42,
+    };
+    let mut obs = Observations {
+        spec,
+        cells: vec![Cell::default(); grid.len()],
+    };
+    for (i, c) in obs.cells.iter_mut().enumerate().step_by(7) {
+        c.count = UVec3::new((i % 5) as u32, 1, 4);
+        c.rear = (i % 6) as u32;
+    }
+    let dense = Field::<f32>::new(&obs);
+    let packed = Field::<f32>::sparse(&obs).unwrap();
+    assert_eq!(packed.bytes(), 12 * 8 + 8 * 512_usize.div_ceil(7));
+    for i in 0..grid.len() {
+        assert_eq!(dense.cell(i), packed.cell(i));
     }
 }

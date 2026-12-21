@@ -3,6 +3,7 @@
 use super::{
     bake::{Cell, Observations, Spec},
     grid::Lattice,
+    mask::Packed,
 };
 use crate::{
     film::{Coverage, Pixel},
@@ -11,7 +12,7 @@ use crate::{
 use glam::DVec3;
 use serde::Serialize;
 
-pub trait Rate: Copy + Sync {
+pub trait Rate: Copy + Sync + Default {
     fn fit(cell: Cell, spec: Spec) -> Self;
     fn per_metre(self, direction: DVec3) -> f64;
 }
@@ -55,9 +56,14 @@ impl Rate for [f32; 3] {
 pub fn rear_fraction(c: Cell) -> f32 {
     c.rear as f32 / c.count.element_sum().max(1) as f32
 }
+pub enum Storage<K> {
+    Dense(Vec<(K, f32)>),
+    Sparse(Packed<(K, f32)>),
+}
+
 pub struct Field<K> {
     pub grid: Lattice,
-    pub data: Vec<(K, f32)>,
+    pub data: Storage<K>,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,16 +89,36 @@ impl<K: Rate> Field<K> {
     pub fn new(obs: &Observations) -> Self {
         Self {
             grid: obs.spec.grid,
-            data: obs
-                .cells
-                .iter()
-                .map(|&c| (K::fit(c, obs.spec), rear_fraction(c)))
-                .collect(),
+            data: Storage::Dense(
+                obs.cells
+                    .iter()
+                    .map(|&c| (K::fit(c, obs.spec), rear_fraction(c)))
+                    .collect(),
+            ),
+        }
+    }
+
+    pub fn sparse(obs: &Observations) -> anyhow::Result<Self> {
+        let grid = obs.spec.grid;
+        let data = Storage::Sparse(Packed::build(grid, |i| {
+            let c = obs.cells[i];
+            (c.count != glam::UVec3::ZERO).then(|| (K::fit(c, obs.spec), rear_fraction(c)))
+        })?);
+        Ok(Self { grid, data })
+    }
+
+    pub fn cell(&self, i: usize) -> (K, f32) {
+        match &self.data {
+            Storage::Dense(data) => data[i],
+            Storage::Sparse(data) => data.get(self.grid.coords(i)).unwrap_or_default(),
         }
     }
 
     pub fn bytes(&self) -> usize {
-        std::mem::size_of_val(&self.data[..])
+        match &self.data {
+            Storage::Dense(data) => size_of_val(&data[..]),
+            Storage::Sparse(data) => data.bytes(),
+        }
     }
 
     /// ray.far may be a nearer opaque surface. The remaining transmission
@@ -104,7 +130,7 @@ impl<K: Rate> Field<K> {
         let mut c = Coverage::default();
         self.grid.walk(ray, |i, a, b| {
             steps += 1;
-            let (k, rear) = self.data[i];
+            let (k, rear) = self.cell(i);
             let rate = k.per_metre(ray.direction);
             if rate > 0. {
                 let tau = rate * (b - a);

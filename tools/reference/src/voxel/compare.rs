@@ -3,6 +3,7 @@ use super::stochastic::varying;
 use super::{
     bake::Observations,
     field::{Field, Rate},
+    mask::Mask,
 };
 use crate::{
     capture,
@@ -34,6 +35,9 @@ pub struct Compare {
     /// Also emit the complete first-hit density for each integrated ray.
     #[arg(long)]
     distributions: bool,
+    /// Also render a losslessly packed scalar field and check every pixel.
+    #[arg(long)]
+    sparse: bool,
     #[arg(long, default_value_t = 17)]
     seed: u32,
 }
@@ -309,6 +313,25 @@ impl Compare {
         c["vs_integral"] = metrics(&random, &integral);
         report["seed"] = json!(self.seed);
         report["methods"] = json!({"scalar":a,"axial":b,"random":c});
+        if self.sparse {
+            let sparse = Field::<f32>::sparse(&obs)?;
+            let (replay, m) = run.integrated("sparse", &sparse, self.distributions)?;
+            ensure!(
+                replay.pixels.iter().zip(&integral.pixels).all(|(a, b)| {
+                    a.coverage.channels() == b.coverage.channels()
+                        && a.mean_hit_depth == b.mean_hit_depth
+                }),
+                "sparse replay changed the result"
+            );
+            report["methods"]["sparse"] = m;
+        }
+        for (name, seed) in [("cutoff", None), ("hashed", Some(self.seed))] {
+            let mask = Mask::new(&obs, seed)?;
+            let (_, mut result) = run.render(name, mask.bytes(), |ray, _| mask.trace(ray))?;
+            result["occupied"] = json!(mask.occupied());
+            result["mask_seed"] = json!(seed);
+            report["methods"][name] = result;
+        }
         capture::save_json(&self.out.join("comparison.json"), &report)
     }
 }

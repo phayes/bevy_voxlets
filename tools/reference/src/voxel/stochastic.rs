@@ -32,7 +32,7 @@ impl<K: Rate> Field<K> {
         let mut steps = 0;
         self.grid.walk(ray, |id, a, b| {
             steps += 1;
-            let (k, rear) = self.data[id];
+            let (k, rear) = self.cell(id);
             let rate = k.per_metre(ray.direction);
             let tau = rate * (b - a);
             if budget < tau {
