@@ -64,3 +64,13 @@ version = "0.18"
 [dev-dependencies.clap]
 version = "4"
 features = ["derive"]
+
+[dev-dependencies.half]
+workspace = true
+
+[dev-dependencies.sha2]
+version = "0.10"
+
+[[example]]
+name = "ridge"
+required-features = ["gpu-bake"]

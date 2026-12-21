@@ -1,7 +1,4 @@
-use super::{
-    Args, rami, sway,
-    terrain::{Sequence, height, trail},
-};
+use super::{Args, rami, stand::layout, sway};
 use anyhow::{Context, Result, ensure};
 use bevy::prelude::{
     Assets, ChildOf, Color, Entity, Handle, Mat4, Mesh, Mesh3d, MeshMaterial3d, Quat,
@@ -111,46 +108,6 @@ impl Tree {
         outside == 0
     }
 }
-struct Placement {
-    x: f32,
-    s: f32,
-    scale: f32,
-    pine: bool,
-    yaw: f32,
-}
-
-fn layout() -> Vec<Placement> {
-    let mut trees = vec![];
-    let mut rng = Sequence::new(231877);
-    // Jittered cross-slope transects leave an open strip for the trail.
-    for (row, n) in [3, 5, 6, 6, 6, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17]
-        .into_iter()
-        .enumerate()
-    {
-        let depth = 5. + row as f32 * 8.4;
-        for i in 0..n {
-            let s = depth + 5.6 * (rng.next() - 0.5);
-            let mut x = (i as f32 - 0.5 * (n - 1) as f32 + 0.74 * (rng.next() - 0.5)) * 7.35;
-            if s < 40. && (x - trail(s)).abs() < 3.7 {
-                x = trail(s) + if row % 2 == 0 { 4.1 } else { -4.1 };
-            }
-            let pine = s > 82. && rng.next() < 0.68;
-            let scale = if pine {
-                0.88 + 0.26 * rng.next()
-            } else {
-                0.69 + 0.36 * rng.next()
-            };
-            trees.push(Placement {
-                x,
-                s,
-                scale,
-                pine,
-                yaw: rng.next() * std::f32::consts::TAU,
-            });
-        }
-    }
-    trees
-}
 pub fn spawn(w: &mut World, a: &Args, camera: Entity) -> Result<Vec<Tree>> {
     let linden = species(w, a, false)?;
     let pine = species(w, a, true)?;
@@ -173,24 +130,13 @@ pub fn spawn(w: &mut World, a: &Args, camera: Entity) -> Result<Vec<Tree>> {
     let mut trees = vec![];
     let mut pines = 0;
     for (i, point) in layout().into_iter().enumerate() {
-        let Placement {
-            x,
-            s,
-            scale,
-            pine: is_pine,
-            yaw,
-        } = point;
-        let specimen = if is_pine {
+        let specimen = if point.pine {
             pines += 1;
             &pine
         } else {
             &linden
         };
-        // Vary crown width through the same affine transform as the wood.
-        let spread = 1.21 + 0.19 * (yaw * 5.).cos();
-        let placement = Transform::from_xyz(x, height(x, s) - 0.32, -s)
-            .with_rotation(Quat::from_rotation_y(yaw))
-            .with_scale(Vec3::new(spread, 1., spread) * scale);
+        let placement = point.transform();
         let (joint, tip) = sway::spawn(w, placement);
         let mut vox = Voxlet::new(specimen.field.clone());
         vox.seed = Some(101 + i as u32);
@@ -227,16 +173,4 @@ pub fn spawn(w: &mut World, a: &Args, camera: Entity) -> Result<Vec<Tree>> {
         trees.len() - pines
     );
     Ok(trees)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn pine_line_stays_distant() {
-        let stand = layout();
-        assert!(stand.iter().any(|p| p.pine));
-        assert!(stand.iter().any(|p| !p.pine && p.s < 12.));
-        assert!(stand.iter().filter(|p| p.pine).all(|p| p.s > 82.));
-    }
 }

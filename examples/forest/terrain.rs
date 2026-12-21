@@ -1,5 +1,5 @@
-//! A deterministic ridge walk. All terrain, stones and ground cover are
-//! ordinary opaque Bevy meshes, present in both halves of the measurement.
+//! Deterministic ground cover shared by the forest benchmark and ridge demo.
+//! The benchmark keeps all four surfaces as ordinary opaque Bevy meshes.
 use bevy::{asset::RenderAssetUsages, mesh::Indices, prelude::*};
 
 pub struct Sequence(u32);
@@ -7,7 +7,7 @@ impl Sequence {
     pub fn new(seed: u32) -> Self {
         Self(seed)
     }
-    pub fn next(&mut self) -> f32 {
+    pub(crate) fn next(&mut self) -> f32 {
         self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
         (self.0 >> 8) as f32 / 16777216.
     }
@@ -35,17 +35,22 @@ pub fn height(x: f32, s: f32) -> f32 {
 }
 
 #[derive(Default)]
-struct Surface {
-    positions: Vec<[f32; 3]>,
-    colors: Vec<[f32; 4]>,
-    indices: Vec<u32>,
+pub struct Surface {
+    // Independent tufts, shrubs or outcrops. No triangle spans a boundary.
+    pub ends: Vec<(usize, usize)>,
+    pub positions: Vec<[f32; 3]>,
+    pub colors: Vec<[f32; 4]>,
+    pub indices: Vec<u32>,
 }
 impl Surface {
-    fn add(&mut self, pos: Vec3, albedo: Vec3) {
+    fn finish_part(&mut self) {
+        self.ends.push((self.positions.len(), self.indices.len()));
+    }
+    pub fn add(&mut self, pos: Vec3, albedo: Vec3) {
         self.positions.push(pos.to_array());
         self.colors.push(albedo.extend(1.).to_array());
     }
-    fn spawn(self, w: &mut World, mat: &Handle<StandardMaterial>) {
+    pub fn mesh(self) -> Mesh {
         let mut m = Mesh::new(
             wgpu::PrimitiveTopology::TriangleList,
             RenderAssetUsages::default(),
@@ -54,14 +59,14 @@ impl Surface {
         m.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
         m.insert_indices(Indices::U32(self.indices));
         m.compute_smooth_normals();
-        let h = w.resource_mut::<Assets<Mesh>>().add(m);
-        w.spawn((Mesh3d(h), MeshMaterial3d(mat.clone())));
+        m
     }
 }
-fn ground(w: &mut World, mat: &Handle<StandardMaterial>, rng: &mut Sequence) {
+pub const GROUND_STEPS: u32 = 400;
+fn ground(rng: &mut Sequence) -> Surface {
     // Spend the triangles near the track. Adjacent strips share vertices.
     let mut surface = Surface::default();
-    const N: u32 = 400;
+    const N: u32 = GROUND_STEPS;
     for j in 0..=N {
         let t = j as f32 / N as f32;
         let s = -10. + 65. * t + 173. * t.powi(4);
@@ -86,10 +91,10 @@ fn ground(w: &mut World, mat: &Handle<StandardMaterial>, rng: &mut Sequence) {
             }
         }
     }
-    surface.spawn(w, mat);
+    surface
 }
 
-fn cover(w: &mut World, mat: &Handle<StandardMaterial>, rng: &mut Sequence) {
+fn cover(rng: &mut Sequence) -> Surface {
     let mut grass = Surface::default();
     for _ in 0..22400 {
         let s = 50. * rng.next() - 5.;
@@ -113,8 +118,9 @@ fn cover(w: &mut World, mat: &Handle<StandardMaterial>, rng: &mut Sequence) {
             grass.add(tip, shade * 1.2);
             grass.indices.extend([k, k + 1, k + 2]);
         }
+        grass.finish_part();
     }
-    grass.spawn(w, mat);
+    grass
 }
 pub fn spawn(w: &mut World) {
     let mat = w
@@ -125,10 +131,23 @@ pub fn spawn(w: &mut World) {
             perceptual_roughness: 0.98,
             ..default()
         });
+    for surface in surfaces() {
+        let h = w.resource_mut::<Assets<Mesh>>().add(surface.mesh());
+        w.spawn((Mesh3d(h), MeshMaterial3d(mat.clone())));
+    }
+}
+
+pub fn surfaces() -> [Surface; 4] {
     let mut rng = Sequence::new(358);
-    ground(w, &mat, &mut rng);
-    cover(w, &mat, &mut rng);
-    understorey(w, &mat, &mut rng);
+    [
+        ground(&mut rng),
+        cover(&mut rng),
+        understorey(&mut rng),
+        outcrops(&mut rng),
+    ]
+}
+
+fn outcrops(rng: &mut Sequence) -> Surface {
     // Broken sandstone outcrops, with clusters of scree at the track edge.
     let mut stone = Surface::default();
     for (x, s, r) in [
@@ -181,13 +200,14 @@ pub fn spawn(w: &mut World) {
                 }
             }
         }
+        stone.finish_part();
     }
-    stone.spawn(w, &mat);
+    stone
 }
 
 // Clumps of shrubs break up the bare space below the mature crowns.
 // Small, two-sided leaf blades make perforated foreground occluders.
-fn understorey(w: &mut World, mat: &Handle<StandardMaterial>, rng: &mut Sequence) {
+fn understorey(rng: &mut Sequence) -> Surface {
     let mut brush = Surface::default();
     for clump in 0..680 {
         let s = if clump < 120 {
@@ -234,6 +254,7 @@ fn understorey(w: &mut World, mat: &Handle<StandardMaterial>, rng: &mut Sequence
                 brush.indices.extend([k, k + 1, k + 2, k + 1, k + 3, k + 2]);
             }
         }
+        brush.finish_part();
     }
-    brush.spawn(w, mat);
+    brush
 }

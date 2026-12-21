@@ -13,14 +13,61 @@ targets desktop deferred cameras with TAA. It has no meshlet dependency.
 
 ## Run the examples
 
-Start with [`tree`](examples/tree/main.rs). It uses the production plugin
-to switch between full geometry and voxels while keeping the trunk and
-branches visible. On a fresh checkout, [bake the trees](#bake-the-trees)
-first. The [GPU check](#gpu-check) works without external assets.
+Start with [`ridge`](examples/ridge/main.rs) to see a complete scene switch
+between geometry and voxels. Use [`tree`](examples/tree/main.rs) to inspect
+one crown with persistent wood, or [`forest`](examples/forest/main.rs) to
+replay the original depth-clipping experiment. The [GPU check](#gpu-check)
+works without external assets.
+
+### Ridge trail · whole-scene LOD
+
+Run from the repository root. On a fresh checkout, download the two
+[RAMI archives and build the GLBs](docs/test-assets.md#rebuild-the-pair) first.
+
+```sh
+cargo run --release --locked --features gpu-bake --example ridge
+```
+
+The camera follows a 29 m trail. Pause beside an outcrop and press **V**
+to inspect the same shot with every source mesh hidden. Press **V** again
+for automatic LOD. The panel counts placements whose bounds intersect the
+view before occlusion. A fading placement shares pixels between its
+mesh and Voxlets.
+
+| Controls | Action |
+| --- | --- |
+| Space · Left / Right | Pause motion · scrub the trail |
+| Left drag · WASD · Q / E · Shift | Look · fly · descend / ascend · move faster |
+| O · P · R | Jump to the overlook · visit the pine stand · resume the trail |
+| V · [ and ] | Toggle all voxels · adjust the projected voxel size at handoff |
+| H · Esc | Hide the panel · exit |
+
+Both the near mesh and the far field include **trunks, branches, leaf
+stalks, twigs, leaves and needles**. Shrubs with stems, grass, rocks with
+scree and the ground also fade to voxels. In total there are 92 lindens,
+63 pines, 213 shrub patches, 100 grass patches, six rock groups and 280
+terrain tiles. Pine shoots load near the camera. A close pine can draw
+125 million needle triangles, so expect slower frames in the stand.
+
+The first launch bakes trees, rocks and cover with the WESL GPU baker
+and caches the fields under `bakes/ridge/`. A small GPU storage binding
+limit can put a tree bake on the CPU. The demo samples the coloured hill
+directly into three aligned voxel levels at startup. It increases opacity
+for solid rock and dense bark cells. Forcing voxels at arm's length makes
+the 25 cm terrain cells and 6.25 cm rock cells easy to see.
+
+```sh
+cargo run --release --locked --features gpu-bake --example ridge -- --bake-only
+cargo run --release --locked --features gpu-bake --example ridge -- --overlook
+cargo run --release --locked --features gpu-bake --example ridge -- --at 0.61 --paused
+cargo run --release --locked --features gpu-bake --example ridge -- --pine --voxels
+cargo run --release --locked --features gpu-bake --example ridge -- --no-hud --capture bakes/ridge.png
+```
 
 ### Interactive tree viewer
 
-Run from the repository root. The default is the RAMI linden.
+On a fresh checkout, [bake the trees](#bake-the-trees) first. Run from the
+repository root. The default is the RAMI linden.
 
 ```sh
 cargo run --release --locked --example tree
