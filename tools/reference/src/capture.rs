@@ -116,12 +116,17 @@ pub fn comparison(path: &Path, frame: &Frame, exact: &[f64]) -> Result<Value> {
     ensure!(exact.len() == frame.pixels.len(), "reference size mismatch");
     let mut image = vec![0; 9 * exact.len()];
     let (mut signed, mut absolute, mut worst) = (0., 0., 0_f64);
+    let (mut squared, mut location) = (0., 0);
     for (i, (&target, p)) in exact.iter().zip(&frame.pixels).enumerate() {
         let observed = p.coverage.sky;
         let diff = 100. * (observed - target);
         signed += diff;
         absolute += diff.abs();
-        worst = worst.max(diff.abs());
+        squared += diff * diff;
+        if diff.abs() > worst {
+            worst = diff.abs();
+            location = i;
+        }
         let offset = (i / w * 3 * w + i % w) * 3;
         let intensity = (diff.abs() * 127.5).round() as u8;
         let heat = if diff > 0. {
@@ -146,5 +151,7 @@ pub fn comparison(path: &Path, frame: &Frame, exact: &[f64]) -> Result<Value> {
         "signed_pp": signed / exact.len() as f64,
         "mean_absolute_pp": absolute / exact.len() as f64,
         "max_absolute_pp": worst,
+        "rms_pp":(squared/exact.len() as f64).sqrt(),
+        "worst_pixel":{"x":location%w,"y":location/w,"reference_sky":exact[location],"candidate_sky":frame.pixels[location].coverage.sky},
     }))
 }

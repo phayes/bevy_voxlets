@@ -2,11 +2,11 @@
 //! evaluated in any order, but sums within and across pixels are deterministic.
 use glam::DVec3;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ray::Ray;
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Camera {
     pub eye: DVec3,
     pub direction: DVec3,
@@ -26,7 +26,7 @@ impl Camera {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Grid {
     pub width: u32,
     pub height: u32,
@@ -49,6 +49,7 @@ pub enum Layer {
 #[derive(Debug, Clone, Copy)]
 pub enum Sample {
     Sky,
+    Weighted(Pixel),
     Surface {
         layer: Layer,
         depth: f64,
@@ -80,26 +81,38 @@ pub struct Pixel {
 }
 
 #[derive(Default)]
-struct Accumulator {
+pub struct Accumulator {
     sky: f64,
     foliage: f64,
-    rear: u64,
-    wood: u64,
+    rear: f64,
+    wood: f64,
     depth: f64,
-    surfaces: u64,
+    surfaces: f64,
 }
 
 impl Accumulator {
-    fn add(&mut self, sample: Sample) {
+    pub fn add(&mut self, sample: Sample) {
         match sample {
             Sample::Sky => self.sky += 1.0,
+            Sample::Weighted(pixel) => {
+                let c = pixel.coverage;
+                self.sky += c.sky;
+                self.foliage += c.foliage;
+                self.rear += c.rear;
+                self.wood += c.wood;
+                if let Some(d) = pixel.mean_hit_depth {
+                    let weight = c.foliage + c.rear + c.wood;
+                    self.depth += d * weight;
+                    self.surfaces += weight;
+                }
+            }
             Sample::Surface { layer, depth } => {
                 match layer {
                     Layer::Foliage => self.foliage += 1.0,
-                    Layer::Rear => self.rear += 1,
-                    Layer::Wood => self.wood += 1,
+                    Layer::Rear => self.rear += 1.,
+                    Layer::Wood => self.wood += 1.,
                 }
-                self.surfaces += 1;
+                self.surfaces += 1.;
                 self.depth += depth;
             }
             Sample::Slab { transmittance } => {
@@ -109,16 +122,16 @@ impl Accumulator {
         }
     }
 
-    fn finish(self, count: u64) -> Pixel {
+    pub fn finish(self, count: u64) -> Pixel {
         let n = count as f64;
         Pixel {
             coverage: Coverage {
                 sky: self.sky / n,
                 foliage: self.foliage / n,
-                rear: self.rear as f64 / n,
-                wood: self.wood as f64 / n,
+                rear: self.rear / n,
+                wood: self.wood / n,
             },
-            mean_hit_depth: (self.surfaces > 0).then(|| self.depth / self.surfaces as f64),
+            mean_hit_depth: (self.surfaces > 0.).then(|| self.depth / self.surfaces),
         }
     }
 }
@@ -148,6 +161,16 @@ impl Frame {
 }
 
 pub fn render(grid: Grid, camera: Camera, trace: impl Fn(Ray) -> Sample + Sync) -> Frame {
+    render_indexed(grid, camera, |ray, _| (trace(ray), 0)).0
+}
+
+/// Sample indices are invariant under work scheduling. The second return
+/// value counts actual voxel intervals visited, including empty space.
+pub fn render_indexed(
+    grid: Grid,
+    camera: Camera,
+    trace: impl Fn(Ray, u64) -> (Sample, u32) + Sync,
+) -> (Frame, u64) {
     let Grid {
         width,
         height,
@@ -155,21 +178,28 @@ pub fn render(grid: Grid, camera: Camera, trace: impl Fn(Ray) -> Sample + Sync) 
     } = grid;
     assert!(width > 0 && height > 0 && n > 0);
     let mut pixels = vec![Pixel::default(); width as usize * height as usize];
-    pixels
+    let steps = pixels
         .par_chunks_mut(width as usize)
         .enumerate()
-        .for_each(|(y, row)| {
+        .map(|(y, row)| {
+            let mut visits = 0_u64;
+            let mut index = y as u64 * u64::from(width) * u64::from(n).pow(2);
             for (x, pixel) in row.iter_mut().enumerate() {
                 let mut sum = Accumulator::default();
                 for j in 0..n {
                     let v = (y as f64 + (j as f64 + 0.5) / n as f64) / height as f64;
                     for i in 0..n {
                         let u = (x as f64 + (i as f64 + 0.5) / n as f64) / width as f64;
-                        sum.add(trace(camera.ray(u, v)));
+                        let (s, count) = trace(camera.ray(u, v), index);
+                        sum.add(s);
+                        visits += u64::from(count);
+                        index += 1;
                     }
                 }
                 *pixel = sum.finish(u64::from(n).pow(2));
             }
-        });
-    Frame { grid, pixels }
+            visits
+        })
+        .sum();
+    (Frame { grid, pixels }, steps)
 }

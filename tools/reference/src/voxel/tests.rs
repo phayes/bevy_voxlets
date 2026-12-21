@@ -144,3 +144,76 @@ fn empty_grid_and_uniform_slab_share_the_camera_traversal() {
     });
     close(t, 0.5);
 }
+
+use super::field::Field;
+
+#[test]
+fn fitted_axial_layers_drop_correlations_exactly_as_predicted() {
+    for case in [Case::Aligned, Case::Independent, Case::Complementary] {
+        let (obs, _) = layers().collect(&case.scene(), std::io::sink()).unwrap();
+        let field = Field::<[f32; 3]>::new(&obs);
+        let mut bins = vec![];
+        let ray = analytic::CAMERA.ray(0.5, 0.5);
+        let (pixel, steps) = field.integrate(ray, |b| bins.push(b));
+        assert_eq!(steps, 2);
+        assert_eq!(bins.len(), 2);
+        assert!((pixel.coverage.sky - 0.25).abs() < 1e-8);
+        assert!((pixel.coverage.foliage - 0.5).abs() < 1e-8);
+        assert!((pixel.coverage.rear - 0.25).abs() < 1e-8);
+        close(bins[0].probability, pixel.coverage.foliage);
+        close(bins[1].probability, pixel.coverage.rear);
+        let (scalar, _) = Field::<f32>::new(&obs).integrate(ray, |_| {});
+        assert!((scalar.coverage.sky - 25. / 36.).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn integrated_slab_depth_and_transmission_survive_clipping_and_subdivision() {
+    let ray = Ray {
+        origin: DVec3::new(-0.1, 0.12, 0.55),
+        direction: DVec3::X,
+        far: 0.85,
+    };
+    for n in [1, 2, 7, 31] {
+        let grid = unit(n);
+        for rate in [0., 1e-7_f32, 0.5, 1000.] {
+            let f = Field {
+                grid,
+                data: vec![(rate, 0.25); grid.len()],
+            };
+            let (p, _) = f.integrate(ray, |_| {});
+            let tau = 0.75 * f64::from(rate);
+            close(p.coverage.sky, (-tau).exp());
+            close(p.coverage.rear, 0.25 * (1. - p.coverage.sky));
+            if rate == 0. {
+                assert_eq!(p.mean_hit_depth, None);
+            } else {
+                let m = if tau < 1e-6 {
+                    0.5 - tau / 12.
+                } else {
+                    1. / tau - 1. / tau.exp_m1()
+                };
+                close(p.mean_hit_depth.unwrap(), 0.1 + 0.75 * m);
+            }
+        }
+    }
+}
+
+#[test]
+fn weighted_depth_counts_only_hit_mass() {
+    use crate::film::{Accumulator, Coverage, Pixel, Sample};
+    let mut sum = Accumulator::default();
+    for (sky, d) in [(0.25, 1.), (0.75, 3.), (1., 0.)] {
+        sum.add(Sample::Weighted(Pixel {
+            coverage: Coverage {
+                sky,
+                foliage: 1. - sky,
+                ..Default::default()
+            },
+            mean_hit_depth: (sky < 1.).then_some(d),
+        }));
+    }
+    let p = sum.finish(3);
+    close(p.coverage.sky, 2. / 3.);
+    close(p.mean_hit_depth.unwrap(), 1.5);
+}

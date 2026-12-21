@@ -25,6 +25,8 @@ struct Cli {
 enum Task {
     /// Bake uncompressed shared line observations from a RAMI GLB.
     Bake(voxel::bake::Bake),
+    /// Compare voxel reconstructions with a saved geometry capture.
+    Compare(voxel::compare::Compare),
     /// Render a controlled branch rotation with known projected cover.
     Branch {
         #[arg(long, default_value = "bakes/reference/branch")]
@@ -41,6 +43,7 @@ enum Task {
 
 fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
+        Task::Compare(args) => args.run(),
         Task::Bake(args) => args.run(),
         Task::Branch { out } => branch::run(&out),
         Task::Analytic { out } => analytic::run(&out),
