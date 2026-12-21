@@ -4,10 +4,9 @@
 leaves and needles become subpixel detail. Use voxels for distant foliage
 in a standalone Bevy plugin.
 
-**Next up.** Review [Stage 4](stage4.md) and set visual and performance
-targets for Stage 5. Keep sampled opaque hits and continuous integration.
-Evaluate continuous self-shadow separately. Preserve directional probes
-for cards. Frozen and threshold masks are controls.
+**Next up.** Implement the [Stage 5 decisions](stage5.md). Start with a shared
+voxel asset, CPU and WESL GPU bakers and independently moving instances.
+Validate the renderer against the continuous reference.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
@@ -16,7 +15,7 @@ for cards. Frozen and threshold masks are controls.
 | [2. Stochastic first hits](#2-stochastic-first-hits) | CPU review | [First hits and motion](experiments.md#2-stochastic-first-hits) |
 | [3. Fixed binary occupancy](#3-fixed-binary-occupancy) | CPU review | [Masks and storage](experiments.md#3-fixed-binary-occupancy) |
 | [4. Side-by-side Bevy evaluation](#4-side-by-side-bevy-evaluation) | Reviewed on Metal | [Lit comparison](stage4.md) · [GPU probe](gpu.md) · [Zoom reversal](experiments.md#4-zoom-reversal-control) |
-| [5. Production decision](#5-production-decision) | Open | — |
+| [5. Production decision](#5-production-decision) | Direction accepted | [Decisions and validation targets](stage5.md) |
 
 After each experiment, pause for review. Use the [review template](#review-template)
 to record the result, link it in the table, and update **Next up**. An
@@ -216,17 +215,20 @@ original alpha-masked mesh. This path stays independent of
 - [x] Explain how the candidate accepts masked foliage through the same
   bake inputs. Flag assumptions that every triangle is opaque or that the
   near renderer requires meshlets. Resolve these before fixing the format.
-- [ ] Choose the simplest approach meeting the agreed visual and performance
-  targets. A different shadow path is worth considering if its benefit
-  survives the combined cost. If none qualifies, record the next experiment
-  and keep the decision open.
-- [ ] Write down the chosen representation, camera and shadow algorithms,
+- [x] Lay out the [production choices and recommendations](stage5.md),
+  including tradeoffs and tests that could change the decision.
+- [x] Agree on the target renderer, reference scene, quality limits,
+  frame-time allocation and memory budget.
+- [ ] Verify independent instances against the summed extinction model.
+  Repeat the camera and shadow comparison at target resolution with
+  overlapping trees, rotated cards, filtered mips and the host's near LODs.
+- [ ] Validate sampled camera and shadow hits against the agreed targets.
+  Revisit continuous self-shadow if the benefit survives the combined cost.
+- [x] Write down the chosen representation, camera and shadow algorithms,
   alternatives rejected, remaining risks and evidence that would reopen the
   decision. Retain the reference scenes as regression tests.
 
-After the decision, plan the production bake format, compression, brick
-layout, streaming, mesh-to-voxel transitions and long-term Bevy integration.
-These choices stay open during prototyping.
+Keep the reference and lit lab runnable while implementing the standalone plugin.
 
 ## Review template
 

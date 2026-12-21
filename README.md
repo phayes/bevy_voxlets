@@ -18,6 +18,7 @@ gets a review before we choose a production implementation.
 - [Research notes and prior art](docs/ideas.md)
 - [Voxel bake, coverage, storage and transition results](docs/experiments.md)
 - [Stage 4 results and remaining options](docs/stage4.md)
+- [Stage 5 production decisions and targets](docs/stage5.md)
 - [Lit Bevy lab, card fixtures and local viewer](tools/stage4/README.md)
 - [Unlit Bevy GPU measurements](docs/gpu.md)
 - [Interactive coverage example](docs/coverage.html) (open locally in a browser)
@@ -72,5 +73,5 @@ cargo run --locked --manifest-path tools/stage4/Cargo.toml -- --specimen TICO5
 
 Keys 1–4 select geometry, continuous integration, sampled hits and frozen
 occupancy. See the [lab instructions](tools/stage4/README.md) for the full
-controls, optional inputs and headless replay. The [production decision](docs/roadmap.md#5-production-decision)
-is open.
+controls, optional inputs and headless replay. The [Stage 5 decisions](docs/stage5.md)
+set the implementation direction and validation targets.
