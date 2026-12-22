@@ -51,7 +51,7 @@ pub fn install(app: &mut App) {
 fn init(mut commands: Commands, device: Res<RenderDevice>) {
     let d = device.wgpu_device();
     let shader = d.create_shader_module(w::ShaderModuleDescriptor {
-        label: Some("Ridge · projection charts"),
+        label: Some("Ridge projection charts"),
         source: w::ShaderSource::Wgsl(DEFERRED_DRAW.into()),
     });
     let targets = [
@@ -164,14 +164,14 @@ fn draw(
         m[1] = frame.0;
     }
     let masks = d.create_buffer_init(&w::util::BufferInitDescriptor {
-        label: Some("Ridge · camera mask and material"),
+        label: Some("Ridge camera mask and material"),
         contents: bytemuck::cast_slice(&data),
         usage: w::BufferUsages::STORAGE,
     });
     let e = ctx.command_encoder();
     {
         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("Ridge · projection proxies"),
+            label: Some("Ridge projection proxies"),
             timestamp_writes: probe.as_ref().map(|t| t.stamp()),
             color_attachments: &[
                 Some(deferred.get_attachment()),
