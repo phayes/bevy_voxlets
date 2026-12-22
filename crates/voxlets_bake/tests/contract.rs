@@ -185,7 +185,9 @@ fn gpu_matches_cpu() {
                     for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
                         assert!(
                             (cpu.rate(c, axis) - device.rate(c, axis)).abs() < 0.01,
-                            "cell {c}, axis {axis}"
+                            "cell {c}, axis {axis}, {fit:?}: CPU {}, GPU {}",
+                            cpu.rate(c, axis),
+                            device.rate(c, axis)
                         );
                     }
                     if let Some(a) = cpu.record(c) {
@@ -403,7 +405,11 @@ fn gpu_dense_overflow_and_partial_blocks() {
         assert_eq!(cpu.occupied(), 1);
         assert_eq!(device.occupied(), 1);
         assert_eq!(device.record(UVec3::ZERO).unwrap()[0], 0xff00);
-        assert!((device.rate(UVec3::ZERO, Vec3::Z) - cpu.rate(UVec3::ZERO, Vec3::Z)).abs() < 0.002);
+        let [cpu, device] = [&cpu, &device].map(|level| level.rate(UVec3::ZERO, Vec3::Z));
+        assert!(
+            (device - cpu).abs() < 0.002,
+            "{samples} samples: CPU {cpu}, GPU {device}"
+        );
     }
     // Exercise a submission tail, upper padding, scalar and directional
     // scoring and both empty and occupied parents in the same dispatch.
