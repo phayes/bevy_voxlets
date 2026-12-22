@@ -283,7 +283,10 @@ impl Capture<'_> {
         let data = buf.slice(..).get_mapped_range()?;
         let c: [u32; 16] = bytemuck::pod_read_unaligned(&data[..64]);
         if !meshes.is_empty() {
-            ensure!(c[6] == 1 && c[11] == 0, "missing output")
+            ensure!(
+                c[1] == 1 && c[5] > 0 && c[6] == 0,
+                "the first mesh was not published: {c:?}"
+            )
         }
         let mut rgb = Vec::with_capacity((W * H * 3) as usize);
         for index in 0..(W * H) as usize {

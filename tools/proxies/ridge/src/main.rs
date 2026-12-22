@@ -84,6 +84,13 @@ struct Cli {
     /// Compare whole, progressive and sliced publication on the 2 m/2x2 recipe.
     #[arg(long,requires="timings",conflicts_with_all=["trace_study","projection_passes"])]
     schedule_study: bool,
+    /// Compare field bounds with 2 m cells and 2×2 texels per face.
+    /// Use `check` to count rays and compare meshes or `time` to measure GPU time.
+    #[arg(long,value_enum,requires="timings",conflicts_with_all=["trace_study","schedule_study","projection_passes"])]
+    bounds_study: Option<timing::BoundsStudy>,
+    /// Choose what to place at each tree location during --bounds-study.
+    #[arg(long, value_enum, default_value_t, requires = "bounds_study")]
+    bounds_scene: timing::BoundsScene,
 }
 
 fn main() -> Result<()> {
@@ -106,6 +113,7 @@ fn main() -> Result<()> {
     recipe.spacing = cli.spacing;
     recipe.batch = cli.schedule.capacity();
     recipe.reuse = source == Source::Queue;
+    recipe.bounds = bake::default_bounds(source);
     let streamed = cli.ridge.streaming.streamed;
     check_streamed(&cli)?;
     let mut app = ridge::scene(
@@ -126,6 +134,7 @@ fn main() -> Result<()> {
             cli.projection_passes,
             cli.trace_study,
             cli.schedule_study,
+            cli.bounds_study.map(|mode| (mode, cli.bounds_scene)),
         );
     }
     if let Some(dir) = cli.sweep {

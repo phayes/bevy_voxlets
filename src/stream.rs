@@ -415,6 +415,25 @@ impl VoxletAsset {
             Backing::Stream(s) => s.directory.levels()[level].grid,
         }
     }
+    /// Coordinates of the occupied cells in the coarsest mip, within the grid
+    /// that [`Self::grid`] returns for it. This needs no GPU data and works
+    /// for streamed assets, but it scans the whole mip on every call.
+    pub fn coarsest_cells(&self) -> Vec<UVec3> {
+        match &*self.0 {
+            Backing::Memory { data, .. } => data
+                .levels()
+                .last()
+                .expect("assets have at least one mip")
+                .occupied_cells(),
+            Backing::Stream(s) => s
+                .directory
+                .levels()
+                .last()
+                .expect("assets have at least one mip")
+                .occupied_cells(s.directory.layout(), &s.fallback)
+                .expect("checked when the asset was opened"),
+        }
+    }
     /// CPU memory held between frames, excluding allocator overhead.
     pub fn cpu_bytes(&self) -> usize {
         size_of::<Backing>()

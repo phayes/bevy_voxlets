@@ -14,6 +14,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use voxlets_core::encoding::Profile;
 use voxlets_proxies::{
     Mesh, Quality, Renderer, Resident, Target, Tile, View,
+    bounds::{self, Shape},
     paint::{Fit, Painter, Painting, Reservation, Settings},
 };
 use wgpu::{self as w, util::DeviceExt};
@@ -39,6 +40,10 @@ pub struct Recipe {
     pub reuse: bool,
     pub reserve: Reservation,
     pub pixels_per_unit: f32,
+    /// All placements of a field share its bounds. `None` checks the full grid.
+    pub bounds: Option<Shape>,
+    /// Count queued rays. Disable this extra GPU work when measuring bake time.
+    pub count_jobs: bool,
 }
 impl Recipe {
     pub fn new(pitch: f32, side: u32) -> Result<Self> {
@@ -56,6 +61,8 @@ impl Recipe {
             reuse: false,
             reserve: Reservation::Atomic,
             pixels_per_unit: 0.6,
+            bounds: None,
+            count_jobs: false,
         })
     }
     fn quality(self) -> Quality {
@@ -74,6 +81,13 @@ impl Recipe {
     }
 }
 
+/// Returns the default limits on the area a bake checks.
+/// Queued bakes use these limits to skip empty space around occupied cells.
+/// Other sources check the full grid.
+pub fn default_bounds(source: Source) -> Option<Shape> {
+    (source == Source::Queue).then_some(Shape { slabs: 2, boxes: 0 })
+}
+
 // Only the projection budget varies. The net and all fitted chart
 // locations remain identical within the study.
 pub fn budgets() -> Vec<(&'static str, Source, Recipe)> {
@@ -81,6 +95,7 @@ pub fn budgets() -> Vec<(&'static str, Source, Recipe)> {
     let queued = Recipe {
         batch: 7,
         reuse: true,
+        bounds: default_bounds(Source::Queue),
         ..reference
     };
     vec![
@@ -186,6 +201,28 @@ pub fn timing_cases(subgroups: bool) -> Vec<(&'static str, Source, Recipe)> {
         ]);
     }
     cases
+}
+
+/// Returns queued bake settings for comparing ways to skip empty space.
+/// `grid` and `repeat` both check the full grid to show how much results
+/// vary between identical runs. `slabs2` uses the [default bounds](default_bounds).
+pub fn bounds_cases() -> Vec<(&'static str, Recipe)> {
+    let queued = budgets()[1].2;
+    let shape = |slabs, boxes| Some(Shape { slabs, boxes });
+    [
+        ("grid", None),
+        ("repeat", None),
+        ("box", shape(0, 0)),
+        ("slabs2", shape(2, 0)),
+        ("slabs6", shape(6, 0)),
+        ("slabs10", shape(10, 0)),
+        ("boxes4", shape(0, 4)),
+        ("boxes8", shape(0, 8)),
+        ("boxes16", shape(0, 16)),
+        ("slabs6-boxes8", shape(6, 8)),
+    ]
+    .map(|(name, bounds)| (name, Recipe { bounds, ..queued }))
+    .into()
 }
 
 pub enum TargetView {
@@ -336,8 +373,16 @@ impl Baker {
                         blocks.extend_from_slice(field.words());
                         (start, field.fit(), Profile::new(data).occupied_bounds(i))
                     };
-                    entry.insert((levels.len(), fit, bbox));
-                    levels.push([start, 0]);
+                    let record = recipe.bounds.and_then(|shape| {
+                        bounds::record_cells(grid, &asset.coarsest_cells(), shape)
+                    });
+
+                    // The field's entry links to the bounds stored right after it.
+                    let index = levels.len();
+                    let link = record.as_ref().map_or(0, |_| index + 1);
+                    levels.push([start, bounds::with_record(0, link)]);
+                    levels.extend(record.into_iter().flatten());
+                    entry.insert((index, fit, bbox));
                 }
                 let (index, fit, bbox) = offsets[&id];
                 let (a, b) = bbox.ok_or_else(|| anyhow::anyhow!("empty coarsest field"))?;
@@ -465,6 +510,7 @@ impl Baker {
                 batch: self.recipe.batch,
                 spacing: self.recipe.spacing,
                 diagonal_spacing: self.recipe.diagonal_spacing,
+                count_jobs: self.recipe.count_jobs,
                 ..Settings::default()
             },
         )

@@ -9,14 +9,45 @@ import pecania::field::binary_nets::binary_net;
 @group(0) @binding(1) var<storage,read> fields:array<vec2u>;
 // One (first, count) pair per placement, pointing into the same buffer
 // at the sorted list of (field word offset, mip shift from item) pairs.
+// The coarsest entry packs the mip shift into the low five bits.
 fn present(i:u32)->bool {
     let list=fields[i];
     if list.y==0u || list.x>=arrayLength(&fields) || list.y>arrayLength(&fields)-list.x {return false;}
-    return fields[list.x+list.y-1u].y<32u;
+    return (fields[list.x+list.y-1u].y>>5u)<arrayLength(&fields);
 }
+// Read the coarsest level's word offset and relative mip shift.
 fn coarse(i:u32)->vec2u {
     let list=fields[i];
-    return fields[list.x+list.y-1u];
+    let entry=fields[list.x+list.y-1u];
+    return vec2u(entry.x,entry.y&31u);
+}
+// The upper bits index the field's shared bounds in this buffer.
+// Zero means there is no record.
+fn bounds_record(i:u32)->u32 {
+    let list=fields[i];
+    return fields[list.x+list.y-1u].y>>5u;
+}
+// Both corners are relative to item.lower. The box encloses whole cells.
+struct Box { lo:vec3f, hi:vec3f }
+// Read the low and high limits for X, Y and Z from three consecutive pairs.
+fn box_at(at:u32)->Box {
+    let x=bitcast<vec2f>(fields[at]);
+    let y=bitcast<vec2f>(fields[at+1u]);
+    let z=bitcast<vec2f>(fields[at+2u]);
+    return Box(vec3f(x.x,y.x,z.x),vec3f(x.y,y.y,z.y));
+}
+// Expand bins by a margin in tile units. World coordinates lose precision
+// farther from the origin, so distant placements need more room.
+fn bin_pad(item:Instance)->f32 {
+    return 0.000001*(dot(abs(g.world[3].xyz),vec3f(1.))+dot(abs(item.model[3].xyz),vec3f(1.)));
+}
+// Use the box around occupied cells, or the full grid if bounds are absent.
+// Only use this box to reject rays. Start tracing at the grid edge because
+// rounding at a different entry point can change which cells a ray visits.
+fn occupied_box(i:u32,item:Instance)->Box {
+    let at=bounds_record(i);
+    if at==0u {return Box(vec3f(),item.edge*vec3f(item.dims));}
+    return box_at(at+1u);
 }
 fn child(i:u32)->Instance {
     var item=items[i];
@@ -58,9 +89,10 @@ fn bin_children(@builtin(global_invocation_id) id:vec3u) {
     if !present(i) {atomicOr(&control[6],2u);return;}
     let item=child(i);
     let m=g.local*item.model;
-    let h=vec3f(item.dims)*item.edge*0.5;
-    let c=(m*vec4f(item.lower+h,1.)).xyz;
-    let r=abs(m[0].xyz)*h.x+abs(m[1].xyz)*h.y+abs(m[2].xyz)*h.z;
+    let box=occupied_box(i,item);
+    let h=0.5*(box.hi-box.lo);
+    let c=(m*vec4f(item.lower+0.5*(box.lo+box.hi),1.)).xyz;
+    let r=abs(m[0].xyz)*h.x+abs(m[1].xyz)*h.y+abs(m[2].xyz)*h.z+bin_pad(item);
     let scale=vec3f(g.dims)/g.span;
     let low=floor((c-r)*scale-0.0001);
     let high=ceil((c+r)*scale+0.0001);

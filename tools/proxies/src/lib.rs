@@ -21,6 +21,8 @@ pub struct Resident<'a> {
     /// An array of u32 pairs. Each instance indexes a (start, count) header.
     /// Follow it to (word offset, relative mip shift) pairs, sorted finest
     /// to coarsest. Several placements may share a single list.
+    /// The coarsest pair can link to a shared [`bounds`] record in this
+    /// buffer via [`bounds::with_record`].
     pub levels: &'a w::Buffer,
 }
 
@@ -170,6 +172,32 @@ impl BakeProbe {
             slice: 0,
         }
     }
+    /// Time each stage of a queued bake. All views must fit in one batch.
+    /// Read the timestamp pairs in [`Self::QUEUE_STAGES`] order.
+    pub fn queued(d: &w::Device) -> Self {
+        let set = d.create_query_set(&w::QuerySetDescriptor {
+            label: Some("Queued projection stages"),
+            ty: w::QueryType::Timestamp,
+            count: 2 * Self::QUEUE_STAGES.len() as u32,
+        });
+        Self {
+            set,
+            detailed: true,
+            slice: 0,
+        }
+    }
+    /// Stage names in query order. [`Self::queued`] records a start and end time for each.
+    pub const QUEUE_STAGES: [&str; 9] = [
+        "bin_children",
+        "support",
+        "publish",
+        "bin_instances",
+        "queue_rays",
+        "trace_jobs",
+        "merge_jobs",
+        "gather_view",
+        "fit_full",
+    ];
     /// Timestamp the first and last real passes in a progressive submission.
     /// The caller resolves the same four queries after each slice.
     pub fn sliced(d: &w::Device, one_at_a_time: bool) -> Self {
@@ -179,7 +207,11 @@ impl BakeProbe {
         }
     }
     fn stamp(&self, pass: &str, view: usize) -> Option<w::ComputePassTimestampWrites<'_>> {
+        let stages = Self::QUEUE_STAGES;
         let index = match pass {
+            _ if self.set.count() == 2 * stages.len() as u32 => {
+                2 * stages.iter().position(|&s| s == pass)? as u32
+            }
             "bin_children" => 0,
             "publish" if self.detailed => 2,
             "gather_view" if self.detailed => 4 + 2 * view as u32,
@@ -659,9 +691,9 @@ impl Renderer {
         let points = alloc(
             "net positions",
             16 * u64::from((dims + UVec3::ONE).element_product()),
-            B::empty(),
+            B::COPY_SRC,
         )?;
-        let quads = alloc("chart descriptors", 16 * cap, B::empty())?;
+        let quads = alloc("chart descriptors", 16 * cap, B::COPY_SRC)?;
         let indices = alloc("net triangles", 24 * cap, B::INDEX)?;
         let atlas = if skip_charts {
             map(1, 1)
@@ -776,6 +808,7 @@ impl Renderer {
     }
 }
 
+pub mod bounds;
 pub mod capture;
 pub mod paint;
 #[cfg(test)]

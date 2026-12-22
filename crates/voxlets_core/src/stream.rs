@@ -21,7 +21,7 @@
 //!
 //! [`Plan::encode`]: super::encoding::Plan::encode
 use super::{
-    Error, Fit, Grid, MAX_LEVELS, Result, Voxels, cluster_grid,
+    Error, Fit, Grid, MAX_LEVELS, Result, Voxels, cells_in, cluster_grid,
     encoding::{CONSTANT, Encoding, GROUPS, HALF, NORMALS, Profile},
 };
 use glam::{UVec3, Vec3};
@@ -350,6 +350,47 @@ impl LevelEntry {
         let mut check = FieldCheck::new(*self, layout);
         check.feed(bytes)?;
         check.finish()
+    }
+
+    /// Coordinates of every occupied cell in a decoded field of this mip, in
+    /// [`Grid::index`] order. Fails if [`Self::check_field`] would.
+    pub fn occupied_cells(&self, layout: Layout, field: &[u8]) -> Result<Vec<UVec3>> {
+        self.check_field(layout, field)?;
+        let word = |i: usize| u32::from_le_bytes(field.as_chunks::<4>().0[i]);
+        let row = |at: usize| [word(at), word(at + 1), word(at + 2)];
+        let start = if layout.verbatim() { 0 } else { 4 };
+        let dims = self.grid.dims / 4;
+
+        // A flat directory has one row per block.
+        if start == 0 || word(0) & GROUPS == 0 {
+            let blocks = (0..self.blocks()).map(|i| {
+                let [lo, hi, _] = row(start + 3 * i);
+                (i as u32, [lo, hi])
+            });
+            return Ok(cells_in(self.grid, blocks));
+        }
+
+        // A sparse directory groups up to 4³ blocks. Each group's mask says
+        // which of them have a row, starting at the word in its third entry.
+        let groups = (dims + 3) / 4;
+        let mut blocks = vec![];
+        for group in 0..groups.element_product() {
+            let [lo, hi, first] = row(start + 3 * group as usize);
+            let base = 4 * UVec3::new(
+                group % groups.x,
+                group / groups.x % groups.y,
+                group / groups.x / groups.y,
+            );
+            let mask = u64::from(lo) | u64::from(hi) << 32;
+            let bits = (0..64).filter(|bit| mask >> bit & 1 != 0);
+            for (n, bit) in bits.enumerate() {
+                let b = base + UVec3::new(bit % 4, bit / 4 % 4, bit / 16);
+                let [lo, hi, _] = row(first as usize + 3 * n);
+                blocks.push((b.x + dims.x * (b.y + dims.y * b.z), [lo, hi]));
+            }
+        }
+        blocks.sort_unstable();
+        Ok(cells_in(self.grid, blocks.into_iter()))
     }
 }
 
@@ -1456,6 +1497,11 @@ mod tests {
                                 let want: Vec<_> =
                                     words.iter().flat_map(|w| w.to_le_bytes()).collect();
                                 assert_eq!(field(&mut a, k).unwrap(), want);
+                                let cells = dir.levels()[k].occupied_cells(options.layout, &want);
+                                let occupied = (0..l.grid().cells())
+                                    .map(|i| l.grid().coords(i))
+                                    .filter(|&c| l.record(c).is_some());
+                                assert_eq!(cells.unwrap(), occupied.collect::<Vec<_>>());
                                 assert_eq!(dir.levels()[k].grid, l.grid());
                                 assert_eq!(dir.levels()[k].bounds, profile.occupied_bounds(k));
                                 let cuts = a.read_cuts(k, expand).unwrap();

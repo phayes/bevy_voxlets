@@ -1,6 +1,6 @@
 // Isolated projection experiment. One reusable layer stack per sample.
 // The same sorted mesh crossings delimit all source producers.
-import package::proxy_bake::{g,present,child,coarse,probe,encode,bins,Sample,finish_probe};
+import package::proxy_bake::{g,fields,present,child,coarse,probe,encode,bins,Sample,finish_probe,bounds_record,box_at,occupied_box,bin_pad};
 import package::proxy_common::{axis,index_of,lattice,tangents};
 import package::render::{EMPTY,word,PACKED,GROUPED,directory,descriptor,rate,compact_rate,factor,Events,Ray,RayBounds,walk,transfer,Transfer};
 
@@ -143,10 +143,11 @@ fn bin_instances(@builtin(global_invocation_id) id:vec3u){
     if !present(i){return;}
     let item=child(i);
     let m=g.local*item.model;
-    let h=vec3f(item.dims)*item.edge*0.5;
-    let c=pixel((m*vec4f(item.lower+h,1.)).xyz);
+    let box=occupied_box(i,item);
+    let h=0.5*(box.hi-box.lo);
+    let c=pixel((m*vec4f(item.lower+0.5*(box.lo+box.hi),1.)).xyz);
     let a=transpose(mat3x3f(m[0].xyz,m[1].xyz,m[2].xyz));
-    let r=vec2f(dot(abs(a*plane.u.xyz),h),dot(abs(a*plane.v.xyz),h))/plane.origin.w+0.01;
+    let r=(vec2f(dot(abs(a*plane.u.xyz),h),dot(abs(a*plane.v.xyz),h))+bin_pad(item))/plane.origin.w+0.01;
     let lo=vec2u(max(vec2f(),floor((c-r)/8.)));
     let hi=vec2u(ceil(clamp(c+r,vec2f(),vec2f(plane.size))/8.));
     for(var y=lo.y;y<hi.y;y++){
@@ -662,6 +663,42 @@ fn emit_merge(px:u32,segments:u32,first:u32) {
     let ids=2u+16u*plane.pixels;
     for(var k=0u;k<segments;k++){atomicStore(&heads[ids+first+k],16u*px+k);}
 }
+// Each record stores slab and box counts, the overall box, one (low, high)
+// pair per slab, then the smaller boxes. These slab directions are not
+// unit vectors. Keep their order identical to NORMALS in bounds.rs.
+const NORMALS=array<vec3f,10>(
+    vec3f(1.,0.,1.),vec3f(1.,0.,-1.),
+    vec3f(1.,1.,0.),vec3f(1.,-1.,0.),vec3f(0.,1.,1.),vec3f(0.,1.,-1.),
+    vec3f(1.,1.,1.),vec3f(1.,-1.,1.),vec3f(1.,1.,-1.),vec3f(1.,-1.,-1.),
+);
+// Keep the part of the ray inside every pair of diagonal planes.
+// Expand each limit by the rounding margin from pad along each axis.
+fn clip_slabs(at:u32,count:u32,o:vec3f,d:vec3f,pad:vec3f,interval:vec2f)->vec2f {
+    var span=interval;
+    for(var k=0u;k<count;k++){
+        let n=NORMALS[k];
+        let limits=bitcast<vec2f>(fields[at+4u+k])+vec2f(-1.,1.)*dot(abs(n),pad);
+        let p=dot(n,o);
+        let v=dot(n,d);
+        if abs(v)<1e-8 {
+            if p<limits.x || p>limits.y {return vec2f(1.,0.);}
+            continue;
+        }
+        let t=(limits-p)/v;
+        span=vec2f(max(span.x,min(t.x,t.y)),min(span.y,max(t.x,t.y)));
+        if span.x>=span.y {break;}
+    }
+    return span;
+}
+// Set bit k if mesh interval k on this line overlaps [span.x, span.y].
+fn overlapped(px:u32,segments:u32,span:vec2f)->u32 {
+    var bits=0u;
+    for(var k=0u;k<segments;k++){
+        let j=16u*px+k;
+        if spans[j].lo<span.y && spans[j].hi>span.x {bits|=1u<<k;}
+    }
+    return bits;
+}
 struct Requests {px:u32,segments:u32,count:u32,keys:vec4u}
 fn requests(id:vec3u,batched:bool)->Requests {
     var result:Requests;
@@ -685,16 +722,41 @@ fn requests(id:vec3u,batched:bool)->Requests {
         else if !present(i){continue;}
         let item=child(i);
         let o=(item.inv*origin).xyz-item.lower;
-        let d=(item.inv*direction).xyz;
+        // Use a unit direction so this check and the tracer agree on rays
+        // parallel to a face. Divide local distances by speed to get tile units.
+        let local=(item.inv*direction).xyz;
+        let speed=length(local);
+        let d=local/speed;
         let extent=item.edge*vec3f(item.dims);
         // Conservative roundoff guard. The shared walker owns the exact
         // half-open slab at each transformed span endpoint.
         let pad=0.00001*(abs(o)+extent+abs(mat3x3f(item.inv[0].xyz,item.inv[1].xyz,item.inv[2].xyz)*origin.xyz)+abs(item.inv[3].xyz));
-        let interval=slab(o+pad,d,extent+2.*pad);
+        let box=occupied_box(i,item);
+        var interval=slab(o-box.lo+pad,d,box.hi-box.lo+2.*pad);
         if interval.x>=interval.y {continue;}
-        for(var k=0u;k<segments;k++){
+
+        // Trim the ray to the field's slabs. If smaller boxes exist, keep
+        // only mesh intervals where the ray also passes through one of them.
+        let at=bounds_record(i);
+        var counts=vec2u();
+        if at!=0u {counts=fields[at];}
+        interval=clip_slabs(at,counts.x,o,d,pad,interval);
+        if interval.x>=interval.y {continue;}
+        var hits=overlapped(px,segments,interval/speed);
+        if counts.y!=0u && hits!=0u {
+            var inside=0u;
+            for(var k=0u;k<counts.y && inside!=hits;k++){
+                let part=box_at(at+4u+counts.x+3u*k);
+                let range=slab(o-part.lo+pad,d,part.hi-part.lo+2.*pad);
+                if range.x<range.y {inside|=hits&overlapped(px,segments,range/speed);}
+            }
+            hits=inside;
+        }
+
+        while hits!=0u {
+            let k=firstTrailingBit(hits);
+            hits&=hits-1u;
             let jx=16u*px+k;
-            if spans[jx].lo>=interval.y || spans[jx].hi<=interval.x {continue;}
             // The tail is unbounded. Reserve individual slots when the
             // four keys in registers fill, without leaving the collective.
             if batched && result.count<4u {
@@ -743,6 +805,23 @@ fn trace_jobs(@builtin(global_invocation_id) id:vec3u) {
         work[job].front=piece(i,o+lo*d,d,hi-lo,seed);
         work[job].back=piece(i,o+hi*d,-d,hi-lo,seed);
     }
+}
+
+// For diagnostics, use two spare counters. Add queued rays to word 0
+// and rays that hit material to word 1. Skip both counts for a batch
+// that overflowed the queue.
+@compute @workgroup_size(64)
+fn count_jobs(@builtin(global_invocation_id) id:vec3u) {
+    let count=atomicLoad(&heads[0]);
+    if count>arrayLength(&work) {return;}
+    let n=planes[0].pixels;
+    if id.x>=n {return;}
+    var totals=vec2u();
+    for(var job=id.x;job<count;job+=n){
+        totals+=vec2u(1u,u32(work[job].front.tau>0. || work[job].back.tau>0.));
+    }
+    if totals.x!=0u {atomicAdd(&stats[0],totals.x);}
+    if totals.y!=0u {atomicAdd(&stats[1],totals.y);}
 }
 
 fn resolve_side(head:u32,end:f32,back:bool)->Sample {
