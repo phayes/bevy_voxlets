@@ -65,6 +65,8 @@ fn projected_recipe(ppu: f32) -> Recipe {
         side: (support / texel).ceil() as u32,
         spacing: projection / ppu,
         pixels_per_unit: ppu,
+        bounds: None,
+        count_jobs: false,
     }
 }
 
@@ -118,11 +120,12 @@ pub fn run(w: &mut World, source: Source, dir: &Path, study: bool) -> Result<()>
             .into_iter()
             .chain([("scaled", 4., 2)])
             .map(|(name, pitch, side)| {
-                let recipe = if name == "scaled" {
+                let mut recipe = if name == "scaled" {
                     projected_recipe(SCALE / 2.)
                 } else {
                     Recipe::new(pitch, side)?
                 };
+                recipe.bounds = bake::default_bounds(source);
                 Ok((name, source, recipe))
             })
             .collect::<Result<Vec<_>>>()?

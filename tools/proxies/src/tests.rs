@@ -913,3 +913,258 @@ fn projected_half_transmission_and_empty_lines() -> Result<()> {
     }
     Ok(())
 }
+
+// Bounds must keep every ray that hits material. Two clusters leave a large
+// empty gap. Overlapping copies test rotation, uneven scaling, shear and reflection.
+#[test]
+#[ignore = "native GPU correctness only"]
+fn field_bounds_drop_only_empty_rays() -> Result<()> {
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let grid = voxlets_core::Grid {
+        lower: Vec3::new(-4., -4., -4.),
+        edge: 0.5,
+        dims: UVec3::splat(16),
+    };
+    let inside = |c: UVec3, lo: UVec3, hi: UVec3| c.cmpge(lo).all() && c.cmplt(hi).all();
+    // Distinct colours reveal when a ray samples the wrong cell.
+    let field = Level::pack(
+        grid,
+        Fit::Scalar,
+        (0..grid.cells()).filter_map(|i| {
+            let c = grid.coords(i);
+            let occupied = inside(c, UVec3::new(1, 0, 2), UVec3::new(5, 5, 6))
+                || inside(c, UVec3::new(9, 10, 8), UVec3::new(13, 15, 13));
+            let rgb = 16 * (c.x | (c.y << 8) | (c.z << 16));
+            let cell = [rgb, 0x3c00, 0x3c000000, 0x3c000000, 1.5f32.to_bits(), 0];
+            occupied.then_some((i, cell))
+        }),
+    )?;
+    let shear = Mat4::from_cols(Vec4::X, Vec4::new(0.4, 1., -0.3, 0.), Vec4::Z, Vec4::W);
+    let models = [
+        Mat4::from_translation(Vec3::new(7., 8., 8.))
+            * Mat4::from_euler(glam::EulerRot::XYZ, 0.4, 0.9, -0.3)
+            * Mat4::from_scale(Vec3::new(1.2, 0.7, 1.)),
+        Mat4::from_translation(Vec3::new(8.5, 7.5, 8.)) * shear,
+        Mat4::from_translation(Vec3::new(8., 8., 7.))
+            * Mat4::from_rotation_y(2.1)
+            * Mat4::from_scale(Vec3::new(-1., 1.1, 0.8)),
+    ];
+    // Far from the world origin, rounding can shift a ray across a box face.
+    for offset in [0., 131072.] {
+        let shift = Mat4::from_translation(Vec3::new(offset, 0., 0.));
+        compare_bounds(&d, &q, &field, &models.map(|m| shift * m), shift)?;
+    }
+
+    // Here the centre of column 7 rounds to x = 8, the first cluster's edge.
+    // Include column 7 when assigning the cluster to bins or that ray is lost.
+    let shift = Mat4::from_translation(Vec3::new(8388608., 0., 0.));
+    let model =
+        Mat4::from_translation(Vec3::new(15., 8., 8.)) * Mat4::from_scale(Vec3::new(2., 1., 1.));
+    compare_bounds(&d, &q, &field, &[shift * model], shift)
+}
+
+// Paint the same mesh with and without bounds. Check coverage, first hits
+// and sampled materials from both ends of each interval.
+fn compare_bounds(
+    d: &w::Device,
+    q: &w::Queue,
+    field: &Level,
+    models: &[Mat4],
+    world_from_tile: Mat4,
+) -> Result<()> {
+    use bounds::Shape;
+    use paint::{Painter, Settings, Source};
+    let grid = field.grid();
+    let mut rows = Vec::new();
+    for (i, model) in models.iter().enumerate() {
+        let mut row = [0u32; 64];
+        row[..16].copy_from_slice(&model.to_cols_array().map(f32::to_bits));
+        row[16..32].copy_from_slice(&model.inverse().to_cols_array().map(f32::to_bits));
+        row[52..55].copy_from_slice(&grid.lower.to_array().map(f32::to_bits));
+        row[55] = grid.edge.to_bits();
+        row[56..59].copy_from_slice(&grid.dims.to_array());
+        row[60] = 11 + i as u32;
+        rows.extend(row);
+    }
+    let upload = |data: &[u32]| {
+        d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            usage: w::BufferUsages::STORAGE,
+            contents: bytemuck::cast_slice(data),
+        })
+    };
+    let (instances, blocks) = (upload(&rows), upload(field.words()));
+
+    let tile = Tile {
+        world_from_tile,
+        extent: Vec3::splat(16.),
+        cells: UVec3::splat(16),
+        first: 0,
+        count: models.len() as u32,
+        seed: 73,
+        fade: 0xffff0000,
+    };
+    let quality = Quality {
+        chart_side: 1,
+        bin_capacity: 4,
+        quad_budget: 4096,
+        threshold: 0.01,
+        pixels_per_unit: 2.,
+        max_patch_error: 0.01,
+    };
+    let view = View {
+        clip_from_world: Mat4::IDENTITY,
+        viewport: Vec4::new(0., 0., 16., 16.),
+        toward_sun: Vec3::Z,
+        ambient: 1.,
+        phase: 0,
+        pixel_shift: 0,
+    };
+    let target = Target {
+        color: w::TextureFormat::Rgba8Unorm,
+        depth: w::TextureFormat::Depth32Float,
+        reverse_z: false,
+        samples: 1,
+    };
+    let renderer = Renderer::new(d, target, false, view)?;
+    let painter = Painter::new(d, false);
+    let read = |mut e: w::CommandEncoder, sources: &[(&w::Buffer, u64)]| -> Result<Vec<u8>> {
+        let size = sources.iter().map(|s| s.1).sum();
+        let out = d.create_buffer(&w::BufferDescriptor {
+            label: None,
+            size,
+            usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut at = 0;
+        for (source, size) in sources {
+            e.copy_buffer_to_buffer(source, 0, &out, at, *size);
+            at += size;
+        }
+        q.submit([e.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        out.slice(..)
+            .map_async(w::MapMode::Read, move |r| tx.send(r).unwrap());
+        d.poll(w::PollType::wait_indefinitely())?;
+        rx.recv()??;
+        Ok(out.slice(..).get_mapped_range()?.to_vec())
+    };
+    let with_bounds = |shape: Option<Shape>| {
+        let n = models.len();
+        let record = shape.map(|s| bounds::record(field, s).unwrap());
+        let link = if record.is_some() { n + 1 } else { 0 };
+        let mut levels = vec![[n as u32, 1]; n];
+        levels.push([0, bounds::with_record(0, link)]);
+        levels.extend(record.into_iter().flatten());
+        upload(levels.as_flattened())
+    };
+    let net = |levels: &w::Buffer| -> Result<(Mesh, u32)> {
+        let input = Resident {
+            instances: &instances,
+            blocks: &blocks,
+            levels,
+        };
+        let mut job = renderer.start_with(d, input, tile, quality, true, true)?;
+        let mut e = d.create_command_encoder(&Default::default());
+        while job.stage() != Stage::Nets {
+            job.advance(&mut e);
+        }
+        let mesh = job.finish();
+        let words = read(e, &[(mesh.commands(), 64)])?;
+        let words: [u32; 16] = bytemuck::pod_read_unaligned(&words);
+        assert_eq!((words[1], words[6]), (1, 0), "unpublished net");
+        Ok((mesh, words[5]))
+    };
+
+    // Reuse the mesh to isolate changes in ray tracing.
+    let (mesh, faces) = net(&with_bounds(None))?;
+    let measure = |shape: Option<Shape>| -> Result<([u32; 2], Vec<[u32; 10]>)> {
+        let levels = with_bounds(shape);
+        assert_eq!(net(&levels)?.1, faces, "{shape:?} changed the net");
+        let input = Resident {
+            instances: &instances,
+            blocks: &blocks,
+            levels: &levels,
+        };
+        let settings = Settings {
+            count_jobs: true,
+            ..Default::default()
+        };
+        let mut job = painter.start(d, &renderer, &mesh, input, Source::Queue, settings)?;
+        let mut stats = [0u32; 64];
+        let mut intervals = Vec::new();
+        while job.completed_views() < 7 {
+            let mut e = d.create_command_encoder(&Default::default());
+            job.advance(&mut e)?;
+            let audit = job.audit(&mut e)?;
+            let pixels = audit.size() / 16;
+            let sources = [
+                (job.counters(), 256),
+                (&audit, audit.size()),
+                (&job.lines, 4 * pixels),
+                (&job.spans, 640 * pixels),
+            ];
+            let data = read(e, &sources)?;
+            let (head, data) = data.split_at(256);
+            let (checks, data) = data.split_at(16 * pixels as usize);
+            let (counts, spans) = data.split_at(4 * pixels as usize);
+
+            // Check each interval against a separate trace through the full grid.
+            stats = bytemuck::pod_read_unaligned(head);
+            for check in checks.as_chunks::<16>().0 {
+                let [_, _, _, peak]: [f32; 4] = bytemuck::pod_read_unaligned(check);
+                assert!(peak < 1e-4, "{shape:?} interval error {peak}");
+            }
+            let counts = counts.as_chunks::<4>().0;
+            for (line, n) in spans.as_chunks::<640>().0.iter().zip(counts) {
+                let n = u32::from_ne_bytes(*n) as usize;
+                let line = line.as_chunks::<40>().0;
+                intervals.extend(
+                    line[..n]
+                        .iter()
+                        .map(|s| bytemuck::pod_read_unaligned::<[u32; 10]>(s)),
+                );
+            }
+        }
+        assert_eq!(stats[2], 0, "the queue overflowed");
+        Ok(([stats[0], stats[1]], intervals))
+    };
+
+    let ([jobs, useful], expected) = measure(None)?;
+    assert!(useful > 0 && useful < jobs);
+    let compare = |shape| -> Result<u32> {
+        let ([jobs, kept], intervals) = measure(shape)?;
+        assert_eq!(kept, useful, "{shape:?} lost material");
+
+        // Word 8 and the high byte of each colour (words 6 and 9) store coverage.
+        // Adding placements in different orders can change its rounding, so
+        // compare coverage separately and require exact matches elsewhere.
+        assert_eq!(intervals.len(), expected.len());
+        for (a, b) in intervals.iter().zip(&expected) {
+            let exact = |s: &[u32; 10]| {
+                let rgb = [s[6], s[9]].map(|c| c & 0xffffff);
+                ([s[0], s[1], s[2], s[3], s[4], s[5], s[7]], rgb)
+            };
+            assert_eq!(exact(a), exact(b), "{shape:?} changed a hit");
+            let [x, y] = [a[8], b[8]].map(f32::from_bits);
+            assert!((x - y).abs() < 1e-6, "{shape:?} coverage {x} vs {y}");
+        }
+        Ok(jobs)
+    };
+
+    let shape = |slabs, boxes| Some(Shape { slabs, boxes });
+    let mut previous = jobs;
+    for shape in [shape(0, 0), shape(6, 0), shape(10, 0), shape(10, 4)] {
+        let jobs = compare(shape)?;
+        // Far from the origin, extra padding can cancel the savings from tighter bounds.
+        let far = world_from_tile != Mat4::IDENTITY;
+        assert!(
+            jobs < previous || far && jobs == previous,
+            "{shape:?} kept {jobs}"
+        );
+        previous = jobs;
+    }
+    Ok(())
+}

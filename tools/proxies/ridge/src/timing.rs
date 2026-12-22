@@ -27,9 +27,11 @@ use wgpu::{self as w, BufferUsages as U};
 
 const WIDTH: u32 = 1600;
 const HEIGHT: u32 = 900;
+mod bounds;
 #[allow(dead_code)]
 #[path = "../../../../examples/common/measure.rs"]
 mod measure;
+pub use bounds::{BoundsScene, BoundsStudy};
 
 fn buffer(d: &w::Device, size: u64, usage: U) -> w::Buffer {
     d.create_buffer(&w::BufferDescriptor {
@@ -367,6 +369,7 @@ pub fn run(
     projections: bool,
     trace_study: bool,
     schedule_study: bool,
+    bounds_study: Option<(BoundsStudy, BoundsScene)>,
 ) -> Result<()> {
     ensure!(
         !cfg!(debug_assertions),
@@ -418,6 +421,9 @@ pub fn run(
     };
     if schedule_study {
         return schedules(app, &dev, dir);
+    }
+    if let Some((mode, scene)) = bounds_study {
+        return bounds::run(app, &dev, dir, mode, scene);
     }
     let mut variants = vec![];
     let mut cases = vec![];
@@ -528,6 +534,7 @@ fn schedules(app: &mut App, dev: &Device, dir: &Path) -> Result<()> {
         let recipe = Recipe {
             batch: schedule.capacity(),
             reuse,
+            bounds: crate::bake::default_bounds(source),
             ..Recipe::new(2., 2)?
         };
         let (mut baker, groups) =

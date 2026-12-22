@@ -43,6 +43,9 @@ pub struct Settings {
     pub diagonal_spacing: Option<f32>,
     pub cell_budget: u32,
     pub bricks_per_bin: u32,
+    /// Count queued rays and rays that hit material in [`Painting::counters`].
+    /// Disable this when timing because it adds a GPU pass to each batch.
+    pub count_jobs: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -53,6 +56,7 @@ impl Default for Settings {
             diagonal_spacing: None,
             cell_budget: 1 << 20,
             bricks_per_bin: 2048,
+            count_jobs: false,
         }
     }
 }
@@ -138,6 +142,7 @@ const KERNELS: &[(&str, &[u32])] = &[
     ("queue_rays", &[0, 1, 2, 4, 16, 19, 20, 21, 32, 33]),
     ("trace_jobs", &[0, 1, 2, 3, 16, 20, 32, 33]),
     ("merge_jobs", &[0, 1, 2, 3, 4, 16, 19, 20, 32, 33]),
+    ("count_jobs", &[16, 21, 32, 33]),
     ("trace_source", &[0, 1, 2, 3, 4, 16, 19, 20]),
     ("compact_cells", &[0, 1, 2, 3, 21, 22]),
     ("draw_args", &[21]),
@@ -439,9 +444,9 @@ impl Painter {
             4
         };
         let placements = buf("projected instance bins", bin_size, B::COPY_DST)?;
-        let lines = buf("line counts", 4 * samples, B::COPY_DST)?;
+        let lines = buf("line counts", 4 * samples, B::COPY_SRC | B::COPY_DST)?;
 
-        let spans = buf("intervals", 16 * 40 * samples, B::empty())?;
+        let spans = buf("intervals", 16 * 40 * samples, B::COPY_SRC)?;
         let evidence = buf("gathered material", 80 * texels, B::empty())?;
         let queue = if source == Source::Queue {
             let capacity = (samples * 4)
@@ -509,6 +514,7 @@ impl Painter {
                 input.blocks.clone(),
             ],
             source,
+            count_jobs: settings.count_jobs,
             planes,
             batch,
             layers: 1,
@@ -560,14 +566,16 @@ pub struct Painting {
     mesh: Mesh,
     inputs: [w::Buffer; 3],
     source: Source,
+    count_jobs: bool,
     planes: [Plane; 7],
     batch: usize,
     layers: usize,
     has_prior: bool,
     stats: w::Buffer,
     placements: w::Buffer,
-    lines: w::Buffer,
-    spans: w::Buffer,
+    // Tests read the interval counts and spans to compare individual ray hits.
+    pub(crate) lines: w::Buffer,
+    pub(crate) spans: w::Buffer,
     evidence: w::Buffer,
     queue: Option<(w::Buffer, w::Buffer)>,
     cells: Option<(w::Buffer, w::Buffer, w::Buffer)>,
@@ -757,6 +765,9 @@ impl Painting {
                     run(e, "queue_rays", groups);
                     let lanes = Some(UVec2::new((pixels as u32).div_ceil(64), 1));
                     run(e, "trace_jobs", lanes);
+                    if self.count_jobs {
+                        run(e, "count_jobs", lanes);
+                    }
                     run(e, "merge_jobs", lanes);
                 } else {
                     run(e, "trace_source", groups);
@@ -779,11 +790,17 @@ impl Painting {
         self.next += self.layers;
         Ok(self.next as u32)
     }
-    /// Header of eight u32s. Indirect cell draw (word two counts queue
-    /// retries on the queued path), face count, cell overflow,
-    /// numeric overflow and padding. Then eight u32s per view for nonempty
-    /// lines, crossing overflow, ambiguities, spans, bin overflows, missed
-    /// taps (per texel), observed zeros and still-unseen texels.
+    /// The first eight `u32` words hold the indirect cell draw command,
+    /// face count, cell overflow, numeric overflow and padding.
+    ///
+    /// With [`Source::Queue`], word 2 counts queue retries. When
+    /// [`Settings::count_jobs`] is enabled, word 0 counts queued rays and
+    /// word 1 counts those that hit material. Check that word 2 is zero
+    /// before using these totals. Both omit batches that overflowed the queue.
+    ///
+    /// Each view then has eight `u32` counts for nonempty lines,
+    /// crossing overflow, ambiguities, spans, bin overflows, missed taps
+    /// (per texel), observed zeros and texels still unseen.
     pub fn counters(&self) -> &w::Buffer {
         &self.stats
     }
