@@ -100,17 +100,46 @@ One more idea came up along the way.
 * **Stopping the second walk along each ray early: tried and removed.** The first version saved about 6 ms of
   tracing and cost about 6 ms in checks. A leaner one made Ridge about 2% slower and gave no clear gain elsewhere.
 
+## On an RTX 3050
+
+**The bounds help about twice as much here: the bake is about 15% faster, against 7% on the M1 Max.** The whole
+Ridge takes 136 ms with the box and two slabs, and 156 ms with the full grid.
+
+| Stage, median ms | Full grid | Box and 2 slabs |
+|---|---:|---:|
+| Bin placements for the net | 4.5 | 4.0 |
+| Support probes | 7.4 | 6.9 |
+| Bin placements for projection | 0.8 | 0.8 |
+| Queue rays | 30.3 | 21.6 |
+| Trace rays | 42.0 | 34.6 |
+| Merge rays | 17.1 | 14.9 |
+| Gather views | 14.6 | 12.5 |
+| Fit | 1.6 | 1.4 |
+| Between the timed stages | 24 | 21 |
+
+**Ray tracing hardware is unlikely to be worth adding.** It suits the queue stage best, where each ray looks for the
+trees it crosses. But that stage takes only 22 ms, and the hardware would first need a scene for each of the 70
+groups. In the trace stage it could only skip empty space, because the shader would still walk the voxels. Coverage
+adds up every tree along a ray, so a ray cannot stop at its first hit either. The likely saving is at most about
+10%. This is an estimate, and no version was built.
+
+These runs used Vulkan on an RTX 3050 Laptop with NVIDIA driver 621.47, on 22 December 2026. They are medians of nine
+rounds on the Ridge trees only. **A game and a browser were open**, using about a third of the GPU. Repeating the full
+grid changed the result by about 3%, so ignore small differences.
+
 ## What to try next
 
-About 37 ms falls between the timed stages, and it is close to 0.5 ms for every group whatever its content. Merging
+On the M1 Max, about 37 ms falls between the timed stages, and it is close to 0.5 ms for every group whatever its content. Merging
 small passes, or baking several groups in one set of dispatches, is the most promising next step. The estimate is
-8 to 10 ms for merging passes and 25 to 35 ms for sharing them. Neither has been measured.
+8 to 10 ms for merging passes and 25 to 35 ms for sharing them. Neither has been measured. Expect less on the RTX
+3050, where only about 21 ms falls between the stages.
 
 ## Not measured
 
 * Time from a cold start to the first usable mesh.
 * Shear in a whole scene. Only the GPU test covers it.
-* Other GPUs. All timings come from one M1 Max.
+* The two control scenes and the other bounds on the RTX 3050.
+* GPUs other than the M1 Max and the RTX 3050.
 
 ## Reproduce
 
