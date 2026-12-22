@@ -238,16 +238,17 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
         let key=cfg.seed^(id*0x9e3779b9u)^(i*0x85ebca6bu);
         let axis=i/trials;
         let reversed=(i%trials)%2u!=0u;
-        var p=vec3f(0.);
-        var d=vec3f(0.);
-        d[axis]=select(1.,-1.,reversed);
-        p[axis]=select(0.,1.,reversed);
-        p[(axis+1u)%3u]=(f32(i%cfg.samples)+jitter(key))/f32(cfg.samples);
-        p[(axis+2u)%3u]=(f32(i%trials/cfg.samples)+jitter(key^0x71ad81d1u))/f32(cfg.samples);
+        let u=(f32(i%cfg.samples)+jitter(key))/f32(cfg.samples);
+        let v=(f32(i%trials/cfg.samples)+jitter(key^0x71ad81d1u))/f32(cfg.samples);
+        // Direct3D's FXC compiler cannot assign to a vector component chosen
+        // by a variable, such as d[axis]. Select whole vectors instead.
+        let along=vec3u(0u,1u,2u)==vec3u(axis);
+        let next=vec3u(0u,1u,2u)==vec3u((axis+1u)%3u);
+        let d=select(vec3f(0.),vec3f(select(1.,-1.,reversed)),along);
+        let p=select(select(vec3f(v),vec3f(u),next),vec3f(select(0.,1.,reversed)),along);
         let hit=trace(lower+p*cfg.edge,d,reversed,group.x*bin_width());
         if hit.weight>0. {
-            // Direct3D's FXC compiler rejects sum.hits[axis]+=1u.
-            sum.hits+=vec3u(vec3u(0u,1u,2u)==vec3u(axis));
+            sum.hits+=vec3u(along);
             sum.directional|=hit.directional;
             sum.weight+=hit.weight;
             sum.color+=hit.color*hit.weight;
