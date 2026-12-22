@@ -31,9 +31,9 @@ use voxlets_core::{
 };
 const SIZE: u32 = 16;
 
-/// Open a GPU with any of the `optional` features it supports. Set `WGPU_BACKEND`
-/// to choose a graphics API and `WGPU_ADAPTER_NAME` to choose a GPU by name.
-/// Without them, this uses the default GPU. A name that matches no GPU is an error.
+/// Opens the default GPU for the test. To use a specific GPU, set
+/// `WGPU_ADAPTER_NAME` to its name. The test fails if no GPU matches.
+/// Set `WGPU_BACKEND` to choose the graphics API.
 fn open_gpu(optional: w::Features) -> Result<(w::Device, w::Queue)> {
     let options = w::InstanceDescriptor::new_without_display_handle_from_env();
     let instance = w::Instance::new(options);
