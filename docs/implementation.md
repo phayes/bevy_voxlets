@@ -9,8 +9,8 @@ measurement exceeded the [Stage 5 target](stage5.md) on the test Mac.
 
 ## Try it
 
-Both examples generate their own data. The first opens a window.
-The second checks the actual GPU attachments without a window.
+Both examples generate their own data. The first opens a window, or saves
+images without one if you add `-- --capture <directory>`. The second checks the actual GPU attachments without a window.
 
 ```sh
 cargo run --locked --features bake --example handoff
@@ -645,12 +645,15 @@ They cover one GPU and one driver.
 | GPU baker tests | Pass | Pass | Pass | Pass, slow to start |
 | `RayQuery` traversal | Pass | Pass | Pass | Unavailable |
 | `forest --check-queries` | Pass | **Fails** | Pass | Unavailable |
-| Method comparison images | Pass | Pass | Pass | Not run |
-| `handoff` demo in a window | Not run | Not run | Not run | Not run |
+| Method comparison images | Pass | Pass | Pass | Pass, without `RayQuery` |
+| `handoff --capture` images | Pass | Pass | Pass | Pass |
+| `streaming --check` | Pass | Pass | Pass | Pass |
+| Streamed Ridge replay | Pass | Pass | Pass | Not run |
 
 The Windows results used Windows 11 (build 26300), NVIDIA driver 621.47, DXC
-1.8.2502 and wgpu 30.0.2 on 22 December 2026. The headless check ran at commit
-`b7a0961` and the baker tests and images at `5f0150b`. The Metal result for
+1.8.2502 and wgpu 30.0.2 on 22 December 2026, except that the streaming results
+on Vulkan used driver 566.07. The headless check ran at commit `b7a0961` and the
+baker tests at `5f0150b`. The Metal result for
 `forest --check-queries` is from [an earlier run](forest.md#ray-query-check-and-reproduction).
 
 | Limit | Metal | Vulkan | Direct3D 12 |
@@ -660,11 +663,19 @@ The Windows results used Windows 11 (build 26300), NVIDIA driver 621.47, DXC
 
 All three offer timestamp queries, and ray queries when Direct3D 12 uses DXC.
 
-**Images.** On the RTX 3050, tile lists and ray queries gave exactly the same
-pixels as direct draws in the dense grove, the stacked gratings and 13 frames of
-the moving forest walk. The same `.voxlets` files, baked on the Mac, loaded on
-every backend. Between Metal and the RTX 3050, at most 0.09% of pixels in any
-frame differed by more than 5 of 255. Between Vulkan and Direct3D 12 it was 0.011%.
+**Images.** On the RTX 3050, ray queries gave exactly the same pixels as direct
+draws in the dense grove, the stacked gratings and 13 frames of the moving forest
+walk. So did tile lists, except that up to 11 of 2 million pixels differed in five
+walk frames on Vulkan and FXC. The same `.voxlets` files, baked on the Mac, loaded
+on every backend. Between Metal and the RTX 3050, at most 0.09% of pixels in any
+frame differed by more than 5 of 255. Between Vulkan and Direct3D 12 it was
+0.011%, and between DXC and FXC 0.010%.
+
+**Handoff demo.** With `--capture`, the demo saves the mesh, the voxlets, a
+half-faded view and a distant view without opening a window. At most 0.008% of
+pixels differed by more than 5 of 255 between any two backends compared. The demo
+also opened and ran in a window on Vulkan and Direct3D 12 with DXC, without errors
+in the log. Its controls were not tested there.
 
 **Direct3D shader compilers.** Bevy uses the older FXC compiler unless it finds
 `dxcompiler.dll`. FXC has no ray queries, so `RayQuery` falls back to direct

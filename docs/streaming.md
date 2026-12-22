@@ -193,8 +193,8 @@ exactly in all 84 pairs of raw fallback and All Zstd files.
 The native check passed on Metal (Apple M1 Max) and Vulkan (NVIDIA RTX 3050
 Laptop, Windows 11), including unaligned upload batches, refusal of over-budget
 mips and recovery after raising the limit. So did `streaming --check` and the
-Ridge budget replay. The native check also passed on Direct3D 12 on the same
-laptop. `streaming --check` and the Ridge replay have not run there.
+Ridge budget replay. All three also passed on Direct3D 12 on the same laptop,
+using the DXC shader compiler.
 
 The Ridge far capture below passed on Metal. It gathered two packed tree
 fallbacks of 30,164 bytes in total for 4,219 placements, then published 70 nets
