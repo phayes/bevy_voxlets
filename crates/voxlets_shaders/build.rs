@@ -11,6 +11,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for name in [
         "bake",
+        "bake_rays",
         "bin",
         "masks",
         "composite",
@@ -32,8 +33,9 @@ fn main() {
         }
         compiler.options.features.set("voxlet_hierarchy", hierarchy);
         let counted = name.ends_with("counted");
-        let ray = name.starts_with("query");
-        let index = ray || name.starts_with("lists");
+        let query = name.starts_with("query");
+        let ray = query || name == "bake_rays";
+        let index = query || name.starts_with("lists");
         let cuts = name.starts_with("cuts");
         compiler.options.features.set("voxlet_cuts", cuts);
         compiler.options.features.set("voxlet_ray", ray);
@@ -41,6 +43,8 @@ fn main() {
         compiler.options.features.set("voxlet_counts", counted);
         let root = if counted || index || cuts || hierarchy {
             "render"
+        } else if name == "bake_rays" {
+            "bake"
         } else {
             name
         };

@@ -178,6 +178,13 @@ pub struct Prepared {
     pub(crate) vertices: Vec<Vertex>,
     pub(crate) faces: Vec<[u32; 4]>,
     pub(crate) instances: Vec<Instance>,
+    /// Each mesh's range of triangles in `faces`.
+    #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
+    pub(crate) meshes: Vec<std::ops::Range<u32>>,
+    /// Mesh index and original transform for each placement, in `instances` order.
+    /// Reconstructing the transform from its inverse can shift nearly flat meshes.
+    #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
+    pub(crate) placed: Vec<(u32, Mat4)>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) surfaces: Vec<Surface>,
     pub(crate) texels: Vec<Texel>,
@@ -238,6 +245,8 @@ impl Prepared {
             ensure!(p.mesh < uses.len(), "missing mesh");
             uses[p.mesh] += 1;
         }
+        let mut meshes = vec![];
+        let mut placed = vec![];
         let mut roots = vec![];
         let mut boxes = vec![];
         for (idx, mesh) in src.meshes.iter().enumerate() {
@@ -273,7 +282,10 @@ impl Prepared {
                 ]);
             }
             boxes.push(entries.iter().map(|x| x.0).collect::<Vec<_>>());
-            roots.push(Some(tree(&mut nodes, entries, uses[idx] > 1)));
+            let end = faces.len() as u32;
+            let shape = meshes.len() as u32;
+            meshes.push(end - mesh.faces.len() as u32..end);
+            roots.push(Some((shape, tree(&mut nodes, entries, uses[idx] > 1))));
         }
         let mut top = vec![];
         let mut candidates = vec![];
@@ -284,10 +296,11 @@ impl Prepared {
             .map(|(_, n)| *n)
             .sum();
         for p in &src.placements {
-            let Some((base, count, bb)) = roots[p.mesh] else {
+            let Some((shape, (base, count, bb))) = roots[p.mesh] else {
                 continue;
             };
             let m = p.transform;
+            placed.push((shape, m));
             ensure!(
                 m.is_finite() && m.row(3) == Vec4::W && m.determinant() != 0.,
                 "expected invertible affine placement"
@@ -328,6 +341,8 @@ impl Prepared {
             vertices,
             faces,
             instances,
+            meshes,
+            placed,
             nodes,
             surfaces,
             texels,

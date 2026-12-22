@@ -150,7 +150,44 @@ fn trace(o:vec3f,d:vec3f,reversed:bool,base:u32)->Hit {
     return closest(o,d,reversed,cfg.edge).result;
 }
 
+@if(voxlet_ray) @group(0) @binding(12) var scene_rays:acceleration_structure;
+
+// Skip transparent areas and back faces of one-sided surfaces as the GPU
+// reports hits. The GPU accepts opaque, two-sided hits automatically, so
+// check the final hit too.
+@if(voxlet_ray)
 fn closest(o:vec3f,d:vec3f,reversed:bool,len:f32)->Closest {
+    var best:Closest;
+    best.depth=len;
+    best.winner=vec2u(0xffffffffu);
+    var query:ray_query;
+    rayQueryInitialize(&query,scene_rays,RayDesc(0u,255u,0.,len,o,d));
+    while rayQueryProceed(&query) {
+        let found=rayQueryGetCandidateIntersection(&query);
+        let id=vec2u(found.instance_index,found.instance_custom_data+found.primitive_index);
+        if consider_at(&best,o,d,reversed,len,id) {rayQueryConfirmIntersection(&query);}
+    }
+    let hit=rayQueryGetCommittedIntersection(&query);
+    if hit.kind==RAY_QUERY_INTERSECTION_NONE {return best;}
+    let id=vec2u(hit.instance_index,hit.instance_custom_data+hit.primitive_index);
+    if all(id==best.winner) || consider_at(&best,o,d,reversed,len,id) {return best;}
+    // Near an edge, the shader may reject the GPU's hit. Repeat the search
+    // in the shader to find any triangle the ray would otherwise miss.
+    return walk(o,d,reversed,len);
+}
+@if(voxlet_ray)
+fn consider_at(best:ptr<function,Closest>,o:vec3f,d:vec3f,reversed:bool,len:f32,id:vec2u)->bool {
+    let item=instances[id.x];
+    let origin=(item.inv*vec4f(o,1.)).xyz;
+    let dir=(item.inv*vec4f(d,0.)).xyz;
+    return consider(best,origin,dir,reversed,len,item,id.x,id.y);
+}
+@if(!voxlet_ray)
+fn closest(o:vec3f,d:vec3f,reversed:bool,len:f32)->Closest {
+    return walk(o,d,reversed,len);
+}
+
+fn walk(o:vec3f,d:vec3f,reversed:bool,len:f32)->Closest {
     var best:Closest;
     best.depth=len;
     best.winner=vec2u(0xffffffffu);

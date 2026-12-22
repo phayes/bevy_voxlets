@@ -32,6 +32,9 @@ struct Args {
     /// Use the WESL compute path on the default adapter.
     #[arg(long)]
     gpu: bool,
+    /// Disable hardware ray tracing for all jobs in this command. Requires --gpu.
+    #[arg(long, requires = "gpu")]
+    no_ray_tracing: bool,
     /// Evaluate cuts on the existing output file without replacing it. Emit CSV.
     #[arg(long, conflicts_with = "gpu")]
     study_cuts: bool,
@@ -204,17 +207,17 @@ fn cards(a: &Args) -> Result<Source> {
         },
     ))
 }
-fn init_gpu() -> Result<GpuBaker> {
+fn init_gpu(ray_tracing: bool) -> Result<GpuBaker> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
     }))?;
     println!("GPU {}", adapter.get_info().name);
-    // Whole trees can exceed wgpu's portable 128 MiB binding limit.
-    // Request just the adapter's buffer limits, keeping the other defaults.
+    // Large trees can exceed wgpu's default 128 MiB storage buffer limit.
+    // Request the full buffer sizes the GPU supports.
     let supported = adapter.limits();
-    let device = wgpu::DeviceDescriptor {
+    let mut device = wgpu::DeviceDescriptor {
         required_limits: wgpu::Limits {
             max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
             max_buffer_size: supported.max_buffer_size,
@@ -222,8 +225,24 @@ fn init_gpu() -> Result<GpuBaker> {
         },
         ..Default::default()
     };
+    // Ray queries need both the feature and the GPU's limits for ray tracing scenes.
+    let rays = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+    if ray_tracing && adapter.features().contains(rays) {
+        device.required_features |= rays;
+        device.required_limits = device
+            .required_limits
+            .using_acceleration_structure_values(supported);
+        // SAFETY: We accept the risk of bugs in wgpu's experimental ray queries.
+        // The baker builds every scene it traces.
+        device.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
+    }
     let (d, q) = pollster::block_on(adapter.request_device(&device))?;
-    GpuBaker::new(&d, &q)
+    let gpu = GpuBaker::new(&d, &q)?;
+    println!(
+        "Ray tracing {}",
+        if gpu.uses_ray_tracing() { "on" } else { "off" }
+    );
+    Ok(gpu)
 }
 
 fn jobs(mut job: Args) -> Result<Vec<Args>> {
@@ -256,17 +275,18 @@ fn jobs(mut job: Args) -> Result<Vec<Args>> {
 
 fn main() -> Result<()> {
     let jobs = jobs(Args::parse())?;
+    let ray_tracing = !jobs.iter().any(|a| a.no_ray_tracing);
     let mut gpu = None;
     for a in &jobs {
         if jobs.len() > 1 {
             println!("Baking {} to {}", a.input.display(), a.output.display());
         }
-        bake_job(a, &mut gpu)?;
+        bake_job(a, &mut gpu, ray_tracing)?;
     }
     Ok(())
 }
 
-fn bake_job(a: &Args, shared: &mut Option<GpuBaker>) -> Result<()> {
+fn bake_job(a: &Args, shared: &mut Option<GpuBaker>, ray_tracing: bool) -> Result<()> {
     let card = a.input.extension().is_some_and(|ext| ext == "json");
     let config = if let Some(path) = &a.config {
         ensure!(path != &a.output, "choose a separate output file");
@@ -309,7 +329,7 @@ fn bake_job(a: &Args, shared: &mut Option<GpuBaker>) -> Result<()> {
         start.elapsed().as_secs_f32()
     );
     if a.gpu && shared.is_none() {
-        *shared = Some(init_gpu()?);
+        *shared = Some(init_gpu(ray_tracing)?);
     }
     let gpu = shared.as_ref().filter(|_| a.gpu);
     let now = Instant::now();

@@ -46,7 +46,10 @@ cargo run --release --locked --example grove -- \
 ```
 
 `--gpu` uses the high-performance GPU on a machine with more than one, and prints
-its name. `--next` lets the two jobs share one GPU device and its pipelines.
+its name. It uses the GPU's ray tracing hardware when wgpu offers ray queries, which
+[makes crowded trees much faster to bake](baker-performance.md#ray-tracing-hardware).
+Add `--no-ray-tracing` to turn that off.
+`--next` lets the two jobs share one GPU device and its pipelines.
 Omit both `--gpu` flags to bake on the CPU. Add `--compare` to a GPU job
 to check each level against a CPU bake and verify the file round trip.
 
@@ -317,7 +320,8 @@ fn bake_card(source: &bake::Prepared, gpu: &bake::GpuBaker)
 ```
 
 Create `GpuBaker::new(render_device.wgpu_device(), &render_queue)` once
-and reuse it. For CPU baking call `source.bake(edges, settings)`. Add the
+and reuse it. It uses ray tracing hardware if the device was created with
+`EXPERIMENTAL_RAY_QUERY` and its limits. `uses_ray_tracing` tells you whether it can. For CPU baking call `source.bake(edges, settings)`. Add the
 result to `Assets<VoxletAsset>` directly or use `Voxels::write` with a
 buffered writer. Baking waits for readback. Run it offline or on a worker,
 away from the render schedule. Inputs must still have their CPU data.

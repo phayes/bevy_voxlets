@@ -1,6 +1,9 @@
 //! Blocking offline bake. Use on a worker thread with a native wgpu device.
 use super::*;
+use std::sync::OnceLock;
 use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
+
+mod rays;
 
 // Per cell, store id, count, then (placement, face) pairs.
 const CAP: u64 = 32;
@@ -19,26 +22,26 @@ struct Params {
     directional: u32,
 }
 
-/// Reuse the pipeline across specimens. Host preparation and final sparse
-/// compaction are common to both backends. Voxel rays run on the device.
-/// Adjacent-mip scores use the GPU when the pair fits in one dispatch
-/// and two storage bindings, and the CPU reference otherwise.
+/// Bakes 3D models into voxels on the GPU. Reuse the baker across models
+/// to avoid recompiling shaders. Each bake blocks until the results are ready.
 pub struct GpuBaker {
     device: w::Device,
     queue: w::Queue,
-    pipeline: w::ComputePipeline,
+    rays: Option<Pipelines>,
+    /// With ray tracing enabled, compile the fallback shader only when needed.
+    compute: OnceLock<Pipelines>,
+}
+
+struct Pipelines {
+    bake: w::ComputePipeline,
     prepare_cells: w::ComputePipeline,
     calibration: w::ComputePipeline,
 }
-impl GpuBaker {
-    pub fn new(device: &w::Device, queue: &w::Queue) -> Result<Self> {
-        ensure!(
-            device.limits().max_storage_buffers_per_shader_stage >= 8,
-            "baker needs eight storage buffer bindings"
-        );
+impl Pipelines {
+    fn new(device: &w::Device, shader: &'static str) -> Self {
         let module = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Voxlets bake"),
-            source: w::ShaderSource::Wgsl(voxlets_shaders::BAKE.into()),
+            source: w::ShaderSource::Wgsl(shader.into()),
         });
         let pipeline = |entry| {
             device.create_compute_pipeline(&w::ComputePipelineDescriptor {
@@ -57,13 +60,57 @@ impl GpuBaker {
                 cache: None,
             })
         };
+        Self {
+            bake: pipeline("bake"),
+            prepare_cells: pipeline("prepare_cells"),
+            calibration: pipeline("calibrate"),
+        }
+    }
+}
+
+/// GPU data for one model and the shaders selected for that model.
+struct Inputs<'a> {
+    buffers: Vec<w::Buffer>,
+    scene: Option<w::Tlas>,
+    pipelines: &'a Pipelines,
+}
+impl Inputs<'_> {
+    fn scene_entry(&self) -> Option<w::BindGroupEntry<'_>> {
+        self.scene.as_ref().map(|scene| w::BindGroupEntry {
+            binding: 12,
+            resource: scene.as_binding(),
+        })
+    }
+}
+
+impl GpuBaker {
+    /// Creates a baker from a native wgpu device and its queue.
+    /// The baker uses hardware ray tracing when you enable `EXPERIMENTAL_RAY_QUERY`
+    /// and request the adapter's acceleration structure limits at device creation.
+    ///
+    /// Returns an error if a shader stage can use fewer than eight storage buffers.
+    pub fn new(device: &w::Device, queue: &w::Queue) -> Result<Self> {
+        ensure!(
+            device.limits().max_storage_buffers_per_shader_stage >= 8,
+            "baker needs eight storage buffer bindings"
+        );
+        let rays =
+            rays::supported(device).then(|| Pipelines::new(device, voxlets_shaders::BAKE_RAYS));
+        let compute = OnceLock::new();
+        if rays.is_none() {
+            compute.get_or_init(|| Pipelines::new(device, voxlets_shaders::BAKE));
+        }
         Ok(Self {
             device: device.clone(),
             queue: queue.clone(),
-            pipeline: pipeline("bake"),
-            prepare_cells: pipeline("prepare_cells"),
-            calibration: pipeline("calibrate"),
+            rays,
+            compute,
         })
+    }
+    /// Returns whether hardware ray tracing is enabled. A model too large
+    /// for the ray tracing format still uses the compute shader.
+    pub fn uses_ray_tracing(&self) -> bool {
+        self.rays.is_some()
     }
     fn buffer(&self, bytes: &[u8], usage: U) -> Result<w::Buffer> {
         let limits = self.device.limits();
@@ -82,27 +129,50 @@ impl GpuBaker {
                 usage,
             }))
     }
-    fn upload(&self, p: &Prepared) -> Result<Vec<w::Buffer>> {
-        [
-            bytemuck::cast_slice::<_, u8>(&p.nodes),
-            bytemuck::cast_slice(&p.instances),
-            bytemuck::cast_slice(&p.vertices),
-            bytemuck::cast_slice(&p.faces),
-            bytemuck::cast_slice(&p.surfaces),
-            bytemuck::cast_slice(&p.texels),
+    fn upload(&self, p: &Prepared) -> Result<Inputs<'_>> {
+        // Let the shader and the ray tracing scene share one vertex buffer.
+        let vertices = if self.rays.is_some() {
+            U::STORAGE | U::BLAS_INPUT
+        } else {
+            U::STORAGE
+        };
+        let buffers = [
+            (bytemuck::cast_slice::<_, u8>(&p.nodes), U::STORAGE),
+            (bytemuck::cast_slice(&p.instances), U::STORAGE),
+            (bytemuck::cast_slice(&p.vertices), vertices),
+            (bytemuck::cast_slice(&p.faces), U::STORAGE),
+            (bytemuck::cast_slice(&p.surfaces), U::STORAGE),
+            (bytemuck::cast_slice(&p.texels), U::STORAGE),
         ]
-        .map(|bytes| self.buffer(bytes, U::STORAGE))
+        .map(|(bytes, usage)| self.buffer(bytes, usage))
         .into_iter()
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+
+        // If this model exceeds ray tracing limits, use the compute shader for it.
+        let scene = self
+            .rays
+            .as_ref()
+            .and_then(|_| rays::build(&self.device, &self.queue, p, &buffers[2]));
+        let pipelines = match &self.rays {
+            Some(rays) if scene.is_some() => rays,
+            _ => self
+                .compute
+                .get_or_init(|| Pipelines::new(&self.device, voxlets_shaders::BAKE)),
+        };
+        Ok(Inputs {
+            buffers,
+            scene,
+            pipelines,
+        })
     }
     /// Bake a complete aligned chain with adjacent-level errors.
     pub fn bake(&self, source: &Prepared, edges: &[f32], s: Settings) -> Result<Voxels> {
-        let buffers = self.upload(source)?;
+        let inputs = self.upload(source)?;
         source.levels(
             edges,
             s,
-            |grid| self.dispatch(source, &buffers, grid, s),
-            |fine, coarse| self.calibrate(source, &buffers, fine, coarse),
+            |grid| self.dispatch(source, &inputs, grid, s),
+            |fine, coarse| self.calibrate(source, &inputs, fine, coarse),
         )
     }
     // Wait for just this submission when sharing a Bevy device with rendering.
@@ -130,7 +200,7 @@ impl GpuBaker {
     fn calibrate(
         &self,
         source: &Prepared,
-        inputs: &[w::Buffer],
+        inputs: &Inputs,
         fine: &Level,
         coarse: &Level,
     ) -> Result<Vec<f32>> {
@@ -180,23 +250,24 @@ impl GpuBaker {
             mapped_at_creation: false,
         });
         let entries: Vec<_> = std::iter::once(&params)
-            .chain(inputs)
+            .chain(&inputs.buffers)
             .chain([&child, &parent])
             .zip([0, 1, 2, 3, 4, 5, 6, 10, 11])
             .map(|(buffer, binding)| w::BindGroupEntry {
                 binding,
                 resource: buffer.as_entire_binding(),
             })
+            .chain(inputs.scene_entry())
             .collect();
         let group = self.device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("Voxlets calibration"),
-            layout: &self.calibration.get_bind_group_layout(0),
+            layout: &inputs.pipelines.calibration.get_bind_group_layout(0),
             entries: &entries,
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut score = encoder.begin_compute_pass(&Default::default());
-            score.set_pipeline(&self.calibration);
+            score.set_pipeline(&inputs.pipelines.calibration);
             score.set_bind_group(0, &group, &[]);
             score.dispatch_workgroups(count, 1, 1);
         }
@@ -212,7 +283,7 @@ impl GpuBaker {
     fn dispatch(
         &self,
         source: &Prepared,
-        buffers: &[w::Buffer],
+        inputs: &Inputs,
         grid: Grid,
         s: Settings,
     ) -> Result<Level> {
@@ -263,8 +334,8 @@ impl GpuBaker {
             });
             let pre_entries = [
                 (0, &params),
-                (1, &buffers[0]),
-                (2, &buffers[1]),
+                (1, &inputs.buffers[0]),
+                (2, &inputs.buffers[1]),
                 (7, &active),
                 (9, &bins),
             ]
@@ -274,33 +345,34 @@ impl GpuBaker {
             });
             let pre_group = self.device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("Voxlets bin"),
-                layout: &self.prepare_cells.get_bind_group_layout(0),
+                layout: &inputs.pipelines.prepare_cells.get_bind_group_layout(0),
                 entries: &pre_entries,
             });
             let entries: Vec<_> = std::iter::once(&params)
-                .chain(buffers)
+                .chain(&inputs.buffers)
                 .chain([&bins, &out])
                 .enumerate()
                 .map(|(i, b)| w::BindGroupEntry {
                     binding: i as u32,
                     resource: b.as_entire_binding(),
                 })
+                .chain(inputs.scene_entry())
                 .collect();
             let group = self.device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("Voxlets bake"),
-                layout: &self.pipeline.get_bind_group_layout(0),
+                layout: &inputs.pipelines.bake.get_bind_group_layout(0),
                 entries: &entries,
             });
             let mut encoder = self.device.create_command_encoder(&Default::default());
             {
                 let mut pre = encoder.begin_compute_pass(&Default::default());
-                pre.set_pipeline(&self.prepare_cells);
+                pre.set_pipeline(&inputs.pipelines.prepare_cells);
                 pre.set_bind_group(0, &pre_group, &[]);
                 pre.dispatch_workgroups(chunk.len().div_ceil(64) as u32, 1, 1);
             }
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(&inputs.pipelines.bake);
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(chunk.len() as u32, 1, 1);
             }

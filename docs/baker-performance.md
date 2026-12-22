@@ -83,6 +83,56 @@ validation in a diagnostic build gave no consistent total benefit.
 Production keeps validation and support for the adapter's larger buffers.
 These wall times describe this test machine and driver session.
 
+## Ray tracing hardware
+
+**On an RTX 3050 Laptop, ray tracing hardware bakes the pine 8.7 times as fast and
+the linden about 9% faster.** The GPU baker uses it whenever the device has ray
+queries. Pass `--no-ray-tracing` to compare against the compute shader search.
+
+The table shows median bake times in milliseconds.
+
+| Tree | RTX 3050, off | RTX 3050, on | M1 Max, off | M1 Max, on |
+| --- | ---: | ---: | ---: | ---: |
+| Linden | 224 | 204 | 142 | 150 |
+| Scots pine | 474 | 54 | 236 | 113 |
+
+The hardware replaces the full search of the tree. The baker needs that search in two
+places: for the error scores, and for cells with more than 32 candidate triangles.
+In the pine, 74–97% of cells at each level are that crowded. In the linden's finest
+level it is 0.2%, so most of its rays still use the short lists.
+
+The hardware only proposes triangles. The baker's own code still decides whether a
+cutout, a one-sided surface or an edge counts as a hit. Meshes that are solid and
+two-sided skip those proposals, and only their final hit is checked. The compute
+shader search takes over if that check disagrees, or if the source has more than
+16.7 million triangles or placements.
+
+**Results can differ slightly.** Turning the hardware on changed these files:
+
+| Fixture | Changed voxels | Appear or vanish | Peak transmittance change |
+| --- | ---: | ---: | ---: |
+| Linden, maple card, fir branch | 0 | 0 | 0 |
+| Linden with bark | 6 of 50,632 | 0 | less than 0.00001 |
+| Scots pine, RTX 3050 | 434 of 21,151 | 4 | 0.036 |
+| Scots pine, M1 Max | 400 of 21,151 | 4 | 0.047 |
+| Pine with bark, M1 Max | 357 of 31,649 | 2 | 0.021 |
+
+A ray that grazes an edge can pass the hardware test but fail the baker's, or the
+reverse. The baker catches the first case and not the second, so every difference made
+the pine slightly more transparent. The mean change was at most 0.00009, about the
+same as between the CPU and the compute shader. In the pine with bark, where leaves
+and wood can swap places in a voxel, colours changed by up to 22 of 255. Some of the pine's placements are
+nearly flat, which makes rounding matter more there. Expect different bytes from GPUs
+with and without ray queries.
+
+**Conditions.** Vulkan on Windows 11, NVIDIA driver 621.47, and Metal on macOS, 22
+December 2026. Each process baked one tree six times, and the first bake was not
+counted. The RTX 3050 results are medians of four rounds and the M1 Max results of
+two, reversing the order every round. **A game and a browser were open on the RTX 3050**,
+using about a third of the GPU before each round, so treat the linden's 9% as
+approximate. The M1 Max has no ray tracing hardware, so its results show Metal's own
+search. The first bake in a process can take up to half a second longer there.
+
 ## Why these choices
 
 Temporary pass timestamps and host timers separated the bottlenecks.

@@ -118,16 +118,21 @@ fn round_trip_and_reject_corrupt_assets() {
     );
 }
 
-/// Uses the default GPU for tests. Set `WGPU_BACKEND` to choose a graphics API
-/// or `WGPU_ADAPTER_NAME` to select a GPU by name. An unmatched name fails the test.
+/// Tests the compute shader on the default GPU and ray tracing if available.
+/// Set `WGPU_BACKEND` to choose a graphics API or `WGPU_ADAPTER_NAME` to pick
+/// a GPU. The test fails if no GPU matches the name.
 #[cfg(feature = "gpu")]
-fn open_gpu() -> (wgpu::Device, wgpu::Queue) {
+fn open_gpu() -> Vec<GpuBaker> {
     let options = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     let instance = wgpu::Instance::new(options);
-    let adapter = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(
-        &instance, None,
-    ))
-    .unwrap();
+    // An adapter is only meant to create one device, so look it up for each.
+    let find = || {
+        pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(
+            &instance, None,
+        ))
+        .unwrap()
+    };
+    let adapter = find();
     let limits = adapter.limits();
     eprintln!(
         "{:?}\nlargest buffer {}, largest storage binding {}, storage buffers per stage {}, features {:?}",
@@ -137,22 +142,47 @@ fn open_gpu() -> (wgpu::Device, wgpu::Queue) {
         limits.max_storage_buffers_per_shader_stage,
         adapter.features()
     );
-    pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+    let open = |options: &wgpu::DeviceDescriptor| {
+        let (d, q) = pollster::block_on(find().request_device(options)).unwrap();
+        let gpu = GpuBaker::new(&d, &q).unwrap();
+        let rays = !options.required_features.is_empty();
+        assert_eq!(gpu.uses_ray_tracing(), rays);
+        gpu
+    };
+    let mut bakers = vec![open(&Default::default())];
+    let rays = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+    if adapter.features().contains(rays) {
+        bakers.push(open(&wgpu::DeviceDescriptor {
+            required_features: rays,
+            required_limits: wgpu::Limits::default().using_acceleration_structure_values(limits),
+            // SAFETY: the tests accept that experimental features may have bugs.
+            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+            ..Default::default()
+        }));
+    } else {
+        eprintln!("No ray tracing hardware support, so only the compute shader is tested");
+    }
+    bakers
 }
 
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn gpu_matches_cpu() {
-    let (d, q) = open_gpu();
-    let gpu = GpuBaker::new(&d, &q).unwrap();
+    for gpu in open_gpu() {
+        matches_cpu(&gpu);
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn matches_cpu(gpu: &GpuBaker) {
     let (options, tags) = recipe();
     for x in [0., 1.] {
         let mut src = cards(true, false);
         src.placements[1].transform = Mat4::from_translation(Vec3::X * x);
         let plan = options.prepare(&src, &tags).unwrap();
         let cpu = plan.bake().unwrap();
-        let device = plan.bake_gpu(&gpu).unwrap();
+        let device = plan.bake_gpu(gpu).unwrap();
         for k in 0..cpu.levels().len() - 1 {
             let (c1, e1) = cpu.cluster(k).unwrap();
             let (c2, e2) = device.cluster(k).unwrap();
@@ -388,8 +418,13 @@ fn aligned_mips_retrace_source_and_score_only_adjacent_pairs() {
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn gpu_dense_overflow_and_partial_blocks() {
-    let (d, q) = open_gpu();
-    let gpu = GpuBaker::new(&d, &q).unwrap();
+    for gpu in open_gpu() {
+        dense_overflow_and_partial_blocks(&gpu);
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn dense_overflow_and_partial_blocks(gpu: &GpuBaker) {
     // Repeated transparent layers must never hide a later solid hit, even
     // when the set of possible triangles exceeds the short-list capacity.
     let mut source = cards(true, false);
@@ -442,5 +477,62 @@ fn gpu_dense_overflow_and_partial_blocks() {
                 assert!((x - y).abs() < 0.002, "mip {i} block {j}: {x} vs {y}");
             }
         }
+    }
+}
+
+/// Checks that rounding errors don't make rays miss nearly flat meshes
+/// placed far from the origin.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_keeps_hits_on_nearly_flat_placements() {
+    let vertices = [[0., 0., 0.], [1., 0., 0.3], [0.2, 1., 1.], [0.9, 0.8, 0.1]]
+        .map(|p| Vertex::at(p.into()))
+        .to_vec();
+    let mut source = Source::single(
+        vertices,
+        vec![[0, 1, 2], [1, 3, 2]],
+        Material::opaque(Vec3::Y),
+    );
+    // Stack 40 copies to exceed the 32-triangle limit per cell and trigger
+    // a full search, which uses ray tracing when available.
+    source.placements = (0..12)
+        .flat_map(|i| [i; 40])
+        .map(|i| {
+            let turn = Mat4::from_rotation_y(i as f32 * 0.5) * Mat4::from_rotation_x(i as f32);
+            let flat = Mat4::from_cols(
+                Vec4::X,
+                Vec4::new(0.6, 0.8, 0., 0.),
+                Vec4::new(0.3, 0.95, 0.001, 0.),
+                Vec4::W,
+            );
+            Placement {
+                mesh: 0,
+                transform: Mat4::from_translation(Vec3::new(9., 21., 7. + 0.1 * i as f32))
+                    * turn
+                    * flat,
+            }
+        })
+        .collect();
+    let p = source.prepare().unwrap();
+    let g = p.grid(0.1).unwrap();
+    let cpu = p.cpu_level(g, Settings::default()).unwrap();
+    for gpu in open_gpu() {
+        let device = gpu.level(&p, g, Settings::default()).unwrap();
+        let (mut sum, mut peak) = (0., 0f32);
+        for i in 0..g.cells() {
+            let c = g.coords(i);
+            let pass = |level: &Level| (-level.rate(c, Vec3::X) * g.edge).exp();
+            let error = (pass(&cpu) - pass(&device)).abs();
+            sum += error;
+            peak = peak.max(error);
+        }
+        let mean = sum / cpu.occupied() as f32;
+        eprintln!(
+            "rays {}: {} cells, mean {mean:.6}, peak {peak:.5}",
+            gpu.uses_ray_tracing(),
+            cpu.occupied()
+        );
+        assert!(mean < 0.002 && peak < 0.05);
     }
 }
