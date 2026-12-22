@@ -59,6 +59,38 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
                 "{object:?} untested endpoint {samples:?}"
             );
         }
+        // Retain the handle and pause with no CPU field during the fade.
+        let id = app.world().get::<Voxlet>(far).unwrap().asset.id();
+        let field = app
+            .world_mut()
+            .resource_mut::<Assets<VoxletAsset>>()
+            .remove(id)
+            .unwrap();
+        for _ in 0..3 {
+            app.update();
+            ensure!(
+                read()? == mesh
+                    && app.world().get::<MeshTag>(near).is_none()
+                    && app
+                        .sub_app(RenderApp)
+                        .world()
+                        .resource::<VoxletStats>()
+                        .unloaded_instances
+                        == 0,
+                "{object:?} did not recover full mesh coverage while waiting"
+            );
+        }
+        app.world_mut()
+            .resource_mut::<Assets<VoxletAsset>>()
+            .insert(id, field)?;
+        app.update();
+        let tag = app.world().get::<MeshTag>(near).unwrap().value;
+        for (i, p) in read()?.iter().enumerate() {
+            ensure!(
+                *p == [mesh[i], voxels[i]][usize::from(owns(i as u32, tag, 0))],
+                "{object:?} reload broke complementary samples at {i}"
+            );
+        }
         // Replace the material in mid-fade. A plain StandardMaterial must
         // both force a hard switch and reproduce the unfaded depth masks.
         let handle = app

@@ -1,7 +1,6 @@
 //! Opt-in complementary visibility for ordinary Bevy meshes and masked cards.
 use bevy::{
     asset::uuid_handle,
-    mesh::MeshTag,
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
     render::render_resource::AsBindGroup,
@@ -36,17 +35,6 @@ impl MaterialExtension for VoxletFade {
     }
 }
 
-// A material can be replaced halfway through a fade. If it returns
-// while the mesh is fully visible the handoff skips subtree updates,
-// so a stale tag would still discard samples in both passes.
-fn release_fade(on: On<Remove<MeshMaterial3d<VoxletFadeMaterial>>>, mut tags: Query<&mut MeshTag>) {
-    if let Ok(mut tag) = tags.get_mut(on.entity)
-        && tag.value != 0
-    {
-        tag.value = 0;
-    }
-}
-
 pub(crate) fn install(app: &mut App) {
     let source = format!("{}\n{}", include_str!("near.wesl"), voxlets_shaders::FADE);
     app.world_mut()
@@ -56,6 +44,5 @@ pub(crate) fn install(app: &mut App) {
             Shader::from_wesl(source, "embedded://bevy_voxlets/near.wesl"),
         )
         .unwrap();
-    app.add_plugins(MaterialPlugin::<VoxletFadeMaterial>::default())
-        .add_observer(release_fade);
+    app.add_plugins(MaterialPlugin::<VoxletFadeMaterial>::default());
 }

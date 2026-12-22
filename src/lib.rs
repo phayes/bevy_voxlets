@@ -49,6 +49,7 @@ mod far;
 #[cfg(feature = "far-mesh")]
 pub use far::ProxyHandoff;
 mod near;
+mod ownership;
 pub use near::{VoxletFade, VoxletFadeMaterial};
 mod prepare;
 mod probe;
@@ -198,7 +199,10 @@ impl ProjectionSize {
 /// Optional single-camera near handoff. Put this component on the voxlet.
 /// `near` is a sibling containing the geometry represented by the asset.
 /// The plugin manages its visibility. Keep shared parents and any persistent
-/// geometry outside this subtree. See [`Self::for_camera`].
+/// geometry outside this subtree. Give each pair a distinct near subtree.
+/// On removal or reassignment the next handoff update restores the old
+/// root visibility and releases its fade tags. If both representations
+/// survive, they become independent. See [`Self::for_camera`].
 #[derive(Component)]
 pub struct VoxletHandoff {
     /// The one camera controlling visibility for this pair, including its shadows.
@@ -470,25 +474,21 @@ type HandoffCameras<'w, 's> = Query<
 #[derive(bevy::ecs::system::SystemParam)]
 struct NearMeshes<'w, 's> {
     children: Query<'w, 's, &'static Children>,
-    meshes: FadingMeshes<'w, 's>,
+    meshes: Query<'w, 's, Has<MeshMaterial3d<VoxletFadeMaterial>>, With<Mesh3d>>,
+    tags: Query<'w, 's, &'static mut MeshTag>,
+    roots: Local<'s, ownership::Claims<Visibility>>,
+    fades: Local<'s, ownership::Claims<MeshTag>>,
     commands: Commands<'w, 's>,
 }
-
-type FadingMeshes<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Has<MeshMaterial3d<VoxletFadeMaterial>>,
-        Option<&'static mut MeshTag>,
-    ),
-    With<Mesh3d>,
->;
 
 fn handoff(
     mut pairs: Query<(Entity, &Voxlet, &GlobalTransform, &mut VoxletHandoff)>,
     NearMeshes {
         children,
-        mut meshes,
+        meshes,
+        mut tags,
+        mut roots,
+        mut fades,
         mut commands,
     }: NearMeshes,
     settings: Res<VoxletSettings>,
@@ -501,7 +501,7 @@ fn handoff(
         .as_ref()
         .map_or(usize::MAX, |d| prepare::binding_limit(&d.limits()));
     for (entity, vox, gt, mut pair) in &mut pairs {
-        let Ok(mut near) = visibility.get_mut(pair.near) else {
+        let Ok(near) = visibility.get_mut(pair.near) else {
             pair.share = u16::MAX;
             pair.projected = None;
             continue;
@@ -521,33 +521,23 @@ fn handoff(
         let partial = |value| value != 0 && value != u16::MAX;
         // A subtree must relinquish depth as a unit. Keep the existing hard
         // switch if even one ordinary mesh lacks the complementary material.
-        if partial(share) || partial(pair.share) {
+        if partial(share) {
             let members = || std::iter::once(pair.near).chain(children.iter_descendants(pair.near));
-            if members().any(|id| matches!(meshes.get(id), Ok((false, _)))) {
+            if members().any(|id| matches!(meshes.get(id), Ok(false))) {
                 share = pair.choose(false);
             }
-            let tag = if partial(share) {
-                VoxletHandoff::tag(share, vox.instance_seed(entity))
+            if partial(share) {
+                let tag = VoxletHandoff::tag(share, vox.instance_seed(entity))
                     | u32::from(cameras.get(pair.camera).is_ok_and(|(_, _, _, jitter)| {
                         settings.sampling_for(jitter) == VoxletSampling::Temporal
-                    }))
-            } else {
-                0
-            };
-            for id in members() {
-                if let Ok((true, slot)) = meshes.get_mut(id) {
-                    match slot {
-                        Some(mut old) => {
-                            if old.value != tag {
-                                old.value = tag;
-                            }
-                        }
-                        None => {
-                            commands
-                                .entity(id)
-                                .insert(MeshTag::with_type::<VoxletFade>(tag));
-                        }
-                    }
+                    }));
+                for id in members().filter(|&id| meshes.contains(id)) {
+                    fades.apply(
+                        id,
+                        tags.get_mut(id).ok(),
+                        MeshTag::with_type::<VoxletFade>(tag),
+                        &mut commands,
+                    );
                 }
             }
         }
@@ -557,10 +547,10 @@ fn handoff(
         } else {
             Visibility::Hidden
         };
-        if *near != next {
-            *near = next;
-        }
+        roots.apply(pair.near, Some(near), next, &mut commands);
     }
+    roots.release(&mut visibility, &mut commands);
+    fades.release(&mut tags, &mut commands);
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 //! Headless regression check using Bevy's actual prepasses and shadow maps.
+mod lifecycle;
 #[cfg(feature = "bake")]
 mod materials;
 #[cfg(feature = "bake")]
@@ -317,6 +318,7 @@ fn main() -> Result<()> {
     ));
     #[cfg(feature = "bake")]
     materials::verify(&mut app, camera, &probe)?;
+    lifecycle::verify(&mut app, &probe)?;
     let world = app.world_mut();
     let asset = world.resource_mut::<Assets<VoxletAsset>>().add(slab());
     let spawn = |world: &mut World, seed, z| {

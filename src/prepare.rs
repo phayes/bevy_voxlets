@@ -40,6 +40,7 @@ pub(crate) struct Scene {
     frame: u32,
     settings: VoxletSettings,
     instances: Vec<Placement>,
+    unloaded: usize,
     poses: HashMap<(Entity, Id), Mat4>,
     assets: HashMap<Id, VoxletAsset>,
     passes: Option<VoxletPassExperiment>,
@@ -65,6 +66,7 @@ pub(crate) fn extract(
     let last = std::mem::take(&mut scene.poses);
     scene.poses.reserve(last.len());
     scene.instances.clear();
+    scene.unloaded = 0;
     scene.assets.clear();
     scene.frame = scene.frame.wrapping_add(1);
     scene.settings = **settings;
@@ -74,6 +76,7 @@ pub(crate) fn extract(
             continue;
         }
         let Some(asset) = assets.get(&vox.asset) else {
+            scene.unloaded += usize::from(near.is_none_or(|pair| !pair.showing_near()));
             continue;
         };
         let model = gt.to_matrix();
@@ -292,6 +295,9 @@ pub struct VoxletStats {
     pub encode_scratch_bytes: usize,
     /// Bytes by which pinned coarse levels exceed the residency target.
     pub pinned_excess_bytes: usize,
+    /// Visible placements without a CPU asset or near fallback. Counted
+    /// once per entity before view culling, including pending loads.
+    pub unloaded_instances: usize,
     /// View-instance pairs dropped because no grid fits a GPU storage binding.
     pub missing_instances: usize,
     pub uploaded_bytes: usize,
@@ -525,6 +531,7 @@ pub(crate) fn prepare(
     let previous = stats.field_bytes;
     *stats = VoxletStats {
         instances: scene.instances.len(),
+        unloaded_instances: scene.unloaded,
         assets: scene.assets.len(),
         ..default()
     };

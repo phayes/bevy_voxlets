@@ -195,6 +195,11 @@ For a single-camera near transition, add
 `VoxletHandoff::for_camera(camera, near_entity)` to the voxel entity.
 The plugin manages a **separate sibling** holding exactly the geometry
 in the bake. Keep any persistent geometry outside both siblings.
+Use a distinct near subtree for each pair. If a mesh leaves the subtree
+or the handoff changes owners, the next handoff update restores visibility
+and fade tags that it still controls. Removing `VoxletHandoff` leaves
+two independent objects. Hide or remove whichever one you no longer need.
+
 The default is a hard switch at one physical pixel with ±10% hysteresis.
 Projection uses the finest **baked** cell at the grid centre and the
 larger horizontal or vertical pixel scale in the camera viewport. Zoom,
@@ -570,6 +575,25 @@ are outside the GPU interval.
 - Qualify other graphics backends. The current compatibility code targets
   the Bevy 0.20.1 deferred layout. Forward rendering, MSAA and direct meshlet
   visibility writes are outside this implementation.
+
+## Asset replacement and streaming checks
+
+Use `AssetServer::reload` to request a replacement at the same path.
+Bevy retains the last successfully loaded asset if decoding a replacement
+fails. Removing the asset from `Assets<VoxletAsset>` relinquishes all camera
+and shadow samples to the matching near mesh until data arrives again.
+
+`VoxletStats::unloaded_instances` counts visible placements with neither
+a loaded CPU asset nor a near fallback, once per entity before view culling.
+`missing_instances` counts view-instance pairs whose requested mips and
+fallbacks exceed GPU binding limits. `fallback_instances` records draws
+that still have a usable mip. A pinned mip may exceed the soft budget,
+reported as `pinned_excess_bytes`.
+
+Run `cargo test --locked --test lifecycle` for ownership and file-backed
+reload tests. The native `check` example additionally compares camera and
+cascade samples during reload, three cycles of eviction and recovery with
+a shared asset, and the final release of field, index and cached shadow data.
 
 ## Validation commands
 

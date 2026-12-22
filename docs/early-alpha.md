@@ -38,6 +38,20 @@ Track release evidence and the versioned Git tag in [#16](https://github.com/pha
    incremental p95 goal. Report full peak residency including uploads,
    masks, lists and cached shadows separately from the 128 MiB field budget.
 
+## Verification record
+
+- [Linux CI run 50933550366](https://github.com/phayes/bevy_voxlets/actions/runs/50933550366)
+  passed both jobs on [991d450](https://github.com/phayes/bevy_voxlets/commit/991d4501ccb9cf0f45ad4a5c38d57ec17a574d6c).
+  The isolated app compiled with plugin defaults and with `gpu-bake`.
+  The same app compiled on macOS using the public Git revision. Repeat
+  `python3 tools/ci/consumer.py --rev TAG` with the release tag when available.
+- The [lifecycle checks](implementation.md#asset-replacement-and-streaming-checks)
+  passed on the M1 Max. A failed file reload retained the prior field.
+  In the Metal check, both an opaque rock and a masked card regained mesh
+  coverage during an asset gap. Two instances then shared one upload per
+  refinement across three eviction cycles. Changing bounds, occupancy and
+  mip count under one handle invalidated both the field and cached cascade.
+
 ## Public API migration
 
 [Issue 8](https://github.com/phayes/bevy_voxlets/issues/8) changes Rust
