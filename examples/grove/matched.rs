@@ -34,7 +34,7 @@ pub(super) fn run(
             }
             for frame in 0..args.pairs {
                 app.update();
-                let [camera, s0, s1, copy, _] = measure::pass_times(d, &probe, period)?;
+                let [camera, s0, s1, copy] = measure::pass_times(d, &probe, period)?;
                 let s = case.stats(app, args.count)?;
                 ensure!(
                     camera > 0. && s0 > 0. && s1 > 0.,
@@ -62,7 +62,7 @@ pub(super) fn run(
     let mut work = fs::File::create(folder.join("work.csv"))?;
     writeln!(
         work,
-        "policy,frame,pass,rays,intersections,steps,empty_jumps,coarse_steps,hits,splats,selections"
+        "policy,frame,pass,rays,intersections,steps,empty_jumps,coarse_steps,hits,reserved,selections"
     )?;
     for case in &candidates {
         case.install(app)?;

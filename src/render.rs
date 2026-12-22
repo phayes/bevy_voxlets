@@ -1,11 +1,5 @@
 //! Attachment formats, schedule and view layouts are specific to Bevy 0.20.
-use crate::{
-    VoxletExperiment,
-    cluster_table::ClusterTable,
-    cull::{Culling, Tiles},
-    experiment::Layout,
-    prepare::{Batch, Cache},
-};
+use crate::prepare::{Batch, Cache, Layout};
 use bevy::{
     app::SubApp,
     core_pipeline::{
@@ -41,9 +35,7 @@ pub(crate) fn install(app: &mut SubApp) {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Selection {
-    PerStep,
-    PerRegion,
-    Table,
+    Direct,
     List { masked: bool },
     Visibility { masked: bool },
     Resolve,
@@ -52,17 +44,13 @@ enum Selection {
 #[derive(Resource)]
 struct Pipelines {
     shader: w::ShaderModule,
-    render: [[OnceLock<w::RenderPipeline>; 32]; 3],
+    render: [[OnceLock<w::RenderPipeline>; 23]; 3],
     masks: [OnceLock<w::ComputePipeline>; 3],
     #[cfg(feature = "cut-study")]
     hierarchy: OnceLock<w::ShaderModule>,
     cuts: OnceLock<w::ShaderModule>,
-    local: OnceLock<w::ShaderModule>,
     indexed: [OnceLock<w::ShaderModule>; 2],
     counted: bool,
-    table: OnceLock<ClusterTable>,
-    table_source: &'static str,
-    cull: OnceLock<Culling>,
     bin: OnceLock<[w::ComputePipeline; 2]>,
     composite: OnceLock<w::RenderPipeline>,
 }
@@ -73,8 +61,6 @@ fn init(mut commands: Commands, d: Res<RenderDevice>) {
             label: Some("Voxlets"),
             source: w::ShaderSource::Wgsl(voxlets_shaders::RENDER.into()),
         }),
-        table: default(),
-        table_source: voxlets_shaders::TABLE,
         render: default(),
         masks: default(),
         indexed: default(),
@@ -82,45 +68,56 @@ fn init(mut commands: Commands, d: Res<RenderDevice>) {
         cuts: default(),
         #[cfg(feature = "cut-study")]
         hierarchy: default(),
-        local: default(),
-        cull: default(),
         bin: default(),
         composite: default(),
     };
     for camera in [true, false] {
-        pipelines.get(
-            dev,
-            camera,
-            (Layout::Regular, 0),
-            false,
-            false,
-            Selection::PerStep,
-        );
+        pipelines.get(dev, camera, (Layout::Regular, 0), false, Selection::Direct);
     }
     commands.insert_resource(pipelines);
 }
 
 impl Pipelines {
-    fn table(&self, dev: &w::Device) -> &ClusterTable {
-        self.table
-            .get_or_init(|| ClusterTable::new(dev, self.table_source))
-    }
     fn get(
         &self,
         dev: &w::Device,
         camera: bool,
         (layout, decoder): (Layout, usize),
         clip: bool,
-        tiles: bool,
         selection: Selection,
     ) -> &w::RenderPipeline {
-        let (index, vertex, name) = match (layout, camera) {
-            (Layout::Regular, true) if selection == Selection::Resolve => {
-                (31, "resolve_bounds", "resolve_visible")
+        // Six families share three passes each (camera, clipped camera,
+        // shadow). Visibility has two camera passes per mask mode. The
+        // material resolve has just one. Decoder variants live separately.
+        let pass = if camera { usize::from(clip) } else { 2 };
+        let (index, vertex, name) = match selection {
+            Selection::Direct => {
+                let family = match layout {
+                    Layout::Regular => 0,
+                    Layout::Cuts => 1,
+                    #[cfg(feature = "cut-study")]
+                    Layout::Hierarchy => 2,
+                };
+                (
+                    3 * family + pass,
+                    "bounds",
+                    ["camera", "clipped", "shadow"][pass],
+                )
             }
-            (Layout::Regular, true) if matches!(selection, Selection::Visibility { .. }) => (
-                27 + 2 * usize::from(selection == Selection::Visibility { masked: true })
-                    + usize::from(clip),
+            Selection::List { .. } | Selection::Query => {
+                let family = match selection {
+                    Selection::List { masked: false } => 3,
+                    Selection::List { masked: true } => 4,
+                    _ => 5,
+                };
+                (
+                    3 * family + pass,
+                    "scene_bounds",
+                    ["unclipped_scene_camera", "scene_camera", "scene_shadow"][pass],
+                )
+            }
+            Selection::Visibility { masked } => (
+                18 + 2 * usize::from(masked) + usize::from(clip),
                 "scene_bounds",
                 if clip {
                     "clipped_visibility"
@@ -128,60 +125,11 @@ impl Pipelines {
                     "scene_visibility"
                 },
             ),
-            (Layout::Regular, _)
-                if matches!(selection, Selection::List { .. } | Selection::Query) =>
-            {
-                (
-                    if matches!(selection, Selection::List { masked: true }) {
-                        24 + usize::from(!camera) + 2 * usize::from(camera && !clip)
-                    } else if camera && !clip {
-                        18 + usize::from(selection == Selection::Query)
-                    } else {
-                        12 + usize::from(!camera) + 2 * usize::from(selection == Selection::Query)
-                    },
-                    "scene_bounds",
-                    if camera && !clip {
-                        "unclipped_scene_camera"
-                    } else if camera {
-                        "scene_camera"
-                    } else {
-                        "scene_shadow"
-                    },
-                )
-            }
-            (Layout::Regular, true) if tiles => (0, "tile_bounds", "clipped"),
-            (Layout::Regular, true) if clip => (1, "bounds", "clipped"),
-            (Layout::Regular, true) => (2, "bounds", "camera"),
-            (Layout::Regular, false) => (3, "bounds", "shadow"),
-            (Layout::Clusters(_), true) if selection == Selection::PerRegion => {
-                (8, "bounds", "camera")
-            }
-            (Layout::Clusters(_), false) if selection == Selection::PerRegion => {
-                (9, "bounds", "shadow")
-            }
-            (Layout::Clusters(_), true) if selection == Selection::Table => {
-                (10, "bounds", "camera")
-            }
-            (Layout::Clusters(_), false) if selection == Selection::Table => {
-                (11, "bounds", "shadow")
-            }
-            (Layout::Clusters(_), true) => (4, "bounds", "camera"),
-            (Layout::Clusters(_), false) => (5, "bounds", "shadow"),
-            (Layout::Splat, true) => (6, "splat_bounds", "splat_camera"),
-            (Layout::Splat, false) => (7, "splat_bounds", "splat_shadow"),
-            #[cfg(feature = "cut-study")]
-            (Layout::Hierarchy, true) if !clip => (21, "bounds", "camera"),
-            #[cfg(feature = "cut-study")]
-            (Layout::Hierarchy, true) => (22, "bounds", "clipped"),
-            #[cfg(feature = "cut-study")]
-            (Layout::Hierarchy, false) => (23, "bounds", "shadow"),
-            (Layout::Cuts(_), true) if !clip => (20, "bounds", "camera"),
-            (Layout::Cuts(_), true) => (16, "bounds", "clipped"),
-            (Layout::Cuts(_), false) => (17, "bounds", "shadow"),
+            Selection::Resolve => (22, "resolve_bounds", "resolve_visible"),
         };
         self.render[decoder][index].get_or_init(|| {
             let cut_shader = match layout {
-                Layout::Cuts(_) => Some((
+                Layout::Cuts => Some((
                     &self.cuts,
                     voxlets_shaders::CUTS,
                     voxlets_shaders::CUTS_COUNTED,
@@ -221,20 +169,6 @@ impl Pipelines {
                         source: w::ShaderSource::Wgsl(
                             (if self.counted { counted } else { regular }).into(),
                         ),
-                    })
-                })
-            } else if selection == Selection::Table {
-                &self.table(dev).shader
-            } else if matches!(layout, Layout::Clusters(_)) {
-                self.local.get_or_init(|| {
-                    let source = if self.counted {
-                        voxlets_shaders::LOCAL_COUNTED
-                    } else {
-                        voxlets_shaders::LOCAL
-                    };
-                    dev.create_shader_module(w::ShaderModuleDescriptor {
-                        label: Some("Voxlets local selection"),
-                        source: w::ShaderSource::Wgsl(source.into()),
                     })
                 })
             } else {
@@ -283,12 +217,6 @@ impl Pipelines {
                 Selection::List { masked: true } | Selection::Visibility { masked: true }
             ) {
                 constants.push(("4", 1.));
-            }
-            if matches!(layout, Layout::Clusters(_)) {
-                constants.push(("0", 1.));
-                if selection == Selection::PerRegion {
-                    constants.push(("1", 1.));
-                }
             }
             dev.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some(name),
@@ -345,7 +273,6 @@ struct CameraBindings<'a> {
     previous: &'a w::Buffer,
     offset: u32,
     depth: Option<&'a w::TextureView>,
-    tiles: Option<&'a [Tiles]>,
 }
 fn uniform(b: &w::Buffer, offset: u32, size: u64) -> w::BindingResource<'_> {
     w::BindingResource::Buffer(w::BufferBinding {
@@ -355,7 +282,6 @@ fn uniform(b: &w::Buffer, offset: u32, size: u64) -> w::BindingResource<'_> {
     })
 }
 struct Draw<'a> {
-    method: VoxletExperiment,
     device: &'a w::Device,
     views: &'a w::Buffer,
     pipelines: &'a Pipelines,
@@ -538,9 +464,8 @@ impl Draw<'_> {
         e: &mut w::CommandEncoder,
         offset: u32,
         items: &[Batch],
-        camera: bool,
         mask_stamp: Option<w::ComputePassTimestampWrites>,
-    ) -> Option<Vec<Option<w::Buffer>>> {
+    ) {
         if let Some(batch) = items.first()
             && let Some(index) = &batch.index
         {
@@ -555,21 +480,6 @@ impl Draw<'_> {
                 self.bin_instances(e, offset, batch, &bins.buffer, index.order_grid);
             }
         }
-        if !matches!(self.method, VoxletExperiment::ClusterTable { .. })
-            || !items.iter().any(|b| b.cluster_count > 0)
-        {
-            return None;
-        }
-        let counter = self
-            .counters
-            .map(|c| if camera { &c.camera } else { &c.light });
-        Some(self.pipelines.table(self.device).run(
-            self.device,
-            e,
-            uniform(self.views, offset, 496),
-            items,
-            counter,
-        ))
     }
     fn batches(
         &self,
@@ -578,38 +488,24 @@ impl Draw<'_> {
         view: &ExtractedView,
         offset: u32,
         camera: Option<CameraBindings>,
-        tables: Option<&[Option<w::Buffer>]>,
     ) {
         let [x, y, width, height] = view.viewport.to_array().map(|v| v as f32);
         pass.set_viewport(x, y, width, height, 0., 1.);
-        for (i, item) in items.iter().enumerate() {
+        for item in items {
             let depth = camera.as_ref().and_then(|c| c.depth);
-            let tile = camera.as_ref().and_then(|c| c.tiles).map(|v| &v[i]);
-            let table = tables.and_then(|t| t[i].as_ref());
             let masked = item.index.as_ref().is_some_and(|i| i.masks.is_some());
-            let selection = match (item.layout, self.method, table) {
-                _ if matches!(camera.map(|c| c.pass), Some(CameraPass::Visibility)) => {
-                    Selection::Visibility { masked }
-                }
-                _ if matches!(camera.map(|c| c.pass), Some(CameraPass::Resolve(_))) => {
-                    Selection::Resolve
-                }
+            let selection = match camera.map(|c| c.pass) {
+                Some(CameraPass::Visibility) => Selection::Visibility { masked },
+                Some(CameraPass::Resolve(_)) => Selection::Resolve,
                 _ if item.index.as_ref().is_some_and(|i| i.tlas.is_some()) => Selection::Query,
                 _ if item.index.is_some() => Selection::List { masked },
-                (_, _, Some(_)) => Selection::Table,
-                (
-                    Layout::Clusters(_),
-                    VoxletExperiment::CachedClusters { .. } | VoxletExperiment::ClusterTable { .. },
-                    _,
-                ) => Selection::PerRegion,
-                _ => Selection::PerStep,
+                _ => Selection::Direct,
             };
             let pipeline = self.pipelines.get(
                 self.device,
                 camera.is_some(),
                 (item.layout, item.decoder),
                 depth.is_some(),
-                tile.is_some(),
                 selection,
             );
             let layout = pipeline.get_bind_group_layout(0);
@@ -640,18 +536,6 @@ impl Draw<'_> {
                 entries.push(w::BindGroupEntry {
                     binding: 4,
                     resource: w::BindingResource::TextureView(d),
-                });
-            }
-            if let Some(t) = tile {
-                entries.push(w::BindGroupEntry {
-                    binding: 5,
-                    resource: t.list.as_entire_binding(),
-                });
-            }
-            if let Some(t) = table {
-                entries.push(w::BindGroupEntry {
-                    binding: 8,
-                    resource: t.as_entire_binding(),
                 });
             }
             if let Some(index) = &item.index {
@@ -718,15 +602,8 @@ impl Draw<'_> {
                 pass.draw(0..6, 0..1);
             } else if let Some(index) = &item.index {
                 pass.draw(0..6, 0..index.tiles);
-            } else if let Some(t) = tile {
-                pass.draw_indirect(&t.args, 0);
             } else {
-                let quads = if item.layout == Layout::Splat {
-                    item.occupied
-                } else {
-                    1
-                };
-                pass.draw(0..6 * quads, 0..item.count);
+                pass.draw(0..6, 0..item.count);
             }
         }
     }
@@ -780,7 +657,6 @@ fn draw(
         return;
     };
     let state = Draw {
-        method: resources.cache.method,
         device: resources.device.wgpu_device(),
         views,
         pipelines: resources
@@ -827,7 +703,7 @@ fn draw(
         shadow_pairs = (shadow_pairs + 1).min(2);
         if let Some(layer) = layer {
             if let Some(items) = items {
-                let tables = state.prepare_view(e, offset.offset, items, false, mask);
+                state.prepare_view(e, offset.offset, items, mask);
                 let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                     label: Some("Voxlets store static shadow layer"),
                     color_attachments: &[],
@@ -841,14 +717,7 @@ fn draw(
                     }),
                     ..default()
                 });
-                state.batches(
-                    &mut pass,
-                    items,
-                    light_view,
-                    offset.offset,
-                    None,
-                    tables.as_deref(),
-                );
+                state.batches(&mut pass, items, light_view, offset.offset, None);
                 drop(pass);
                 layer.recorded();
             }
@@ -865,7 +734,7 @@ fn draw(
             pass.set_scissor_rect(x, y, width, height);
             state.composite(&mut pass, &layer.depth, light_view);
         } else if let Some(items) = items {
-            let tables = state.prepare_view(e, offset.offset, items, false, mask);
+            state.prepare_view(e, offset.offset, items, mask);
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("Voxlets shadow"),
                 timestamp_writes: stamp,
@@ -875,55 +744,24 @@ fn draw(
                 ),
                 ..default()
             });
-            state.batches(
-                &mut pass,
-                items,
-                light_view,
-                offset.offset,
-                None,
-                tables.as_deref(),
-            );
+            state.batches(&mut pass, items, light_view, offset.offset, None);
         }
     }
     let Some(items) = cache.draws.get(&id) else {
         return;
     };
-    let clip = match cache.method {
-        VoxletExperiment::Off => cache.settings.opaque_depth_clipping,
-        VoxletExperiment::Tiles => true,
-        _ => false,
-    };
+    let clip = cache.settings.opaque_depth_clipping;
     let stop = if clip {
         pre.depth_only_view().map(|d| &**d)
     } else {
         None
     };
-    let tiles = stop
-        .filter(|_| cache.method == VoxletExperiment::Tiles)
-        .and_then(|depth| {
-            let cull = state
-                .pipelines
-                .cull
-                .get_or_init(|| Culling::new(state.device));
-            cull.run(
-                state.device,
-                e,
-                uniform(views, off.offset, 496),
-                depth,
-                (
-                    [view.viewport.z, view.viewport.w],
-                    probe.map(|p| p.tile_stamp()),
-                ),
-                items,
-            )
-        });
-    let tables = state.prepare_view(e, off.offset, items, true, mask_stamp(items, 1, &mut extra));
+    state.prepare_view(e, off.offset, items, mask_stamp(items, 1, &mut extra));
     let mut bindings = CameraBindings {
         pass: CameraPass::Combined,
         previous: old,
         offset: prev.offset,
         depth: stop,
-        tiles: tiles.as_deref(),
     };
     if let Some(target) = items
         .first()
@@ -950,7 +788,7 @@ fn draw(
             ..default()
         });
         bindings.pass = CameraPass::Visibility;
-        state.batches(&mut pass, items, view, off.offset, Some(bindings), None);
+        state.batches(&mut pass, items, view, off.offset, Some(bindings));
         bindings.pass = CameraPass::Resolve(target);
         bindings.depth = None;
     }
@@ -969,14 +807,7 @@ fn draw(
             depth_stencil_attachment: (!resolve).then(|| depth.get_attachment(w::StoreOp::Store)),
             ..default()
         });
-        state.batches(
-            &mut pass,
-            items,
-            view,
-            off.offset,
-            Some(bindings),
-            tables.as_deref(),
-        );
+        state.batches(&mut pass, items, view, off.offset, Some(bindings));
     }
     if let Some(p) = probe {
         p.boundary(state.device, e, pre, 6);
@@ -989,7 +820,7 @@ fn draw(
     );
     if let Some(p) = probe {
         p.boundary(state.device, e, pre, 8);
-        p.finish(e, shadow_pairs, tiles.is_some(), extra);
+        p.finish(e, shadow_pairs, extra);
     }
     if let Some(c) = state.counters {
         let n = VoxletWorkProbe::SIZE;
@@ -1027,8 +858,6 @@ impl VoxletWorkProbe {
                     label: Some("Voxlets counted"),
                     source: w::ShaderSource::Wgsl(voxlets_shaders::COUNTED.into()),
                 }),
-                table: default(),
-                table_source: voxlets_shaders::TABLE_COUNTED,
                 render: default(),
                 masks: default(),
                 indexed: default(),
@@ -1036,8 +865,6 @@ impl VoxletWorkProbe {
                 cuts: default(),
                 #[cfg(feature = "cut-study")]
                 hierarchy: default(),
-                local: default(),
-                cull: default(),
                 bin: default(),
                 composite: default(),
             },
@@ -1048,8 +875,7 @@ impl VoxletWorkProbe {
     }
     /// Two groups of eight u32 counters, camera then shadows. The columns
     /// are rays, grid or cell intersections, steps, empty skips, steps on
-    /// the coarse grid, candidate hits, rasterized splat fragments and
-    /// cluster decisions. Table mode includes all precomputed decisions.
+    /// the coarse grid, candidate hits, one reserved word and cut decisions.
     pub fn readback(&self) -> &w::Buffer {
         &self.read
     }

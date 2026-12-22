@@ -43,8 +43,7 @@ impl CutPlan {
                 let (parent, errors) = data.cluster(k).unwrap();
                 // Band one has a 0.5 px cap, so the production table tests
                 // exactly error / 2^(k+1) against the adjacent score.
-                decisions =
-                    experiment::cut_words(&levels[k], parent, errors, error / (2u32 << k) as f32);
+                decisions = cuts::cut_words(&levels[k], parent, errors, error / (2u32 << k) as f32);
                 (k, k + 1)
             }
             CutPolicy::Hierarchy { error } => {
@@ -180,8 +179,8 @@ impl CutPlan {
         let last = levels.len() - 1;
         let (layout, field, parent, decisions, mask) = match self.policy {
             CutPolicy::Whole(k) => (Layout::Regular, ordinary(k)?, None, None, 1 << k),
-            CutPolicy::Pair { level: k, error } => (
-                Layout::Cuts(error / (2u32 << k) as f32),
+            CutPolicy::Pair { level: k, .. } => (
+                Layout::Cuts,
                 ordinary(k)?,
                 Some(ordinary(k + 1)?),
                 Some(upload(&self.decisions)?),
@@ -245,7 +244,6 @@ impl Fixed {
         stats: &mut VoxletStats,
         dev: &wgpu::Device,
     ) {
-        cache.method = VoxletExperiment::Off;
         let table = self.decisions.as_ref().map_or(0, Buffer::size);
         let bytes = self.field.size()
             + self.parent.as_ref().map_or(0, Buffer::size)
@@ -320,9 +318,6 @@ impl Fixed {
                     parent: self.parent.clone().map(Into::into),
                     layout: self.layout,
                     decoder: 0,
-                    occupied: 0,
-                    tile_capacity: 0,
-                    cluster_count: 0,
                 });
             }
         }

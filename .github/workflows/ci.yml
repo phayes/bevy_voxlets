@@ -1,0 +1,38 @@
+name: Voxlets
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  public-workspace:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+      RUSTDOCFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev libxkbcommon-dev libx11-dev
+          rustup default stable
+          rustup component add clippy rustfmt
+      - name: Check the plugin without example or bake features
+        run: cargo check --locked -p bevy_voxlets --lib --no-default-features
+      - name: Check formatting and lint all targets
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - name: Test without a GPU or downloaded assets
+        run: |
+          cargo test --locked --workspace --all-features --lib --bins --tests
+          cargo test --locked -p bevy_voxlets --all-features --examples
+          cargo test --locked --workspace --all-features --doc
+          cargo doc --locked --workspace --all-features --no-deps

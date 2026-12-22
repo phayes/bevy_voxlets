@@ -41,51 +41,37 @@ bake)
     bake cards/branch.json branch 0.025,0.05,0.1
     ;;
 time)
-    for name in a-trace a-clusters a-wide a-depth a-tiles b-trace b-depth b-tiles a-splat \
-        repeat-a-splat repeat-b-tiles repeat-b-depth repeat-b-trace repeat-a-tiles \
-        repeat-a-depth repeat-a-wide repeat-a-clusters repeat-a-trace \
-        far-trace far-clusters far-splat repeat-far-splat repeat-far-clusters repeat-far-trace; do
+    for name in a-trace a-depth b-trace b-depth repeat-b-depth repeat-b-trace repeat-a-depth repeat-a-trace; do
         method=${name##*-}
         set --
         case "$name" in
             a-*|b-*) set -- --profile "$out/$name.csv" ;;
-            far-*|repeat-far-*) set -- --pixels 43 ;;
         esac
         case "$name" in b-*|repeat-b-*) set -- "$@" --occluded ;; esac
-        if [ "$method" = wide ]; then
-            method=clusters
-            set -- "$@" --cluster-error 0.10
-        fi
-        measure "$name" --method "$method" "$@"
+        if [ "$method" = trace ]; then set -- --no-depth-clip "$@"; fi
+        measure "$name" --method instance "$@"
     done
     ;;
 work)
     for scene in open walls; do
         set --
         if [ "$scene" = walls ]; then set -- --occluded; fi
-        for method in trace depth tiles clusters splat; do
+        for method in depth trace; do
             file="$out/$scene-$method"
-            stand "$@" --method "$method" --work --capture "$file.png" > "$file.log"
+            if [ "$method" = trace ]; then set -- --no-depth-clip "$@"; fi
+            stand "$@" --method instance --work --capture "$file.png" > "$file.log"
         done
         cmp "$out/$scene-trace.png" "$out/$scene-depth.png"
-        cmp "$out/$scene-trace.png" "$out/$scene-tiles.png"
     done
     ;;
 review)
-    for m in trace clusters splat; do
-        review "still-linden-$m" linden TICO5 16 --method "$m" --switch 108
-        review "still-pine-$m" pine PISY5 8 --method "$m" --switch 108
-        review "still-maple-$m" maple single 16 --method "$m" --angle 76 --sun 248 --sun-height 12
-        review "still-branch-$m" branch branch 16 --method "$m"
-        review "motion-linden-$m" linden TICO5 16 --method "$m" --motion
+    for m in trace depth; do
+        set -- --method instance
+        if [ "$m" = trace ]; then set -- --no-depth-clip "$@"; fi
+        review "motion-linden-$m" linden TICO5 16 "$@" --motion
     done
-    review still-linden-wide linden TICO5 16 --method clusters --cluster-error 0.10 --switch 108
-    review still-pine-wide pine PISY5 8 --method clusters --cluster-error 0.10 --switch 108
-    for m in depth tiles; do
-        review "motion-linden-$m" linden TICO5 16 --method "$m" --motion
-        for f in "$out"/motion-linden-trace/fade/*.png; do
-            cmp "$f" "$out/motion-linden-$m/fade/${f##*/}"
-        done
+    for f in "$out"/motion-linden-trace/fade/*.png; do
+        cmp "$f" "$out/motion-linden-depth/fade/${f##*/}"
     done
     ;;
 *) echo "Usage: sh tools/quality/methods.sh bake|time|work|review [output-dir]" >&2; exit 2 ;;

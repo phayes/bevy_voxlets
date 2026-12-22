@@ -103,7 +103,7 @@ struct Ui<'w, 's> {
 }
 fn update(
     rig: Res<Rig>,
-    fields: Query<&NearFoliage>,
+    fields: Query<&VoxletHandoff>,
     frame: Res<LastFrame>,
     timing: Option<Res<measure::Live>>,
     mut ui: Ui,

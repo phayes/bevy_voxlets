@@ -1,6 +1,5 @@
 //! Extract shared immutable assets, select levels, then batch each view's instances.
 use super::*;
-use crate::experiment::Layout;
 use bevy::{
     pbr::ShadowView,
     render::{
@@ -13,6 +12,7 @@ use bevy::{
 use bytemuck::{Pod, Zeroable};
 use std::collections::{HashMap, HashSet};
 use wgpu::{Buffer, BufferUsages, util::DeviceExt};
+mod cuts;
 mod index;
 mod shadow;
 mod storage;
@@ -42,7 +42,6 @@ pub(crate) struct Scene {
     instances: Vec<Placement>,
     poses: HashMap<(Entity, Id), Mat4>,
     assets: HashMap<Id, VoxletAsset>,
-    method: VoxletExperiment,
     passes: Option<VoxletPassExperiment>,
 }
 type Instances<'w, 's> = Query<
@@ -53,7 +52,7 @@ type Instances<'w, 's> = Query<
         &'static Voxlet,
         &'static GlobalTransform,
         &'static InheritedVisibility,
-        Option<&'static NearFoliage>,
+        Option<&'static VoxletHandoff>,
     ),
 >;
 pub(crate) fn extract(
@@ -61,7 +60,6 @@ pub(crate) fn extract(
     items: Extract<Instances>,
     assets: Extract<Res<Assets<VoxletAsset>>>,
     settings: Extract<Res<VoxletSettings>>,
-    method: Extract<Res<VoxletExperiment>>,
     passes: Extract<Option<Res<VoxletPassExperiment>>>,
 ) {
     let last = std::mem::take(&mut scene.poses);
@@ -70,7 +68,6 @@ pub(crate) fn extract(
     scene.assets.clear();
     scene.frame = scene.frame.wrapping_add(1);
     scene.settings = **settings;
-    scene.method = **method;
     scene.passes = passes.as_deref().copied();
     for (entity, vox, gt, vis, near) in &items {
         if !vis.get() {
@@ -155,6 +152,13 @@ impl Placement {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    Regular,
+    Cuts,
+    #[cfg(feature = "cut-study")]
+    Hierarchy,
+}
 pub(crate) struct Batch {
     pub index: Option<index::ViewIndex>,
     pub cuts: Option<Buffer>,
@@ -165,9 +169,6 @@ pub(crate) struct Batch {
     pub count: u32,
     pub layout: Layout,
     pub decoder: usize,
-    pub occupied: u32,
-    pub tile_capacity: u64,
-    pub cluster_count: u32,
 }
 #[derive(Clone)]
 struct CutTable {
@@ -178,7 +179,31 @@ struct CutTable {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct Codec(VoxletEncoding, bool);
+pub(super) fn binding_limit(limits: &wgpu::Limits) -> usize {
+    limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size) as usize
+}
+
+impl VoxletAsset {
+    // A camera must never hide the near mesh unless its mandatory fallback
+    // can be admitted. Soft streaming budgets don't apply to this level.
+    pub(super) fn handoff_grid(&self, settings: &VoxletSettings, limit: usize) -> Option<Grid> {
+        let levels = self.data().levels();
+        let codec = Codec(settings.encoding, settings.sparse_directory);
+        (codec.bytes(self, levels.len() - 1) <= limit).then(|| levels[0].grid())
+    }
+}
+
 impl Codec {
+    fn bytes(self, asset: &VoxletAsset, k: usize) -> usize {
+        if self.decoder() == 0 {
+            asset.data().levels()[k].byte_len()
+        } else {
+            self.plan(asset, k).byte_len()
+        }
+    }
+
     fn decoder(self) -> usize {
         if self.1 {
             2
@@ -193,7 +218,6 @@ impl Codec {
 struct Resident {
     codec: Codec,
     asset: VoxletAsset,
-    layout: Layout,
     buffer: Field,
     decisions: Option<CutTable>,
     used: u32,
@@ -204,7 +228,6 @@ pub(crate) struct Cache {
     pub shadows: shadow::Shadows,
     dense_lists: HashSet<Entity>,
     arena: Option<storage::Arena>,
-    pub method: VoxletExperiment,
     pub settings: VoxletSettings,
     pub draws: HashMap<Entity, Vec<Batch>>,
     buffers: HashMap<Key, Resident>,
@@ -423,7 +446,7 @@ struct Request {
 // transformed grid. Increase detail immediately, but wait for a 10%
 // margin before returning to a coarser cut.
 fn cut_band(scale: f32, old: Option<usize>) -> usize {
-    let bands = crate::experiment::BANDS;
+    let bands = cuts::BANDS;
     bands
         .iter()
         .enumerate()
@@ -453,8 +476,7 @@ pub(crate) fn prepare(
     scene: Res<Scene>,
     frame: Res<bevy::diagnostic::FrameCount>,
     #[cfg(feature = "far-mesh")] handoff: Option<Res<crate::ProxyHandoff>>,
-    mut cache: ResMut<Cache>,
-    mut stats: ResMut<VoxletStats>,
+    (mut cache, mut stats): (ResMut<Cache>, ResMut<VoxletStats>),
     (device, queue): (Res<RenderDevice>, Res<bevy::render::renderer::RenderQueue>),
     (views, cameras): (Views, Query<&ExtractedCamera>),
     #[cfg(feature = "cut-study")] trial: Option<ResMut<study::CutTrial>>,
@@ -463,7 +485,6 @@ pub(crate) fn prepare(
     let cache = &mut *cache;
     cache.index.recycle(&mut cache.draws);
     cache.dense_lists.clear();
-    cache.method = scene.method;
     cache.settings = scene.settings;
     #[cfg(feature = "cut-study")]
     let phase = if let Some(mut trial) = trial {
@@ -487,22 +508,17 @@ pub(crate) fn prepare(
     };
     #[cfg(not(feature = "cut-study"))]
     let phase = frame.0;
-    let layout = scene.method.layout(scene.settings);
-    let field_layout = match layout {
-        Layout::Cuts(_) => Layout::Regular,
-        other => other,
+    let tolerance = match scene.settings.cut_tolerance {
+        t if t.is_finite() && t > 0. => t,
+        _ => 0.,
     };
-    // Research layouts have their own lookup tables and retain v3 words.
-    let codec = if scene.method == VoxletExperiment::Off {
-        Codec(scene.settings.encoding, scene.settings.sparse_directory)
-    } else {
-        Codec::default()
-    };
+    let codec = Codec(scene.settings.encoding, scene.settings.sparse_directory);
     // An asset can be replaced under the same handle by hot reload.
     cache.buffers.retain(|(id, _), b| {
-        scene.assets.get(id).is_some_and(|a| {
-            Arc::ptr_eq(&b.asset.0, &a.0) && b.layout == field_layout && b.codec == codec
-        })
+        scene
+            .assets
+            .get(id)
+            .is_some_and(|a| Arc::ptr_eq(&b.asset.0, &a.0) && b.codec == codec)
     });
     let old = std::mem::take(&mut cache.choices);
     let old_cuts = std::mem::take(&mut cache.cuts);
@@ -575,22 +591,12 @@ pub(crate) fn prepare(
             if cut > 0 {
                 wanted.insert((item.id, requested + 1));
             }
-            if matches!(layout, Layout::Cuts(_))
-                && scene.settings.for_view(shadow) == VoxletTraversal::Cuts
-            {
-                cut_fields.insert((item.id, requested));
-                if cut > 0 {
-                    cut_fields.insert((item.id, requested + 1));
-                }
-            }
-            // A parent for local substitution must never evict the requested
-            // mip or its dither partner. Add these only after direct requests.
-            if matches!(layout, Layout::Clusters(t) if t>0.)
-                || (matches!(layout,Layout::Cuts(t) if t>0.)
-                    && scene.settings.for_view(shadow) == VoxletTraversal::Cuts)
-            {
+            if traversal == VoxletTraversal::Cuts && tolerance > 0. {
+                // Parents are optional. Admit them after the requested mips
+                // and their dither partners.
                 for k in requested..=requested + usize::from(cut > 0) {
                     if k + 1 < levels.len() {
+                        cut_fields.insert((item.id, k));
                         parents.insert((item.id, k + 1));
                     }
                 }
@@ -612,23 +618,14 @@ pub(crate) fn prepare(
             });
         }
         stats.max_projected_layers = stats.max_projected_layers.max(area);
-        if scene.method == VoxletExperiment::Off
-            && index::dense_lists(traversal, requests.len() - first, area)
-        {
+        if index::dense_lists(traversal, requests.len() - first, area) {
             cache.dense_lists.insert(view_id);
         }
     }
     // Coarse fallbacks are mandatory. Admit refinement by increasing cost,
     // evicting unused refinements before oversubscribing the field budget.
     let mut order: Vec<_> = wanted.difference(&pins).copied().collect();
-    let cost = |(id, k): Key| {
-        let asset = &scene.assets[&id];
-        if codec.decoder() != 0 {
-            codec.plan(asset, k).byte_len()
-        } else {
-            asset.bytes(k, field_layout)
-        }
-    };
+    let cost = |(id, k): Key| codec.bytes(&scene.assets[&id], k);
     order.sort_by_key(|&key| (cost(key), key));
     let mut extra: Vec<_> = parents
         .difference(&wanted)
@@ -637,7 +634,7 @@ pub(crate) fn prepare(
         .collect();
     extra.sort_by_key(|&key| (cost(key), key));
     order.extend(extra);
-    let limit = dev.limits().max_storage_buffer_binding_size as usize;
+    let limit = binding_limit(&dev.limits());
     let capacity = scene.settings.resident_bytes;
     // Account for binding alignment independently of actual transfer bytes.
     // A small streaming reserve limits repacking when a nearly full scene
@@ -701,9 +698,7 @@ pub(crate) fn prepare(
     // Reserve tables only for active children. Pinned and requested
     // ordinary fields have priority, then tables, then cold fields.
     let mut tables = HashMap::new();
-    if let Layout::Cuts(tolerance) = layout
-        && tolerance > 0.
-    {
+    if !cut_fields.is_empty() {
         for &key in &admitted {
             if !cut_fields.contains(&key) || !used.contains(&(key.0, key.1 + 1)) {
                 continue;
@@ -729,13 +724,12 @@ pub(crate) fn prepare(
                 {
                     continue;
                 }
-                let words =
-                    experiment::cut_words(&asset.levels()[key.1], parent, errors, tolerance);
+                let words = cuts::cut_words(&asset.levels()[key.1], parent, errors, tolerance);
                 stats.uploaded_bytes += bytes;
                 CutTable {
                     tolerance,
                     buffer: buffer(dev, bytemuck::cast_slice(&words)),
-                    active_bands: experiment::active_bands(&words),
+                    active_bands: cuts::active_bands(&words),
                 }
             };
             reserved += bytes;
@@ -770,7 +764,7 @@ pub(crate) fn prepare(
                     .plan(&asset, key.1)
                     .encode(&asset.data().levels()[key.1])
             } else {
-                asset.gpu_words(key.1, field_layout)
+                std::borrow::Cow::Borrowed(asset.data().levels()[key.1].words())
             };
             if let std::borrow::Cow::Owned(ref temp) = words {
                 stats.encode_scratch_bytes = stats.encode_scratch_bytes.max(temp.capacity() * 4);
@@ -786,7 +780,6 @@ pub(crate) fn prepare(
             Resident {
                 codec,
                 asset,
-                layout: field_layout,
                 buffer: gpu,
                 decisions: None,
                 used: scene.frame,
@@ -822,9 +815,8 @@ pub(crate) fn prepare(
                 0
             };
             let g = l.grid();
-            let cuts = matches!(layout, Layout::Cuts(_))
-                && scene.settings.for_view(r.shadow) == VoxletTraversal::Cuts;
-            let proxy = if cuts || matches!(layout, Layout::Clusters(_)) {
+            let cuts = scene.settings.for_view(r.shadow) == VoxletTraversal::Cuts;
+            let proxy = if cuts {
                 bounds(r.clip, g, r.size)
             } else {
                 scene.assets[&item.id]
@@ -836,13 +828,12 @@ pub(crate) fn prepare(
                 continue;
             };
             let terminal = k + 1 == levels.len();
-            let missing = !terminal
-                && matches!(layout,Layout::Cuts(t)|Layout::Clusters(t) if t>0.)
-                && !cache.buffers.contains_key(&(item.id, k + 1));
-            if missing && (cuts || matches!(layout, Layout::Clusters(_))) {
+            let missing =
+                !terminal && tolerance > 0. && !cache.buffers.contains_key(&(item.id, k + 1));
+            if missing && cuts {
                 stats.missing_cut_parents += 1;
             }
-            let fine_only = terminal || matches!(layout, Layout::Cuts(0.));
+            let fine_only = terminal || tolerance == 0.;
             let deferred =
                 cuts && !fine_only && !missing && cache.buffers[&(item.id, k)].decisions.is_none();
             stats.deferred_cut_tables += usize::from(deferred);
@@ -911,11 +902,7 @@ pub(crate) fn prepare(
     );
     for ((view, key), items) in batches {
         let resident = &cache.buffers[&key];
-        let occupied = resident.asset.data().levels()[key.1].occupied() as u32;
-        if occupied == 0 && resident.layout == Layout::Splat {
-            continue;
-        }
-        let max = dev.limits().max_storage_buffer_binding_size as usize / size_of::<GpuInstance>();
+        let max = limit / size_of::<GpuInstance>();
         for (part, group) in items.chunks(max).enumerate() {
             let cuts = bands.get(&(view, key)).and_then(|masks| {
                 let start = part * max;
@@ -931,42 +918,15 @@ pub(crate) fn prepare(
             let instances = buffer(dev, bytemuck::cast_slice(group));
             stats.instance_bytes += instances.size() as usize;
             let field = resident.buffer.clone();
-            let tile_capacity = if cache.method == VoxletExperiment::Tiles {
-                let size = views.get(view).unwrap().1.viewport.zw().as_vec2();
-                group
-                    .iter()
-                    .map(|g| {
-                        let [x, y, u, v] = g.rect;
-                        // Two boundary tiles per axis cover rounding and origin.
-                        let n = ((Vec2::new(u - x, v - y) * size / 16.).ceil().as_uvec2() + 2)
-                            .as_u64vec2();
-                        n.x * n.y
-                    })
-                    .sum()
+            // Only batches with an admitted decision table and at least
+            // one active band need the parent or a cut-aware pipeline.
+            let parent = cuts
+                .as_ref()
+                .map(|_| cache.buffers[&(key.0, key.1 + 1)].buffer.clone());
+            let draw_layout = if cuts.is_some() {
+                Layout::Cuts
             } else {
-                0
-            };
-            // At zero tolerance all selections are fine. A self-binding
-            // satisfies the pipeline layout without requesting an unused mip.
-            let parent = match layout {
-                Layout::Clusters(t) | Layout::Cuts(t)
-                    if resident.asset.data().cluster(key.1).is_some()
-                        && (cuts.is_some() || matches!(layout, Layout::Clusters(_))) =>
-                {
-                    if t == 0. {
-                        Some(field.clone())
-                    } else {
-                        cache
-                            .buffers
-                            .get(&(key.0, key.1 + 1))
-                            .map(|r| r.buffer.clone())
-                    }
-                }
-                _ => None,
-            };
-            let draw_layout = match layout {
-                Layout::Clusters(_) | Layout::Cuts(_) if parent.is_none() => Layout::Regular,
-                _ => layout,
+                Layout::Regular
             };
             cache.draws.entry(view).or_default().push(Batch {
                 index: None,
@@ -980,13 +940,6 @@ pub(crate) fn prepare(
                 count: group.len() as u32,
                 layout: draw_layout,
                 decoder: codec.decoder(),
-                occupied,
-                tile_capacity,
-                cluster_count: if matches!(draw_layout, Layout::Clusters(_)) {
-                    resident.asset.data().cluster(key.1).unwrap().1.len() as u32
-                } else {
-                    0
-                },
             });
             stats.batches += 1;
         }

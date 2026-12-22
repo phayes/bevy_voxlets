@@ -114,7 +114,7 @@ impl Timer {
         let queries = w::Features::EXPERIMENTAL_RAY_QUERY;
         let settings = app.world().resource::<bevy_voxlets::VoxletSettings>();
         println!(
-            "GPU {} | {:?} | {} {} | ray query advertised={} enabled={} | camera {:?}, light {:?}, clip {} | control {:?}",
+            "GPU {} | {:?} | {} {} | ray query advertised={} enabled={} | camera {:?}, light {:?}, clip {} | pass overrides {:?}",
             info.name,
             info.backend,
             info.driver,
@@ -124,7 +124,8 @@ impl Timer {
             settings.traversal,
             settings.shadow_traversal,
             settings.opaque_depth_clipping,
-            app.world().resource::<bevy_voxlets::VoxletExperiment>()
+            app.world()
+                .get_resource::<bevy_voxlets::VoxletPassExperiment>()
         );
         ensure!(
             !timed || d.features().contains(w::Features::TIMESTAMP_QUERY),
@@ -307,13 +308,13 @@ pub fn report([a, b]: [Vec<f64>; 2]) -> Result<()> {
     Ok(())
 }
 
-/// Camera, first two light passes, depth snapshot interval and occlusion compute.
+/// Camera, first two light passes, and depth snapshot interval.
 /// These intervals can overlap on a tile-based GPU.
 pub fn pass_times(
     device: &w::Device,
     p: &bevy_voxlets::VoxletPassProbe,
     period: f32,
-) -> Result<[f64; 5]> {
+) -> Result<[f64; 4]> {
     Ok(pass_details(device, p, period)?.0)
 }
 
@@ -323,7 +324,7 @@ pub fn pass_details(
     device: &w::Device,
     p: &bevy_voxlets::VoxletPassProbe,
     period: f32,
-) -> Result<([f64; 5], [f64; 4])> {
+) -> Result<([f64; 4], [f64; 4])> {
     let bytes = read(device, p.readback())?;
     let t = bytes
         .as_chunks::<8>()
@@ -338,7 +339,7 @@ pub fn pass_details(
     );
     let ms = |a: usize, b: usize| t[b].saturating_sub(t[a]) as f64 * period as f64 * 1e-6;
     Ok((
-        [ms(0, 1), ms(6, 7), ms(8, 9), ms(3, 4), ms(10, 11)],
+        [ms(0, 1), ms(6, 7), ms(8, 9), ms(3, 4)],
         [ms(12, 13), ms(14, 15), ms(16, 17), ms(18, 19)],
     ))
 }

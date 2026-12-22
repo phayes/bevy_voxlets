@@ -109,9 +109,9 @@ pub fn flat_color(base: Color) -> StandardMaterial {
         ..default()
     }
 }
-pub fn material(w: &mut World, color: Color) -> Handle<FoliageMaterial> {
-    w.resource_mut::<Assets<FoliageMaterial>>()
-        .add(FoliageMaterial {
+pub fn material(w: &mut World, color: Color) -> Handle<VoxletFadeMaterial> {
+    w.resource_mut::<Assets<VoxletFadeMaterial>>()
+        .add(VoxletFadeMaterial {
             base: flat_color(color),
             ..default()
         })
@@ -122,7 +122,7 @@ pub fn patch(
     camera: Entity,
     kind: Kind,
     mesh: Mesh,
-    mat: &Handle<FoliageMaterial>,
+    mat: &Handle<VoxletFadeMaterial>,
     data: Voxels,
 ) {
     let shape = w.resource_mut::<Assets<Mesh>>().add(mesh);
@@ -152,7 +152,7 @@ pub fn pair(
         Kind::Stone => 2.,
         _ => 1.65,
     };
-    let mut pair = NearFoliage::for_camera(camera, near);
+    let mut pair = VoxletHandoff::for_camera(camera, near);
     pair.switch_pixels = kind.switch();
     pair.fade_pixels = kind.switch() * 0.42;
     let seed = w.entities().len() + 17;

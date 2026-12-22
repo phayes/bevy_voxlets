@@ -48,7 +48,7 @@ enum Mode {
     Mesh,
     Voxels,
 }
-impl From<Mode> for FoliageMode {
+impl From<Mode> for VoxletHandoffMode {
     fn from(m: Mode) -> Self {
         match m {
             Mode::Auto => Self::Auto,
@@ -126,7 +126,7 @@ struct Options {
     review: Option<PathBuf>,
     /// Compare fixed cuts and ordinary selection with a direct score file.
     #[cfg(feature = "cut-study")]
-    #[arg(long, requires_all=["review","bake","pixels"], conflicts_with_all=["method","scene_shadows","cluster_error","no_depth_clip","motion","wind","blend_levels","cell_pixels"])]
+    #[arg(long, requires_all=["review","bake","pixels"], conflicts_with_all=["method","scene_shadows","cut_tolerance","no_depth_clip","motion","wind","blend_levels","cell_pixels"])]
     match_cuts: Option<PathBuf>,
     /// Also run a zoom reversal and a separate adjacent-level sweep.
     #[arg(long, requires = "review")]
@@ -192,7 +192,7 @@ struct Pose {
     fade: f32,
     cell: f32,
     blend: bool,
-    mode: FoliageMode,
+    mode: VoxletHandoffMode,
     wind: bool,
     ground: bool,
     wood: bool,
@@ -346,7 +346,7 @@ fn setup(w: &mut World, a: &Options, headless: bool) -> Result<Rig> {
     let mut vox = Voxlet::new(model.handle);
     vox.seed = Some(73);
     let (metric, switch, fade) = a.handoff();
-    let mut near = NearFoliage::for_camera(camera, model.near).with_fade(fade);
+    let mut near = VoxletHandoff::for_camera(camera, model.near).with_fade(fade);
     near.metric = metric;
     near.switch_pixels = switch;
     let midpoint = match metric {
@@ -431,13 +431,13 @@ fn input(
     }
     let mut p = rig.current;
     if hit(Digit1) {
-        p.mode = FoliageMode::Mesh;
+        p.mode = VoxletHandoffMode::Mesh;
     }
     if hit(Digit2) {
-        p.mode = FoliageMode::Voxels;
+        p.mode = VoxletHandoffMode::Voxels;
     }
     if hit(Digit3) {
-        p.mode = FoliageMode::Auto;
+        p.mode = VoxletHandoffMode::Auto;
     }
     if hit(Space) {
         p.wind = !p.wind;
@@ -500,7 +500,7 @@ fn drive(
     mut visibility: Query<&mut Visibility>,
     mut wind: Query<&mut sway::Sway>,
     mut fog: Single<&mut DistanceFog>,
-    mut fields: Query<(&mut Voxlet, &mut NearFoliage)>,
+    mut fields: Query<(&mut Voxlet, &mut VoxletHandoff)>,
 ) {
     let p = rig.current;
     transforms
@@ -549,7 +549,7 @@ fn reset_history(
     keys: Res<ButtonInput<KeyCode>>,
     mut cameras: Query<&mut TemporalAntiAliasing>,
     mut frames: Local<u32>,
-    mut last: Local<FoliageMode>,
+    mut last: Local<VoxletHandoffMode>,
 ) {
     *frames = frames.saturating_add(1);
     if *frames == 16 || *last != rig.current.mode || keys.just_pressed(KeyCode::KeyR) {
@@ -655,7 +655,7 @@ fn main() -> Result<()> {
             ensure!(t.milliseconds() > 0., "no GPU time returned");
         }
         let rig = app.world().resource::<Rig>();
-        let pair = app.world().get::<NearFoliage>(rig.field).unwrap();
+        let pair = app.world().get::<VoxletHandoff>(rig.field).unwrap();
         let stats = app.sub_app(RenderApp).world().resource::<VoxletStats>();
         if pair.voxel_share() > 0. {
             args.experiment.verify(*stats)?;
@@ -699,7 +699,7 @@ mod tests {
             fade: 120.,
             cell: 1.5,
             blend: false,
-            mode: FoliageMode::Auto,
+            mode: VoxletHandoffMode::Auto,
             wind: false,
             wood: true,
             ground: true,
@@ -754,7 +754,7 @@ mod tests {
             Some(MouseButton::Left),
         );
         assert!(p.wind && p.blend && p.pixels < 240. && p.sun > 45. && p.angle != 0.);
-        assert_eq!(p.mode, FoliageMode::Mesh);
+        assert_eq!(p.mode, VoxletHandoffMode::Mesh);
         assert!(
             app.world()
                 .get::<TemporalAntiAliasing>(camera)
@@ -768,9 +768,9 @@ mod tests {
             Some(MouseButton::Right),
         );
         assert!(!p.ground && !p.wood && p.offset != Vec3::ZERO);
-        assert_eq!(p.mode, FoliageMode::Voxels);
+        assert_eq!(p.mode, VoxletHandoffMode::Voxels);
         assert_eq!(p.fade, 120.);
-        assert_eq!(run(&mut app, &[Digit3], None).mode, FoliageMode::Auto);
+        assert_eq!(run(&mut app, &[Digit3], None).mode, VoxletHandoffMode::Auto);
         let p = run(&mut app, &[KeyR], None);
         assert!(p.wood && p.ground && !p.wind && p.offset == Vec3::ZERO);
     }

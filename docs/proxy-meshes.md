@@ -10,7 +10,8 @@ is no intermediate 3D bake or meshlet requirement.
 [Wooded Ridge](wooded-ridge.md) exercises this chain in Bevy. The
 [projection study](projection-study.md) covers the image comparisons.
 The far path is opt-in. The ordinary plugin keeps its rendering defaults.
-Pecania is a sibling checkout required only by the standalone GPU baker.
+The standalone GPU baker requires a sibling checkout of the private
+Pecania repository. The main workspace builds independently.
 
 ## From resident fields to a draw
 

@@ -2,6 +2,9 @@
 members = ["tools/reference", "tools/bake", "crates/*"]
 resolver = "3"
 
+[workspace.package]
+license = "MIT OR Apache-2.0"
+
 [workspace.dependencies]
 voxlets_core = { path = "crates/voxlets_core" }
 voxlets_bake = { path = "crates/voxlets_bake", default-features = false }
@@ -17,7 +20,9 @@ pollster = "0.4"
 name = "bevy_voxlets"
 version = "0.1.0"
 edition = "2024"
-description = "Deferred voxel foliage LOD for Bevy"
+repository = "https://github.com/phayes/bevy_voxlets"
+description = "Volumetric level of detail for opaque and alpha-masked meshes in Bevy"
+license.workspace = true
 publish = false
 
 [features]
@@ -84,3 +89,7 @@ required-features = ["gpu-bake"]
 [[example]]
 name = "groups"
 required-features = ["aggregate-study"]
+
+[[example]]
+name = "handoff"
+required-features = ["bake"]

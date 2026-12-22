@@ -8,7 +8,7 @@ use bevy::{
         renderer::{RenderDevice, RenderQueue},
     },
 };
-use bevy_voxlets::{NearFoliage, VoxletPassProbe, VoxletStats, VoxletWorkProbe};
+use bevy_voxlets::{VoxletHandoff, VoxletPassProbe, VoxletStats, VoxletWorkProbe};
 use std::{
     fs,
     io::{BufWriter, Write},
@@ -27,7 +27,9 @@ fn population(w: &World) -> [usize; 3] {
     for tree in &walk.stand {
         let e = w.entity(tree.vox);
         if tree.in_frustum(clip * e.get::<GlobalTransform>().unwrap().to_matrix()) {
-            let share = e.get::<NearFoliage>().map_or(1., NearFoliage::voxel_share);
+            let share = e
+                .get::<VoxletHandoff>()
+                .map_or(1., VoxletHandoff::voxel_share);
             n[if share == 0. {
                 0
             } else if share == 1. {
@@ -52,7 +54,7 @@ pub fn run(app: &mut App, a: &Args) -> Result<()> {
         let mut log = BufWriter::new(fs::File::create(folder.join("work.csv"))?);
         writeln!(
             log,
-            "frame,near,fade,far,resident_bytes,pass,rays,intersections,steps,empty_jumps,coarse_steps,hits,splat_fragments,selections"
+            "frame,near,fade,far,resident_bytes,pass,rays,intersections,steps,empty_jumps,coarse_steps,hits,reserved,selections"
         )?;
         let counts = VoxletWorkProbe::new(d);
         let read = counts.readback().clone();
@@ -108,7 +110,7 @@ pub fn run(app: &mut App, a: &Args) -> Result<()> {
     let mut times = [vec![], vec![]];
     let mut populations = vec![];
     let camera = app.world().resource::<Walk>().camera;
-    // Only suppress volume draws. NearFoliage still updates the sibling
+    // Only suppress volume draws. VoxletHandoff still updates the sibling
     // mesh's dither and visibility, so both trajectories pay for near draws.
     for pass in 0..2 {
         app.world_mut().resource_scope(|w, walk: Mut<Walk>| {
@@ -154,7 +156,7 @@ pub fn run(app: &mut App, a: &Args) -> Result<()> {
                 stats(app).resident_bytes
             )?;
             let extra = if let Some(p) = &probe {
-                let ([camera, s0, s1, copy, _], extra) = measure::pass_details(d, p, period)?;
+                let ([camera, s0, s1, copy], extra) = measure::pass_details(d, p, period)?;
                 write!(log, ",{camera},{s0},{s1},{copy}")?;
                 Some(extra)
             } else {

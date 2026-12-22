@@ -151,7 +151,7 @@ pub fn spawn(w: &mut World, a: &Args, camera: Entity) -> Result<Vec<Tree>> {
                 ))
                 .id();
             w.entity_mut(id)
-                .insert(NearFoliage::for_camera(camera, near).with_fade(0.5));
+                .insert(VoxletHandoff::for_camera(camera, near).with_fade(0.5));
         }
         for mesh in &specimen.wood {
             w.spawn((

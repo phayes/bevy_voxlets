@@ -17,7 +17,8 @@ opaque barriers. The 108 px stand still missed the [Stage 5](stage5.md)
 | Rasterize individual occupied cells | Set this implementation aside | Exact in-cell hits worked. Timing exceeded tracing by over 3× at 108 px and about 3–4× at 43 px. |
 
 The [original review](performance-review.md) describes the proposals and
-earlier controls. All methods remain available in `tree` and `grove`.
+earlier controls. The [pre-cleanup revision](https://github.com/phayes/bevy_voxlets/tree/3674bb2)
+contains all five [retired experiments](early-alpha.md#retired-experiments).
 See [scene traversal](scene-traversal.md) for the current defaults.
 These original runs used separate files for local LOD. The current bake
 includes that data for every method.
@@ -211,33 +212,25 @@ and peak change error were 0.00408 / 0.00288 for trace, 0.00418 / 0.00300
 for clusters 0.05, and 0.00413 / 0.00315 for splats. All exceed the 0.002
 moving-error guide. These are frames 0–24 of the default one-pixel path.
 
-## Run the experiments
+## Reproduce the comparisons
 
-Prepare the [RAMI trees](test-assets.md) and [Procgena card fixtures](visual-quality.md).
-From the repository root, connect to AC power and leave other GPU work idle.
-The script checks power via `pmset` on macOS. Supply an optional second
-argument to change the output directory from `bakes/methods`.
+For the historical matrix, use [revision 3674bb2](https://github.com/phayes/bevy_voxlets/tree/3674bb2)
+and its copy of this document. The current [replay script](../tools/quality/methods.sh)
+retains the paired depth-clipping tests. Prepare the [RAMI trees](test-assets.md)
+and [card fixtures](visual-quality.md), then run from the repository root.
+Reserve the GPU and connect AC power before the timing run.
 
 ```sh
 cargo build --release --locked -p voxlets_cli
 cargo build --release --locked --example check --example tree --example grove
 ./target/release/examples/check
 sh tools/quality/methods.sh bake
-sh tools/quality/methods.sh time
 sh tools/quality/methods.sh work
 sh tools/quality/methods.sh review
+sh tools/quality/methods.sh time
 ```
 
-The [replay script](../tools/quality/methods.sh) writes the first sweep's
-per-frame CSVs, timing logs, diagnostic PNGs and image-quality folders.
-`a-` means open, `b-` means barriers, `wide` means 0.10 and `repeat-` marks
-the reverse run. Use `--profile file.csv` with `--pairs` for pass timestamps
-and `--work` for counters in a separate frame.
-
-For a Bevy host, use `VoxletSettings` for camera and shadow traversal.
-The historical `trace` and `depth` controls both select `PerInstance`,
-with clipping off and on respectively. Use `VoxletExperiment` for the
-remaining research controls. `Tiles` uses the current camera prepass.
-`Splat` builds the occupied-cell list on upload. The cluster controls read
-the aligned records baked by `BakePlan::bake` or `BakePlan::bake_gpu`.
-Leave this resource at `Off` to use the standard traversal settings.
+`a-` means open, `b-` means barriers and `repeat-` marks the reverse run.
+Both `trace` and `depth` in the filenames use `--method instance`. The
+`trace` run adds `--no-depth-clip`. See [scene traversal](scene-traversal.md)
+for the current list and cut comparisons.

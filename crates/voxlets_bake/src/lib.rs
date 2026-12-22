@@ -1,4 +1,4 @@
-//! Bake reusable, object-space foliage LODs from indexed geometry.
+//! Bake reusable, object-space voxel LODs from indexed geometry.
 //! Both backends use the same input, candidate cells, sampling sequence and asset format.
 mod accel;
 #[cfg(feature = "aggregate-study")]
@@ -37,7 +37,7 @@ impl Vertex {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct Texel {
-    /// Linear RGB and straight alpha, all in [0,1].
+    /// Linear RGB and straight alpha, all in `[0, 1]`.
     pub rgba: Vec4,
     /// Decoded tangent space normal. Zero disables perturbation.
     pub normal: Vec3,
@@ -63,6 +63,7 @@ pub struct Material {
     pub double_sided: bool,
 }
 impl Material {
+    /// Constant linear RGB, two-sided geometry and no alpha rejection.
     pub fn opaque(color: Vec3) -> Self {
         Self {
             width: 1,
@@ -85,6 +86,9 @@ pub struct Placement {
     pub mesh: usize,
     pub transform: Mat4,
 }
+/// A set of meshes with indexed materials and object-space placements.
+/// Mesh and material names have no meaning to the baker. Use [`BakeTags`]
+/// to apply project-specific inclusion and fitting rules.
 pub struct Source {
     pub materials: Vec<Material>,
     pub meshes: Vec<Mesh>,

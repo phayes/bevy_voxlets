@@ -1,4 +1,9 @@
 //! Headless regression check using Bevy's actual prepasses and shadow maps.
+#[cfg(feature = "bake")]
+mod materials;
+#[cfg(feature = "bake")]
+#[path = "../common/objects.rs"]
+mod objects;
 mod passes;
 use anyhow::{Result, ensure};
 use bevy::{
@@ -310,6 +315,9 @@ fn main() -> Result<()> {
         }
         .build(),
     ));
+    #[cfg(feature = "bake")]
+    materials::verify(&mut app, camera, &probe)?;
+    let world = app.world_mut();
     let asset = world.resource_mut::<Assets<VoxletAsset>>().add(slab());
     let spawn = |world: &mut World, seed, z| {
         let mut instance = Voxlet::new(asset.clone());
@@ -697,19 +705,12 @@ fn main() -> Result<()> {
             "opaque clipping changed foreground or shadow"
         );
         select(&mut app, VoxletTraversal::Auto, true);
-        app.insert_resource(VoxletExperiment::Tiles);
-        app.update();
-        ensure!(
-            read()? == expected,
-            "compacted tiles changed foreground or shadow"
-        );
-        app.insert_resource(VoxletExperiment::Off);
     }
     app.world_mut()
         .get_mut::<Transform>(pole)
         .unwrap()
         .translation = Vec3::new(0., 0., 2.);
-    println!("Depth clipping and compacted tiles match all foreground and shadow samples.");
+    println!("Depth clipping matches all foreground and shadow samples.");
     // Match every pixel to its actual endpoint, including through holes.
     app.world_mut().entity_mut(pole).insert(Visibility::Hidden);
     // Give each of 64 bricks one opaque cell at a different bit position.
@@ -761,50 +762,26 @@ fn main() -> Result<()> {
     app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = sheets;
     app.update();
     let full = read()?;
-    let mut reference = None;
-    for method in [
-        VoxletExperiment::Clusters { tolerance: 0. },
-        VoxletExperiment::Clusters { tolerance: 0.05 },
-        VoxletExperiment::CachedClusters { tolerance: 0.05 },
-        VoxletExperiment::ClusterTable { tolerance: 0.05 },
-        VoxletExperiment::Off,
-        VoxletExperiment::Splat,
-    ] {
-        app.insert_resource(method);
-        let label = if method == VoxletExperiment::Off {
-            "Cuts".to_owned()
-        } else {
-            format!("{method:?}")
-        };
-        if method == VoxletExperiment::Off {
-            select(&mut app, VoxletTraversal::Cuts, true);
-            app.world_mut()
-                .resource_mut::<VoxletSettings>()
-                .cut_tolerance = 0.05;
-        }
+    select(&mut app, VoxletTraversal::Cuts, true);
+    for tolerance in [0., 0.05] {
+        app.world_mut()
+            .resource_mut::<VoxletSettings>()
+            .cut_tolerance = tolerance;
         app.update();
+        let label = format!("Cuts {tolerance}");
         let data = read()?;
         ensure!(
             (sky(&data) - 0.25).abs() < 0.025,
             "{label} lost the two-layer gaps: {}",
             sky(&data)
         );
-        let mixed = match method {
-            VoxletExperiment::Clusters { tolerance } if tolerance > 0. => {
-                reference = Some(data.clone());
-                true
-            }
-            VoxletExperiment::CachedClusters { .. }
-            | VoxletExperiment::ClusterTable { .. }
-            | VoxletExperiment::Off => {
-                ensure!(
-                    Some(&data) == reference.as_ref(),
-                    "{label} changed a cluster sample"
-                );
-                true
-            }
-            _ => false,
-        };
+        let mixed = tolerance > 0.;
+        if !mixed {
+            ensure!(
+                data == full,
+                "zero-tolerance cuts changed the unmodified mip"
+            );
+        }
         let mut red = 0;
         let mut green = 0;
         for (i, (p, b)) in data.iter().zip(&full).enumerate() {
@@ -813,7 +790,7 @@ fn main() -> Result<()> {
             if front {
                 ensure!(
                     (p[6] > 0.9) == coarse,
-                    "{label} incorrect cluster or splat payload at {i}"
+                    "{label} incorrect cut payload at {i}"
                 );
                 if coarse {
                     red += 1;
@@ -821,12 +798,10 @@ fn main() -> Result<()> {
                     green += 1;
                 }
             }
-            if !matches!(method, VoxletExperiment::Splat) {
-                ensure!(
-                    (p[0] > 0.) == (b[0] > 0.) && (coarse || p[0] == b[0]),
-                    "local LOD seam at {i}"
-                );
-            }
+            ensure!(
+                (p[0] > 0.) == (b[0] > 0.) && (coarse || p[0] == b[0]),
+                "local LOD seam at {i}"
+            );
             if p[0] > 0. {
                 let z = 5. - (12. - p[0] * (12. - 0.01));
                 let local = (z + 0.5) * 128.;
@@ -855,11 +830,11 @@ fn main() -> Result<()> {
             sky(&data)
         );
     }
-    app.insert_resource(VoxletExperiment::Off);
+    let reference = read()?;
     for mode in [VoxletTraversal::Cuts, VoxletTraversal::Auto] {
         select(&mut app, mode, true);
         let expected = if mode == VoxletTraversal::Cuts {
-            reference.as_ref().unwrap()
+            &reference
         } else {
             &full
         };
@@ -905,7 +880,6 @@ fn main() -> Result<()> {
         s.sparse_directory = false;
     }
     println!("Compressed fields agree across directories, parent substitutions and indexed views.");
-    app.insert_resource(VoxletExperiment::Off);
     select(&mut app, VoxletTraversal::Auto, true);
     #[cfg(feature = "cut-study")]
     {
@@ -945,12 +919,9 @@ fn main() -> Result<()> {
             install(&mut app, policy, &scores)?;
             let actual = read()?;
             ensure!(
-                actual == *reference.as_ref().unwrap(),
+                actual == reference,
                 "{policy:?} pair replay changed attachments {:?}",
-                actual
-                    .iter()
-                    .zip(reference.as_ref().unwrap())
-                    .find(|(a, b)| a != b)
+                actual.iter().zip(&reference).find(|(a, b)| a != b)
             );
         }
         install(&mut app, CutPolicy::Whole(2), &scores)?;
@@ -967,7 +938,7 @@ fn main() -> Result<()> {
             let target = if i % (SIDE as usize) < SIDE as usize / 4 {
                 root[i]
             } else {
-                reference.as_ref().unwrap()[i]
+                reference[i]
             };
             ensure!(
                 // The shadow map projects onto a different axis. Its
@@ -996,8 +967,8 @@ fn main() -> Result<()> {
         .add(Cuboid::new(1.1, 1.1, 0.05));
     let material = app
         .world_mut()
-        .resource_mut::<Assets<FoliageMaterial>>()
-        .add(FoliageMaterial {
+        .resource_mut::<Assets<VoxletFadeMaterial>>()
+        .add(VoxletFadeMaterial {
             base: StandardMaterial {
                 base_color: Color::srgb(1., 0., 0.),
                 ..default()
@@ -1013,28 +984,28 @@ fn main() -> Result<()> {
             ChildOf(near),
         ))
         .id();
-    let mut fade = NearFoliage::new(camera, near, 1.).with_fade(128.);
-    fade.mode = FoliageMode::Mesh;
+    let mut fade = VoxletHandoff::new(camera, near, 1.).with_fade(128.);
+    fade.mode = VoxletHandoffMode::Mesh;
     app.world_mut().entity_mut(c).insert(fade);
     for _ in 0..8 {
         app.update();
     }
     let red = read()?;
     ensure!(red.iter().all(|p| p[6] > 0.95), "missing near material");
-    app.world_mut().get_mut::<NearFoliage>(c).unwrap().mode = FoliageMode::Voxels;
+    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = VoxletHandoffMode::Voxels;
     app.update();
     let far = read()?;
     ensure!((sky(&far) - 0.5).abs() < 0.02);
     let mut last = None;
     for offset in [-32., 0., 32., 0.] {
         {
-            let mut pair = app.world_mut().get_mut::<NearFoliage>(c).unwrap();
-            pair.mode = FoliageMode::Auto;
+            let mut pair = app.world_mut().get_mut::<VoxletHandoff>(c).unwrap();
+            pair.mode = VoxletHandoffMode::Auto;
             pair.switch_pixels = pair.projected_pixels().unwrap() + offset;
         }
         app.update();
         let mixed = read()?;
-        let share = app.world().get::<NearFoliage>(c).unwrap().voxel_share();
+        let share = app.world().get::<VoxletHandoff>(c).unwrap().voxel_share();
         let tag = app.world().get::<bevy::mesh::MeshTag>(leaf).unwrap().value;
         let mut shadow_far = 0;
         let mut shadow_near = 0;
@@ -1098,7 +1069,7 @@ fn main() -> Result<()> {
         .temporal_sampling = false;
     // Move a parent while only the mesh is showing. On the first volume
     // frame the matrix history must still contain that prior world pose.
-    app.world_mut().get_mut::<NearFoliage>(c).unwrap().mode = FoliageMode::Mesh;
+    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = VoxletHandoffMode::Mesh;
     let parent = app
         .world_mut()
         .spawn((Transform::from_xyz(-0.125, 0., 0.), Visibility::Inherited))
@@ -1111,7 +1082,7 @@ fn main() -> Result<()> {
         .get_mut::<Transform>(parent)
         .unwrap()
         .translation = Vec3::ZERO;
-    app.world_mut().get_mut::<NearFoliage>(c).unwrap().mode = FoliageMode::Voxels;
+    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = VoxletHandoffMode::Voxels;
     app.update();
     let moved = read()?;
     ensure!(
@@ -1134,14 +1105,14 @@ fn main() -> Result<()> {
         .unwrap()
         .translation
         .x = -0.125;
-    app.world_mut().get_mut::<NearFoliage>(c).unwrap().mode = FoliageMode::Mesh;
+    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = VoxletHandoffMode::Mesh;
     app.update();
     app.world_mut()
         .get_mut::<Transform>(parent)
         .unwrap()
         .translation
         .x = 0.;
-    app.world_mut().get_mut::<NearFoliage>(c).unwrap().mode = FoliageMode::Voxels;
+    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = VoxletHandoffMode::Voxels;
     app.update();
     ensure!(
         status(&app).visibility_bytes > 0 && read()? == moved,
@@ -1157,7 +1128,7 @@ fn main() -> Result<()> {
     // visible in the counters, including the no-resident-asset fallback.
     app.world_mut()
         .entity_mut(c)
-        .insert(NearFoliage::new(camera, pole, 100.));
+        .insert(VoxletHandoff::new(camera, pole, 100.));
     app.update();
     let stats = |app: &App| *app.sub_app(RenderApp).world().resource::<VoxletStats>();
     ensure!(
@@ -1165,7 +1136,7 @@ fn main() -> Result<()> {
             && *app.world().get::<Visibility>(pole).unwrap() != Visibility::Hidden
     );
     app.world_mut()
-        .get_mut::<NearFoliage>(c)
+        .get_mut::<VoxletHandoff>(c)
         .unwrap()
         .switch_pixels = 2000.;
     app.update();
@@ -1209,11 +1180,11 @@ fn main() -> Result<()> {
     app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = lod;
     // The 128 px fine cell is below the threshold, while the 256 px
     // coarse replacement would switch the mesh back on if consulted.
-    let mut by_voxel = NearFoliage::for_camera(camera, pole);
+    let mut by_voxel = VoxletHandoff::for_camera(camera, pole);
     by_voxel.switch_pixels = SIDE as f32 * 1.5;
     app.world_mut().entity_mut(c).insert(by_voxel);
     let check_handoff = |app: &App| {
-        let pair = app.world().get::<NearFoliage>(c).unwrap();
+        let pair = app.world().get::<VoxletHandoff>(c).unwrap();
         ensure!(
             !pair.showing_near() && pair.projected_voxel_pixels() == Some(SIDE as f32),
             "handoff changed with residency"
@@ -1407,7 +1378,7 @@ fn main() -> Result<()> {
     ensure!(
         stats(&app).instances == 0
             && *app.world().get::<Visibility>(pole).unwrap() != Visibility::Hidden,
-        "incompatible camera lost its near foliage"
+        "incompatible camera lost its near mesh"
     );
     println!("Missing camera prepass preserves the near draw.");
     Ok(())

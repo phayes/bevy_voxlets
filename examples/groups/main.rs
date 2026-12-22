@@ -184,7 +184,6 @@ fn main() -> Result<()> {
         return quality::run(&a, &models, &slots, center);
     }
     let (mut app, camera, barrier, focal) = setup(&a)?;
-    ensure!(*app.world().resource::<VoxletExperiment>() == VoxletExperiment::Off);
     let device = app.world().resource::<RenderDevice>().clone();
     let d = device.wgpu_device();
     let period = app.world().resource::<RenderQueue>().get_timestamp_period();
@@ -213,7 +212,7 @@ fn main() -> Result<()> {
     if a.work {
         writeln!(
             log,
-            "{prefix},view,rays,intersections,steps,empty,coarse,hits,splats,selections"
+            "{prefix},view,rays,intersections,steps,empty,coarse,hits,reserved,selections"
         )?;
     } else {
         writeln!(
@@ -338,7 +337,7 @@ fn main() -> Result<()> {
                     }
                 } else {
                     let full = timer.time(d, period)?;
-                    let [cam, s0, s1, copy, _] = measure::pass_times(d, &probe, period)?;
+                    let [cam, s0, s1, copy] = measure::pass_times(d, &probe, period)?;
                     ensure!(
                         cam > 0. && s0 > 0. && s1 > 0.,
                         "missing pass {id}: {cam} {s0} {s1}"

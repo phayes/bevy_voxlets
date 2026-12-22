@@ -35,7 +35,7 @@ run() {
 trial() {
     key=$out/$scene-$method
     case "${method%-shadows}" in
-        adaptive) set -- --method cuts --cluster-error 0.05 ;;
+        adaptive) set -- --method cuts --cut-tolerance 0.05 ;;
         pass-*)
             set -- --method lists --scene-shadows --no-shadow-cache
             case "$method" in

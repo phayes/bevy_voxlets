@@ -11,7 +11,6 @@ pub(super) fn run(
 ) -> Result<()> {
     use VoxletEncoding::*;
     ensure!(args.pairs >= 8 && args.pairs.is_multiple_of(8));
-    ensure!(*app.world().resource::<VoxletExperiment>() == VoxletExperiment::Off);
     fs::create_dir_all(path)?;
     let device = app.world().resource::<RenderDevice>().clone();
     let d = device.wgpu_device();
@@ -79,7 +78,7 @@ pub(super) fn run(
                         && s.batches > 0
                 );
                 let full = timer.time(d, period)?;
-                let [cam, s0, s1, copy, _] = measure::pass_times(d, &probe, period)?;
+                let [cam, s0, s1, copy] = measure::pass_times(d, &probe, period)?;
                 writeln!(
                     file,
                     "{id},{round},{i},{full},{cam},{s0},{s1},{copy},{},{},{},{},{},{},{},{},{peak},{scratch},{}",

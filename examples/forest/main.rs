@@ -94,7 +94,7 @@ fn live(w: &mut World) {
     let direction =
         i32::from(keys.pressed(KeyCode::ArrowRight)) - i32::from(keys.pressed(KeyCode::ArrowLeft));
     let cycle = keys.just_pressed(KeyCode::KeyT);
-    if (toggle || cycle) && *w.resource::<VoxletExperiment>() == VoxletExperiment::Off {
+    if toggle || cycle {
         let mut settings = w.resource_mut::<VoxletSettings>();
         if toggle {
             settings.opaque_depth_clipping = !settings.opaque_depth_clipping;

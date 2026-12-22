@@ -19,8 +19,8 @@ app.insert_resource(VoxletSettings {
 `tree`, `ridge`, `forest` and `grove` accept `--encoding original`,
 `lossless`, `half-rate`, `normals8` or `compact` and `--sparse-directory`.
 Changing encoding invalidates the GPU fields. Use a stable setting during
-play. Traversal can change without re-encoding the fields. The experimental
-traversal controls and offline hierarchy study use the original words.
+play. Traversal can change without re-encoding the fields. The offline
+hierarchy study uses the original words.
 
 ## One allocation per field
 

@@ -19,15 +19,7 @@ fn main() {
     resolver.add_package(&workgroup::workgroup::PACKAGE);
     resolver.add_package(&pecania::pecania::PACKAGE);
     let mut c = Compiler::new(Default::default()).with_resolver(resolver);
-    for feature in [
-        "hierarchy",
-        "parent",
-        "cuts",
-        "ray",
-        "index",
-        "table",
-        "counts",
-    ] {
+    for feature in ["hierarchy", "cuts", "ray", "index", "counts"] {
         c.options.features.set(format!("voxlet_{feature}"), false);
     }
     c.options.features.set("voxlet_proxy", true);

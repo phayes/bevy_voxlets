@@ -13,7 +13,7 @@ pub(super) fn quality(app: &mut App, run: &Run, n: u32, path: &Path) -> Result<(
         .get(&w.get::<Voxlet>(field).unwrap().asset)
         .unwrap();
     let candidates = cuts::candidates(asset, path)?;
-    let reference = run.sample_still(app, FoliageMode::Mesh, n)?;
+    let reference = run.sample_still(app, VoxletHandoffMode::Mesh, n)?;
     ensure!(reference.share == 0., "expected only the source geometry");
     let mesh = &reference.reference;
     // Keep the denominator identical across candidates and charge spurious
@@ -28,7 +28,7 @@ pub(super) fn quality(app: &mut App, run: &Run, n: u32, path: &Path) -> Result<(
     )?;
     for case in candidates {
         case.install(app)?;
-        let image = run.sample_still(app, FoliageMode::Voxels, n)?;
+        let image = run.sample_still(app, VoxletHandoffMode::Voxels, n)?;
         ensure!(image.share == 1., "unexpected mesh contribution");
         let stats = case.stats(app, 1)?;
         let s = &image.reference;
@@ -51,7 +51,7 @@ pub(super) fn quality(app: &mut App, run: &Run, n: u32, path: &Path) -> Result<(
     app.sub_app_mut(RenderApp)
         .world_mut()
         .remove_resource::<CutTrial>();
-    let repeat = run.sample_still(app, FoliageMode::Mesh, n)?.reference;
+    let repeat = run.sample_still(app, VoxletHandoffMode::Mesh, n)?.reference;
     ensure!(
         absolute(&mesh.hits, &repeat.hits) / active < 0.0001
             && absolute(&mesh.luma, &repeat.luma) / active < 0.0001

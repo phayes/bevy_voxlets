@@ -1,4 +1,4 @@
-//! Portable foliage fields. Distances and extinction are in specimen units.
+//! Portable voxel fields. Distance uses object-space units and extinction uses their inverse.
 mod clusters;
 pub mod encoding;
 pub mod tiles;

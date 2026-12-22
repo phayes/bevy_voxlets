@@ -1,4 +1,4 @@
-//! Optional adapters for CPU-resident Bevy meshes and uncompressed card images.
+//! Optional adapters for CPU-resident Bevy meshes and uncompressed RGBA images.
 //! Enable `bake` for CPU baking or `gpu-bake` to also expose the WESL baker.
 use anyhow::{Context, Result, bail, ensure};
 use bevy::{
@@ -60,7 +60,8 @@ pub fn mesh(input: &BevyMesh, material: usize) -> Result<Mesh> {
     })
 }
 
-/// Decode an explicit mip level. Image data must be tightly packed RGBA8.
+/// Decode an explicit mip level for an alpha-tested primitive.
+/// A cutoff of zero also works for opaque textured surfaces. Image data must be tightly packed RGBA8.
 /// Supply a linear tangent-space normal map and a linear or sRGB base map.
 pub fn card(
     base: &Image,

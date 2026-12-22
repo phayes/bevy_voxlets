@@ -330,7 +330,7 @@ pub(super) fn prepare(
                 VoxletTraversal::TileLists | VoxletTraversal::RayQuery
             )
     };
-    if cache.method != VoxletExperiment::Off || !views.iter().any(|(v, _, s, _)| indexed(v, s)) {
+    if !views.iter().any(|(v, _, s, _)| indexed(v, s)) {
         cache.index = default();
         return;
     }
@@ -492,9 +492,6 @@ pub(super) fn prepare(
                 count: count as u32,
                 layout: Layout::Regular,
                 decoder: Codec(cache.settings.encoding, cache.settings.sparse_directory).decoder(),
-                occupied: 0,
-                tile_capacity: 0,
-                cluster_count: 0,
             }],
         );
     }

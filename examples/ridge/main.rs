@@ -233,13 +233,13 @@ fn apply(w: &mut World) {
             }
         }
     });
-    for (item, mut pair) in w.query::<(&Item, &mut NearFoliage)>().iter_mut(w) {
+    for (item, mut pair) in w.query::<(&Item, &mut VoxletHandoff)>().iter_mut(w) {
         pair.switch_pixels = item.kind.switch() * factor;
         pair.fade_pixels = 0.42 * pair.switch_pixels;
         pair.mode = if only {
-            FoliageMode::Voxels
+            VoxletHandoffMode::Voxels
         } else {
-            FoliageMode::Auto
+            VoxletHandoffMode::Auto
         };
     }
     trees::distant(w, pose);
@@ -517,7 +517,7 @@ fn capture(app: &mut App, camera: Entity, path: PathBuf, only_voxels: bool) -> R
         .to_rgb8()
         .save_with_format(path, image::ImageFormat::Png)?;
     let w = app.world_mut();
-    let mut objects = w.query::<(Entity, &Item, &NearFoliage)>();
+    let mut objects = w.query::<(Entity, &Item, &VoxletHandoff)>();
     let study = w.get_resource::<FarStatus>();
     if let Some(s) = study {
         ensure!(s.error.is_none(), "proxy error: {:?}", s.error);

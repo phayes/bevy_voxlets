@@ -95,9 +95,8 @@ impl Shadows {
         dev: &w::Device,
     ) {
         let mut old = std::mem::take(&mut self.0);
-        // Research passes and cuts can change per-region data independently.
-        if scene.method != VoxletExperiment::Off
-            || scene.settings.shadow_cache == ShadowCache::Off
+        // Cuts can change per-region data independently.
+        if scene.settings.shadow_cache == ShadowCache::Off
             || scene.settings.shadow_traversal == VoxletTraversal::Cuts
         {
             return;

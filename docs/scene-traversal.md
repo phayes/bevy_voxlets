@@ -39,8 +39,8 @@ independently. `tree`, `grove` and `forest` accept the following flags.
 Use `--no-depth-clip` to turn off clipping by current opaque geometry.
 Use `--scene-shadows` to apply the chosen traversal to lights too.
 In the forest, **T** cycles camera methods and **D** toggles clipping.
-**Space** pauses and the arrow keys scrub. The older `tiles` control
-compacts per-object rectangles. `lists` shares a nearest hit across objects.
+**Space** pauses and the arrow keys scrub. `lists` shares a nearest hit across objects.
+The older per-object tile experiment has [retired](early-alpha.md#retired-experiments).
 
 Dense full-target list cameras automatically [separate visibility and
 shading](visibility-masks.md). The temporary attachment costs 8 bytes per
@@ -51,7 +51,7 @@ scan cost. Light masks remain a research control. Use `--baseline-passes`
 to compare with both optimizations disabled.
 
 `Cuts` keeps the original mip at the default `cut_tolerance = 0.0`.
-Set `--cluster-error 0.05` to permit approximate replacements. The
+Set `--cut-tolerance 0.05` to permit approximate replacements. The
 error setting deliberately changes the representation. There is no
 automatic relaxation when changing methods. See the [cut study](mip-cuts.md)
 for the memory, quality and multi-level results.
@@ -398,7 +398,7 @@ SCENES="side stack open dense forest" \
   sh tools/quality/traversal.sh review bakes/traversal auto lists-shadows query-shadows cuts adaptive
 ```
 
-The script uses `adaptive` as shorthand for `cuts --cluster-error 0.05`.
+The script uses `adaptive` as shorthand for `cuts --cut-tolerance 0.05`.
 Add `cards` to `SCENES` after `sh tools/quality/methods.sh bake`.
 On a device without queries, omit `--check-queries` and the query cases.
 Each run logs the adapter and power state. CSVs include per-pass times,

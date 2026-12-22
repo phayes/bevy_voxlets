@@ -87,7 +87,7 @@ struct Args {
     profile: Option<PathBuf>,
     /// Replay the fixed candidates with a score file. Write CSVs in --study-dir.
     #[cfg(feature = "cut-study")]
-    #[arg(long, requires_all=["pairs","study_dir"], conflicts_with_all=["method","scene_shadows","cluster_error","no_depth_clip","gratings","profile","work","capture","no_shadows","cell_pixels"])]
+    #[arg(long, requires_all=["pairs","study_dir"], conflicts_with_all=["method","scene_shadows","cut_tolerance","no_depth_clip","gratings","profile","work","capture","no_shadows","cell_pixels"])]
     match_cuts: Option<PathBuf>,
     #[cfg(feature = "cut-study")]
     #[arg(long, requires = "match_cuts")]
@@ -434,16 +434,15 @@ fn main() -> Result<()> {
             let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
             writeln!(
                 f,
-                "frame,empty_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms,occlusion_ms,indexed_views,query_instances,packed_bytes,index_bytes,index_prepare_us,visibility_ms,camera_mask_ms,shadow0_mask_ms,shadow1_mask_ms,visibility_bytes,camera_mask_bytes,shadow_mask_bytes"
+                "frame,empty_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms,indexed_views,query_instances,packed_bytes,index_bytes,index_prepare_us,visibility_ms,camera_mask_ms,shadow0_mask_ms,shadow1_mask_ms,visibility_bytes,camera_mask_bytes,shadow_mask_bytes"
             )?;
-            for (i, ([camera, s0, s1, copy, occlusion], [vis, cm, sm0, sm1])) in
-                passes.into_iter().enumerate()
+            for (i, ([camera, s0, s1, copy], [vis, cm, sm0, sm1])) in passes.into_iter().enumerate()
             {
                 let (empty, full) = (results[0][i], results[1][i]);
                 let s = indices[i];
                 writeln!(
                     f,
-                    "{i},{empty},{full},{},{camera},{s0},{s1},{copy},{occlusion},{},{},{},{},{},{vis},{cm},{sm0},{sm1},{},{},{}",
+                    "{i},{empty},{full},{},{camera},{s0},{s1},{copy},{},{},{},{},{},{vis},{cm},{sm0},{sm1},{},{},{}",
                     full - empty,
                     s.indexed_views,
                     s.query_instances,
@@ -471,9 +470,7 @@ fn main() -> Result<()> {
         app.sub_app_mut(RenderApp)
             .world_mut()
             .remove_resource::<VoxletWorkProbe>();
-        println!(
-            "pass,rays,intersections,steps,empty_jumps,coarse_steps,hits,splat_fragments,selections"
-        );
+        println!("pass,rays,intersections,steps,empty_jumps,coarse_steps,hits,reserved,selections");
         for (label, bytes) in ["camera", "shadows"]
             .into_iter()
             .zip(data.as_chunks::<32>().0)

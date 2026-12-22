@@ -5,7 +5,7 @@ use bevy::{
     mesh::Indices,
     prelude::{Assets, Handle, Mesh, StandardMaterial, World, default},
 };
-use bevy_voxlets::FoliageMaterial;
+use bevy_voxlets::VoxletFadeMaterial;
 
 pub struct Primitive {
     pub mesh: Handle<Mesh>,
@@ -13,9 +13,9 @@ pub struct Primitive {
     pub triangles: usize,
 }
 
-pub fn leaves(w: &mut World, material: StandardMaterial) -> Handle<FoliageMaterial> {
-    w.resource_mut::<Assets<FoliageMaterial>>()
-        .add(FoliageMaterial {
+pub fn leaves(w: &mut World, material: StandardMaterial) -> Handle<VoxletFadeMaterial> {
+    w.resource_mut::<Assets<VoxletFadeMaterial>>()
+        .add(VoxletFadeMaterial {
             base: StandardMaterial {
                 double_sided: true,
                 cull_mode: None,

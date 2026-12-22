@@ -3,8 +3,7 @@ mod packing;
 use anyhow::{Result, ensure};
 use bevy::prelude::App;
 use bevy_voxlets::{
-    ShadowCache, VoxletExperiment, VoxletPassExperiment, VoxletSampling, VoxletSettings,
-    VoxletStats, VoxletTraversal,
+    ShadowCache, VoxletPassExperiment, VoxletSampling, VoxletSettings, VoxletStats, VoxletTraversal,
 };
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
@@ -12,16 +11,9 @@ enum Method {
     #[default]
     Auto,
     Instance,
-    Trace,
-    Depth,
     Query,
     Lists,
     Cuts,
-    Tiles,
-    Clusters,
-    Cached,
-    Table,
-    Splat,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Default)]
@@ -44,7 +36,7 @@ enum MaskViews {
 pub struct Experiment {
     #[command(flatten)]
     packing: packing::Packing,
-    /// Traversal policy or a research control. Trace disables clipping.
+    /// Traversal policy, independent of opaque depth clipping.
     #[arg(long, value_enum, default_value = "auto")]
     method: Method,
     /// Also select this traversal policy for the shadow views.
@@ -71,9 +63,9 @@ pub struct Experiment {
     /// Rebuild all shadow views for comparisons.
     #[arg(long)]
     no_shadow_cache: bool,
-    /// Coarse error tolerance. Cuts default to zero, cluster controls to 0.05.
-    #[arg(long)]
-    cluster_error: Option<f32>,
+    /// Projected error tolerance for --method cuts. Zero preserves the selected mip.
+    #[arg(long, alias = "cluster-error", default_value_t = 0.)]
+    cut_tolerance: f32,
 }
 
 impl Experiment {
@@ -122,38 +114,17 @@ impl Experiment {
         Ok(())
     }
     pub fn install(&self, app: &mut App) -> Result<()> {
-        let tolerance = self.cluster_error.unwrap_or(0.05);
         ensure!(
-            tolerance.is_finite() && tolerance >= 0.,
-            "invalid cluster error"
+            self.cut_tolerance.is_finite() && self.cut_tolerance >= 0.,
+            "invalid cut tolerance"
         );
-        let (method, control) = match self.method {
-            Method::Auto => (VoxletTraversal::Auto, VoxletExperiment::Off),
-            Method::Instance | Method::Trace | Method::Depth => {
-                (VoxletTraversal::PerInstance, VoxletExperiment::Off)
-            }
-            Method::Query => (VoxletTraversal::RayQuery, VoxletExperiment::Off),
-            Method::Lists => (VoxletTraversal::TileLists, VoxletExperiment::Off),
-            Method::Cuts => (VoxletTraversal::Cuts, VoxletExperiment::Off),
-            Method::Tiles => (VoxletTraversal::Auto, VoxletExperiment::Tiles),
-            Method::Clusters => (
-                VoxletTraversal::Auto,
-                VoxletExperiment::Clusters { tolerance },
-            ),
-            Method::Cached => (
-                VoxletTraversal::Auto,
-                VoxletExperiment::CachedClusters { tolerance },
-            ),
-            Method::Table => (
-                VoxletTraversal::Auto,
-                VoxletExperiment::ClusterTable { tolerance },
-            ),
-            Method::Splat => (VoxletTraversal::Auto, VoxletExperiment::Splat),
+        let method = match self.method {
+            Method::Auto => VoxletTraversal::Auto,
+            Method::Instance => VoxletTraversal::PerInstance,
+            Method::Query => VoxletTraversal::RayQuery,
+            Method::Lists => VoxletTraversal::TileLists,
+            Method::Cuts => VoxletTraversal::Cuts,
         };
-        ensure!(
-            control == VoxletExperiment::Off || (!self.scene_shadows && !self.no_depth_clip),
-            "experimental controls use fixed shadow and clipping settings"
-        );
         let passes = self.passes();
         ensure!(
             passes == VoxletPassExperiment::default()
@@ -164,7 +135,6 @@ impl Experiment {
             !passes.shadow_masks || self.scene_shadows,
             "projected shadow masks require --scene-shadows"
         );
-        app.insert_resource(control);
         if self.baseline_passes || passes != VoxletPassExperiment::default() {
             app.insert_resource(passes);
         } else {
@@ -191,9 +161,8 @@ impl Experiment {
         } else {
             VoxletTraversal::Auto
         };
-        settings.opaque_depth_clipping =
-            !self.no_depth_clip && !matches!(self.method, Method::Trace);
-        settings.cut_tolerance = self.cluster_error.unwrap_or(0.);
+        settings.opaque_depth_clipping = !self.no_depth_clip;
+        settings.cut_tolerance = self.cut_tolerance;
         Ok(())
     }
 }

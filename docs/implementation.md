@@ -1,20 +1,28 @@
-# Voxlets · First production implementation
+# Using Voxlets in Bevy
 
-**Working today** · The Bevy 0.20.1 plugin renders independent moving
-crowns into a deferred camera and directional shadow cascades. CPU and
-WESL GPU bakers produce the same versioned asset type. The cost still
-exceeds the [Stage 5 target](stage5.md) at 108 px on the test Mac.
-See [scene traversal](scene-traversal.md) for the selectable camera and
-shadow methods, their current costs and device requirements.
+The Bevy 0.20.1 plugin draws independently transformed objects into a
+deferred camera and directional shadow cascades. The CPU and WESL GPU
+bakers produce the same versioned asset type. See [early alpha](early-alpha.md)
+for the supported scope and [scene traversal](scene-traversal.md) for
+the selectable methods and device requirements. The original 108 px
+measurement exceeded the [Stage 5 target](stage5.md) on the test Mac.
 
 ## Try it
 
-Run these commands at the repository root. The first check creates a
-synthetic field in memory and uses a native GPU with no window.
+Both examples generate their own data. The first opens a window.
+The second checks the actual GPU attachments without a window.
 
 ```sh
-cargo run --release --locked --example check
+cargo run --locked --features bake --example handoff
+cargo run --release --locked --features bake --example check
 ```
+
+The [sample objects](../examples/common/objects.rs) pair a faceted rock
+and a two-sided leafy card with `VoxletHandoff`. Their source materials
+use `AlphaMode::Opaque` and `AlphaMode::Mask(0.75)` respectively.
+The GPU check compares the camera and cascade with Bevy's ordinary
+materials, then checks the fade against both endpoints pixel by pixel.
+Omit `--features bake` from `check` for just the synthetic field tests.
 
 ### Bake the trees
 
@@ -128,6 +136,15 @@ entities inherit the same movement. The renderer simply consumes Bevy's
 
 ## Add to a Bevy app
 
+For a local checkout alongside your application, add the following to
+your app's manifest. Leave out `features` if you already have baked assets.
+
+```toml
+[dependencies]
+bevy = "0.20.1"
+bevy_voxlets = { path = "../bevy_voxlets", features = ["gpu-bake"] }
+```
+
 Install `VoxletsPlugin` after `DefaultPlugins`. Enable the normal Bevy PBR
 and anti-aliasing features in the host. Put a baked asset under the host's
 asset root, for example `assets/trees/linden.voxlets`.
@@ -175,9 +192,9 @@ repeatable scenes set `Voxlet::seed` to a distinct stable value per copy.
 Sharing a seed between overlapping copies biases their joint coverage.
 
 For a single-camera near transition, add
-`NearFoliage::for_camera(camera, near_entity)` to the voxel entity.
+`VoxletHandoff::for_camera(camera, near_entity)` to the voxel entity.
 The plugin manages a **separate sibling** holding exactly the geometry
-in the bake. Persistent parts such as unbaked trunks stay outside both.
+in the bake. Keep any persistent geometry outside both siblings.
 The default is a hard switch at one physical pixel with ±10% hysteresis.
 Projection uses the finest **baked** cell at the grid centre and the
 larger horizontal or vertical pixel scale in the camera viewport. Zoom,
@@ -185,20 +202,23 @@ resolution and inherited affine transforms affect it. Residency changes
 and `Voxlet::pixel_error` never move the mesh boundary.
 
 Adjust `switch_pixels` to change that threshold. For a fixed projected
-bounding sphere diameter use `NearFoliage::new(camera, near_entity, 240.)`.
+bounding sphere diameter use `VoxletHandoff::new(camera, near_entity, 240.)`.
 `projected_pixels()` still reports the diameter and `projected_voxel_pixels()`
-reports the finest cell. A missing CPU asset keeps the near draw. For
-multiple cameras or an existing LOD chain, let the host manage the switch.
+reports the finest cell. A missing CPU asset or an encoded coarsest mip
+that exceeds the device buffer or binding limit keeps the near draw even
+in forced voxel mode. Ordinary upload and residency budgets are soft for
+this pinned level. For multiple cameras or an existing LOD chain, let the
+host manage the switch.
 
 For a complementary fade, give **every** mesh in the near subtree a
-`MeshMaterial3d<FoliageMaterial>`. This extends Bevy's `StandardMaterial`
-and supports both opaque leaves and alpha-masked cards. Put all parts
+`MeshMaterial3d<VoxletFadeMaterial>`. This extends Bevy's `StandardMaterial`
+and supports opaque surfaces and alpha-masked cards. Put all parts
 under the near entity. Keep both that entity and the voxlet under a common
 animated parent. The plugin manages `MeshTag` for the fading meshes, so
 reserve it for that purpose. Ordinary materials retain a hard switch.
 
 ```rust
-let handle = materials.add(FoliageMaterial {
+let handle = materials.add(VoxletFadeMaterial {
     base: StandardMaterial {
         double_sided: true,
         cull_mode: None,
@@ -209,14 +229,14 @@ let handle = materials.add(FoliageMaterial {
 let near = commands.spawn((Mesh3d(mesh), MeshMaterial3d(handle), ChildOf(parent))).id();
 commands.spawn((
     Voxlet::new(bake),
-    NearFoliage::for_camera(camera, near).with_fade(0.5),
+    VoxletHandoff::for_camera(camera, near).with_fade(0.5),
     ChildOf(parent),
 ));
 ```
 
 The mesh and volume evaluate the same integer test before writing depth,
 including in the shadow pass. If the volume owns a sample and misses, it
-leaves a real hole. `FoliageMode` can force either endpoint for comparison.
+leaves a real hole. `VoxletHandoffMode` can force either endpoint for comparison.
 Both constructors use hysteresis until you opt into a fade.
 
 `VoxletSettings::sampling` defaults to `VoxletSampling::Auto`. Cameras
@@ -248,7 +268,7 @@ projection, viewport size, codec, traversal policy, field allocation
 identity, selected mips, caster transforms, seeds and both fade masks.
 Changing or removing a caster invalidates the layer. Camera-dependent
 cascades can change on every frame and see no reuse. The cache bypasses
-offset viewports, cut-based lights, research passes and layers beyond
+offset viewports, cut-based lights and layers beyond
 a total 64 MiB of depth storage. Inspect `VoxletStats::cached_shadow_views`
 and `shadow_cache_bytes` or select `ShadowCache::Off` for a fresh draw.
 
@@ -426,8 +446,8 @@ Pass the farthest reverse-Z limit, then depth-test each lane separately.
 Use `render::sample_normal` with the winning lane, seed and encoding flags
 to stratify SGGX directions. `render::trace` is the scalar equivalent.
 `tiles::insert_rect` and `tiles::candidate` share the buffer layout in
-`voxlets_core::tiles`. A host clears the list buffer before binning,
-reads it in a separate pass and falls back to direct draws when `bins[0]`
+`voxlets_core::tiles`. A host clears the [header prefix](scene-traversal.md#tile-storage-per-view)
+before binning, reads the lists in a separate pass and falls back to direct draws when `bins[0]`
 is nonzero.
 
 WESL compilation uses the pinned Nibe dependency in `voxlets_shaders`.
@@ -556,11 +576,19 @@ are outside the GPU interval.
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
-cargo test --locked --workspace --all-features
-cargo test --locked --workspace --all-features -- --include-ignored
-cargo test --release --locked -p bevy_voxlets --examples
-cargo run --release --locked --example check
+cargo test --locked --workspace --all-features --lib --bins --tests
+cargo test --locked -p bevy_voxlets --all-features --examples
+cargo test --locked --workspace --all-features --doc
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 ```
 
-The ignored tests need both RAMI fixtures and a native compute adapter.
+Run the native GPU checks separately. The final reference test needs
+both RAMI fixtures.
+
+```sh
+cargo run --release --locked --all-features --example check
+cargo test --locked -p voxlets_bake --features gpu --test contract -- --ignored
+cargo test --release --locked -p voxlets_reference --lib -- --ignored
+```
+
 The GPU regression uses a 64-thread workgroup and eight storage bindings.

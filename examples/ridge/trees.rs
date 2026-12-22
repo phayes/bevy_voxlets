@@ -59,8 +59,8 @@ impl Branch {
 struct Model {
     parts: Vec<Vec<rami::Primitive>>,
     root: Branch,
-    wood: Handle<FoliageMaterial>,
-    green: Handle<FoliageMaterial>,
+    wood: Handle<VoxletFadeMaterial>,
+    green: Handle<VoxletFadeMaterial>,
     field: Handle<VoxletAsset>,
 }
 fn model(w: &mut World, root: &Path, fields: &mut fields::Fields, pine: bool) -> Result<Model> {
@@ -138,7 +138,7 @@ struct Pine {
 pub fn nearby(w: &mut World, eye: Vec3, only_voxels: bool) {
     let mut changes = vec![];
     for (id, p, base, pair) in w
-        .query::<(Entity, &Pine, &TreeBase, &NearFoliage)>()
+        .query::<(Entity, &Pine, &TreeBase, &VoxletHandoff)>()
         .iter(w)
     {
         let offset = eye - base.0;
@@ -189,7 +189,7 @@ pub fn spawn(
         ));
         if point.pine {
             w.entity_mut(id).insert(Pine { resident: false });
-            w.get_mut::<NearFoliage>(id).unwrap().mode = FoliageMode::Voxels;
+            w.get_mut::<VoxletHandoff>(id).unwrap().mode = VoxletHandoffMode::Voxels;
         } else {
             model.root.attach(w, near, model);
         }
@@ -206,7 +206,7 @@ struct TreeBase(Vec3);
 // millions of triangles into the light views.
 pub fn distant(w: &mut World, pose: Transform) {
     for (base, pine, mut pair) in w
-        .query::<(&TreeBase, Option<&Pine>, &mut NearFoliage)>()
+        .query::<(&TreeBase, Option<&Pine>, &mut VoxletHandoff)>()
         .iter_mut(w)
     {
         let offset = base.0 - pose.translation;
@@ -216,14 +216,14 @@ pub fn distant(w: &mut World, pose: Transform) {
             // transition finish before releasing the heavy shoot hierarchy.
             let distance = offset.xz().length();
             if !pine.resident || distance >= 8. || (depth < -1. && distance > 4.) {
-                pair.mode = FoliageMode::Voxels;
+                pair.mode = VoxletHandoffMode::Voxels;
             } else if distance > 5. {
                 let t = (distance - 5.) / 3.;
                 pair.switch_pixels /= 1. - t * t;
                 pair.fade_pixels = pair.switch_pixels * 0.42;
             }
         } else if depth < -4. && offset.length() > 10. {
-            pair.mode = FoliageMode::Voxels;
+            pair.mode = VoxletHandoffMode::Voxels;
         }
     }
 }
@@ -261,7 +261,7 @@ mod tests {
         w.spawn((
             TreeBase(Vec3::ZERO),
             Pine { resident: false },
-            NearFoliage::for_camera(camera, near),
+            VoxletHandoff::for_camera(camera, near),
         ));
         let parts = [true, false].map(|wood| rami::Primitive {
             wood,

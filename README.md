@@ -1,14 +1,18 @@
 # Voxlets for Bevy
 
-`bevy_voxlets` is a general-purpose level of detail (LOD) plugin for Bevy.
-It turns ordinary meshes into **voxlets**, 3D models made of voxels.
-The plugin switches to voxlets at a distance so Bevy has fewer triangles to draw.
-At longer range, the [far LOD](docs/proxy-meshes.md) groups resident voxlets
-into a textured mesh on the GPU. The Wooded Ridge viewer enables this path.
+`bevy_voxlets` is a volumetric level of detail (LOD) plugin for **Bevy 0.20.1**.
+Bake a mesh once, then share the result across many instances. Nearby objects
+use the original mesh. At a distance, the plugin can fade each one into
+a sparse voxel field that writes depth, material, normals and motion vectors.
 
-It excels at foliage. Up close, you can see the individually modelled
-leaves on a tree. Distant trees still look natural without Bevy having
-to draw every leaf.
+An opaque rock and an alpha-masked leaf use the same handoff. Voxlets
+are particularly useful for foliage because gaps between branches and
+light passing through a canopy still matter after the leaves become subpixel.
+
+**Pre-alpha.** The current target is a single desktop deferred camera,
+MSAA off and directional shadows. TAA helps smooth stochastic coverage.
+See the [alpha checklist and API migration](docs/early-alpha.md) for
+tested configurations, material limits and the separate far mesh viewer.
 
 ![A trail through trees and rocks overlooking a forested valley in Wooded Ridge](docs/ridge.webp)
 
@@ -28,10 +32,23 @@ where you want to keep a crisp outline.
 
 ## Getting started
 
-[Add Voxlets to your Bevy 0.20.1 project](docs/implementation.md#add-to-a-bevy-app)
-or try the demos below. For both demos, [download and convert the example
-trees](docs/test-assets.md#rebuild-the-pair) once, then run the commands
-from the project root.
+### Try a rock and a leafy sprig
+
+From a fresh checkout, run the [handoff example](examples/handoff.rs).
+It generates the [two meshes and their bakes](examples/common/objects.rs)
+in memory. No model downloads, private dependencies or prior bakes are needed.
+
+```sh
+cargo run --locked --features bake --example handoff
+```
+
+Press **S** to zoom out and **W** to zoom in. Compare **1** for the original
+meshes, **2** for voxlets and **3** for an automatic fade. The demo enlarges
+the transition so you can inspect coverage and shadows.
+
+[Add the plugin to an app](docs/implementation.md#add-to-a-bevy-app) or
+[bake your own meshes](docs/implementation.md#bake-from-application-data).
+The larger scenes below use [two downloaded trees](docs/test-assets.md#rebuild-the-pair).
 
 ### Wooded Ridge
 
@@ -44,9 +61,11 @@ Follow the trail through the forest. To recreate the screenshot, press
 the controls. Press **F** to orbit the entire ridge, **L** for the low
 angle or **T** for a view straight down. Use the wheel to zoom.
 
-The [far LOD viewer](docs/wooded-ridge.md) bakes projection-painted Surface
-Nets directly from each group's coarsest voxlets. It uses a sibling Pecania
-checkout. Try the 2 m grid with 2×2 charts and all seven projections.
+### Far mesh preview
+
+The separate [far LOD viewer](docs/wooded-ridge.md) bakes projection-painted Surface
+Nets directly from each group's coarsest voxlets. It requires access to the private Pecania
+repository as a sibling checkout. Try the 2 m grid with 2×2 charts and all seven projections.
 
 ```sh
 cargo run --release --locked --manifest-path tools/proxies/ridge/Cargo.toml -- --far --pitch 2 --chart-side 2
@@ -68,3 +87,10 @@ cargo run --release --locked --example tree -- --midpoint
 
 Zoom out with **S** and back in with **W**. Press **1** for the original
 leaves, **2** for voxlets or **3** to switch automatically.
+
+## License
+
+You may use the code in this repository under either the [MIT License](LICENSE-MIT)
+or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.
+
+Third-party assets retain their own terms. See the [test asset credits and reuse terms](docs/test-assets.md#source-and-reuse).

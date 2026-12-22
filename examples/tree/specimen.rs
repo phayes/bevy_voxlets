@@ -1,8 +1,8 @@
 //! Small loader for the two RAMI GLBs and the three exported Procgena fixtures.
 use super::{
-    AlphaMode, Assets, ChildOf, Color, Entity, FoliageMaterial, Grid, Handle, Image, Mesh3d,
-    MeshMaterial3d, Options, Path, Quat, Result, StandardMaterial, Transform, ValueEnum,
-    Visibility, Voxels, VoxletAsset, World, default, ensure,
+    AlphaMode, Assets, ChildOf, Color, Entity, Grid, Handle, Image, Mesh3d, MeshMaterial3d,
+    Options, Path, Quat, Result, StandardMaterial, Transform, ValueEnum, Visibility, Voxels,
+    VoxletAsset, VoxletFadeMaterial, World, default, ensure,
 };
 use anyhow::Context;
 use bevy::asset::RenderAssetUsages;
@@ -63,11 +63,11 @@ use geometry::{Primitive, leaves, triangles};
 
 enum Bark {
     Persistent(Handle<StandardMaterial>),
-    Paired(Handle<FoliageMaterial>),
+    Paired(Handle<VoxletFadeMaterial>),
 }
 struct Materials {
     bark: Bark,
-    leaves: Handle<FoliageMaterial>,
+    leaves: Handle<VoxletFadeMaterial>,
 }
 
 // Traverse both layers together, retaining the two TRS nodes per shoot.
@@ -126,8 +126,8 @@ fn rami(w: &mut World, path: &Path, near: Entity, wood: Entity, whole: bool) -> 
     let mat = Materials {
         bark: if whole {
             Bark::Paired(
-                w.resource_mut::<Assets<FoliageMaterial>>()
-                    .add(FoliageMaterial {
+                w.resource_mut::<Assets<VoxletFadeMaterial>>()
+                    .add(VoxletFadeMaterial {
                         base: bark,
                         ..default()
                     }),

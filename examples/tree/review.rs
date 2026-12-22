@@ -164,7 +164,7 @@ impl Run<'_> {
         ensure!(stats.missing_instances == 0, "nonresident draw");
         self.probe.sample(self.device)
     }
-    fn sample_still(&self, app: &mut App, mode: FoliageMode, n: u32) -> Result<Static> {
+    fn sample_still(&self, app: &mut App, mode: VoxletHandoffMode, n: u32) -> Result<Static> {
         let start = app.world().resource::<Rig>().start;
         reset(app, Pose { mode, ..start });
         // Start each endpoint on the same phase of Bevy's 8-frame jitter.
@@ -188,7 +188,7 @@ impl Run<'_> {
         let rig = app.world().resource::<Rig>();
         let share = app
             .world()
-            .get::<NearFoliage>(rig.field)
+            .get::<VoxletHandoff>(rig.field)
             .unwrap()
             .voxel_share();
         let level = app
@@ -203,7 +203,7 @@ impl Run<'_> {
             level,
         })
     }
-    fn still(&self, app: &mut App, mode: FoliageMode, n: u32) -> Result<Static> {
+    fn still(&self, app: &mut App, mode: VoxletHandoffMode, n: u32) -> Result<Static> {
         let result = self.sample_still(app, mode, n)?;
         let name = format!("{mode:?}").to_lowercase();
         self.timer
@@ -247,7 +247,7 @@ pub fn run(app: &mut App, opts: &Options, folder: &Path, d: &gpu::Device) -> Res
     reset(
         app,
         Pose {
-            mode: FoliageMode::Mesh,
+            mode: VoxletHandoffMode::Mesh,
             ..start
         },
     );
@@ -259,13 +259,13 @@ pub fn run(app: &mut App, opts: &Options, folder: &Path, d: &gpu::Device) -> Res
         return matched::quality(app, &run, opts.frames, path);
     }
     let n = opts.frames;
-    let geometry = run.still(app, FoliageMode::Mesh, n)?;
-    let auto = run.still(app, FoliageMode::Auto, n)?;
-    let volume = run.still(app, FoliageMode::Voxels, n)?;
+    let geometry = run.still(app, VoxletHandoffMode::Mesh, n)?;
+    let auto = run.still(app, VoxletHandoffMode::Auto, n)?;
+    let volume = run.still(app, VoxletHandoffMode::Voxels, n)?;
     let mesh = &geometry.reference;
     // Diverging references can look like LOD error. Fail the run rather
     // than report measurements contaminated by startup or stale history.
-    let repeat = run.still(app, FoliageMode::Mesh, n)?;
+    let repeat = run.still(app, VoxletHandoffMode::Mesh, n)?;
     let repeat_y = distance(&mesh.luma, &repeat.reference.luma, &mesh.hits);
     let repeat_gaps = distance(&mesh.hits, &repeat.reference.hits, &mesh.hits);
     ensure!(
@@ -331,7 +331,7 @@ pub fn run(app: &mut App, opts: &Options, folder: &Path, d: &gpu::Device) -> Res
 // Freeze for 40 frames. Compare the moving view against geometry at the
 // same poses. Use stationary samples to measure the post-stop residual.
 impl Run<'_> {
-    fn trajectory(&self, app: &mut App, mode: FoliageMode, fade: f32) -> Result<Vec<Sample>> {
+    fn trajectory(&self, app: &mut App, mode: VoxletHandoffMode, fade: f32) -> Result<Vec<Sample>> {
         let start = app.world().resource::<Rig>().start;
         let initial = Pose {
             mode,
@@ -345,7 +345,7 @@ impl Run<'_> {
             app.update();
         }
         let name = match (mode, fade) {
-            (FoliageMode::Mesh, _) => "reference",
+            (VoxletHandoffMode::Mesh, _) => "reference",
             (_, 0.) => "hard",
             _ => "fade",
         };
@@ -379,14 +379,14 @@ impl Run<'_> {
     }
     fn motion(&self, app: &mut App, mask: &[f32]) -> Result<()> {
         let start = app.world().resource::<Rig>().start;
-        let reference = self.trajectory(app, FoliageMode::Mesh, 0.)?;
+        let reference = self.trajectory(app, VoxletHandoffMode::Mesh, 0.)?;
         let mut report = fs::File::create(self.folder.join("motion.csv"))?;
         writeln!(
             report,
             "handoff,frame,luma_mae,jump,excess_jump,stop_residual,background_residual"
         )?;
         for (name, fade) in [("hard", 0.), ("fade", start.fade)] {
-            let frames = self.trajectory(app, FoliageMode::Auto, fade)?;
+            let frames = self.trajectory(app, VoxletHandoffMode::Auto, fade)?;
             let settled = average(&frames[56..], |s| &s.luma);
             let mut active = vec![0.; N];
             let mut trail = vec![0.; N];
@@ -434,7 +434,7 @@ impl Run<'_> {
             reset(
                 app,
                 Pose {
-                    mode: FoliageMode::Voxels,
+                    mode: VoxletHandoffMode::Voxels,
                     blend,
                     cell: 0.72 * boundary,
                     ..start

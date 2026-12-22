@@ -12,7 +12,7 @@ struct Progress;
 #[derive(Component)]
 struct Hint(bool);
 
-pub fn ownership(pair: &NearFoliage, id: Entity, study: Option<&FarStatus>) -> usize {
+pub fn ownership(pair: &VoxletHandoff, id: Entity, study: Option<&FarStatus>) -> usize {
     match study.and_then(|s| s.shares.get(&id)) {
         Some(&u16::MAX) => 3,
         Some(&v) if v > 0 => 1,
@@ -176,7 +176,7 @@ fn setup(mut commands: Commands, walk: Res<Walk>, study: Option<Res<FarStatus>>)
 fn update(
     (walk, study): (Res<Walk>, Option<Res<FarStatus>>),
     cameras: Query<(&Camera, &GlobalTransform)>,
-    objects: Query<(Entity, &Item, &NearFoliage, &GlobalTransform)>,
+    objects: Query<(Entity, &Item, &VoxletHandoff, &GlobalTransform)>,
     mut panels: Query<&mut Visibility, With<Panel>>,
     mut entries: Query<(&Readout, &mut Text), Without<Line>>,
     mut title: Single<&mut Text, With<Line>>,

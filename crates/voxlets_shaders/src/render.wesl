@@ -7,8 +7,6 @@ import nibe_gpu::transforms::frame::orthonormal_basis;
 
 import package::scene::{View, Previous, Instance};
 
-@id(0) override LOCAL_LOD:bool=false;
-@id(1) override CACHE_REGION:bool=false;
 @id(2) override PACKED:bool=false;
 @id(3) override GROUPED:bool=false;
 @group(0) @binding(0) var<uniform> view:View;
@@ -17,7 +15,6 @@ import package::scene::{View, Previous, Instance};
 @group(0) @binding(3) var<storage,read> blocks:array<u32>;
 
 @group(0) @binding(4) var previous_depth:texture_depth_2d;
-@group(0) @binding(5) var<storage,read> tiles:array<vec2u>;
 
 // The timed and production shaders compile without the counter binding.
 @if(voxlet_counts) @group(0) @binding(6) var<storage,read_write> counts:array<atomic<u32>,8>;
@@ -45,40 +42,6 @@ fn quad(r:vec4f,i:u32)->vec4f {
 @vertex fn bounds(@builtin(vertex_index) i:u32,@builtin(instance_index) id:u32)->Vertex {
     return Vertex(quad(items[id].rect,i),id,0u);
 }
-@vertex fn tile_bounds(@builtin(vertex_index) i:u32,@builtin(instance_index) slot:u32)->Vertex {
-    let record=tiles[slot];
-    let t=vec2u(record.y&65535u,record.y>>16u);
-    let top=(vec2f(t)*8.)/view.viewport.zw;
-    let bottom=top+8./view.viewport.zw;
-    let r=vec4f(top.x,1.-bottom.y,bottom.x,1.-top.y)*2.-1.;
-    return Vertex(quad(r,i),record.x,0u);
-}
-fn cell_coord(item:Instance,idx:u32)->vec3u{
-    let dims=item.dims/4u;
-    let b=idx/64u;
-    let block=vec3u(b%dims.x,(b/dims.x)%dims.y,b/(dims.x*dims.y));
-    return block*4u+vec3u(idx%4u,(idx/4u)%4u,(idx/16u)%4u);
-}
-// Project a conservative screen rectangle for each occupied cell. Crossing
-// the eye plane needs a larger proxy, never a negative projected size.
-@vertex fn splat_bounds(@builtin(vertex_index) v:u32,@builtin(instance_index) id:u32)->Vertex {
-    let item=items[id];
-    let idx=v/6u;
-    let centre=item.lower+(vec3f(cell_coord(item,blocks[1u+idx]))+0.5)*item.edge;
-    let m=view.clip*item.model;
-    let p=m*vec4f(centre,1.);
-    let e=(abs(m[0])+abs(m[1])+abs(m[2]))*(0.5*item.edge);
-    var r=item.rect;
-    if p.w>e.w {
-        let a=vec4f(p.xy-e.xy,p.xy+e.xy);
-        let lo=a/(p.w+e.w);
-        let hi=a/(p.w-e.w);
-        // Include subpixel rasterisation rounding at quad edges.
-        let pad=0.04/view.viewport.zw;
-        r=vec4f(min(lo.xy,hi.xy)-pad,max(lo.zw,hi.zw)+pad);
-    }else if p.w+e.w<=0. { r=vec4f(2.); }
-    return Vertex(quad(r,v%6u),id,idx);
-}
 const EMPTY=0xffffffffu;
 fn draw(key:u32)->f32 {
     let state=key*747796405u+2891336453u;
@@ -102,9 +65,9 @@ fn local_ray(item:Instance,pixel:vec2f)->Ray {
 // A tagged word offset preserves the mip identity through deferred
 // shading. Storage bindings are limited to far fewer than 2^31 words.
 const PARENT:u32=0x80000000u;
-@if(voxlet_parent) @group(0) @binding(11) var<storage,read> parent_mip:array<u32>;
+@if(voxlet_cuts) @group(0) @binding(11) var<storage,read> parent_mip:array<u32>;
 fn word(i:u32)->u32 {
-    @if(voxlet_parent) if (i&PARENT)!=0u {return parent_mip[i^PARENT];}
+    @if(voxlet_cuts) if (i&PARENT)!=0u {return parent_mip[i^PARENT];}
     return blocks[i];
 }
 fn rate(i:u32,item:Instance,d:vec3f)->f32 {
@@ -140,38 +103,6 @@ fn directory(base:u32,dim:vec3u,q:vec3u)->u32 {
     let rank=mask_rank_u64(U64(vec2u(word(h),word(h+1u))),b.x+4u*b.y+16u*b.z);
     if !rank.present {return EMPTY;}
     return base+word(h+2u)+3u*rank.rank;
-}
-// Zero chooses a fine block. The last region can span half a block.
-struct Projection { scale:f32, w:vec4f }
-fn projection(item:Instance)->Projection {
-    let t=transpose(view.clip*item.model);
-    let scale=0.5*item.edge*max(length(t[0].xyz)*view.viewport.z,length(t[1].xyz)*view.viewport.w);
-    return Projection(scale,t[3]);
-}
-fn selected_header(item:Instance,screen_size:Projection,region:vec3u,id:u32)->u32 {
-    let dim=(item.dims+7u)/8u;
-    let table=arrayLength(&blocks)-dim.x*dim.y*dim.z;
-    let limit=bitcast<f32>(blocks[table+id]);
-    let fine_start=region*8u;
-    let span=min(item.dims-fine_start,vec3u(8u));
-    let centre=item.lower+(vec3f(fine_start)+0.5*vec3f(span))*item.edge;
-    return select(0u,PARENT+3u*id,screen_size.scale<=limit*dot(screen_size.w,vec4f(centre,1.)));
-}
-
-@if(voxlet_table) @group(0) @binding(7) var<storage,read_write> write_headers:array<u32>;
-@if(voxlet_table) @group(0) @binding(8) var<storage,read> read_headers:array<u32>;
-// One dispatch per resident batch. A view owns its table even when two
-// views share an immutable field. Shadow maps use their own projection.
-@if(voxlet_table) @compute @workgroup_size(64)
-fn select_regions(@builtin(global_invocation_id) tid:vec3u){
-    let item=items[tid.y];
-    let dims=(item.dims+7u)/8u;
-    let count=dims.x*dims.y*dims.z;
-    let id=tid.x;
-    if id>=count {return;}
-    let region=vec3u(id%dims.x,(id/dims.x)%dims.y,id/(dims.x*dims.y));
-    write_headers[tid.y*count+id]=selected_header(item,projection(item),region,id);
-    @if(voxlet_counts) if id==0u {atomicAdd(&counts[7],count);}
 }
 @if(voxlet_cuts || voxlet_hierarchy) @group(0) @binding(12) var<storage,read> cut_words:array<u32>;
 @if(voxlet_cuts) @group(0) @binding(9) var<storage,read> instance_cuts:array<u32>;
@@ -225,10 +156,7 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
     let count=groups.x*groups.y*groups.z;
     let prefix=field;
     let payload=prefix+3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
-    @if(!voxlet_table) var metric:Projection;
-    @if(!voxlet_table && !voxlet_proxy) if LOCAL_LOD {metric=projection(item);}
-    @if(!voxlet_table) var last=EMPTY;
-    var choice=0u;
+    @if(voxlet_cuts) var last=EMPTY;
     @if(voxlet_cuts) let band=instance_cuts[instance];
     @if(voxlet_cuts) var membership=0u;
     @if(voxlet_hierarchy) var owner=0u;
@@ -249,18 +177,6 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
         let q=c/4u;
         var header=prefix+3u*(q.x+blocks_dim.x*(q.y+blocks_dim.y*q.z));
         var coarse=false;
-        @if(!voxlet_proxy) if LOCAL_LOD {
-            let region=q/2u;
-            let id=region.x+groups.x*(region.y+groups.y*region.z);
-            @if(voxlet_table) choice=read_headers[instance*count+id];
-            @if(!voxlet_table) if !CACHE_REGION || last!=id {
-                last=id;
-                choice=selected_header(item,metric,region,id);
-                @if(voxlet_counts) visits.w+=1u;
-            }
-            coarse=choice!=0u;
-            header=select(header,choice,coarse);
-        }
         // Cache the decision until the ray leaves the 8³ region. If
         // all eight fine blocks are empty we can cross the entire
         // region with the ordinary empty-block jump at twice the scale.
@@ -301,7 +217,7 @@ fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,fiel
         let vacant=(mask.x|mask.y)==0u;
         @if(voxlet_counts) visits+=vec4u(1u,u32(vacant),u32(coarse),0u);
         @if(voxlet_cuts) let jump=select(1,2,coarse||(membership&(band<<8u))==0u);
-        @if(!voxlet_hierarchy && !voxlet_cuts) let jump=select(1,2,coarse);
+        @if(!voxlet_hierarchy && !voxlet_cuts) let jump=1;
         @if(!voxlet_hierarchy) let local=select(c,c/2u,jump==2);
         @if(voxlet_hierarchy) let jump=1i<<(owner>>30u);
         @if(voxlet_hierarchy) let local=c>>vec3u(owner>>30u);
@@ -502,44 +418,6 @@ fn light_depth(item:Instance,hit:Hit)->f32 {
     let clip=view.clip*item.model*vec4f(hit.pos,1.);
     if clip.z<0. || clip.z>clip.w {discard;}
     return clip.z/clip.w;
-}
-
-// Each splat samples its own exponential clock. The depth buffer takes
-// the earliest event. Independent clocks preserve exp(-sum(tau)) even
-// when fragments arrive out of order or several instances overlap.
-fn splat(v:Vertex,item:Instance,seed:u32)->Hit {
-    @if(voxlet_counts) atomicAdd(&counts[6],1u);
-    let ray=local_ray(item,v.p.xy);
-    let c=cell_coord(item,blocks[1u+v.index]);
-    let origin=ray.o-item.lower-vec3f(c)*item.edge;
-    let parallel=abs(ray.d)<vec3f(1e-8);
-    if any(parallel&((origin<vec3f(0.))|(origin>=vec3f(item.edge)))){discard;}
-    let inv=1./select(ray.d,vec3f(1.),parallel);
-    let a=select(-origin*inv,vec3f(-1e20),parallel);
-    let b=select((item.edge-origin)*inv,vec3f(1e20),parallel);
-    let lo=min(a,b);
-    let hi=max(a,b);
-    let enter=max(0.,max(lo.x,max(lo.y,lo.z)));
-    let exit=min(hi.x,min(hi.y,hi.z));
-    if exit<=enter {discard;}
-    @if(voxlet_counts) atomicAdd(&counts[1],1u);
-    let dims=item.dims/4u;
-    let i=1u+blocks[0]+3u*dims.x*dims.y*dims.z+(5u+(item.flags&1u))*v.index;
-    let k=rate(i,item,ray.d);
-    let budget=-log(1.-draw(seed^(blocks[1u+v.index]*0x63d83595u)));
-    if budget>=k*(exit-enter){discard;}
-    return Hit(ray.o+ray.d*(enter+budget/k),i,ray.d);
-}
-@fragment fn splat_camera(v:Vertex)->Output{
-    let item=items[v.id];
-    if !owns(item,v.p.xy,item.phase){discard;}
-    let seed=sample_key(item,v.p.xy,false);
-    return shade(item,splat(v,item,seed),seed,0u);
-}
-@fragment fn splat_shadow(v:Vertex)->@builtin(frag_depth) f32 {
-    let item=items[v.id];
-    if !owns(item,v.p.xy,0u){discard;}
-    return light_depth(item,splat(v,item,sample_key(item,v.p.xy,true)));
 }
 
 // The ray path uses compact active tiles. GPU lists keep one bucket

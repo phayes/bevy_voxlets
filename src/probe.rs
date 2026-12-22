@@ -3,6 +3,21 @@
 use bevy::{core_pipeline::prepass::ViewPrepassTextures, prelude::Resource};
 use wgpu::{self as w, BufferUsages as U};
 
+/// Optional override for tile-list passes. Without this resource, dense
+/// cameras can split shading and use projected masks automatically. Inserting
+/// `VoxletPassExperiment::default()` forces the single-pass baseline.
+/// Remove the resource to restore the production policy. This override
+/// never changes the traversal method selected for a camera or light.
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoxletPassExperiment {
+    /// Write the winning camera sample to an integer texture, then shade it.
+    pub split_visibility: bool,
+    /// Reject camera candidates outside projected occupied cells.
+    pub camera_masks: bool,
+    /// Rebuild a separate occupancy mask in each light view.
+    pub shadow_masks: bool,
+}
+
 /// Install in the render world of a non-pipelined, single-camera replay.
 /// Read only after rendering a visible voxlet. Timestamps can overlap on
 /// tile-based GPUs, so the individual pass intervals are not additive.
@@ -107,13 +122,6 @@ fn boundary(){
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(1, 1, 1);
     }
-    pub(crate) fn tile_stamp(&self) -> w::ComputePassTimestampWrites<'_> {
-        w::ComputePassTimestampWrites {
-            query_set: &self.query,
-            beginning_of_pass_write_index: Some(10),
-            end_of_pass_write_index: Some(11),
-        }
-    }
     pub(crate) fn mask_stamp(&self, slot: u32) -> w::ComputePassTimestampWrites<'_> {
         let i = 12 + 2 * slot;
         w::ComputePassTimestampWrites {
@@ -122,24 +130,11 @@ fn boundary(){
             end_of_pass_write_index: Some(i + 1),
         }
     }
-    pub(crate) fn finish(
-        &self,
-        e: &mut w::CommandEncoder,
-        shadows: u32,
-        tiles: bool,
-        extra: [bool; 4],
-    ) {
-        e.resolve_query_set(
-            &self.query,
-            4..if tiles { 12 } else { 10 },
-            &self.resolve,
-            0,
-        );
+    pub(crate) fn finish(&self, e: &mut w::CommandEncoder, shadows: u32, extra: [bool; 4]) {
+        e.resolve_query_set(&self.query, 4..10, &self.resolve, 0);
         e.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 48);
+        // Preserve the offsets in existing pass reports. Pair 5 is reserved.
         e.clear_buffer(&self.read, 48, None);
-        if tiles {
-            e.copy_buffer_to_buffer(&self.resolve, 48, &self.read, 80, 16);
-        }
         if shadows > 0 {
             e.resolve_query_set(&self.query, 0..shadows * 2, &self.resolve, 256);
             e.copy_buffer_to_buffer(&self.resolve, 256, &self.read, 48, 16 * shadows as u64);
@@ -153,7 +148,7 @@ fn boundary(){
         }
     }
     /// Twenty native-endian u64 ticks. Camera (resolve if split), two depth
-    /// copy boundaries, two shadow pairs, tile compute, visibility and three
+    /// copy boundaries, two shadow pairs, one reserved pair, visibility and three
     /// mask builds (camera and first two lights). Unused pairs are zero.
     pub fn readback(&self) -> &w::Buffer {
         &self.read

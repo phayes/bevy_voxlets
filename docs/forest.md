@@ -21,7 +21,7 @@ with aligned local LOD data inside each asset. Reuse the files across runs.
 cargo build --release --locked -p voxlets_cli
 cargo build --release --locked --example forest --example grove --example check
 sh tools/quality/forest.sh bake
-cargo run --release --locked --example forest -- --method depth
+cargo run --release --locked --example forest -- --method instance
 ```
 
 The [interactive example](../examples/forest/main.rs) follows a 29 m
@@ -106,7 +106,7 @@ each other and `trace` to isolate selection cost.
 | `cached` | On entering a new 8³ region along a ray | 72,060,915 | 23,079,462 |
 | `table` | Once per instance and region per view | 1,673,208 | 440,069 |
 
-The [table pass](../src/cluster_table.rs) writes a 32-bit header choice
+The [archived table pass](https://github.com/phayes/bevy_voxlets/blob/3674bb2/src/cluster_table.rs) writes a 32-bit header choice
 even for regions that no ray visits. Camera and light views choose
 independently. Dispatches and table writes count toward frame time, outside
 the camera draw interval. The largest sampled sum of table payloads across
@@ -274,8 +274,9 @@ sh tools/quality/forest.sh time
 
 The [script](../tools/quality/forest.sh) writes to `bakes/forest` by default.
 `review` writes PNGs and separate work counters. `time` writes paired CSVs,
-logs and power checks. Use `--method trace|depth|clusters|cached|table` to
-isolate a single variant, and `--review DIR` or `--pairs 240 --csv FILE`
-for one replay. The separate perfect-knowledge diagnostic uses a temporary
+logs and power checks. Both compare `--method instance` with and without
+`--no-depth-clip`. Use `--review DIR` or `--pairs 240 --csv FILE` for one
+replay. The [pre-cleanup revision](https://github.com/phayes/bevy_voxlets/tree/3674bb2)
+also contains the retired cluster experiments. The separate perfect-knowledge diagnostic uses a temporary
 instrumented build. Its patch, commands and per-view CSVs accompany the
 measurement archive. The regular plugin performs no second traversal.

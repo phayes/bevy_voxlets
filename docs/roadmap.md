@@ -6,10 +6,10 @@ intermediate distances and [projection-painted Surface Nets](proxy-meshes.md)
 at long range. The far mesh bakes directly from coarsest resident fields.
 It needs no intermediate 3D aggregate. Applications own group boundaries.
 
-**Next up.** Repeat the [scene traversal comparison](scene-traversal.md)
-on a target GPU with dedicated ray hardware.
-Use depth-clipped traversal as the software control. The Stage 5 quality
-and GPU targets remain open.
+**Next up** · Verify the [early alpha scope](early-alpha.md) in clean CI
+and on the next target backend. The public plugin first targets the mesh-to-voxel handoff.
+Keep far mesh integration and dedicated ray hardware on separate tracks.
+The Stage 5 quality and GPU targets remain open.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
@@ -23,8 +23,7 @@ and GPU targets remain open.
 After each experiment, pause for review. Use the [review template](#review-template)
 to record the result, link it in the table, and update **Next up**. An
 experiment is complete when its strengths and failure cases are documented.
-A poor result is useful evidence. Keep the implementation runnable for
-later comparisons.
+Keep measured results and link an archived revision for retired code.
 
 See the [research notes](ideas.md) for derivations, Nanite sources and
 implementation references. The [two-voxel example](coverage.html) illustrates
@@ -238,7 +237,7 @@ original alpha-masked mesh. This path stays independent of
   diameter settings for repeatable comparisons and test residency changes.
 - [x] Profile camera, cascades and depth refresh. Compare [error-based
   cluster LOD, GPU occlusion and splats](performance-experiments.md) with
-  the same traversal control. Keep each path available for replay.
+  the same traversal control. [Archive the losing paths](early-alpha.md#retired-experiments).
 - [x] Replay a [mixed forest](forest.md) with terrain, mesh fades and
   independent shadow views. Compare a per-ray region cache and a shared
   selection table against recalculating the cluster choice at every step.
@@ -263,6 +262,8 @@ original alpha-masked mesh. This path stays independent of
   projection painting, progressive refinement and workgroup comparisons.
 - [x] Keep source fields visible when a far mesh is empty, incomplete
   or over its face budget. Remove the separate height and thickness paths.
+- [x] Generalize the public handoff and verify opaque and masked meshes
+  against native Bevy materials in camera and directional shadow passes.
 - [ ] Repeat the [scheduling measurements](wooded-ridge.md#faster-projection-baking)
   after removing the extra draw, including residency and moving cameras.
   Test invalidation and reuse across client groups and overlapping views.

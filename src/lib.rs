@@ -1,20 +1,55 @@
-//! Shared sparse foliage LODs for Bevy's desktop deferred renderer.
+//! Volumetric level of detail for Bevy's desktop deferred renderer.
 //!
-//! Add [`VoxletsPlugin`] after the normal Bevy plugins. See the `tree`
-//! example for the camera's required prepasses. Assets can be supplied by
-//! handle, loaded from `.voxlets` or built with the separate `voxlets_bake` crate.
+//! A [`VoxletAsset`] stores a mesh's baked extinction, albedo and normal
+//! distribution. Instances share the same field, with independent transforms
+//! and seeds. Add [`VoxletsPlugin`] after Bevy's default plugins. Use a
+//! deferred camera with depth, normal, motion vector and deferred prepasses,
+//! and disable MSAA. Voxel shadows support directional cascades.
+//!
+//! Pair either an opaque rock or an alpha-masked leaf with the same API.
+//! The `handoff` example creates both without external assets.
+//!
+//! ```
+//! use bevy::prelude::*;
+//! use bevy_voxlets::{Voxlet, VoxletAsset, VoxletFadeMaterial, VoxletHandoff};
+//!
+//! fn materials(assets: &mut Assets<VoxletFadeMaterial>, leaves: Handle<Image>) {
+//!     let rock = assets.add(VoxletFadeMaterial::default());
+//!     let sprig = assets.add(VoxletFadeMaterial {
+//!         base: StandardMaterial {
+//!             base_color_texture: Some(leaves),
+//!             alpha_mode: AlphaMode::Mask(0.75),
+//!             double_sided: true,
+//!             cull_mode: None,
+//!             ..default()
+//!         },
+//!         ..default()
+//!     });
+//! }
+//!
+//! fn pair(commands: &mut Commands, camera: Entity, parent: Entity,
+//!         near: Entity, baked: Handle<VoxletAsset>) {
+//!     // The near mesh is another child of the same parent.
+//!     commands.spawn((
+//!         Voxlet::new(baked),
+//!         VoxletHandoff::for_camera(camera, near).with_fade(0.5),
+//!         ChildOf(parent),
+//!     ));
+//! }
+//! ```
+//!
+//! Give each near mesh a [`VoxletFadeMaterial`] for complementary fades.
+//! Ordinary materials use a hard switch with hysteresis. The optional
+//! `bake` feature adds Bevy mesh and image adapters, and `gpu-bake`
+//! enables the WESL baker.
 #[cfg(feature = "bake")]
 pub mod bake;
-mod cluster_table;
-mod cull;
-mod experiment;
 #[cfg(feature = "far-mesh")]
 mod far;
-pub use experiment::{VoxletExperiment, VoxletPassExperiment};
 #[cfg(feature = "far-mesh")]
 pub use far::ProxyHandoff;
 mod near;
-pub use near::{FoliageFade, FoliageMaterial};
+pub use near::{VoxletFade, VoxletFadeMaterial};
 mod prepare;
 mod probe;
 mod render;
@@ -30,12 +65,13 @@ use bevy::{
 pub use prepare::VoxletStats;
 #[cfg(feature = "cut-study")]
 pub use prepare::study::{CutPlan, CutPolicy, CutTrial};
-pub use probe::VoxletPassProbe;
+pub use probe::{VoxletPassExperiment, VoxletPassProbe};
 pub use render::VoxletWorkProbe;
 use std::sync::Arc;
 pub use voxlets_core::encoding::Encoding as VoxletEncoding;
 pub use voxlets_core::{Fit, Grid, Level, Voxels};
 
+/// Shareable voxel levels loaded from a `.voxlets` file or created from [`Voxels`].
 #[derive(Asset, TypePath, Clone)]
 pub struct VoxletAsset(Arc<Voxels>, Arc<voxlets_core::encoding::Profile>);
 impl From<Voxels> for VoxletAsset {
@@ -70,17 +106,20 @@ impl AssetLoader for Loader {
     }
 }
 
-/// A specimen placement. Share the handle freely. Set distinct seeds when
+/// A placement of a baked object. Share the handle freely. Set distinct seeds when
 /// reproducing the same random sequence across entity lifetimes is important.
 /// The renderer uses the full propagated `GlobalTransform`, including shear.
 /// Parent sibling representations to a common transform to animate them together.
 #[derive(Component, Clone)]
 #[require(Transform, Visibility)]
 pub struct Voxlet {
+    /// Baked levels, shared by all instances with this handle.
     pub asset: Handle<VoxletAsset>,
+    /// Independent sample sequence. Defaults to a value derived from the entity.
     pub seed: Option<u32>,
+    /// Cast into directional shadow cascades. Enabled by default.
     pub cast_shadows: bool,
-    /// Maximum projected cell edge in pixels. Smaller requests finer grids.
+    /// Target projected cell edge in pixels (default 1.5). Smaller requests finer grids.
     pub pixel_error: f32,
     /// Dither between adjacent voxel levels when both are resident.
     /// Off by default so a level change costs one draw per instance.
@@ -104,10 +143,14 @@ impl Voxlet {
 
 /// Override a single-camera handoff for side-by-side comparisons.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FoliageMode {
+pub enum VoxletHandoffMode {
+    /// Use the projected size, with a hard switch or complementary fade.
     #[default]
     Auto,
+    /// Keep the source geometry visible.
     Mesh,
+    /// Prefer voxels. Keep the mesh if the camera is incompatible, the asset
+    /// is missing or the pinned coarsest mip exceeds device limits.
     Voxels,
 }
 
@@ -121,7 +164,7 @@ pub enum HandoffMetric {
     Diameter,
 }
 
-/// Maximum screen-space scale in pixels per specimen unit at the grid centre.
+/// Maximum screen-space scale in pixels per object-space unit at the grid centre.
 /// Match the render world's level selection even with shear or nonuniform scaling.
 fn pixel_scale(clip: Mat4, viewport: Vec2, depth: f32) -> f32 {
     (clip.row(0).truncate().length() * viewport.x).max(clip.row(1).truncate().length() * viewport.y)
@@ -157,21 +200,26 @@ impl ProjectionSize {
 /// The plugin manages its visibility. Keep shared parents and any persistent
 /// geometry outside this subtree. See [`Self::for_camera`].
 #[derive(Component)]
-pub struct NearFoliage {
+pub struct VoxletHandoff {
+    /// The one camera controlling visibility for this pair, including its shadows.
     pub camera: Entity,
+    /// Root of the matching source geometry. Its visibility belongs to this component.
     pub near: Entity,
+    /// Select the projected size used for the switch and fade.
     pub metric: HandoffMetric,
     /// Transition midpoint in the selected metric, in physical pixels.
     pub switch_pixels: f32,
+    /// Fractional margin on either side of a hard switch. Defaults to 0.1.
     pub hysteresis: f32,
     /// Full width of the transition, centred on `switch_pixels`. Zero uses
-    /// a hard switch with hysteresis. A fade requires `FoliageMaterial`.
+    /// a hard switch with hysteresis. A fade requires [`VoxletFadeMaterial`].
     pub fade_pixels: f32,
-    pub mode: FoliageMode,
+    /// Automatic selection or an explicit endpoint.
+    pub mode: VoxletHandoffMode,
     share: u16,
     projected: Option<ProjectionSize>,
 }
-impl NearFoliage {
+impl VoxletHandoff {
     /// Automatic handoff at a one-pixel finest voxel, with 10% hysteresis.
     pub fn for_camera(camera: Entity, near: Entity) -> Self {
         Self {
@@ -181,7 +229,7 @@ impl NearFoliage {
             switch_pixels: 1.,
             hysteresis: 0.1,
             fade_pixels: 0.,
-            mode: FoliageMode::Auto,
+            mode: VoxletHandoffMode::Auto,
             share: 0,
             projected: None,
         }
@@ -203,6 +251,7 @@ impl NearFoliage {
     pub fn showing_near(&self) -> bool {
         self.share < u16::MAX
     }
+    /// Fraction of samples assigned to the voxel field before testing for a hit.
     pub fn voxel_share(&self) -> f32 {
         self.share as f32 / u16::MAX as f32
     }
@@ -224,13 +273,13 @@ impl NearFoliage {
             HandoffMetric::Diameter => size.diameter,
         };
         match self.mode {
-            FoliageMode::Mesh => 0,
-            FoliageMode::Voxels => u16::MAX,
-            FoliageMode::Auto if fade && self.fade_pixels > 0. => {
+            VoxletHandoffMode::Mesh => 0,
+            VoxletHandoffMode::Voxels => u16::MAX,
+            VoxletHandoffMode::Auto if fade && self.fade_pixels > 0. => {
                 let t = (0.5 + (self.switch_pixels - px) / self.fade_pixels).clamp(0., 1.);
                 (t * t * (3. - 2. * t) * u16::MAX as f32).round() as u16
             }
-            FoliageMode::Auto => {
+            VoxletHandoffMode::Auto => {
                 let margin = self.hysteresis.clamp(0., 0.95);
                 let limit = self.switch_pixels
                     * if self.showing_near() {
@@ -315,7 +364,10 @@ pub struct VoxletSettings {
     pub encoding: VoxletEncoding,
     /// Use grouped masks on mips where they save directory space.
     pub sparse_directory: bool,
+    /// Soft per-frame refinement budget in bytes. Defaults to 4 MiB.
     pub upload_bytes_per_frame: usize,
+    /// Soft field and cut-table budget in bytes. Defaults to 128 MiB.
+    /// Index buffers, per-view targets and shadow caches are separate.
     pub resident_bytes: usize,
     /// Set false for fixed screen-space debug captures, overriding `sampling`.
     pub temporal_sampling: bool,
@@ -366,13 +418,13 @@ impl VoxletSettings {
     }
 }
 
+/// Registers voxel assets, mesh transitions and deferred rendering.
 pub struct VoxletsPlugin;
 impl Plugin for VoxletsPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<VoxletAsset>()
             .init_asset_loader::<Loader>()
             .init_resource::<VoxletSettings>()
-            .init_resource::<VoxletExperiment>()
             .add_systems(
                 PostUpdate,
                 handoff
@@ -426,14 +478,14 @@ type FadingMeshes<'w, 's> = Query<
     'w,
     's,
     (
-        Has<MeshMaterial3d<FoliageMaterial>>,
+        Has<MeshMaterial3d<VoxletFadeMaterial>>,
         Option<&'static mut MeshTag>,
     ),
     With<Mesh3d>,
 >;
 
 fn handoff(
-    mut pairs: Query<(Entity, &Voxlet, &GlobalTransform, &mut NearFoliage)>,
+    mut pairs: Query<(Entity, &Voxlet, &GlobalTransform, &mut VoxletHandoff)>,
     NearMeshes {
         children,
         mut meshes,
@@ -442,8 +494,12 @@ fn handoff(
     settings: Res<VoxletSettings>,
     cameras: HandoffCameras,
     assets: Res<Assets<VoxletAsset>>,
+    device: Option<Res<bevy::render::renderer::RenderDevice>>,
     mut visibility: Query<&mut Visibility>,
 ) {
+    let limit = device
+        .as_ref()
+        .map_or(usize::MAX, |d| prepare::binding_limit(&d.limits()));
     for (entity, vox, gt, mut pair) in &mut pairs {
         let Ok(mut near) = visibility.get_mut(pair.near) else {
             pair.share = u16::MAX;
@@ -456,7 +512,7 @@ fn handoff(
                 return None;
             }
             let size = camera.physical_viewport_size()?;
-            let grid = assets.get(&vox.asset)?.data().levels()[0].grid();
+            let grid = assets.get(&vox.asset)?.handoff_grid(&settings, limit)?;
             let clip = camera.clip_from_view() * cam.to_matrix().inverse() * gt.to_matrix();
             Some(ProjectionSize::measure(grid, clip, size.as_vec2()))
         })();
@@ -471,7 +527,7 @@ fn handoff(
                 share = pair.choose(false);
             }
             let tag = if partial(share) {
-                NearFoliage::tag(share, vox.instance_seed(entity))
+                VoxletHandoff::tag(share, vox.instance_seed(entity))
                     | u32::from(cameras.get(pair.camera).is_ok_and(|(_, _, _, jitter)| {
                         settings.sampling_for(jitter) == VoxletSampling::Temporal
                     }))
@@ -489,7 +545,7 @@ fn handoff(
                         None => {
                             commands
                                 .entity(id)
-                                .insert(MeshTag::with_type::<FoliageFade>(tag));
+                                .insert(MeshTag::with_type::<VoxletFade>(tag));
                         }
                     }
                 }
@@ -528,8 +584,61 @@ mod tests {
         assert_eq!(s.lod_scale(true), 1.);
     }
     #[test]
+    fn handoff_requires_a_bindable_encoded_fallback() {
+        let fine = Grid {
+            lower: Vec3::ZERO,
+            dims: UVec3::splat(8),
+            edge: 0.25,
+        };
+        let coarse = voxlets_core::cluster_grid(fine);
+        let field = |grid| {
+            Level::pack(
+                grid,
+                Fit::Scalar,
+                [(
+                    0,
+                    [0xff00, 0x3c00, 0x3c000000, 0x3c000000, 1f32.to_bits(), 0],
+                )],
+            )
+            .unwrap()
+        };
+        let asset =
+            VoxletAsset::from(Voxels::exact([0; 32], vec![field(fine), field(coarse)]).unwrap());
+        let mut settings = VoxletSettings {
+            resident_bytes: 0,
+            upload_bytes_per_frame: 0,
+            ..default()
+        };
+        let mut limits = wgpu::Limits {
+            max_buffer_size: 32,
+            max_storage_buffer_binding_size: 64,
+            ..default()
+        };
+        let grid =
+            |s: &VoxletSettings, l: &wgpu::Limits| asset.handoff_grid(s, prepare::binding_limit(l));
+        // The fine level alone exceeds this limit. The handoff still uses
+        // its pixel scale, since the pinned coarse fallback fits exactly.
+        assert_eq!(grid(&settings, &limits), Some(fine));
+        limits.max_buffer_size = 31;
+        assert_eq!(grid(&settings, &limits), None);
+        limits.max_buffer_size = 64;
+        limits.max_storage_buffer_binding_size = 31;
+        assert_eq!(grid(&settings, &limits), None);
+        settings.encoding = VoxletEncoding::Lossless;
+        let encoded = asset
+            .1
+            .plan(&asset.data().levels()[1], 1, settings.encoding, false)
+            .byte_len();
+        assert!(encoded > 32);
+        limits.max_storage_buffer_binding_size = 32;
+        assert_eq!(grid(&settings, &limits), None);
+        limits.max_storage_buffer_binding_size = encoded as u64;
+        assert_eq!(grid(&settings, &limits), Some(fine));
+    }
+
+    #[test]
     fn automatic_handoff_uses_the_finest_cell() {
-        let mut p = NearFoliage::for_camera(Entity::PLACEHOLDER, Entity::PLACEHOLDER);
+        let mut p = VoxletHandoff::for_camera(Entity::PLACEHOLDER, Entity::PLACEHOLDER);
         let grid = Grid {
             lower: Vec3::splat(-0.5),
             edge: 0.25,
@@ -588,7 +697,7 @@ mod tests {
     #[test]
     fn fade_has_exact_endpoints_and_reverses() {
         let mut p =
-            NearFoliage::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER, 240.).with_fade(120.);
+            VoxletHandoff::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER, 240.).with_fade(120.);
         for (pixels, want) in [
             (300., 0),
             (240., 32768),
@@ -604,14 +713,15 @@ mod tests {
             p.share = p.choose(true);
             assert_eq!(p.share, want);
         }
-        p.mode = FoliageMode::Voxels;
+        p.mode = VoxletHandoffMode::Voxels;
         assert_eq!(p.choose(true), 65535);
         p.projected = None;
         assert_eq!(p.choose(true), 0);
     }
     #[test]
     fn ordinary_mesh_keeps_hysteresis() {
-        let mut p = NearFoliage::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER, 200.).with_fade(80.);
+        let mut p =
+            VoxletHandoff::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER, 200.).with_fade(80.);
         for (pixels, want) in [(185., 0), (179., 65535), (215., 65535), (221., 0)] {
             p.projected = Some(ProjectionSize {
                 diameter: pixels,

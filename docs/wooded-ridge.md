@@ -16,7 +16,7 @@ cover under `bakes/ridge`.
 cargo run --release --locked --features gpu-bake --example wooded_ridge -- --far
 ```
 
-For far meshes, put Pecania next to the Voxlets checkout. The baker uses
+For far meshes, put a checkout of the private Pecania repository next to Voxlets. The baker uses
 Pecania's binary nets shader. The normal demo has no Pecania dependency.
 
 ```sh

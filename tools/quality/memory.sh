@@ -56,7 +56,7 @@ run cards 64 "$b/production/branch.voxlets" "$b/production/maple.voxlets" "$b/pr
 for method in auto cuts lists query; do
     if [ "$method" = query ] && grep -q 'Skipping native query' "$out/check.log"; then continue; fi
     set --
-    if [ "$method" = cuts ]; then set -- --cluster-error 0.05; fi
+    if [ "$method" = cuts ]; then set -- --cut-tolerance 0.05; fi
     run "policy-$method" 24 "$b/forest/linden.voxlets" "$b/forest/pine.voxlets" \
         "$b/production/maple.voxlets" "$b/production/linden-whole.voxlets" --spacing 0.7 \
         --method "$method" --scene-shadows "$@"
