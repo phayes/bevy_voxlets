@@ -284,7 +284,7 @@ fn gather(p:vec3u,m:u32)->vec3f{
             let cell=p-vec3u(1u)+lo+select(e,vec3u(),a);
             let tag=2u*k+u32(a);
             let code=(distance_codes[index_of(cell,g.dims)]>>(5u*tag))&31u;
-            delta[k]+=select(1.,-1.,a)*f32(code);
+            delta+=select(1.,-1.,a)*f32(code)*vec3f(e);
             count++;
         }
     }
@@ -421,8 +421,7 @@ fn through(at:vec3f, k:u32, normal:vec3f, seed:u32) -> Sample {
     while occupied(hi+unit) {hi+=unit;}
     let a=max(0.,f32(lo[k])-0.35)*pitch[k];
     let b=min(f32(g.dims[k]),f32(hi[k])+1.35)*pitch[k];
-    var origin=at;
-    origin[k]=select(a,b,plus);
+    let origin=select(at,vec3f(select(a,b,plus)),unit==vec3u(1u));
     let d=select(vec3f(unit),-vec3f(unit),plus);
     return probe(k,col,origin,d,b-a,seed,true);
 }
@@ -471,7 +470,7 @@ fn directional_chart(i:u32,j:u32){
         let push=(g.span/vec3f(g.dims))*0.001*n/max(length(n),1e-10);
         let start=clamp(at-push,vec3f(),g.span-1e-5);
         let s=through(start,h,n,key);
-        alpha[h]=s.coverage;
+        alpha+=s.coverage*vec3f(axis(h));
         rgb+=s.coverage*unpack4x8unorm(s.rgba).xyz;
         if s.coverage>best.coverage{best=s;}
     }

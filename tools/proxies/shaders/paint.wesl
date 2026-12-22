@@ -424,9 +424,10 @@ fn resolve_cells(@builtin(global_invocation_id) id:vec3u){
         var w:Weight;
         w.tau=f32(atomicLoad(&acc[j].tau))/SCALE;
         for(var k=0u;k<3u;k++){
-            w.rgb[k]=f32(atomicLoad(&acc[j].color[k]))/SCALE;
-            w.diag[k]=f32(atomicLoad(&acc[j].diag[k]))/SCALE;
-            w.off[k]=f32(atomicLoad(&acc[j].off[k]))/SCALE;
+            let e=vec3f(axis(k));
+            w.rgb+=e*f32(atomicLoad(&acc[j].color[k]))/SCALE;
+            w.diag+=e*f32(atomicLoad(&acc[j].diag[k]))/SCALE;
+            w.off+=e*f32(atomicLoad(&acc[j].off[k]))/SCALE;
         }
         store_light(j,w);
     }
@@ -699,7 +700,7 @@ fn overlapped(px:u32,segments:u32,span:vec2f)->u32 {
     }
     return bits;
 }
-struct Requests {px:u32,segments:u32,count:u32,keys:vec4u}
+struct Requests {px:u32,segments:u32,count:u32,keys:array<u32,4>}
 fn requests(id:vec3u,batched:bool)->Requests {
     var result:Requests;
     if any(id.xy>=plane.size) {return result;}

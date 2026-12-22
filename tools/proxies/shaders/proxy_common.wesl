@@ -6,7 +6,7 @@ struct Grid {
     side:u32, width:u32, seed:u32, fade:u32, // chart side, atlas row stride
     pixels:f32, error:f32, reserved:vec2f,
 }
-fn axis(k:u32)->vec3u {var e=vec3u(); e[k]=1u; return e;}
+fn axis(k:u32)->vec3u {return vec3u(vec3u(0u,1u,2u)==vec3u(k));}
 fn index_of(p:vec3u,d:vec3u)->u32 {return p.x+d.x*(p.y+p.z*d.y);}
 fn chart_coord(id:u32,st:vec2f,side:u32,width:u32)->vec2i {
     let tile=vec2u(st);
