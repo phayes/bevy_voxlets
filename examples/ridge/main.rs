@@ -472,7 +472,7 @@ pub fn show(mut app: App, args: Args) -> Result<()> {
         return Ok(());
     }
     let camera = app.world().resource::<Walk>().camera;
-    hud::install(&mut app);
+    hud::install(&mut app)?;
     if let Some(path) = args.stream_report {
         let streamed = args.streaming.streamed;
         return pressure::run(&mut app, &path, streamed, args.stream_timing);

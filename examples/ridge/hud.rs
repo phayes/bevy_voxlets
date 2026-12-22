@@ -59,9 +59,12 @@ fn label(name: &str, size: f32, color: Color) -> impl Bundle {
         TextColor(color),
     )
 }
-pub fn install(app: &mut App) {
-    app.add_systems(Startup, setup)
-        .add_systems(Last, (update, hints));
+/// Add the status panels. The app may already have run some frames.
+pub fn install(app: &mut App) -> Result<()> {
+    app.add_systems(Last, (update, hints))
+        .world_mut()
+        .run_system_cached(setup)
+        .map_err(|e| anyhow::anyhow!("status panels: {e}"))
 }
 
 fn setup(mut commands: Commands, walk: Res<Walk>, study: Option<Res<FarStatus>>) {
