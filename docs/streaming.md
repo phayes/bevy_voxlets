@@ -50,9 +50,10 @@ mip can be drawn.
 Until then the previous mip stays visible if it is still resident, otherwise
 the finest complete coarser one. An upload buffer is reused only after wgpu
 reports that its copy has finished. Eviction, asset replacement and a changed
-request cancel the work, and late results are discarded. Damaged data is not
-requested again until the asset is replaced. Failed reads are retried with
-increasing delays.
+request cancel the work, and late results are discarded. A cancelled job stops
+waiting for its read at once, so a stalled source cannot hold up other mips.
+Damaged data is not requested again until the asset is replaced. Failed reads
+are retried with increasing delays.
 
 wgpu 30 exposes mapped upload memory as write-only. A decompressor has to
 read its own history, so each worker decodes through a 64 KiB buffer with a
@@ -62,7 +63,9 @@ reading memory that may be uncached.
 Insert `VoxletFields` in the render world to use the resident mips in another
 GPU pass. `gather` copies pinned fallbacks into a private buffer without
 passing through the CPU. Its metadata points into that buffer, so it stays
-valid when the renderer moves or evicts its own copy.
+valid when the renderer moves or evicts its own copy. A far mesh bake can also
+use the same field bounds as for a v3 asset, because
+`VoxletAsset::coarsest_cells` lists the occupied cells of the fallback.
 
 ## Limits
 
@@ -72,7 +75,7 @@ valid when the renderer moves or evicts its own copy.
 | `compressed_bytes` | hard | stored bytes in unfinished reads and decodes |
 | `jobs` | hard | concurrent workers, each with at most one Zstandard context |
 | `batch_bytes` | soft | preferred size of one job. A larger chunk gets its own |
-| `upload_bytes_per_frame` | soft | copies in one frame. One job can exceed it |
+| `upload_bytes_per_frame` | soft | copies in one frame. One job can exceed it, and so can a job held back for 8 frames. Zero stops all copies |
 | `resident_bytes` | soft | GPU fields. Pinned fallbacks can exceed it |
 
 A mip with a chunk above a hard limit is never read. It keeps its fallback,
@@ -101,8 +104,8 @@ Files may hold up to 65,536 chunks. The writer checks this before compressing.
 - `FileRanges` needs Unix or Windows. Nothing here has been built for Wasm,
   and the `zstd` feature compiles a C library. Like the rest of the plugin,
   streaming targets desktop devices.
-- An asset source must provide seekable readers. In processed mode all reads
-  use the processed file.
+- An asset source must provide seekable readers, or the asset fails to load. In
+  processed mode all reads use the processed file.
 - The Ridge far mesh tool bakes from streamed trees in headless captures only.
   It refuses `--streamed` with `--sweep`, `--timings`, `--bake-only` and
   `--stream-report`.
