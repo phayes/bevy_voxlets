@@ -1,7 +1,7 @@
 //! Fixed representations for controlled replays. Only compiled with cut-study.
 //! The same single-asset plan is shared by every instance and light.
 use super::*;
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 
 /// Error budgets are in finest-cell units. At a particular projected size,
 /// multiply by the projected finest edge to get screen-space error.
@@ -26,7 +26,9 @@ pub struct CutPlan {
 
 impl CutPlan {
     pub fn new(asset: &VoxletAsset, policy: CutPolicy, direct: &[Vec<f32>]) -> Result<Self> {
-        let data = asset.data();
+        let data = asset.decoded().ok_or_else(|| {
+            anyhow!("fixed cuts need a decoded .voxlets asset, not a streamed one")
+        })?;
         let levels = data.levels();
         ensure!(
             (2..=4).contains(&levels.len()),
@@ -286,7 +288,8 @@ impl Fixed {
                     } else {
                         0
                     };
-                    Some(i.gpu(l, bounds(clip, l.grid(), size)?, 0, phase, shift))
+                    let proxy = bounds(clip, l.grid(), size)?;
+                    Some(i.gpu((l.grid(), l.fit()), proxy, 0, phase, shift))
                 })
                 .collect();
             if items.is_empty() {
@@ -393,5 +396,17 @@ mod tests {
         let mut invalid = direct;
         invalid[1][0] = f32::NAN;
         assert!(CutPlan::new(&asset, policy, &invalid).is_err());
+    }
+
+    #[test]
+    fn streamed_assets_are_refused_without_a_panic() {
+        let mut file = vec![];
+        voxlets_core::stream::write(fixture().data(), default(), |_| Ok(None), &mut file).unwrap();
+        let source = Arc::new(crate::MemoryRanges(file.into()));
+        let asset = bevy::tasks::block_on(VoxletAsset::open(source)).unwrap();
+        let error = CutPlan::new(&asset, CutPolicy::Whole(0), &[])
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("streamed"));
     }
 }

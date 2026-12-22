@@ -150,7 +150,9 @@ fn moved_mesh_changed_root_and_replacement_owner_restore_original_state() {
 struct Files(PathBuf);
 impl Drop for Files {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.join("model.voxlets"));
+        for name in ["model.voxlets", "model.voxstream"] {
+            let _ = fs::remove_file(self.0.join(name));
+        }
         let _ = fs::remove_dir(&self.0);
     }
 }
@@ -169,6 +171,15 @@ fn wait(app: &mut App, ready: impl Fn(&World) -> bool) {
 
 #[test]
 fn file_reload_rejects_corruption_and_recovers_on_the_same_handle() {
+    reload("model.voxlets");
+}
+
+#[test]
+fn streamed_file_reload_matches_the_ordinary_loader() {
+    reload("model.voxstream");
+}
+
+fn reload(name: &'static str) {
     let path = std::env::temp_dir().join(format!(
         "voxlets-{}-{}",
         std::process::id(),
@@ -184,13 +195,17 @@ fn file_reload_rejects_corruption_and_recovers_on_the_same_handle() {
         watch_for_changes_override: Some(false),
         ..default()
     });
-    let path = "model.voxlets";
+    let path = name;
     let file = dir.0.join(path);
     let write = |edge| {
-        field(edge)
-            .data()
-            .write(fs::File::create(&file).unwrap())
-            .unwrap()
+        let asset = field(edge);
+        let out = fs::File::create(&file).unwrap();
+        if path.ends_with("voxstream") {
+            use voxlets_core::stream;
+            stream::write(asset.data(), default(), |_| Ok(None), out).unwrap();
+        } else {
+            asset.data().write(out).unwrap()
+        }
     };
     let server = app.world().resource::<AssetServer>().clone();
     write(1. / 32.);
@@ -204,6 +219,11 @@ fn file_reload_rejects_corruption_and_recovers_on_the_same_handle() {
     };
     wait(&mut app, |w| edge(w) == Some(1.));
     fading(&app, far, leaf);
+    let assets = app.world().resource::<Assets<VoxletAsset>>();
+    assert_eq!(
+        assets.get(id).unwrap().decoded().is_none(),
+        path.ends_with("voxstream")
+    );
     // Bevy retains the last successful value when decoding a reload fails.
     fs::write(&file, b"VOXLETS\x03").unwrap();
     server.reload(path);

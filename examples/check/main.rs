@@ -6,6 +6,7 @@ mod materials;
 #[path = "../common/objects.rs"]
 mod objects;
 mod passes;
+mod streaming;
 use anyhow::{Result, ensure};
 use bevy::{
     app::PluginsState,
@@ -319,6 +320,7 @@ fn main() -> Result<()> {
     #[cfg(feature = "bake")]
     materials::verify(&mut app, camera, &probe)?;
     lifecycle::verify(&mut app, &probe)?;
+    streaming::verify(&mut app, &probe)?;
     let world = app.world_mut();
     let asset = world.resource_mut::<Assets<VoxletAsset>>().add(slab());
     let spawn = |world: &mut World, seed, z| {

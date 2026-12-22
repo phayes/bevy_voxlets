@@ -18,6 +18,18 @@ pub(super) fn cut_words(fine: &Level, parent: &Level, errors: &[f32], tolerance:
         .collect()
 }
 
+/// The same table from streamed scores, without either field on the CPU.
+pub(super) fn streamed_words(cuts: &voxlets_core::stream::Cuts, tolerance: f32) -> Vec<u32> {
+    cuts.errors
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| {
+            let (fine, parent) = cuts.occupied(i);
+            cut_membership(projected_limit(tolerance, e), fine, parent)
+        })
+        .collect()
+}
+
 fn projected_limit(tolerance: f32, error: f32) -> f32 {
     if tolerance == 0. || error == f32::MAX {
         0.
@@ -68,6 +80,46 @@ fn fine_occupied(level: &Level, id: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streamed_scores_rebuild_the_same_table() {
+        use voxlets_core::{Fit, Grid, Voxels, cluster_grid, stream};
+        let fine = Grid {
+            lower: bevy::math::Vec3::ZERO,
+            edge: 0.25,
+            // An odd block count leaves a partial parent region.
+            dims: UVec3::new(20, 12, 8),
+        };
+        let cell = [0xff00, 0x3c00, 0x3c000000, 0x3c000000, 1f32.to_bits(), 0];
+        let coarse = cluster_grid(fine);
+        let field =
+            |g, cells: &[u32]| Level::pack(g, Fit::Scalar, cells.iter().map(|&i| (i, cell)));
+        let regions = coarse.cells() / 64;
+        let errors: Vec<_> = (0..regions)
+            .map(|i| [0., 0.01, 0.2, f32::MAX][i as usize % 4])
+            .collect();
+        let data = Voxels::from_calibrated(
+            [5; 32],
+            vec![
+                field(fine, &[0, 64 * 4, 64 * 17 + 3, fine.cells() - 1]).unwrap(),
+                field(coarse, &[1, 64, 64 * 3 + 9]).unwrap(),
+            ],
+            vec![errors],
+        )
+        .unwrap();
+        let mut file = vec![];
+        stream::write(&data, Default::default(), |_| Ok(None), &mut file).unwrap();
+        let mut archive = stream::Archive::open(std::io::Cursor::new(file), 1 << 20).unwrap();
+        let cuts = archive
+            .read_cuts(0, |_, _| unreachable!())
+            .unwrap()
+            .unwrap();
+        let (parent, errors) = data.cluster(0).unwrap();
+        for tolerance in [0., 0.001, 0.02, 0.5, 100.] {
+            let expected = cut_words(&data.levels()[0], parent, errors, tolerance);
+            assert_eq!(streamed_words(&cuts, tolerance), expected);
+        }
+    }
+
     #[test]
     fn cut_masks_preserve_empty_and_missing_levels() {
         assert_eq!(cut_membership(0., true, false), 0x7f00);

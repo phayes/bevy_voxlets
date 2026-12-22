@@ -10,8 +10,12 @@ pub mod wooded;
 use anyhow::{Context, Result};
 use bevy::{
     prelude::*,
-    render::renderer::{RenderDevice, RenderQueue},
+    render::{
+        RenderApp,
+        renderer::{RenderDevice, RenderQueue},
+    },
 };
+use bevy_voxlets::{VoxletEncoding, VoxletSettings, VoxletStreamStats, VoxletStreaming};
 use clap::{Parser, ValueEnum};
 use ridge::{FarStatus, Walk};
 use std::sync::{Arc, OnceLock};
@@ -62,11 +66,15 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     chart_side: u32,
     /// Write the fixed, tree-only quality sweep into this directory and quit.
-    #[arg(long,conflicts_with_all=["capture","stream_report","bake_only","pitch","chart_side","trees","voxels","far","pine","overlook","ppm","azimuth","elevation"])]
+    #[arg(long,conflicts_with_all=["capture","stream_report","bake_only","pitch","chart_side","trees","voxels","far","pine","overlook","ppm","azimuth","elevation","streamed"])]
     sweep: Option<std::path::PathBuf>,
     /// Measure the fixed recipes and deferred camera views in an optimized build.
-    #[arg(long,conflicts_with_all=["capture","stream_report","bake_only","pitch","chart_side","trees","voxels","far","pine","overlook","ppm","azimuth","elevation","sweep","source"])]
+    #[arg(long,conflicts_with_all=["capture","stream_report","bake_only","pitch","chart_side","trees","voxels","far","pine","overlook","ppm","azimuth","elevation","sweep","source","streamed"])]
     timings: Option<std::path::PathBuf>,
+    /// Report wall times for the first far mesh of a capture. Without this a
+    /// capture only checks correctness.
+    #[arg(long, requires_all = ["capture", "far"])]
+    time_far: bool,
     /// Only profile the projection stages in the 2 m chart comparison.
     #[arg(long, requires = "timings")]
     projection_passes: bool,
@@ -98,6 +106,8 @@ fn main() -> Result<()> {
     recipe.spacing = cli.spacing;
     recipe.batch = cli.schedule.capacity();
     recipe.reuse = source == Source::Queue;
+    let streamed = cli.ridge.streaming.streamed;
+    check_streamed(&cli)?;
     let mut app = ridge::scene(
         "Wooded ridge",
         "WOODED RIDGE",
@@ -118,13 +128,42 @@ fn main() -> Result<()> {
             cli.schedule_study,
         );
     }
-    let w = app.world_mut();
     if let Some(dir) = cli.sweep {
-        return sweep::run(w, source, &dir, cli.trace_study);
+        return sweep::run(app.world_mut(), source, &dir, cli.trace_study);
     }
-    let device = w.resource::<RenderDevice>().clone();
+    // Bake from the pinned mips the renderer already holds. Finer reads stay
+    // paused until every requested net is published.
+    let start = cli.time_far.then(std::time::Instant::now);
+    let elapsed = || start.map(|t| t.elapsed().as_secs_f64() * 1e3);
+    let device = app.world().resource::<RenderDevice>().clone();
     let d = device.wgpu_device();
-    let (baker, groups) = bake::Baker::new(d, w, source, recipe, bake::TargetView::Deferred)?;
+    let shared = if streamed {
+        app.world_mut().resource_mut::<VoxletStreaming>().paused = true;
+        let shared = bake::Shared::gather(&mut app)?;
+        let settings = app.world().resource::<VoxletSettings>();
+        let packed = settings.encoding != VoxletEncoding::Original || settings.sparse_directory;
+        anyhow::ensure!(
+            shared.packed() == packed,
+            "far input does not use the packaged record format"
+        );
+        let (count, bytes) = shared.size();
+        println!(
+            "Far input · {count} resident fallbacks, {bytes} bytes of {} records, no CPU copy",
+            if packed { "packed" } else { "original" }
+        );
+        if start.is_some() {
+            d.poll(wgpu::PollType::wait_indefinitely())?;
+        }
+        if let Some(ms) = elapsed() {
+            println!("First far input {ms:.1} ms after scene setup");
+        }
+        Some(shared)
+    } else {
+        None
+    };
+    let w = app.world_mut();
+    let (baker, groups) =
+        bake::Baker::with_fields(d, w, source, recipe, bake::TargetView::Deferred, shared)?;
     let mut study = Study {
         groups,
         baker,
@@ -137,6 +176,11 @@ fn main() -> Result<()> {
         let queue = w.resource::<RenderQueue>();
         let mut charts = 0;
         let mut baked = 0;
+        let wanted = study
+            .groups
+            .iter()
+            .filter(|g| g.target(walk, study.mode) > 0)
+            .count();
         // Exercise exactly the live scheduling path. Only a requested
         // capture waits on the queue and inspects publication metadata.
         loop {
@@ -149,15 +193,27 @@ fn main() -> Result<()> {
                 if job.slice.end == 7 {
                     charts += n;
                     baked += 1;
+                    if baked == 1
+                        && let Some(ms) = elapsed()
+                    {
+                        println!("First finished far mesh {ms:.1} ms after scene setup");
+                    }
                 }
             } else {
                 d.poll(wgpu::PollType::wait_indefinitely())?;
             }
             anyhow::ensure!(
                 job.ready.get() == Some(&true),
-                "missing or unsuccessful mesh publication"
+                "tile {} was not published. Its net is empty or exceeds a capacity",
+                job.index
             );
         }
+        let rejected = study.groups.iter().filter(|g| g.rejected).count();
+        anyhow::ensure!(
+            baked == wanted && rejected == 0,
+            "{baked} of {wanted} requested nets finished, {rejected} rejected"
+        );
+        anyhow::ensure!(!streamed || baked > 0, "this view requests no far mesh");
         let display: u64 = study
             .groups
             .iter()
@@ -171,10 +227,39 @@ fn main() -> Result<()> {
             recipe.side
         );
     }
+    if streamed {
+        let world = app.sub_app(RenderApp).world();
+        let t = *world.resource::<VoxletStreamStats>();
+        anyhow::ensure!(
+            t.bytes_read == 0 && t.jobs == 0 && t.published_levels == 0,
+            "the far bake used finer mips {t:?}"
+        );
+        println!("Every net was baked with finer reads paused and 0 finer bytes read");
+        app.world_mut().resource_mut::<VoxletStreaming>().paused = false;
+    }
     app.insert_resource(study)
         .init_resource::<FarStatus>()
         .add_systems(PostUpdate, update);
     ridge::show(app, cli.ridge)
+}
+
+/// Refuse unsupported combinations before spending time on the scene. Clap
+/// already rejects --sweep, --timings and --bake-only, which need decoded
+/// fields.
+fn check_streamed(cli: &Cli) -> Result<()> {
+    if !cli.ridge.streaming.streamed {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        cli.ridge.capture.is_some(),
+        "--streamed needs --capture here, since a live window owns its render world. \
+         Use the wooded_ridge example for a streamed window or --stream-report"
+    );
+    anyhow::ensure!(
+        cli.ridge.far && cli.trees != Mode::Individual && !cli.ridge.voxels,
+        "--streamed bakes far meshes here. Add --far, without --voxels or --trees individual"
+    );
+    Ok(())
 }
 
 struct Group {
@@ -444,6 +529,37 @@ fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streamed_runs_reject_paths_that_need_decoded_fields() {
+        let accepts = |args: &str| {
+            let args = ["ridge_proxies"].into_iter().chain(args.split(' '));
+            Cli::try_parse_from(args).is_ok_and(|cli| check_streamed(&cli).is_ok())
+        };
+        let far = "--streamed --far --capture a.png";
+        assert!(accepts(far));
+        assert!(accepts(&format!("{far} --trees proxy --time-far")));
+        assert!(accepts(&format!("{far} --policy raw --chunk-kib 64")));
+        assert!(accepts(
+            "--far --capture a.png --time-far --encoding compact"
+        ));
+        assert!(accepts("--sweep out"));
+        for bad in [
+            "--streamed",
+            "--streamed --far",
+            "--streamed --capture a.png",
+            "--streamed --sweep out",
+            "--streamed --timings out",
+            "--streamed --bake-only",
+            "--streamed --stream-report a.csv",
+            "--policy raw",
+            "--chunk-kib 64",
+            "--time-far --far",
+        ] {
+            assert!(!accepts(bad), "accepted {bad}");
+        }
+        assert!(!accepts(&format!("{far} --trees individual")));
+        assert!(!accepts(&format!("{far} --voxels")));
+    }
     #[test]
     fn each_schedule_visits_all_views_once_and_finishes() {
         for (schedule, expected) in [

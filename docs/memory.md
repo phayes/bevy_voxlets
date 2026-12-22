@@ -167,6 +167,7 @@ input plus output buffers were 3,478,758 / 1,924,664 / 1,577,768 bytes,
 excluding Zstd workspace. All decoded bytes matched and truncated frames
 were rejected. Keep this a prototype until a loader can range-read a
 self-contained asset with grids, identity, bounded decode and versioning.
+[Streaming mips](streaming.md) describes the experimental loader that does.
 
 ## Reproduce
 

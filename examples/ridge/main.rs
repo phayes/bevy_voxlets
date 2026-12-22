@@ -8,6 +8,7 @@ mod pressure;
 #[path = "../common/rami.rs"]
 pub mod rami;
 mod sky;
+pub mod streamed;
 pub mod survey;
 pub use survey::{FarStatus, Survey};
 #[path = "../common/stand.rs"]
@@ -48,6 +49,8 @@ const HEIGHT: u32 = 900;
 pub struct Args {
     #[command(flatten)]
     packing: packing::Packing,
+    #[command(flatten)]
+    pub streaming: streamed::Streaming,
     /// Repository containing assets/local/rami and the generated cache under bakes/.
     #[arg(long, default_value = ".")]
     root: PathBuf,
@@ -58,7 +61,7 @@ pub struct Args {
     #[arg(long)]
     pub voxels: bool,
     /// Precompute the local tree and cover fields without opening a window.
-    #[arg(long, conflicts_with = "capture")]
+    #[arg(long, conflicts_with_all = ["capture", "streamed"])]
     pub bake_only: bool,
     /// Render this view into a PNG without opening a window.
     #[arg(long)]
@@ -66,6 +69,9 @@ pub struct Args {
     /// Replay cuts and evictions and write frame-by-frame allocation counts.
     #[arg(long,conflicts_with_all=["capture","bake_only","pine","overlook","voxels"])]
     stream_report: Option<PathBuf>,
+    /// Add wall times to a streamed report. Without this nothing is timed.
+    #[arg(long, requires_all = ["stream_report", "streamed"])]
+    stream_timing: bool,
     /// Orbit the whole ridge at a specified screen scale.
     #[arg(long, conflicts_with_all=["overlook","pine","stream_report","bake_only"])]
     pub far: bool,
@@ -438,6 +444,7 @@ pub fn scene(
         w.query::<&Item>().iter(w).count()
     );
     drop(fields);
+    args.streaming.convert(w, &args.root, args.stream_timing)?;
     w.insert_resource(Walk {
         banner,
         camera,
@@ -467,9 +474,14 @@ pub fn show(mut app: App, args: Args) -> Result<()> {
     let camera = app.world().resource::<Walk>().camera;
     hud::install(&mut app);
     if let Some(path) = args.stream_report {
-        return pressure::run(&mut app, &path);
+        let streamed = args.streaming.streamed;
+        return pressure::run(&mut app, &path, streamed, args.stream_timing);
     }
     if let Some(path) = args.capture {
+        // Finer mips arrive in wall time. Compare finished images only.
+        if args.streaming.streamed {
+            streamed::settle(&mut app)?;
+        }
         capture(&mut app, camera, path, args.voxels || args.far)?;
     } else {
         app.add_systems(Update, live);

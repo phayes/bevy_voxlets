@@ -139,12 +139,11 @@ pub fn pair(
     near: Entity,
     field: Handle<VoxletAsset>,
 ) -> Entity {
-    let data = w
+    let grid = w
         .resource::<Assets<VoxletAsset>>()
         .get(&field)
         .unwrap()
-        .data();
-    let grid = data.levels()[0].grid();
+        .grid(0);
     let mut vox = Voxlet::new(field);
     vox.blend_levels = true;
     vox.pixel_error = match kind {

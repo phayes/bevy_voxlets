@@ -5,8 +5,13 @@ edition = "2024"
 license.workspace = true
 publish = false
 
+[features]
+# Independent Zstandard frames for the experimental stream container.
+zstd = ["dep:zstd"]
+
 [dependencies]
 glam.workspace = true
 half.workspace = true
 thiserror = "2"
 serde = { version = "1", optional = true, features = ["derive"] }
+zstd = { version = "0.13", optional = true, default-features = false }

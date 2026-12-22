@@ -2,9 +2,15 @@
 //! Geometry, fitting, indirect publication and drawing stay on Bevy's device.
 use crate::{Group, Source, ridge::PlacedTree};
 use anyhow::{Result, ensure};
-use bevy::prelude::*;
-use bevy_voxlets::{Voxlet, VoxletAsset};
-use std::collections::HashMap;
+use bevy::{
+    prelude::*,
+    render::{
+        RenderApp,
+        renderer::{RenderDevice, RenderQueue},
+    },
+};
+use bevy_voxlets::{GatheredFields, Voxlet, VoxletAsset, VoxletFields};
+use std::collections::{HashMap, hash_map::Entry};
 use voxlets_core::encoding::Profile;
 use voxlets_proxies::{
     Mesh, Quality, Renderer, Resident, Target, Tile, View,
@@ -197,6 +203,52 @@ pub struct Baker {
     levels: w::Buffer,
 }
 
+/// Coarsest mips copied from the renderer's own GPU ranges. They need no
+/// decoded CPU asset, and stay valid while the renderer moves or evicts mips.
+pub struct Shared {
+    assets: Vec<AssetId<VoxletAsset>>,
+    fields: GatheredFields,
+}
+impl Shared {
+    /// Whether the baker must use its packed decoder.
+    pub fn packed(&self) -> bool {
+        self.fields.packed
+    }
+    /// Number of fields and their size in the private GPU buffer.
+    pub fn size(&self) -> (usize, u64) {
+        (self.assets.len(), self.fields.buffer.size())
+    }
+    /// Update until every tree's pinned fallback is resident, then copy them.
+    /// Needs a headless app, since a pipelined one owns its render world.
+    pub fn gather(app: &mut App) -> Result<Self> {
+        let w = app.world_mut();
+        let mut assets: Vec<_> = w
+            .query_filtered::<&Voxlet, With<PlacedTree>>()
+            .iter(w)
+            .map(|v| v.asset.id())
+            .collect();
+        assets.sort_unstable();
+        assets.dedup();
+        app.sub_app_mut(RenderApp)
+            .insert_resource(VoxletFields::default());
+        for _ in 0..60 {
+            app.update();
+            let w = app.sub_app(RenderApp).world();
+            let d = w.resource::<RenderDevice>().wgpu_device();
+            let mut e = d.create_command_encoder(&default());
+            let fields = w.resource::<VoxletFields>().gather(d, &mut e, &assets);
+            if let Some(fields) = fields {
+                w.resource::<RenderQueue>().submit([e.finish()]);
+                app.sub_app_mut(RenderApp)
+                    .world_mut()
+                    .remove_resource::<VoxletFields>();
+                return Ok(Self { assets, fields });
+            }
+        }
+        anyhow::bail!("tree fallbacks never became resident together")
+    }
+}
+
 // Assign whole placements by their roots. The actual bake bounds expand to
 // include protruding crowns, never duplicate a tree in neighbouring tiles.
 fn cell(p: Vec3) -> (i32, i32) {
@@ -221,6 +273,19 @@ impl Baker {
         recipe: Recipe,
         target: TargetView,
     ) -> Result<(Self, Vec<Group>)> {
+        Self::with_fields(d, w, source, recipe, target, None)
+    }
+
+    /// Use `shared` fields already on the GPU, or upload decoded ones.
+    pub fn with_fields(
+        d: &w::Device,
+        w: &mut World,
+        source: Source,
+        recipe: Recipe,
+        target: TargetView,
+        shared: Option<Shared>,
+    ) -> Result<(Self, Vec<Group>)> {
+        let packed = shared.as_ref().is_some_and(|s| s.fields.packed);
         let (study, scale) = match target {
             TargetView::Deferred => (false, 1.),
             TargetView::Diagnostic { scene_scale } => (true, scene_scale),
@@ -249,17 +314,32 @@ impl Baker {
             for (j, &(entity, p, v)) in chunk.iter().enumerate() {
                 let asset = assets
                     .get(&v.asset)
-                    .ok_or_else(|| anyhow::anyhow!("missing tree asset"))?
-                    .data();
-                let i = asset.levels().len() - 1;
-                let field = &asset.levels()[i];
-                let grid = field.grid();
-                let (index, bbox) = *offsets.entry(v.asset.id()).or_insert_with(|| {
-                    let index = levels.len();
-                    levels.push([blocks.len() as u32, 0]);
-                    blocks.extend_from_slice(field.words());
-                    (index, Profile::new(asset).occupied_bounds(i))
-                });
+                    .ok_or_else(|| anyhow::anyhow!("missing tree asset"))?;
+                let i = asset.mips() - 1;
+                let grid = asset.grid(i);
+                let id = v.asset.id();
+                if let Entry::Vacant(entry) = offsets.entry(id) {
+                    let (start, fit, bbox) = if let Some(s) = &shared {
+                        let j = s
+                            .assets
+                            .iter()
+                            .position(|&a| a == id)
+                            .ok_or_else(|| anyhow::anyhow!("tree field was not gathered"))?;
+                        let f = &s.fields.fields[j];
+                        (s.fields.offsets[j], f.fit, f.bounds)
+                    } else {
+                        let data = asset
+                            .decoded()
+                            .ok_or_else(|| anyhow::anyhow!("streamed trees need shared fields"))?;
+                        let field = &data.levels()[i];
+                        let start = blocks.len() as u32;
+                        blocks.extend_from_slice(field.words());
+                        (start, field.fit(), Profile::new(data).occupied_bounds(i))
+                    };
+                    entry.insert((levels.len(), fit, bbox));
+                    levels.push([start, 0]);
+                }
+                let (index, fit, bbox) = offsets[&id];
                 let (a, b) = bbox.ok_or_else(|| anyhow::anyhow!("empty coarsest field"))?;
                 let model = Mat4::from_scale(Vec3::splat(scale)) * p.placement.to_matrix();
                 let (a, b) = bounds(Mat4::from_mat3(axes.transpose()) * model, a, b);
@@ -271,7 +351,7 @@ impl Baker {
                 row[52..55].copy_from_slice(&grid.lower.to_array().map(f32::to_bits));
                 row[55] = grid.edge.to_bits();
                 row[56..59].copy_from_slice(&grid.dims.to_array());
-                row[59] = field.fit() as u32;
+                row[59] = fit as u32;
                 row[60] = v.seed.unwrap_or(41 + 31337 * p.index as u32);
                 row[62] = levels[index][0];
                 levels[first + j] = [index as u32, 1];
@@ -324,7 +404,7 @@ impl Baker {
                 reverse_z: !study,
                 samples: if study { 4 } else { 1 },
             },
-            false,
+            packed,
             View {
                 clip_from_world: Mat4::IDENTITY,
                 viewport: Vec4::new(0., 0., 1600., 900.),
@@ -339,13 +419,16 @@ impl Baker {
                 recipe,
                 renderer,
                 painter: if recipe.reuse {
-                    Painter::with_reservation(d, false, recipe.reserve).serial()
+                    Painter::with_reservation(d, packed, recipe.reserve).serial()
                 } else {
-                    Painter::with_reservation(d, false, recipe.reserve)
+                    Painter::with_reservation(d, packed, recipe.reserve)
                 },
                 source,
                 instances: upload("Tree rest poses", bytemuck::cast_slice(&rows)),
-                blocks: upload("Coarsest tree fields", bytemuck::cast_slice(&blocks)),
+                blocks: match shared {
+                    Some(s) => s.fields.buffer,
+                    None => upload("Coarsest tree fields", bytemuck::cast_slice(&blocks)),
+                },
                 levels: upload("Single-level lists", bytemuck::cast_slice(&levels)),
             },
             groups,

@@ -17,10 +17,10 @@ pub enum Encoding {
     Compact,
 }
 
-const CONSTANT: u32 = 1;
-const NORMALS: u32 = 2;
-const HALF: u32 = 4;
-const GROUPS: u32 = 8;
+pub(crate) const CONSTANT: u32 = 1;
+pub(crate) const NORMALS: u32 = 2;
+pub(crate) const HALF: u32 = 4;
+pub(crate) const GROUPS: u32 = 8;
 
 #[derive(Debug)]
 pub struct Profile {

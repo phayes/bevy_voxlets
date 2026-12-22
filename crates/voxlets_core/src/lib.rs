@@ -1,6 +1,7 @@
 //! Portable voxel fields. Distance uses object-space units and extinction uses their inverse.
 mod clusters;
 pub mod encoding;
+pub mod stream;
 pub mod tiles;
 pub use clusters::cluster_grid;
 use glam::{UVec3, Vec3};

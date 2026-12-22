@@ -8,6 +8,9 @@ publish = false
 # Keep the Pecania checkout and experimental renderer out of the plugin graph.
 [workspace]
 
+[features]
+zstd = ["bevy_voxlets/zstd", "voxlets_core/zstd"]
+
 [dependencies]
 voxlets_core = { path = "../../../crates/voxlets_core" }
 anyhow = "1"

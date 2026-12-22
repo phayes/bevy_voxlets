@@ -54,6 +54,7 @@ pub use near::{VoxletFade, VoxletFadeMaterial};
 mod prepare;
 mod probe;
 mod render;
+mod stream;
 use bevy::{
     asset::{AssetLoader, LoadContext, io::Reader},
     camera::visibility::VisibilitySystems,
@@ -63,27 +64,34 @@ use bevy::{
     render::{ExtractSchedule, Render, RenderApp, RenderSystems, camera::TemporalJitter},
     transform::TransformSystems,
 };
-pub use prepare::VoxletStats;
 #[cfg(feature = "cut-study")]
 pub use prepare::study::{CutPlan, CutPolicy, CutTrial};
+pub use prepare::{GatheredFields, ResidentField, VoxletFields, VoxletStats, VoxletStreamStats};
 pub use probe::{VoxletPassExperiment, VoxletPassProbe};
 pub use render::VoxletWorkProbe;
 use std::sync::Arc;
+pub use stream::{FileRanges, HEAD_LIMIT, MemoryRanges, RangeFuture, RangeSource, VoxletStreaming};
 pub use voxlets_core::encoding::Encoding as VoxletEncoding;
 pub use voxlets_core::{Fit, Grid, Level, Voxels};
 
 /// Shareable voxel levels loaded from a `.voxlets` file or created from [`Voxels`].
 #[derive(Asset, TypePath, Clone)]
-pub struct VoxletAsset(Arc<Voxels>, Arc<voxlets_core::encoding::Profile>);
+pub struct VoxletAsset(Arc<stream::Backing>);
 impl From<Voxels> for VoxletAsset {
     fn from(data: Voxels) -> Self {
         let profile = voxlets_core::encoding::Profile::new(&data);
-        Self(Arc::new(data), Arc::new(profile))
+        Self(Arc::new(stream::Backing::Memory { data, profile }))
     }
 }
 impl VoxletAsset {
+    /// All decoded levels of an ordinary asset.
+    ///
+    /// # Panics
+    /// Streamed assets never hold them. Use [`Self::decoded`] or
+    /// [`Self::grid`] when the source may be a `.voxstream` file.
     pub fn data(&self) -> &Voxels {
-        &self.0
+        self.decoded()
+            .expect("a streamed asset has no decoded levels")
     }
 }
 #[derive(Default, TypePath)]
@@ -428,7 +436,9 @@ impl Plugin for VoxletsPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<VoxletAsset>()
             .init_asset_loader::<Loader>()
+            .init_asset_loader::<stream::StreamLoader>()
             .init_resource::<VoxletSettings>()
+            .init_resource::<VoxletStreaming>()
             .add_systems(
                 PostUpdate,
                 handoff
@@ -444,6 +454,7 @@ impl Plugin for VoxletsPlugin {
             .init_resource::<prepare::Scene>()
             .init_resource::<prepare::Cache>()
             .init_resource::<VoxletStats>()
+            .init_resource::<VoxletStreamStats>()
             .add_systems(ExtractSchedule, prepare::extract)
             .add_systems(
                 Render,
@@ -615,8 +626,7 @@ mod tests {
         limits.max_storage_buffer_binding_size = 31;
         assert_eq!(grid(&settings, &limits), None);
         settings.encoding = VoxletEncoding::Lossless;
-        let encoded = asset
-            .1
+        let encoded = voxlets_core::encoding::Profile::new(asset.data())
             .plan(&asset.data().levels()[1], 1, settings.encoding, false)
             .byte_len();
         assert!(encoded > 32);

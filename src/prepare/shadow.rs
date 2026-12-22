@@ -28,7 +28,7 @@ struct Caster {
 
 struct Group {
     // A weak reference distinguishes reloads even under the same handle.
-    data: Weak<Voxels>,
+    data: Weak<crate::stream::Backing>,
     casters: Vec<Caster>,
 }
 

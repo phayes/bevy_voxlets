@@ -47,7 +47,7 @@ fn ranges(sizes: &[u64], alignment: u64, limit: u64) -> Option<(Vec<u64>, u64)> 
     (end > 0).then_some((offsets, end))
 }
 
-fn allocate(d: &wgpu::Device, size: u64) -> Buffer {
+pub(super) fn allocate(d: &wgpu::Device, size: u64) -> Buffer {
     d.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Voxlets resident fields"),
         size,

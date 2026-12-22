@@ -93,9 +93,15 @@ fn init(mut commands: Commands, device: Res<RenderDevice>) {
     )));
 }
 
-fn extract(study: Extract<Res<Study>>, mut list: ResMut<List>, mut handoff: ResMut<ProxyHandoff>) {
+fn extract(
+    study: Extract<Option<Res<Study>>>,
+    mut list: ResMut<List>,
+    mut handoff: ResMut<ProxyHandoff>,
+) {
     list.meshes.clear();
     handoff.clear();
+    // Streamed fallbacks become resident before there is anything to bake.
+    let Some(study) = &*study else { return };
     list.masks.resize(study.groups.len(), [0; 4]);
     for g in &study.groups {
         if g.share == 0 {

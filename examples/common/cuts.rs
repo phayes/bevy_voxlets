@@ -1,5 +1,5 @@
 //! The two replays enumerate exactly the same single-asset representations.
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use bevy::{
     prelude::*,
     render::{RenderApp, renderer::RenderDevice},
@@ -55,7 +55,9 @@ impl Candidate {
 
 pub fn candidates(asset: &VoxletAsset, path: &Path) -> Result<Vec<Candidate>> {
     let (hash, scores): ([u8; 32], Vec<Vec<f32>>) = serde_json::from_slice(&fs::read(path)?)?;
-    let data = asset.data();
+    let data = asset
+        .decoded()
+        .ok_or_else(|| anyhow!("cut replays need a decoded .voxlets asset, not a streamed one"))?;
     ensure!(
         data.source_hash() == hash && (3..=4).contains(&data.levels().len()),
         "expected scores from the same three- or four-level bake"

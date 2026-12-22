@@ -314,6 +314,13 @@ fn visibility_target(
     )
 }
 
+// One pipeline reads every field of an indexed view.
+fn shared_decoder(range: Option<(usize, usize)>) -> Option<usize> {
+    range
+        .filter(|&(lo, hi)| lo != 0 || hi == 0)
+        .map(|(_, hi)| hi)
+}
+
 pub(super) fn prepare(
     cache: &mut Cache,
     batches: &mut HashMap<(Entity, Key), Vec<GpuInstance>>,
@@ -357,8 +364,14 @@ pub(super) fn prepare(
         let camera_list = !ray && !shadow;
         let mut data = Vec::new();
         let mut mask_work = MaskWork::default();
+        // Streamed files bring their own record format. The packed decoders
+        // read each other's flat fields, but not the original layout.
+        let mut decoders = None;
         for (&(v, key), entries) in batches.iter() {
             if v == view_id {
+                let d = cache.buffers[&key].codec.decoder();
+                let (lo, hi) = decoders.unwrap_or((d, d));
+                decoders = Some((lo.min(d), hi.max(d)));
                 if camera_list && let Some(item) = entries.first() {
                     mask_work.add(UVec3::from_array(item.dims), entries.len());
                 }
@@ -371,6 +384,9 @@ pub(super) fn prepare(
             continue;
         }
         stats.index_fallback_views += 1;
+        let Some(decoder) = shared_decoder(decoders) else {
+            continue;
+        };
         if (ray && !supported)
             || count * size_of::<GpuInstance>() > limit
             || (ray && count > limits.max_tlas_instance_count.min(1 << 24) as usize)
@@ -491,7 +507,7 @@ pub(super) fn prepare(
                 field: arena.buffer.clone().into(),
                 count: count as u32,
                 layout: Layout::Regular,
-                decoder: Codec(cache.settings.encoding, cache.settings.sparse_directory).decoder(),
+                decoder,
             }],
         );
     }
@@ -511,6 +527,14 @@ mod tests {
                 ..GpuInstance::zeroed()
             },
         )
+    }
+
+    #[test]
+    fn indexed_views_never_mix_original_and_packed_records() {
+        assert_eq!(shared_decoder(Some((0, 0))), Some(0));
+        assert_eq!(shared_decoder(Some((1, 2))), Some(2));
+        assert_eq!(shared_decoder(Some((0, 2))), None);
+        assert_eq!(shared_decoder(None), None);
     }
 
     #[test]
