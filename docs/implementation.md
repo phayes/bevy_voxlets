@@ -573,6 +573,16 @@ are outside the GPU interval.
 
 ## Validation commands
 
+To check installation, run `python3 tools/ci/consumer.py` from a checkout.
+It builds the [documented app](#add-to-a-bevy-app) in a temporary directory
+with fresh dependency resolution, first with plugin defaults and then with
+`gpu-bake`. No window, GPU or tree files are needed. The host uses Bevy's
+default features, including audio and windowing. For the Linux packages see
+the [downstream CI job](../.github/workflows/ci.yml). Pass `--rev` followed
+by a public commit or release tag to verify that Git dependency.
+
+Run the following checks in the workspace.
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings

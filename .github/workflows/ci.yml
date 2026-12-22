@@ -26,6 +26,8 @@ jobs:
           rustup component add clippy rustfmt
       - name: Check the plugin without example or bake features
         run: cargo check --locked -p bevy_voxlets --lib --no-default-features
+      - name: Check the documented demo without downloaded assets
+        run: cargo check --locked --features bake --example handoff
       - name: Check formatting and lint all targets
         run: |
           cargo fmt --all -- --check
@@ -36,3 +38,21 @@ jobs:
           cargo test --locked -p bevy_voxlets --all-features --examples
           cargo test --locked --workspace --all-features --doc
           cargo doc --locked --workspace --all-features --no-deps
+
+  downstream:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies for Bevy's default features
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libx11-dev
+          rustup default stable
+      - name: Compile the documented app outside the workspace
+        run: python3 tools/ci/consumer.py
