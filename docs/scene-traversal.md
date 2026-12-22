@@ -6,8 +6,8 @@ whose combined area covers the viewport at least eight times.
 These thresholds are a heuristic. A few large
 objects or many small separated objects retain per-instance draws.
 Explicit policies remain available on the same assets. Opaque depth
-clipping is independent. Metal ray queries work on the M1 Max used here.
-Dedicated ray traversal hardware still needs separate measurements.
+clipping is independent. Ray queries are available but slower than direct
+draws, [even with ray tracing hardware](#dedicated-ray-tracing-hardware).
 
 ## Try the methods
 
@@ -381,6 +381,58 @@ of 825 pixels above that threshold out of 2,073,600, with a maximum of
 both camera and light, while cuts changed camera only. These tests cover selected poses. They cannot
 establish temporal equivalence for every scene.
 
+## Dedicated ray tracing hardware
+
+**Direct draws were fastest in every scene on an RTX 3050 Laptop, so `Auto` still
+never chooses ray queries.** These timings compare the existing methods with an
+experimental one that gives the hardware a box per occupied 4³ block. All copies
+of an asset share those boxes. Without that method, the hardware sees only one box
+per placement.
+
+The table shows the median GPU time that voxlets add to a frame, in milliseconds.
+Lights use the same method as the camera, and shadow caching is off.
+
+| Method | Open grove | Dense grove | Stacked gratings | Forest walk |
+| --- | ---: | ---: | ---: | ---: |
+| Direct draws | 1.60 | 1.46 | 0.66 | 2.62 |
+| `Auto`, which chose direct draws | 1.59 | 1.46 | 0.61 | 2.32 |
+| Tile lists | 2.78 | 2.30 | 1.09 | 4.54 |
+| Ray query, box per placement | 2.88 | 2.28 | 1.06 | 4.78 |
+| Ray query, box per block | 3.15 | 2.00 | 0.89 | 3.54 |
+
+Timestamps around each pass varied less between rounds than whole frames did. This
+table shows camera time, then shadow time.
+
+| Method | Open grove | Dense grove | Stacked gratings | Forest walk |
+| --- | ---: | ---: | ---: | ---: |
+| Direct draws | 1.23 / 0.34 | 1.14 / 0.34 | 0.49 / 0.15 | 1.77 / 0.98 |
+| Tile lists | 1.82 / 0.54 | 1.41 / 0.50 | 0.49 / 0.23 | 2.26 / 1.37 |
+| Ray query, box per placement | 1.99 / 0.63 | 1.51 / 0.59 | 0.55 / 0.29 | 2.19 / 1.58 |
+| Ray query, box per block | 2.23 / 0.67 | 1.13 / 0.52 | 0.46 / 0.28 | 1.82 / 1.64 |
+
+Block boxes skip empty space inside a crown. In the dense grove they cut camera
+voxel steps from 10.7 million to 2.7 million, against 6.6 million with a box per
+placement. That was enough to match direct draws in the camera pass where objects
+overlap, but not to beat them clearly. The method lost time in two other places:
+
+- **Shadows** took 1.5 to 2 times as long as direct draws.
+- **Work outside these passes** added 0.2 to 0.5 ms in most rounds. It includes
+  rebuilding the ray tracing scene for each view, which was not timed separately.
+
+The images matched a software walk with the same random samples. At most 667 of 2
+million pixels differed in any frame, nearly all by one or two levels of 255.
+
+**Conditions.** Direct3D 12 with DXC on Windows 11, NVIDIA driver 621.47, 22 December
+2026, at 1080p. Each result is the median of four rounds of 120 frames, with the
+method order reversed every other round. **A game was running on the same GPU**, so
+small differences mean little, especially in the gratings and the forest. In the
+first forest round the frames without voxlets also slowed by up to 30%. The forest
+columns leave that round out. The memory and build time of the block boxes were not
+measured.
+
+Far mesh baking was not tried with block boxes, because they did not win here.
+The block method is not part of this version.
+
 ## Reproduction and next comparison
 
 After [preparing the two RAMI models](test-assets.md), run from the root
@@ -404,8 +456,8 @@ On a device without queries, omit `--check-queries` and the query cases.
 Each run logs the adapter and power state. CSVs include per-pass times,
 index bytes, CPU index preparation and the number of TLAS instances.
 
-**Next target test.** Repeat on dedicated hardware, separating camera
-and shadow costs. Compare one box per instance with a shared occupied
-4³-block BLAS per fixed mip before trying mixed-resolution indices.
-Charge updates, scratch, motion and disocclusion. Keep scene merging
-separate until the workload justifies losing instance identity.
+**Next target test.** On ray tracing hardware, build one scene structure per
+frame instead of one per view, and try boxes around 8³ and 16³ regions. Test
+scenes with far more overlap, and use a GPU with nothing else running. Charge
+updates, scratch, motion and disocclusion. Keep scene merging separate until the
+workload justifies losing instance identity.

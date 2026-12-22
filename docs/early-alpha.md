@@ -115,7 +115,9 @@ for approximate substitutions. The default tolerance is zero.
   Keep the [independent hierarchy](matched-cuts.md) and [aggregate study](aggregation.md)
   behind study features. Whole mips usually won at matched quality.
   Aggregate reference code still checks the direct far bake.
-- Keep ray queries explicitly selectable pending [dedicated hardware evidence](https://github.com/phayes/bevy_voxlets/issues/1).
+- Keep ray queries explicitly selectable only. They were slower than direct draws
+  [on ray tracing hardware](scene-traversal.md#dedicated-ray-tracing-hardware).
+  Further experiments are in [#1](https://github.com/phayes/bevy_voxlets/issues/1).
   Keep pass overrides and counters for diagnosis. Revisit the remaining
   settings in [#5](https://github.com/phayes/bevy_voxlets/issues/5) and
   handle dense-view overflow locally in [#11](https://github.com/phayes/bevy_voxlets/issues/11).
