@@ -626,3 +626,55 @@ cargo test --release --locked -p voxlets_reference --lib -- --ignored
 ```
 
 The GPU regression uses a 64-thread workgroup and eight storage bindings.
+
+On a machine with more than one GPU, set `WGPU_BACKEND` (`vulkan`, `dx12` or
+`metal`) and `WGPU_ADAPTER_NAME` (part of the GPU's name). The baker tests stop
+if no GPU has that name. Bevy programs use the default GPU instead, so check the
+`AdapterInfo` line they print.
+
+## Graphics backends
+
+Metal on the M1 Max is the reference. These are the results so far on Vulkan and
+Direct3D 12, tracked in [issue 15](https://github.com/phayes/bevy_voxlets/issues/15).
+They cover one GPU and one driver.
+
+| | Metal | Vulkan | Direct3D 12, DXC | Direct3D 12, FXC |
+| --- | --- | --- | --- | --- |
+| GPU | Apple M1 Max | RTX 3050 Laptop | RTX 3050 Laptop | RTX 3050 Laptop |
+| Headless `check` | Pass | Pass | Pass | Pass, without `RayQuery` |
+| GPU baker tests | Pass | Pass | Pass | Pass, slow to start |
+| `RayQuery` traversal | Pass | Pass | Pass | Unavailable |
+| `forest --check-queries` | Pass | **Fails** | Pass | Unavailable |
+| Method comparison images | Pass | Pass | Pass | Not run |
+| `handoff` demo in a window | Not run | Not run | Not run | Not run |
+
+The Windows results used Windows 11 (build 26300), NVIDIA driver 621.47, DXC
+1.8.2502 and wgpu 30.0.2 on 22 December 2026. The headless check ran at commit
+`b7a0961` and the baker tests and images at `5f0150b`. The Metal result for
+`forest --check-queries` is from [an earlier run](forest.md#ray-query-check-and-reproduction).
+
+| Limit | Metal | Vulkan | Direct3D 12 |
+| --- | ---: | ---: | ---: |
+| Largest buffer | 4 GiB | 4 GiB | 2 GiB |
+| Largest storage binding | 4 GiB | 2 GiB | 2 GiB |
+
+All three offer timestamp queries, and ray queries when Direct3D 12 uses DXC.
+
+**Images.** On the RTX 3050, tile lists and ray queries gave exactly the same
+pixels as direct draws in the dense grove, the stacked gratings and 13 frames of
+the moving forest walk. The same `.voxlets` files, baked on the Mac, loaded on
+every backend. Between Metal and the RTX 3050, at most 0.09% of pixels in any
+frame differed by more than 5 of 255. Between Vulkan and Direct3D 12 it was 0.011%.
+
+**Direct3D shader compilers.** Bevy uses the older FXC compiler unless it finds
+`dxcompiler.dll`. FXC has no ray queries, so `RayQuery` falls back to direct
+draws. The two baker tests took 77 seconds with FXC and 4 with DXC. To choose DXC,
+put `dxcompiler.dll` beside the program or on the `PATH`, and set
+`WGPU_DX12_COMPILER=dxc`. That variable takes a name, not a path.
+
+**Ray queries on Vulkan.** wgpu 30.0.2 has a bug that can reject a box hit
+nearer than one already found ([gfx-rs/wgpu#10698](https://github.com/gfx-rs/wgpu/pull/10698)).
+It is the likely cause of the failed query probe, where one ray stopped at 77.0
+cells instead of 60.3. The `RayQuery` renderer keeps its own nearest hit, and its
+images were correct. Any new shader that relies on the query's committed hit
+needs the wgpu fix on Vulkan.

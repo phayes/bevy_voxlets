@@ -128,7 +128,15 @@ fn open_gpu() -> (wgpu::Device, wgpu::Queue) {
         &instance, None,
     ))
     .unwrap();
-    eprintln!("{:?}", adapter.get_info());
+    let limits = adapter.limits();
+    eprintln!(
+        "{:?}\nlargest buffer {}, largest storage binding {}, storage buffers per stage {}, features {:?}",
+        adapter.get_info(),
+        limits.max_buffer_size,
+        limits.max_storage_buffer_binding_size,
+        limits.max_storage_buffers_per_shader_stage,
+        adapter.features()
+    );
     pollster::block_on(adapter.request_device(&Default::default())).unwrap()
 }
 

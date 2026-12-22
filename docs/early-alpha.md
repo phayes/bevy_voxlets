@@ -22,7 +22,9 @@ Track release evidence and the versioned Git tag in [#16](https://github.com/pha
    workspace. Run the [native checks](implementation.md#validation-commands)
    on the intended backend. Metal on M1 Max is the current reference.
    [Qualify Vulkan and DX12](https://github.com/phayes/bevy_voxlets/issues/15)
-   independently before claiming support for either backend.
+   independently before claiming support for either backend. The
+   [results so far](implementation.md#graphics-backends) list what still
+   needs checking.
 3. **[Test live asset and handoff changes](https://github.com/phayes/bevy_voxlets/issues/13).**
    Target Bevy 0.20.1 with one deferred camera, MSAA off, directional
    cascades and matte opaque or masked materials. We recommend TAA.
