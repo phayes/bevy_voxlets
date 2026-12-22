@@ -118,14 +118,25 @@ fn round_trip_and_reject_corrupt_assets() {
     );
 }
 
+/// Opens the GPU chosen by `WGPU_BACKEND` and `WGPU_ADAPTER_NAME`, or the
+/// default one if they are unset. Panics if no GPU has the requested name.
+#[cfg(feature = "gpu")]
+fn open_gpu() -> (wgpu::Device, wgpu::Queue) {
+    let options = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    let instance = wgpu::Instance::new(options);
+    let adapter = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(
+        &instance, None,
+    ))
+    .unwrap();
+    eprintln!("{:?}", adapter.get_info());
+    pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+}
+
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn gpu_matches_cpu() {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    eprintln!("adapter {:?}", adapter.get_info().name);
-    let (d, q) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let (d, q) = open_gpu();
     let gpu = GpuBaker::new(&d, &q).unwrap();
     let (options, tags) = recipe();
     for x in [0., 1.] {
@@ -367,9 +378,7 @@ fn aligned_mips_retrace_source_and_score_only_adjacent_pairs() {
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn gpu_dense_overflow_and_partial_blocks() {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    let (d, q) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let (d, q) = open_gpu();
     let gpu = GpuBaker::new(&d, &q).unwrap();
     // Repeated transparent layers must never hide a later solid hit, even
     // when the set of possible triangles exceeds the short-list capacity.
