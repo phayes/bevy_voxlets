@@ -2,6 +2,7 @@
 //! The same single-asset plan is shared by every instance and light.
 use super::*;
 use anyhow::{Result, anyhow, ensure};
+use levels::{pixel_shift, sample_mode};
 
 /// Error budgets are in finest-cell units. At a particular projected size,
 /// multiply by the projected finest edge to get screen-space error.

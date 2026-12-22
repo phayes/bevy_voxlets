@@ -15,13 +15,19 @@ use std::collections::{HashMap, HashSet};
 use voxlets_core::encoding::Profile;
 use wgpu::{Buffer, BufferUsages, util::DeviceExt};
 mod cuts;
+mod draws;
 mod fields;
 mod index;
+mod levels;
 mod loading;
+mod residency;
 mod shadow;
 mod storage;
+use draws::Groups;
 pub use fields::{GatheredFields, ResidentField, VoxletFields};
+use levels::{Demand, Proxy, Request, bounds, project_bounds};
 pub use loading::VoxletStreamStats;
+use residency::Residency;
 use storage::Field;
 #[cfg(feature = "cut-study")]
 pub(crate) mod study;
@@ -275,21 +281,6 @@ impl Cache {
         self.buffers.get(&key).is_some_and(|r| r.load.is_none())
     }
 }
-/// Draw the requested level when ready. While it loads, keep the previous finer level
-/// if available, then try coarser levels in order.
-fn available(
-    requested: usize,
-    mips: usize,
-    shown: Option<usize>,
-    ready: impl Fn(usize) -> bool,
-) -> Option<usize> {
-    if ready(requested) {
-        return Some(requested);
-    }
-    shown
-        .filter(|&k| k < requested && ready(k))
-        .or_else(|| (requested + 1..mips).find(|&k| ready(k)))
-}
 /// Render-world counters. Field bytes exclude common Bevy targets and driver allocation overhead.
 #[derive(Default, Resource, Debug, Clone, Copy)]
 pub struct VoxletStats {
@@ -372,153 +363,6 @@ fn buffer(d: &wgpu::Device, data: &[u8]) -> Buffer {
         usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
     })
 }
-/// Keep the coarsest grid within the screen-space error bound. Do not
-/// repeatedly reverse the switch when a projected edge hovers at the limit.
-fn select(
-    edges: impl DoubleEndedIterator<Item = f32> + ExactSizeIterator,
-    scale: f32,
-    error: f32,
-    old: Option<usize>,
-) -> usize {
-    edges
-        .enumerate()
-        .rev()
-        .find_map(|(i, h)| {
-            let margin = match old {
-                Some(o) if i <= o => 1.1,
-                Some(_) => 0.9,
-                None => 1.,
-            };
-            (h * scale <= error * margin).then_some(i)
-        })
-        .unwrap_or(0)
-}
-struct Proxy {
-    rect: [f32; 4],
-    nearest: f32,
-}
-fn bounds(clip: Mat4, g: Grid, size: Vec2) -> Option<Proxy> {
-    project_bounds(clip, g.lower, g.upper(), size)
-}
-fn project_bounds(clip: Mat4, lo: Vec3, hi: Vec3, size: Vec2) -> Option<Proxy> {
-    let mut min = Vec2::splat(f32::INFINITY);
-    let mut max = Vec2::splat(f32::NEG_INFINITY);
-    let mut behind = true;
-    let mut outside = true;
-    let mut crosses = false;
-    let mut nearest = 0f32;
-    for z in [lo.z, hi.z] {
-        for y in [lo.y, hi.y] {
-            for x in [lo.x, hi.x] {
-                let p = clip * Vec4::new(x, y, z, 1.);
-                behind &= p.z > p.w;
-                outside &= p.z < 0.;
-                if p.w <= 0. {
-                    crosses = true;
-                    continue;
-                }
-                let ndc = p.truncate() / p.w;
-                nearest = nearest.max(ndc.z);
-                let xy = ndc.xy();
-                min = min.min(xy);
-                max = max.max(xy);
-            }
-        }
-    }
-    if behind || outside {
-        return None;
-    }
-    if crosses {
-        return Some(Proxy {
-            rect: [-1., -1., 1., 1.],
-            nearest: 1.,
-        });
-    }
-    let pad = Vec2::splat(4.) / size;
-    min = (min - pad).max(Vec2::NEG_ONE);
-    max = (max + pad).min(Vec2::ONE);
-    // Conservative reverse-Z upper bound including arithmetic at a face.
-    min.cmplt(max).all().then_some(Proxy {
-        rect: [min.x, min.y, max.x, max.y],
-        nearest: (nearest + 0.00002).min(1.),
-    })
-}
-
-// At 2:1 spacing the ±20% transition windows are disjoint.
-fn blend(count: usize, edge: impl Fn(usize) -> f32, scale: f32, error: f32) -> (usize, u32) {
-    for coarse in (1..count).rev() {
-        let ratio = edge(coarse) * scale / error;
-        let (lo, hi) = (0.8, 1.2);
-        if ratio <= lo {
-            return (coarse, 0);
-        }
-        if ratio < hi {
-            let t = (hi - ratio) / (hi - lo);
-            let cut = (16384. * t * t * (3. - 2. * t)).round() as u32;
-            if cut >= 16384 {
-                return (coarse, 0);
-            }
-            return (coarse - 1, cut);
-        }
-    }
-    (0, 0)
-}
-
-fn sample_mode(settings: VoxletSettings, shadow: bool, jitter: bool, frame: u32) -> (u32, bool) {
-    if shadow {
-        return (0, true);
-    }
-    match settings.sampling_for(jitter) {
-        VoxletSampling::Temporal => (frame, false),
-        VoxletSampling::Instance => (0, true),
-        _ => (0, false),
-    }
-}
-
-// Use the shared grid origin even when upper padding changes between mips.
-// Signed screen positions wrap just like the shader's pixel hash.
-fn pixel_shift(clip: Mat4, grid: Grid, viewport: UVec4) -> u32 {
-    let a = clip * grid.lower.extend(1.);
-    if a.w <= 1e-5 {
-        return 0;
-    }
-    let uv = a.xy() / a.w * Vec2::new(0.5, -0.5) + 0.5;
-    let p = (viewport.xy().as_vec2() + uv * viewport.zw().as_vec2())
-        .floor()
-        .as_ivec2();
-    (p.x as u32).wrapping_add(65537u32.wrapping_mul(p.y as u32))
-}
-
-struct Request {
-    index: usize,
-    view: Entity,
-    requested: usize,
-    phase: u32,
-    shift: u32,
-    cut: u32,
-    shadow: bool,
-    clip: Mat4,
-    size: Vec2,
-}
-
-// Bound the existing projection metric at the nearest depth of the
-// transformed grid. Increase detail immediately, but wait for a 10%
-// margin before returning to a coarser cut.
-fn cut_band(scale: f32, old: Option<usize>) -> usize {
-    let bands = cuts::BANDS;
-    bands
-        .iter()
-        .enumerate()
-        .position(|(i, &limit)| {
-            let margin = if old.is_some_and(|last| i < last) {
-                0.9
-            } else {
-                1.
-            };
-            scale <= limit * margin
-        })
-        .unwrap_or(bands.len())
-}
 type Views<'w, 's> = Query<
     'w,
     's,
@@ -530,6 +374,59 @@ type Views<'w, 's> = Query<
     ),
     Or<(With<Camera3d>, With<ShadowView>)>,
 >;
+
+/// Inputs shared by every step of [`prepare`]. They stay the same for the whole frame.
+struct Frame<'a, 'w, 's> {
+    scene: &'a Scene,
+    views: &'a Views<'w, 's>,
+    dev: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    /// Streaming limits, paused when the upload budget is zero.
+    streaming: VoxletStreaming,
+    /// Largest allowed error when a region switches to its parent. Zero turns that off.
+    tolerance: f32,
+    /// Largest range a shader can bind.
+    limit: usize,
+    #[cfg(feature = "far-mesh")]
+    handoff: Option<&'a crate::ProxyHandoff>,
+}
+impl Frame<'_, '_, '_> {
+    /// GPU bytes of one field in the record format it will use.
+    fn cost(&self, (id, k): Key) -> usize {
+        let asset = &self.scene.assets[&id];
+        Codec::of(&self.scene.settings, asset).bytes(asset, k)
+    }
+    /// Whether `n` more bytes fit this frame's upload budget. The first upload may
+    /// exceed any budget except zero.
+    fn can_upload(&self, n: usize, stats: &VoxletStats) -> bool {
+        let limit = self.scene.settings.upload_bytes_per_frame;
+        limit != 0 && (stats.uploaded_bytes == 0 || stats.uploaded_bytes + n <= limit)
+    }
+}
+#[cfg(feature = "far-mesh")]
+impl Frame<'_, '_, '_> {
+    fn far_mesh_tag(&self, entity: Entity) -> Option<u32> {
+        self.handoff.and_then(|h| h.tags.get(&entity)).copied()
+    }
+    /// Whether a far mesh has taken over the whole placement in camera views.
+    fn far_mesh_covers(&self, entity: Entity) -> bool {
+        self.far_mesh_tag(entity).is_some_and(|tag| tag >> 16 == 0)
+    }
+    /// Draw only the share of a placement that its far mesh leaves to the voxels.
+    fn share_with_far_mesh(&self, entity: Entity, instance: &mut GpuInstance) {
+        if let Some(tag) = self.far_mesh_tag(entity) {
+            instance.flags = (instance.flags & 65535) | (tag & 0xffff0000);
+            instance.seed = crate::ProxyHandoff::seed(instance.seed, tag);
+        }
+    }
+}
+#[cfg(not(feature = "far-mesh"))]
+impl Frame<'_, '_, '_> {
+    fn far_mesh_covers(&self, _: Entity) -> bool {
+        false
+    }
+    fn share_with_far_mesh(&self, _: Entity, _: &mut GpuInstance) {}
+}
 
 pub(crate) fn prepare(
     scene: Res<Scene>,
@@ -572,25 +469,23 @@ pub(crate) fn prepare(
     };
     #[cfg(not(feature = "cut-study"))]
     let phase = frame.0;
-    let tolerance = match scene.settings.cut_tolerance {
-        t if t.is_finite() && t > 0. => t,
-        _ => 0.,
-    };
     let mut streaming = scene.streaming;
     streaming.paused |= scene.settings.upload_bytes_per_frame == 0;
+    let frame = Frame {
+        scene: &scene,
+        views: &views,
+        dev,
+        queue: &queue,
+        streaming,
+        tolerance: match scene.settings.cut_tolerance {
+            t if t.is_finite() && t > 0. => t,
+            _ => 0.,
+        },
+        limit: binding_limit(&dev.limits()),
+        #[cfg(feature = "far-mesh")]
+        handoff: handoff.as_deref(),
+    };
     cache.loads.resume(*stream_stats);
-    // An asset can be replaced under the same handle by hot reload.
-    let mut cancelled = 0;
-    cache.buffers.retain(|(id, _), b| {
-        let keep = scene.assets.get(id).is_some_and(|a| {
-            Arc::ptr_eq(&b.asset.0, &a.0) && b.codec == Codec::of(&scene.settings, a)
-        });
-        cancelled += u64::from(!keep && b.load.is_some());
-        keep
-    });
-    let shown = std::mem::take(&mut cache.shown);
-    let old = std::mem::take(&mut cache.choices);
-    let old_cuts = std::mem::take(&mut cache.cuts);
     let previous = stats.field_bytes;
     *stats = VoxletStats {
         instances: scene.instances.len(),
@@ -598,519 +493,40 @@ pub(crate) fn prepare(
         assets: scene.assets.len(),
         ..default()
     };
-    let mut requests = Vec::new();
-    let mut pins = HashSet::new();
-    let mut wanted = HashSet::new();
-    let mut parents = HashSet::new();
-    let mut cut_fields = HashSet::new();
-    for (view_id, view, shadow, jitter) in &views {
-        let size = Vec2::new(view.viewport.z as f32, view.viewport.w as f32);
-        if size.min_element() <= 0. {
-            continue;
-        }
-        let traversal = scene.settings.for_view(shadow);
-        let first = requests.len();
-        let mut area = 0.;
-        let (phase, anchored) = sample_mode(scene.settings, shadow, jitter, phase);
-        let bias = scene.settings.lod_scale(shadow);
-        let vp = view
-            .clip_from_world
-            .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse());
-        for (index, item) in scene.instances.iter().enumerate() {
-            if shadow && !item.shadows {
-                continue;
-            }
-            #[cfg(feature = "far-mesh")]
-            if !shadow
-                && handoff
-                    .as_ref()
-                    .and_then(|h| h.tags.get(&item.entity))
-                    .is_some_and(|&tag| tag >> 16 == 0)
-            {
-                continue;
-            }
-            let clip = vp * item.model;
-            let asset = &scene.assets[&item.id];
-            let mips = asset.mips();
-            let grid = asset.grid(0);
-            let centre = (grid.lower + grid.upper()) * 0.5;
-            let scale = pixel_scale(clip, size, (clip * centre.extend(1.)).w) * bias;
-            let choice = (view.retained_view_entity, item.entity);
-            let (requested, cut) = if item.blend {
-                blend(mips, |i| asset.grid(i).edge, scale, item.error)
-            } else {
-                (
-                    select(
-                        (0..mips).map(|k| asset.grid(k).edge),
-                        scale,
-                        item.error,
-                        old.get(&choice).copied(),
-                    ),
-                    0,
-                )
-            };
-            let Some(Proxy {
-                rect: [x, y, z, w], ..
-            }) = bounds(clip, asset.grid(requested), size)
-            else {
-                continue;
-            };
-            area += (z - x) * (w - y) * 0.25;
-            cache.choices.insert(choice, requested);
-            pins.insert((item.id, mips - 1));
-            wanted.insert((item.id, requested));
-            if cut > 0 {
-                wanted.insert((item.id, requested + 1));
-            }
-            if traversal == VoxletTraversal::Cuts && tolerance > 0. {
-                // Parents are optional. Admit them after the requested mips
-                // and their dither partners.
-                for k in requested..=requested + usize::from(cut > 0) {
-                    if k + 1 < mips {
-                        cut_fields.insert((item.id, k));
-                        parents.insert((item.id, k + 1));
-                    }
-                }
-            }
-            requests.push(Request {
-                index,
-                view: view_id,
-                requested,
-                phase,
-                shift: if anchored {
-                    pixel_shift(clip, grid, view.viewport)
-                } else {
-                    0
-                },
-                cut,
-                shadow,
-                clip,
-                size,
-            });
-        }
-        stats.max_projected_layers = stats.max_projected_layers.max(area);
-        if index::dense_lists(traversal, requests.len() - first, area) {
-            cache.dense_lists.insert(view_id);
-        }
-    }
-    // Coarse fallbacks are mandatory. Admit refinement by increasing cost,
-    // evicting unused refinements before oversubscribing the field budget.
-    let mut order: Vec<_> = wanted.difference(&pins).copied().collect();
-    let cost = |(id, k): Key| {
-        let asset = &scene.assets[&id];
-        Codec::of(&scene.settings, asset).bytes(asset, k)
-    };
-    order.sort_by_key(|&key| (cost(key), key));
-    let mut extra: Vec<_> = parents
-        .difference(&wanted)
-        .filter(|k| !pins.contains(k))
-        .copied()
-        .collect();
-    extra.sort_by_key(|&key| (cost(key), key));
-    order.extend(extra);
-    let limit = binding_limit(&dev.limits());
-    let capacity = scene.settings.resident_bytes;
-    // Account for binding alignment independently of actual transfer bytes.
-    // A small streaming reserve limits repacking when a nearly full scene
-    // cycles through many differently sized levels.
-    let indexed = storage::wants_index(cache, dev);
-    let align = if indexed {
-        dev.limits().min_storage_buffer_offset_alignment as usize
-    } else {
-        1
-    };
-    let quota = if indexed && pins.len() > 64 {
-        capacity - capacity / 20
-    } else {
-        capacity
-    };
-    let mut reserved = pins
-        .iter()
-        .copied()
-        .filter(|&k| cost(k) <= limit)
-        .map(cost)
-        .sum::<usize>();
-    stats.pinned_excess_bytes = reserved.saturating_sub(capacity);
-    let mut padded = if indexed {
-        pins.iter()
-            .copied()
-            .map(cost)
-            .filter(|&n| n <= limit)
-            .map(|n| n.next_multiple_of(align))
-            .sum()
-    } else {
-        reserved
-    };
-    // Reserve the active coarse grids before any refinement. This also
-    // handles a budget reduction while all requests are already resident.
-    let mut admitted = Vec::new();
-    let mut loading = cache.buffers.values().filter(|r| r.load.is_some()).count();
-    for key in pins.iter().copied().chain(order) {
-        let n = cost(key);
-        if n > limit {
-            continue;
-        }
-        let coarse = pins.contains(&key);
-        let fresh = !cache.buffers.contains_key(&key);
-        // Reserve GPU space now and count streamed bytes against the upload budget
-        // when the copy runs.
-        let asset = &scene.assets[&key.0];
-        let streamed = !coarse && asset.stream().is_some();
-        // Release a partial field if the new limits prevent it from finishing.
-        if streamed && !cache.ready(key) && cache.loads.over_budget(asset, key.1, streaming) {
-            continue;
-        }
-        let upload = scene.settings.upload_bytes_per_frame;
-        let fits = padded + n.next_multiple_of(align) <= quota;
-        let now = if streamed {
-            cache
-                .loads
-                .admits(key, asset, scene.frame, loading, streaming)
-        } else {
-            upload != 0 && (stats.uploaded_bytes == 0 || stats.uploaded_bytes + n <= upload)
-        };
-        if !coarse && (!fits || (fresh && !now)) {
-            cache.loads.stats.deferred_levels += usize::from(streamed && fresh);
-            continue;
-        }
-        if !coarse {
-            reserved += n;
-            padded += n.next_multiple_of(align);
-        }
-        if fresh && streamed {
-            loading += 1;
-        } else if fresh {
-            stats.uploaded_bytes += n;
-        }
-        admitted.push(key);
-    }
-    let used: HashSet<_> = admitted.iter().copied().collect();
-    // Reserve tables only for active children. Pinned and requested
-    // ordinary fields have priority, then tables, then cold fields.
-    let mut tables = HashMap::new();
-    if !cut_fields.is_empty() {
-        for &key in &admitted {
-            if !cut_fields.contains(&key) || !used.contains(&(key.0, key.1 + 1)) {
-                continue;
-            }
-            // The last chunk of a streamed level arrives with its regional errors.
-            let errors = match &*scene.assets[&key.0].0 {
-                Backing::Memory { data, .. } => data.cluster(key.1).map(|(_, errors)| errors),
-                Backing::Stream(_) => cache
-                    .buffers
-                    .get(&key)
-                    .and_then(|r| r.cuts.as_ref())
-                    .map(|c| c.errors.as_slice()),
-            };
-            let Some(errors) = errors else {
-                continue;
-            };
-            let bytes = std::mem::size_of_val(errors);
-            if bytes > limit || padded + bytes > quota {
-                continue;
-            }
-            let old = cache
-                .buffers
-                .get(&key)
-                .and_then(|r| r.decisions.as_ref())
-                .filter(|table| table.tolerance == tolerance);
-            let table = if let Some(table) = old {
-                table.clone()
-            } else {
-                let limit = scene.settings.upload_bytes_per_frame;
-                if limit == 0 || (stats.uploaded_bytes > 0 && stats.uploaded_bytes + bytes > limit)
-                {
-                    continue;
-                }
-                let words = match &*scene.assets[&key.0].0 {
-                    Backing::Memory { data, .. } => {
-                        let [fine, parent] = [0, 1].map(|i| &data.levels()[key.1 + i]);
-                        cuts::cut_words(fine, parent, errors, tolerance)
-                    }
-                    Backing::Stream(_) => {
-                        let scores = cache.buffers[&key].cuts.as_ref().unwrap();
-                        cuts::streamed_words(scores, tolerance)
-                    }
-                };
-                stats.uploaded_bytes += bytes;
-                CutTable {
-                    tolerance,
-                    buffer: buffer(dev, bytemuck::cast_slice(&words)),
-                    active_bands: cuts::active_bands(&words),
-                }
-            };
-            reserved += bytes;
-            padded += bytes;
-            stats.cut_table_bytes += bytes;
-            tables.insert(key, table);
-        }
-    }
-    let mut cold: Vec<_> = cache
-        .buffers
-        .iter()
-        .filter(|(k, _)| !used.contains(k))
-        .map(|(&key, b)| (scene.frame.wrapping_sub(b.used), key))
-        .collect();
-    cold.sort_unstable();
-    for (age, key) in cold {
-        let n = cost(key);
-        let resident = cache.buffers.get_mut(&key).unwrap();
-        resident.decisions = None;
-        // Dropping an unneeded partial field also cancels its worker.
-        let partial = resident.load.is_some();
-        if partial || age >= 120 || padded + n.next_multiple_of(align) > quota {
-            cancelled += u64::from(partial);
-            cache.buffers.remove(&key);
-        } else {
-            reserved += n;
-            padded += n.next_multiple_of(align);
-        }
-    }
-    let mut ranges = storage::arrange(cache, &admitted, cost, &mut stats, dev, &queue);
-    for &key in &admitted {
-        let loads = &mut cache.loads;
-        let resident = cache.buffers.entry(key).or_insert_with(|| {
-            let asset = scene.assets[&key.0].clone();
-            let codec = Codec::of(&scene.settings, &asset);
-            if asset.stream().is_some() && key.1 + 1 < asset.mips() {
-                let buffer = ranges.remove(&key).unwrap_or_else(|| {
-                    let n = cost(key);
-                    stats.new_field_bytes += n;
-                    storage::allocate(dev, n as u64).into()
-                });
-                return Resident {
-                    codec,
-                    buffer,
-                    decisions: None,
-                    used: scene.frame,
-                    load: Some(loads.begin(&asset, key.1)),
-                    cuts: None,
-                    asset,
-                };
-            }
-            let words;
-            let data: &[u8] = match &*asset.0 {
-                Backing::Stream(s) => &s.fallback,
-                Backing::Memory { data, profile } => {
-                    let level = &data.levels()[key.1];
-                    words = if codec.decoder() != 0 {
-                        codec.plan(data, profile, key.1).encode(level)
-                    } else {
-                        std::borrow::Cow::Borrowed(level.words())
-                    };
-                    if let std::borrow::Cow::Owned(ref temp) = words {
-                        stats.encode_scratch_bytes =
-                            stats.encode_scratch_bytes.max(temp.capacity() * 4);
-                    }
-                    bytemuck::cast_slice(&words)
-                }
-            };
-            let gpu = if let Some(field) = ranges.remove(&key) {
-                queue.write_buffer(&field.buffer, field.offset, data);
-                field
-            } else {
-                stats.new_field_bytes += data.len();
-                buffer(dev, data).into()
-            };
-            Resident {
-                codec,
-                asset,
-                buffer: gpu,
-                decisions: None,
-                used: scene.frame,
-                load: None,
-                cuts: None,
-            }
-        });
-        resident.used = scene.frame;
-        resident.decisions = tables.remove(&key);
-    }
-    cache.loads.stats.cancelled_levels += cancelled;
-    // With GPU ranges fixed, newly completed fields can join this frame's draws.
-    cache.loads.collect(dev, streaming);
-    reserved -= cache.loads.publish(
-        &mut cache.buffers,
-        &mut stats,
-        scene.frame,
-        scene.settings.upload_bytes_per_frame,
-        (dev, &queue),
-    );
-    // Skip the search when the scene has no streamed assets.
-    if loading > 0 {
-        cache
-            .loads
-            .dispatch(&mut cache.buffers, &admitted, streaming, dev);
-    }
+
+    // Choose levels, then make the GPU's fields match them.
+    residency::discard_replaced(&scene, cache);
+    let demand = Demand::collect(&frame, phase, cache, &mut stats);
+    let mut residency = Residency::admit(&frame, &demand, cache, &mut stats);
+    let tables = residency.cut_tables(&frame, &demand, cache, &mut stats);
+    residency.evict(&frame, cache);
+    residency.load(&frame, tables, cache, &mut stats);
+    residency.stream(&frame, cache, &mut stats);
     *stream_stats = cache.loads.snapshot(&cache.buffers);
     if let Some(mut fields) = fields {
         fields.update(&cache.buffers);
     }
-    let mut batches = HashMap::<(Entity, Key), Vec<GpuInstance>>::new();
-    let mut bands = HashMap::<(Entity, Key), Vec<u32>>::new();
-    for r in requests {
-        let item = &scene.instances[r.index];
-        let asset = &scene.assets[&item.id];
-        let mips = asset.mips();
-        let history = asset.stream().map(|_| {
-            let view = views.get(r.view).unwrap().1.retained_view_entity;
-            (view, item.entity)
-        });
-        let last = history.and_then(|h| shown.get(&h).copied());
-        let Some(k) = available(r.requested, mips, last, |k| cache.ready((item.id, k))) else {
-            stats.missing_instances += 1;
-            continue;
-        };
-        if let Some(history) = history {
-            cache.shown.insert(history, k);
-            // Keep the replacement field in GPU memory while it remains visible.
-            if k != r.requested {
-                cache.buffers.get_mut(&(item.id, k)).unwrap().used = scene.frame;
-            }
-        }
-        // Never dither a missing partner. A delayed upload or an eviction
-        // promotes the available level to full coverage immediately.
-        let dual = r.cut != 0 && k == r.requested && cache.ready((item.id, k + 1));
-        if k != r.requested || (r.cut != 0 && !dual) {
-            stats.fallback_instances += 1;
-        }
-        stats.blended_views += usize::from(dual);
-        for coarse in 0..=usize::from(dual) {
-            let k = k + coarse;
-            let mip = asset.mip(k);
-            let mix = if dual {
-                (r.cut << 1) | ((coarse as u32) << 15)
-            } else {
-                0
-            };
-            let g = mip.grid;
-            let cuts = scene.settings.for_view(r.shadow) == VoxletTraversal::Cuts;
-            let proxy = if cuts {
-                bounds(r.clip, g, r.size)
-            } else {
-                mip.bounds
-                    .and_then(|(lo, hi)| project_bounds(r.clip, lo, hi, r.size))
-            };
-            let Some(proxy) = proxy else {
-                continue;
-            };
-            let terminal = k + 1 == mips;
-            let missing = !terminal && tolerance > 0. && !cache.ready((item.id, k + 1));
-            if missing && cuts {
-                stats.missing_cut_parents += 1;
-            }
-            let fine_only = terminal || tolerance == 0.;
-            let deferred =
-                cuts && !fine_only && !missing && cache.buffers[&(item.id, k)].decisions.is_none();
-            stats.deferred_cut_tables += usize::from(deferred);
-            if cuts && (fine_only || missing || deferred) {
-                stats.fine_only_instances += usize::from(fine_only);
-                stats.cut_bands[6] += 1;
-            } else if cuts {
-                let row = r.clip.row(3);
-                let nearest = row.w
-                    + row.truncate().dot(g.lower)
-                    + row.truncate().min(Vec3::ZERO).dot(g.upper() - g.lower);
-                let scale = if nearest > 0. {
-                    pixel_scale(r.clip, r.size, nearest) * g.edge
-                } else {
-                    f32::INFINITY
-                };
-                let history = (
-                    views.get(r.view).unwrap().1.retained_view_entity,
-                    item.entity,
-                    k,
-                );
-                let band = cut_band(scale, old_cuts.get(&history).copied());
-                cache.cuts.insert(history, band);
-                stats.cut_bands[band] += 1;
-                bands
-                    .entry((r.view, (item.id, k)))
-                    .or_default()
-                    .push(1 << band);
-            }
-            let level = if r.shadow {
-                &mut stats.shadow_level
-            } else {
-                &mut stats.camera_level
-            };
-            *level = Some(level.map_or(k, |old| old.min(k)));
-            let instance = item.gpu((g, mip.fit), proxy, mix, r.phase, r.shift);
-            #[cfg(feature = "far-mesh")]
-            let instance = if !r.shadow
-                && let Some(&tag) = handoff.as_ref().and_then(|h| h.tags.get(&item.entity))
-            {
-                GpuInstance {
-                    flags: (instance.flags & 65535) | (tag & 0xffff0000),
-                    seed: crate::ProxyHandoff::seed(instance.seed, tag),
-                    ..instance
-                }
-            } else {
-                instance
-            };
-            batches
-                .entry((r.view, (item.id, k)))
-                .or_default()
-                .push(instance);
-        }
-    }
+
+    // Draw what is ready. Cached shadows and shared indices take the groups they can
+    // handle, and the rest become ordinary draws.
+    let mut groups = Groups::collect(&frame, demand.requests, cache, &mut stats);
     cache
         .shadows
-        .prepare(&scene, &views, &mut batches, &mut stats, dev);
+        .prepare(&scene, &views, &mut groups.instances, &mut stats, dev);
     index::prepare(
         cache,
-        &mut batches,
+        &mut groups.instances,
         &views,
         (scene.passes, &cameras),
         &mut stats,
         dev,
         &queue,
     );
-    for ((view, key), items) in batches {
-        let resident = &cache.buffers[&key];
-        let max = limit / size_of::<GpuInstance>();
-        for (part, group) in items.chunks(max).enumerate() {
-            let cuts = bands.get(&(view, key)).and_then(|masks| {
-                let start = part * max;
-                let masks = &masks[start..start + group.len()];
-                let active = resident.decisions.as_ref().unwrap().active_bands;
-                if masks.iter().all(|mask| mask & active == 0) {
-                    stats.fine_only_instances += group.len();
-                    return None;
-                }
-                stats.instance_bytes += group.len() * 4;
-                Some(buffer(dev, bytemuck::cast_slice(masks)))
-            });
-            let instances = buffer(dev, bytemuck::cast_slice(group));
-            stats.instance_bytes += instances.size() as usize;
-            let field = resident.buffer.clone();
-            // Only batches with an admitted decision table and at least
-            // one active band need the parent or a cut-aware pipeline.
-            let parent = cuts
-                .as_ref()
-                .map(|_| cache.buffers[&(key.0, key.1 + 1)].buffer.clone());
-            let draw_layout = if cuts.is_some() {
-                Layout::Cuts
-            } else {
-                Layout::Regular
-            };
-            cache.draws.entry(view).or_default().push(Batch {
-                index: None,
-                decisions: cuts
-                    .as_ref()
-                    .map(|_| resident.decisions.as_ref().unwrap().buffer.clone()),
-                cuts,
-                parent,
-                instances,
-                field,
-                count: group.len() as u32,
-                layout: draw_layout,
-                decoder: resident.codec.decoder(),
-            });
-            stats.batches += 1;
-        }
-    }
-    stats.resident_bytes = reserved;
-    stats.field_bytes = stats.shared_bytes.max(reserved - stats.cut_table_bytes);
+    groups.submit(&frame, cache, &mut stats);
+    stats.resident_bytes = residency.bytes();
+    stats.field_bytes = stats
+        .shared_bytes
+        .max(stats.resident_bytes - stats.cut_table_bytes);
     stats.peak_field_bytes = previous + stats.new_field_bytes;
     stats.resident_levels = cache.buffers.len();
     stats.original_bytes = cache
@@ -1118,80 +534,4 @@ pub(crate) fn prepare(
         .iter()
         .map(|((_, k), r)| r.asset.mip(*k).original_bytes)
         .sum();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn proxy_covers_near_plane_and_shift_wraps_offscreen() {
-        let g = Grid {
-            lower: Vec3::new(-1.5, -0.5, -0.5),
-            edge: 0.25,
-            dims: UVec3::splat(4),
-        };
-        let vp = UVec4::new(2, 3, 100, 200);
-        let anchor = pixel_shift(Mat4::IDENTITY, g, vp);
-        assert_eq!(anchor, (-23i32 + 153 * 65537) as u32);
-        let mut projection = Mat4::IDENTITY;
-        projection.z_axis.w = 1.;
-        projection.w_axis.w = 0.;
-        let proxy = bounds(projection, g, vp.zw().as_vec2()).unwrap();
-        assert_eq!(proxy.nearest, 1.);
-        assert_eq!(proxy.rect, [-1., -1., 1., 1.]);
-        assert_eq!(size_of::<GpuInstance>(), 256);
-    }
-
-    #[test]
-    fn cuts_refine_at_the_limit_but_require_a_margin_to_coarsen() {
-        assert_eq!(cut_band(0.5, None), 1);
-        assert_eq!(cut_band(0.501, Some(1)), 2);
-        assert_eq!(cut_band(0.49, Some(2)), 2);
-        assert_eq!(cut_band(0.44, Some(2)), 1);
-        assert_eq!(cut_band(f32::INFINITY, None), 6);
-    }
-    #[test]
-    fn adjacent_levels_have_continuous_coverage() {
-        let edges = [0.25, 0.5, 1.];
-        let choose = |scale| blend(3, |i| edges[i], scale, 1.);
-        assert_eq!(choose(0.8), (2, 0));
-        assert_eq!(choose(1.), (1, 8192));
-        assert_eq!(choose(1.2), (1, 0));
-        assert_eq!(choose(2.), (0, 8192));
-        assert_eq!(choose(2.4), (0, 0));
-        for edges in [[0.25, 0.5, 1.], [0.1, 0.2, 0.4]] {
-            let mut last = 2.;
-            for step in 1..=5000 {
-                let (level, cut) = blend(3, |i| edges[i], step as f32 / 1000., 1.);
-                let weight = level as f32 + cut as f32 / 16384.;
-                assert!(weight <= last && last - weight < 0.05);
-                last = weight;
-            }
-        }
-    }
-
-    #[test]
-    fn streamed_replacements_keep_the_previous_mip_until_complete() {
-        let pick = |requested, shown, ready: &[usize]| {
-            available(requested, 4, shown, |k| ready.contains(&k))
-        };
-        assert_eq!(pick(1, Some(0), &[0, 3]), Some(0));
-        assert_eq!(pick(1, Some(0), &[0, 1, 3]), Some(1));
-        // Even after eviction the coarsest level remains available.
-        assert_eq!(pick(1, Some(0), &[3]), Some(3));
-        assert_eq!(pick(0, Some(3), &[1, 3]), Some(1));
-        assert_eq!(pick(1, None, &[0, 2, 3]), Some(2));
-        assert_eq!(pick(1, Some(2), &[]), None);
-    }
-
-    #[test]
-    fn hysteresis() {
-        let level = |scale, old| select([0.25, 0.5, 1.].into_iter(), scale, 1., old);
-        assert_eq!(level(1., None), 2);
-        assert_eq!(level(1.05, Some(2)), 2);
-        assert_eq!(level(1.12, Some(2)), 1);
-        assert_eq!(level(0.95, Some(1)), 1);
-        assert_eq!(level(0.89, Some(1)), 2);
-        assert_eq!(level(5., Some(2)), 0);
-    }
 }
