@@ -3199,7 +3199,7 @@ dependencies = [
 [[package]]
 name = "nibe_gpu"
 version = "0.2.0"
-source = "git+https://github.com/phayes/nibe?rev=db9e421b91f4a8314790e6c69a71a9ad797f63a9#db9e421b91f4a8314790e6c69a71a9ad797f63a9"
+source = "git+https://github.com/phayes/nibe?rev=ee8b009a3aef71d2daeff83cfe504c0b38adf30f#ee8b009a3aef71d2daeff83cfe504c0b38adf30f"
 dependencies = [
  "wesl",
  "wesl-core",
@@ -3655,7 +3655,7 @@ dependencies = [
 name = "pecania"
 version = "0.1.0"
 dependencies = [
- "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=db9e421b91f4a8314790e6c69a71a9ad797f63a9)",
+ "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=ee8b009a3aef71d2daeff83cfe504c0b38adf30f)",
  "wesl",
  "wesl-core",
  "workgroup",
