@@ -179,3 +179,7 @@ test requires local `bakes/forest/linden.voxlets` and `pine.voxlets`.
 It compares GPU coverage against direct CPU observations of those
 transformed fields. See the [matched Ridge comparisons](wooded-ridge.md#faster-projection-baking)
 for timing and quality limits.
+
+Set `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` to choose the graphics API and GPU for
+these tests. Direct3D 12 needs `WGPU_DX12_COMPILER=dxc`, and one test still fails
+there because of [a wgpu bug](implementation.md#graphics-backends).

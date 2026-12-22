@@ -628,8 +628,8 @@ cargo test --release --locked -p voxlets_reference --lib -- --ignored
 The GPU regression uses a 64-thread workgroup and eight storage bindings.
 
 On a machine with more than one GPU, set `WGPU_BACKEND` (`vulkan`, `dx12` or
-`metal`) and `WGPU_ADAPTER_NAME` (part of the GPU's name). The baker tests stop
-if no GPU has that name. Bevy programs use the default GPU instead, so check the
+`metal`) and `WGPU_ADAPTER_NAME` (part of the GPU's name). The baker tests and the
+[far mesh tests](proxy-meshes.md#validation) stop if no GPU has that name. Bevy programs use the default GPU instead, so check the
 `AdapterInfo` line they print.
 
 ## Graphics backends
@@ -649,6 +649,8 @@ They cover one GPU and one driver.
 | `handoff --capture` images | Pass | Pass | Pass | Pass |
 | `streaming --check` | Pass | Pass | Pass | Pass |
 | Streamed Ridge replay | Pass | Pass | Pass | Not run |
+| Far mesh tests | Pass | Pass | 11 of 12 pass | Unsupported |
+| Ridge far mesh capture | Pass | Pass | Pass | Unsupported |
 
 The Windows results used Windows 11 (build 26300), NVIDIA driver 621.47, DXC
 1.8.2502 and wgpu 30.0.2 on 22 December 2026, except that the streaming results
@@ -682,6 +684,13 @@ in the log. Its controls were not tested there.
 draws. The two baker tests took 77 seconds with FXC and 4 with DXC. To choose DXC,
 put `dxcompiler.dll` beside the program or on the `PATH`, and set
 `WGPU_DX12_COMPILER=dxc`. That variable takes a name, not a path.
+
+**Far mesh baking.** Direct3D 12 needs DXC. FXC cannot compile the painting
+shaders. With DXC, one test fails because wgpu 30.0.2 mistranslates shaders that
+receive subgroup values inside a struct. This affects only the optional
+`Subgroups` and `ReduceSubgroups` ways of queueing rays, which the baker does not
+use by default. The Ridge captures from Vulkan and Direct3D 12 differed by more
+than 5 of 255 in 0.0001% of pixels, and those from Metal and Vulkan in 0.04%.
 
 **Ray queries on Vulkan.** wgpu 30.0.2 has a bug that can reject a box hit
 nearer than one already found ([gfx-rs/wgpu#10698](https://github.com/gfx-rs/wgpu/pull/10698)).
