@@ -414,6 +414,8 @@ pub struct FieldCheck {
     // Next block row expected by a group.
     cursor: usize,
     total: u32,
+    // First two header words of another mip in the same file.
+    sibling: Option<[u32; 2]>,
 }
 
 impl FieldCheck {
@@ -430,7 +432,20 @@ impl FieldCheck {
             groups: UVec3::ZERO,
             cursor: 0,
             total: 0,
+            sibling: None,
         }
+    }
+
+    /// Also require the same constant colour and normal format as `field`, a
+    /// checked mip of the same file. A cut can draw cells from two mips and
+    /// reads both properties from the finer one.
+    pub fn matching(self, field: &[u8]) -> Self {
+        let words = field.as_chunks::<4>().0;
+        let sibling = match words {
+            [code, color, ..] if self.prefix > 0 => Some([*code, *color].map(u32::from_le_bytes)),
+            _ => None,
+        };
+        Self { sibling, ..self }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
@@ -484,8 +499,13 @@ impl FieldCheck {
     fn start(&mut self) -> Result<()> {
         use Encoding::*;
         let Layout { encoding, sparse } = self.layout;
-        let [code, _, payload, end] = self.header;
+        let [code, color, payload, end] = self.header;
         let has = |bit: u32| code & bit != 0;
+        if self.sibling.is_some_and(|[other, constant]| {
+            (code ^ other) & (CONSTANT | NORMALS) != 0 || (has(CONSTANT) && color != constant)
+        }) {
+            return Err(Error::Invalid("mips use different material formats"));
+        }
         if code & 255 & !(CONSTANT | NORMALS | HALF | GROUPS) != 0
             || (has(CONSTANT) && encoding == Original)
             || (has(NORMALS) && !matches!(encoding, Normals8 | Compact))
@@ -958,6 +978,10 @@ impl Default for Options {
 
 /// Package an asset. `compress` returns one Zstandard frame, or `None` to
 /// keep a chunk raw. A frame that saves nothing is also stored raw.
+///
+/// Readers accept only a frame that declares its decompressed size and uses a
+/// window of at most 4 MiB. This function does not check either. The `zstd`
+/// feature's `frames::Encoder` always meets both.
 pub fn write(
     data: &Voxels,
     options: Options,
@@ -1370,14 +1394,22 @@ mod tests {
         }
         assert!(run(&[&frame[..], &frame[..]].concat(), 8192, 1024).is_err());
         // Stopping early must not poison the next frame.
+        let mut stopped = frames::Decoder::new().unwrap();
         let stop = |_: &[u8], _| Err(Error::Invalid("stop"));
         assert!(
-            frames::Decoder::new()
-                .unwrap()
+            stopped
                 .decompress_parts(&frame, 4096, &mut [0; 64], stop)
                 .is_err()
         );
-        assert_eq!(run(&frame, 4096, 1024).unwrap(), source);
+        let mut again = vec![];
+        let keep = |part: &[u8], _| {
+            again.extend_from_slice(part);
+            Ok(())
+        };
+        stopped
+            .decompress_parts(&frame, 4096, &mut [0; 64], keep)
+            .unwrap();
+        assert_eq!(again, source);
 
         // The workspace holds the window, not the whole mip.
         let large: Vec<u8> = (0..4u32 << 20)
@@ -1656,6 +1688,26 @@ mod tests {
                 let entry = dir.levels()[0];
                 let check = |bytes: &[u8]| entry.check_field(options.layout, bytes);
                 check(&good).unwrap();
+                // Another mip of the same file agrees. A changed colour or
+                // normal format in it does not.
+                if !options.layout.verbatim() {
+                    let same = |sibling: &[u8]| {
+                        let mut check = FieldCheck::new(entry, options.layout).matching(sibling);
+                        check.feed(&good).and_then(|()| check.finish())
+                    };
+                    let sibling = field(&mut a, 2).unwrap();
+                    same(&sibling).unwrap();
+                    let constant = u32::from(sibling[0]) & CONSTANT != 0;
+                    for (byte, bit, breaks) in [
+                        (0, CONSTANT as u8, true),
+                        (0, NORMALS as u8, true),
+                        (4, 1, constant),
+                    ] {
+                        let mut other = sibling.clone();
+                        other[byte] ^= bit;
+                        assert_eq!(same(&other).is_err(), breaks);
+                    }
+                }
                 assert!(check(&good[..good.len() - 4]).is_err());
                 // Break the first directory rank or group pointer.
                 let prefix = if options.layout.verbatim() { 0 } else { 4 };

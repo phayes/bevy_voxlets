@@ -32,6 +32,10 @@ pub type RangeFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Se
 /// Random access to one immutable `.voxstream` file. Reads run on Bevy's IO
 /// task pool and may block. Return exactly the requested bytes or an error.
 /// Bytes from a replaced file fail their checksums and are never drawn.
+///
+/// The future is dropped when nothing needs the bytes any more. A read that
+/// blocks its thread instead of waiting cannot be stopped that way, and keeps
+/// one IO thread until it returns.
 pub trait RangeSource: Send + Sync + 'static {
     fn read(&self, range: Range<u64>) -> RangeFuture<'_>;
 }
@@ -506,6 +510,11 @@ impl AssetLoader for StreamLoader {
         let len = head_size(&head)?;
         head.resize(len, 0);
         reader.read_exact(&mut head[HEADER..]).await?;
+        // Finer mips are read by position. Report that now, not on every
+        // attempt to refine.
+        if reader.seekable().is_err() {
+            return Err(Error::Invalid("streamed assets need a seekable source"));
+        }
         let source = AssetRanges {
             server: self.0.clone(),
             path: context.path().clone_owned(),

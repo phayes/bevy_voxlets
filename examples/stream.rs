@@ -7,7 +7,7 @@
 #[path = "common/policy.rs"]
 mod policy;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use policy::Policy;
 use std::{
@@ -139,7 +139,8 @@ fn time(file: &[u8], repeat: usize) -> Result<[f64; 2]> {
     let last = dir.levels().len() - 1;
     let mut decoder = frames::Decoder::new()?;
     let mut scratch = vec![0; 64 << 10];
-    let mut target = vec![0u8; dir.levels()[0].field_bytes as usize * 2];
+    let largest = dir.levels().iter().map(|l| l.field_bytes).max();
+    let mut target = vec![0u8; largest.unwrap_or(0) as usize];
     let mut levels = |range: std::ops::Range<usize>| -> Result<()> {
         for k in range.rev() {
             let mut check = stream::FieldCheck::new(dir.levels()[k], dir.layout());
@@ -312,12 +313,22 @@ fn main() -> Result<()> {
     if let Some(dir) = args.out {
         fs::create_dir_all(&dir)?;
         let layout = args.layout.layout();
+        let mut names: Vec<_> = inputs.iter().map(|(name, _)| name).collect();
+        names.sort_unstable();
+        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+            bail!("two inputs would both be written as {}", pair[0]);
+        }
         for (name, bytes) in &inputs {
             let data = Voxels::decode(bytes)?;
             let mut file = vec![];
             args.policy
                 .write(&data, layout, args.chunk_kib, &mut file)?;
-            verify(&file, &data, &Profile::new(&data))?;
+            let packed = verify(&file, &data, &Profile::new(&data))?;
+            let fallback = packed.levels().last().map_or(0, |l| l.field_bytes);
+            ensure!(
+                packed.head_len().max(u64::from(fallback)) <= bevy_voxlets::HEAD_LIMIT,
+                "{name}: the coarsest mip is too large for the loader"
+            );
             let variant = args.policy.label(layout, args.chunk_kib);
             let out = dir.join(format!("{name}-{variant}.voxstream"));
             fs::write(&out, &file)?;
@@ -369,6 +380,7 @@ mod tests {
     #[test]
     fn policies_differ_only_where_they_claim_to() {
         let data = synthetic();
+        let mut bypassed = 0;
         for &format in Format::value_variants() {
             for kib in CHUNKS_KIB {
                 let write = |policy: Policy| {
@@ -394,8 +406,24 @@ mod tests {
                 assert!(head(&fallback).len() > head(&zstd).len());
                 assert!(finer(&fallback).len() <= finer(&hybrid).len());
                 assert!(finer(&hybrid).len() < finer(&raw).len());
+
+                // Every finer chunk follows the documented thresholds, judged
+                // by the frame that the plain policy stored for it.
+                let chunks = |dir: &Directory| -> Vec<_> {
+                    (0..dir.levels().len() - 1)
+                        .flat_map(|k| dir.field_chunks(k).iter().chain(dir.cut_chunk(k)))
+                        .copied()
+                        .collect()
+                };
+                for (h, z) in chunks(&hybrid.0).iter().zip(chunks(&zstd.0)) {
+                    let saved = z.decoded - z.stored;
+                    let small = h.decoded < 4096 || saved * 16 < h.decoded;
+                    assert_eq!(h.codec == Codec::Raw, small || z.codec == Codec::Raw);
+                    bypassed += usize::from(small && z.codec == Codec::Zstd);
+                }
             }
         }
+        assert!(bypassed > 0, "no chunk exercised the hybrid bypass");
     }
 
     // cargo test --locked --example stream --features zstd -- --nocapture

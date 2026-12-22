@@ -47,7 +47,7 @@ impl Policy {
             let frame = encoder.compress(raw)?;
             #[cfg(not(feature = "zstd"))]
             let frame: Option<Vec<u8>> = None;
-            Ok(frame.filter(|f| !hybrid || f.len() <= raw.len() - raw.len() / 16))
+            Ok(frame.filter(|f| !hybrid || f.len() <= raw.len() - raw.len().div_ceil(16)))
         };
         let options = Options {
             layout,

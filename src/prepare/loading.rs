@@ -8,12 +8,15 @@ use crate::stream::{Decoder, Gauge, Hold, decode, decode_parts};
 use bevy::tasks::{AsyncComputeTaskPool, IoTaskPool};
 use std::{
     collections::VecDeque,
+    future::poll_fn,
     ops::Range,
+    pin::Pin,
     sync::{
         Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    task::{Context, Poll, Waker},
     time::Instant,
 };
 use voxlets_core::{
@@ -24,6 +27,8 @@ use voxlets_core::{
 const SLOT_ALIGN: u64 = 64 << 10;
 /// Return idle upload buffers after this many frames without a request.
 const IDLE_FRAMES: u32 = 120;
+/// Frames that other uploads can hold back a finished decode.
+const HELD_FRAMES: u32 = 8;
 
 /// Render-world counters for streamed assets. Totals and peaks run from the
 /// start of the app, or from when this resource was last set to its default.
@@ -71,10 +76,74 @@ pub struct VoxletStreamStats {
     pub cut_bytes: usize,
 }
 
+/// Tells a worker that its mip is no longer wanted, even during a slow read.
+#[derive(Default)]
+struct Cancel {
+    set: AtomicBool,
+    // A mip has at most one worker at a time.
+    waker: Mutex<Option<Waker>>,
+}
+impl Cancel {
+    fn set(&self) {
+        self.set.store(true, Ordering::SeqCst);
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+    fn is_set(&self) -> bool {
+        self.set.load(Ordering::SeqCst)
+    }
+    /// Whether it is set. If not, wake the task once it is.
+    fn watch(&self, cx: &Context<'_>) -> bool {
+        *self.waker.lock().unwrap() = Some(cx.waker().clone());
+        // Look after storing the waker, so a change in between is not missed.
+        self.is_set()
+    }
+}
+
+/// Wait for `read`, or return `None` as soon as every request is cancelled.
+async fn unless_cancelled<T>(
+    mut read: impl Future<Output = T> + Unpin,
+    cancels: &[Arc<Cancel>],
+) -> Option<T> {
+    poll_fn(|cx| {
+        if let Poll::Ready(value) = Pin::new(&mut read).poll(cx) {
+            return Poll::Ready(Some(value));
+        }
+        // Watch every request, not just those before the first live one.
+        let live = cancels.iter().filter(|c| !c.watch(cx)).count();
+        if live == 0 {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Decides which finished decodes can be copied within one frame's budget.
+struct Turn {
+    limit: usize,
+    /// The oldest job has waited long enough to ignore other uploads.
+    overdue: bool,
+    blocked: bool,
+}
+impl Turn {
+    /// `bytes` must not be zero. Later jobs wait behind a blocked one.
+    fn admits(&mut self, bytes: usize, uploaded: usize) -> bool {
+        let fits = uploaded == 0 || uploaded + bytes <= self.limit;
+        self.blocked |= self.limit == 0 || !(fits || self.overdue);
+        if !self.blocked {
+            self.overdue = false;
+        }
+        !self.blocked
+    }
+}
+
 /// Progress of a reserved mip. Dropping it cancels the outstanding work.
 pub(super) struct Load {
     id: u64,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Cancel>,
     next: usize,
     busy: bool,
     check: FieldCheck,
@@ -82,7 +151,7 @@ pub(super) struct Load {
 }
 impl Drop for Load {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.set();
     }
 }
 
@@ -184,7 +253,7 @@ struct Part {
     /// Start in the field.
     dest: u64,
     check: FieldCheck,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Cancel>,
 }
 
 struct Ready {
@@ -253,7 +322,7 @@ fn fill(
 ) -> u64 {
     let mut decoded = 0;
     for (part, outcome) in parts {
-        if part.cancel.load(Ordering::Relaxed) {
+        if part.cancel.is_set() {
             *outcome = Some(Outcome::Cancelled);
             continue;
         }
@@ -351,25 +420,31 @@ async fn work(mut job: Job, gauge: Arc<Gauge>) {
         let (end, range) = run_end(&job.parts, first);
         let run = first..end;
         first = end;
-        if job.parts[run.clone()]
+        let cancels: Vec<_> = job.parts[run.clone()]
             .iter()
-            .all(|(p, _)| p.cancel.load(Ordering::Relaxed))
-        {
+            .map(|(p, _)| p.cancel.clone())
+            .collect();
+        let time = Instant::now();
+        let bytes = if cancels.iter().all(|c| c.is_set()) {
+            None
+        } else {
+            let asset = job.parts[run.start].0.asset.clone();
+            let want = range.clone();
+            // Dropping the task abandons a read that nothing needs, so a slow
+            // source cannot keep this job's budgets.
+            let read = IoTaskPool::get().spawn(async move {
+                let source = &asset.stream().expect("streamed asset").source;
+                source.read(want).await
+            });
+            unless_cancelled(read, &cancels).await
+        };
+        job.read_us += time.elapsed().as_micros() as u64;
+        let Some(bytes) = bytes else {
             for (_, outcome) in &mut job.parts[run] {
                 *outcome = Some(Outcome::Cancelled);
             }
             continue;
-        }
-        let asset = job.parts[run.start].0.asset.clone();
-        let time = Instant::now();
-        let want = range.clone();
-        let bytes = IoTaskPool::get()
-            .spawn(async move {
-                let source = &asset.stream().expect("streamed asset").source;
-                source.read(want).await
-            })
-            .await;
-        job.read_us += time.elapsed().as_micros() as u64;
+        };
         let bytes = bytes.and_then(|b| {
             if b.len() as u64 == range.end - range.start {
                 Ok(b)
@@ -444,6 +519,8 @@ pub(super) struct Loads {
     jobs: usize,
     mapping: usize,
     idle: u32,
+    /// Consecutive frames in which the upload budget let no decode through.
+    held: u32,
     serial: u64,
     gauge: Arc<Gauge>,
     /// Limits already reported as too small.
@@ -464,6 +541,7 @@ impl Default for Loads {
             jobs: 0,
             mapping: 0,
             idle: 0,
+            held: 0,
             serial: 0,
             gauge: default(),
             warned: None,
@@ -529,13 +607,14 @@ impl Loads {
 
     pub fn begin(&mut self, asset: &VoxletAsset, level: usize) -> Load {
         self.serial += 1;
-        let d = &asset.stream().expect("streamed asset").directory;
+        let stream = asset.stream().expect("streamed asset");
+        let d = &stream.directory;
         Load {
             id: self.serial,
             cancel: default(),
             next: 0,
             busy: false,
-            check: FieldCheck::new(d.levels()[level], d.layout()),
+            check: FieldCheck::new(d.levels()[level], d.layout()).matching(&stream.fallback),
             started: Instant::now(),
         }
     }
@@ -596,6 +675,10 @@ impl Loads {
 
     /// `len` must not exceed [`Self::available`].
     fn slot(&mut self, len: u64, limits: VoxletStreaming, dev: &wgpu::Device) -> Option<Slot> {
+        // A cancelled job can return a buffer made under a higher limit.
+        while self.staging > limits.staging_bytes && !self.free.is_empty() {
+            self.release(0);
+        }
         if let Some(i) = (0..self.free.len())
             .filter(|&i| self.free[i].size >= len)
             .min_by_key(|&i| self.free[i].size)
@@ -628,7 +711,8 @@ impl Loads {
     }
 
     /// Copy finished pieces into their reserved ranges. Call after the ranges
-    /// have settled for this frame and before collecting draws.
+    /// have settled for this frame and before collecting draws. Returns the
+    /// field bytes of failed mips, whose ranges have been given up.
     pub fn publish(
         &mut self,
         buffers: &mut HashMap<Key, Resident>,
@@ -636,7 +720,8 @@ impl Loads {
         frame: u32,
         limit: usize,
         (dev, queue): (&wgpu::Device, &wgpu::Queue),
-    ) {
+    ) -> usize {
+        let mut released = 0;
         let live = |buffers: &HashMap<Key, Resident>, p: &Part| {
             buffers
                 .get(&p.key)
@@ -645,20 +730,23 @@ impl Loads {
         };
         let mut encoder = None;
         let mut copied = vec![];
-        while let Some(done) = self.ready.front() {
+        let mut turn = Turn {
+            limit,
+            overdue: self.held >= HELD_FRAMES,
+            blocked: false,
+        };
+        for done in std::mem::take(&mut self.ready) {
             let bytes = done
                 .parts
                 .iter()
                 .filter(|(p, o)| matches!(o, Outcome::Ready(_)) && live(buffers, p))
                 .map(|(p, _)| p.piece.decoded as usize)
                 .sum::<usize>();
-            if bytes > 0
-                && (limit == 0
-                    || (stats.uploaded_bytes > 0 && stats.uploaded_bytes + bytes > limit))
-            {
-                break;
+            // Failed and cancelled work costs nothing, so it never waits.
+            if bytes > 0 && !turn.admits(bytes, stats.uploaded_bytes) {
+                self.ready.push_back(done);
+                continue;
             }
-            let done = self.ready.pop_front().unwrap();
             let slot = done.slot;
             if let Some(slot) = slot.as_ref().filter(|_| bytes > 0) {
                 slot.buffer.unmap();
@@ -713,7 +801,9 @@ impl Loads {
                             "Voxlets mip {} unavailable, keeping a coarser one: {error}",
                             part.key.1
                         );
-                        buffers.remove(&part.key);
+                        if let Some(r) = buffers.remove(&part.key) {
+                            released += r.buffer.size as usize;
+                        }
                     }
                     // The flag is set only after the request was dropped.
                     Outcome::Cancelled => self.stats.stale_pieces += 1,
@@ -729,6 +819,11 @@ impl Loads {
                 }
             }
         }
+        self.held = if turn.blocked && copied.is_empty() {
+            self.held.saturating_add(1)
+        } else {
+            0
+        };
         if let Some(e) = encoder {
             queue.submit([e.finish()]);
         }
@@ -747,6 +842,7 @@ impl Loads {
                     });
                 });
         }
+        released
     }
 
     /// Start as many decodes as the budgets allow, in admission order.
@@ -831,12 +927,12 @@ impl Loads {
         s.peak_staging_bytes = s.peak_staging_bytes.max(self.staging);
         s.peak_compressed_bytes = s.peak_compressed_bytes.max(self.stored);
         (s.workspace_bytes, s.peak_workspace_bytes) = self.gauge.read();
-        self.stats.loading_levels = buffers.values().filter(|r| r.load.is_some()).count();
-        self.stats.cut_bytes = buffers
-            .values()
-            .filter_map(|r| r.cuts.as_ref())
-            .map(|c| c.heap_bytes())
-            .sum();
+        s.loading_levels = 0;
+        s.cut_bytes = 0;
+        for r in buffers.values() {
+            s.loading_levels += usize::from(r.load.is_some());
+            s.cut_bytes += r.cuts.as_ref().map_or(0, |c| c.heap_bytes());
+        }
         self.stats
     }
 }
@@ -1302,6 +1398,60 @@ mod tests {
         drop(held);
     }
 
+    /// Counts wake-ups, to poll a future by hand.
+    #[derive(Default)]
+    struct Count(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn cancelling_every_request_ends_a_stuck_read() {
+        let woken = Arc::new(Count::default());
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        let cancels: [Arc<Cancel>; 2] = default();
+        let mut wait = Box::pin(unless_cancelled(std::future::pending::<u8>(), &cancels));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        // One of two mips still needs the bytes.
+        cancels[1].set();
+        assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        cancels[0].set();
+        assert_eq!(woken.0.load(Ordering::SeqCst), 2);
+        assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(None));
+        // Bytes that have arrived are used whatever was cancelled.
+        let mut done = Box::pin(unless_cancelled(std::future::ready(7), &cancels));
+        assert_eq!(done.as_mut().poll(&mut cx), Poll::Ready(Some(7)));
+    }
+
+    #[test]
+    fn steady_uploads_cannot_hold_back_a_decode_forever() {
+        let turn = |held| Turn {
+            limit: 100,
+            overdue: held >= HELD_FRAMES,
+            blocked: false,
+        };
+        // Within the budget, or alone in the frame, a job never waits.
+        assert!(turn(0).admits(40, 60) && turn(0).admits(400, 0));
+        assert!(!turn(0).admits(41, 60) && !turn(HELD_FRAMES - 1).admits(41, 60));
+        // An overdue one goes ahead, but only one, and the rest keep order.
+        let mut late = turn(HELD_FRAMES);
+        assert!(late.admits(41, 60));
+        assert!(!late.admits(41, 101));
+        assert!(!late.admits(1, 0));
+        // Zero turns uploads off, however long a job has waited.
+        assert!(
+            !Turn {
+                limit: 0,
+                ..turn(HELD_FRAMES)
+            }
+            .admits(1, 0)
+        );
+    }
+
     #[test]
     fn dropping_a_request_cancels_its_worker() {
         let asset = open(&file(None));
@@ -1311,7 +1461,7 @@ mod tests {
         let second = loads.begin(&asset, 0);
         assert_ne!(first.id, second.id);
         drop(first);
-        assert!(flag.load(Ordering::Relaxed));
-        assert!(!second.cancel.load(Ordering::Relaxed));
+        assert!(flag.is_set());
+        assert!(!second.cancel.is_set());
     }
 }

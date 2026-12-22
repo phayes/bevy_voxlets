@@ -331,6 +331,63 @@ fn check_limits(app: &mut App) -> Result<()> {
     Ok(())
 }
 
+/// Stall the finest mip for longer than unused mips are kept. The middle one
+/// is drawn in its place and has to stay.
+fn check_stand_in(
+    app: &mut App,
+    id: AssetId<VoxletAsset>,
+    placed: [Entity; 2],
+    data: &Voxels,
+) -> Result<()> {
+    let mut file = vec![];
+    stream::write(data, default(), compress, &mut file)?;
+    app.insert_resource(VoxletStreaming::default());
+    let detail = |app: &mut App, error: f32| {
+        for entity in placed {
+            app.world_mut()
+                .get_mut::<Voxlet>(entity)
+                .unwrap()
+                .pixel_error = error;
+        }
+    };
+    let resident = |app: &App, level| {
+        let world = app.sub_app(RenderApp).world();
+        world.resource::<VoxletFields>().get(id, level).is_some()
+    };
+
+    // Coarsen until the views ask for the middle mip and not the finest.
+    let mut error = 0.01;
+    let gate = loop {
+        ensure!(error < 1e4, "stand-in: no view selects the middle mip");
+        detail(app, error);
+        let gate = Gate::new(&file)?;
+        app.world_mut()
+            .resource_mut::<Assets<VoxletAsset>>()
+            .insert(id, gate.asset()?)?;
+        settle(app, "stand-in", refined)?;
+        if resident(app, 1) && !resident(app, 0) {
+            break gate;
+        }
+        error *= 1.5;
+    };
+
+    gate.set(|c| c.closed = true);
+    detail(app, 0.01);
+    for _ in 0..200 {
+        app.update();
+    }
+    let s = stats(app).0;
+    ensure!(
+        s.fallback_instances > 0 && resident(app, 1) && !resident(app, 0),
+        "stand-in: a drawn mip was evicted {s:?}"
+    );
+    gate.set(|c| c.closed = false);
+    settle(app, "stand-in", refined)?;
+    ensure!(resident(app, 0), "stand-in: no refinement after the stall");
+    println!("A drawn stand-in outlasts a long stall.");
+    Ok(())
+}
+
 pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
     let saved = *app.world().resource::<VoxletSettings>();
     let device = app.world().resource::<RenderDevice>().clone();
@@ -517,17 +574,38 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
         settle(app, &label, refined)?;
         ensure!(read()? == full[0], "{label}: recovery");
 
-        // Replace the asset under the same handle while its reads are stalled.
+        // A read that never returns gives up its place once its asset has been
+        // replaced, even when only one job may run.
+        let stuck = Gate::new(&file)?;
+        stuck.set(|c| c.closed = true);
+        app.insert_resource(VoxletStreaming { jobs: 1, ..limits });
+        replace(app, id, stuck.asset()?)?;
+        settle(app, &label, |_, t| t.active_jobs > 0)?;
+        replace(app, id, Gate::new(&file)?.asset()?)?;
+        settle(app, &label, refined)?;
+        ensure!(
+            read()? == full[0] && stuck.finer_reads() == 0,
+            "{label}: refinement behind a stuck read"
+        );
+        app.insert_resource(limits);
+
+        // Replace the asset while its decoded bytes wait for the upload budget.
         let old = Gate::new(&file)?;
         old.set(|c| c.closed = true);
         replace(app, id, old.asset()?)?;
         settle(app, &label, |_, t| t.active_jobs > 0)?;
+        settings(app, |s| s.upload_bytes_per_frame = 0);
+        let before = stats(app).1;
+        old.set(|c| c.closed = false);
+        settle(app, &label, |_, t| {
+            t.active_jobs == 0 && t.bytes_decoded > before.bytes_decoded
+        })?;
         let next = Gate::new(&file)?;
         next.set(|c| c.closed = true);
         replace(app, id, next.asset()?)?;
-        app.update();
-        let before = stats(app).1;
-        old.set(|c| c.closed = false);
+        settings(app, |s| {
+            s.upload_bytes_per_frame = saved.upload_bytes_per_frame
+        });
         for _ in 0..20 {
             app.update();
             std::thread::sleep(Duration::from_millis(1));
@@ -535,6 +613,8 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
         let t = stats(app).1;
         ensure!(
             read()? == low
+                && t.loading_levels > 0
+                && t.bytes_copied == before.bytes_copied
                 && t.published_levels == before.published_levels
                 && t.stale_pieces > before.stale_pieces,
             "{label}: an old file filled a new asset {t:?}"
@@ -544,6 +624,8 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
         ensure!(read()? == full[0], "{label}: replacement");
         println!("Streamed {label}: stalls, refinement, traversal, eviction and faults passed.");
     }
+
+    check_stand_in(app, id, [first, other], decoded.data())?;
 
     // One indexed view cannot read both record formats. It must fall back to
     // ordinary draws rather than misinterpret either field.

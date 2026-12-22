@@ -926,16 +926,19 @@ pub(crate) fn prepare(
     cache.loads.stats.cancelled_levels += cancelled;
     // Ranges have settled. Complete mips can be drawn in this same frame.
     cache.loads.collect(dev, streaming);
-    cache.loads.publish(
+    reserved -= cache.loads.publish(
         &mut cache.buffers,
         &mut stats,
         scene.frame,
         scene.settings.upload_bytes_per_frame,
         (dev, &queue),
     );
-    cache
-        .loads
-        .dispatch(&mut cache.buffers, &admitted, streaming, dev);
+    // Scenes without streamed assets have nothing to look for.
+    if loading > 0 {
+        cache
+            .loads
+            .dispatch(&mut cache.buffers, &admitted, streaming, dev);
+    }
     *stream_stats = cache.loads.snapshot(&cache.buffers);
     if let Some(mut fields) = fields {
         fields.update(&cache.buffers);
@@ -957,7 +960,8 @@ pub(crate) fn prepare(
         };
         if let Some(history) = history {
             cache.shown.insert(history, k);
-            if k < r.requested {
+            // Keep a stand-in resident for as long as it is drawn.
+            if k != r.requested {
                 cache.buffers.get_mut(&(item.id, k)).unwrap().used = scene.frame;
             }
         }
