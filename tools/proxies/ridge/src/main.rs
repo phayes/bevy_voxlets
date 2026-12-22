@@ -71,8 +71,7 @@ struct Cli {
     /// Measure the fixed recipes and deferred camera views in an optimized build.
     #[arg(long,conflicts_with_all=["capture","stream_report","bake_only","pitch","chart_side","trees","voxels","far","pine","overlook","ppm","azimuth","elevation","sweep","source","streamed"])]
     timings: Option<std::path::PathBuf>,
-    /// Report wall times for the first far mesh of a capture. Without this a
-    /// capture only checks correctness.
+    /// Report elapsed times for the capture's first distant mesh.
     #[arg(long, requires_all = ["capture", "far"])]
     time_far: bool,
     /// Only profile the projection stages in the 2 m chart comparison.
@@ -140,8 +139,8 @@ fn main() -> Result<()> {
     if let Some(dir) = cli.sweep {
         return sweep::run(app.world_mut(), source, &dir, cli.trace_study);
     }
-    // Bake from the pinned mips the renderer already holds. Finer reads stay
-    // paused until every requested net is published.
+    // Bake from the GPU fallbacks and delay finer reads until every requested mesh is
+    // available.
     let start = cli.time_far.then(std::time::Instant::now);
     let elapsed = || start.map(|t| t.elapsed().as_secs_f64() * 1e3);
     let device = app.world().resource::<RenderDevice>().clone();
@@ -252,9 +251,8 @@ fn main() -> Result<()> {
     ridge::show(app, cli.ridge)
 }
 
-/// Refuse unsupported combinations before spending time on the scene. Clap
-/// already rejects --sweep, --timings and --bake-only, which need decoded
-/// fields.
+/// Require a far-mesh capture with grouped trees for streaming. Reject incompatible
+/// view and tree options before building the scene.
 fn check_streamed(cli: &Cli) -> Result<()> {
     if !cli.ridge.streaming.streamed {
         return Ok(());

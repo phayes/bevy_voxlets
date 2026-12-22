@@ -69,7 +69,7 @@ pub struct Args {
     /// Replay cuts and evictions and write frame-by-frame allocation counts.
     #[arg(long,conflicts_with_all=["capture","bake_only","pine","overlook","voxels"])]
     stream_report: Option<PathBuf>,
-    /// Add wall times to a streamed report. Without this nothing is timed.
+    /// Include elapsed times in the streaming report.
     #[arg(long, requires_all = ["stream_report", "streamed"])]
     stream_timing: bool,
     /// Orbit the whole ridge at a specified screen scale.
@@ -478,7 +478,8 @@ pub fn show(mut app: App, args: Args) -> Result<()> {
         return pressure::run(&mut app, &path, streamed, args.stream_timing);
     }
     if let Some(path) = args.capture {
-        // Finer mips arrive in wall time. Compare finished images only.
+        // Finer detail can arrive on different frames in each run. Compare images
+        // once loading settles.
         if args.streaming.streamed {
             streamed::settle(&mut app)?;
         }

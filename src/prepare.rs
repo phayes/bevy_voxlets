@@ -213,7 +213,8 @@ impl VoxletAsset {
 }
 
 impl Codec {
-    /// Streamed files are already packed, so settings cannot change them.
+    /// Use the layout stored in a streamed file regardless of the current encoding
+    /// settings.
     fn of(settings: &VoxletSettings, asset: &VoxletAsset) -> Self {
         asset.stream().map_or(
             Self(settings.encoding, settings.sparse_directory),
@@ -248,9 +249,10 @@ struct Resident {
     buffer: Field,
     decisions: Option<CutTable>,
     used: u32,
-    /// Present while a reserved range is incomplete. Never draw such a mip.
+    /// A pending load reserves space, but the field cannot be drawn until it
+    /// finishes.
     load: Option<loading::Load>,
-    /// Scores and occupancy for rebuilding a streamed cut table.
+    /// Regional errors and occupancy needed to choose between adjacent levels.
     cuts: Option<Arc<voxlets_core::stream::Cuts>>,
 }
 #[derive(Resource, Default)]
@@ -264,7 +266,7 @@ pub(crate) struct Cache {
     buffers: HashMap<Key, Resident>,
     choices: HashMap<Choice, usize>,
     cuts: HashMap<(RetainedViewEntity, Entity, usize), usize>,
-    /// Mips drawn last frame for streamed assets.
+    /// Last frame's displayed levels for streamed assets.
     shown: HashMap<Choice, usize>,
     loads: loading::Loads,
 }
@@ -273,8 +275,8 @@ impl Cache {
         self.buffers.get(&key).is_some_and(|r| r.load.is_none())
     }
 }
-/// Pick what to draw. A streamed asset keeps showing a finer mip until its
-/// replacement is complete. Otherwise use the finest complete fallback.
+/// Draw the requested level when ready. While it loads, keep the previous finer level
+/// if available, then try coarser levels in order.
 fn available(
     requested: usize,
     mips: usize,
@@ -750,11 +752,11 @@ pub(crate) fn prepare(
         }
         let coarse = pins.contains(&key);
         let fresh = !cache.buffers.contains_key(&key);
-        // Refinements from a file only reserve their range here. Their
-        // transfer is charged in the frame that copies it.
+        // Reserve GPU space now and count streamed bytes against the upload budget
+        // when the copy runs.
         let asset = &scene.assets[&key.0];
         let streamed = !coarse && asset.stream().is_some();
-        // Also drops a partial mip that a new limit can no longer finish.
+        // Release a partial field if the new limits prevent it from finishing.
         if streamed && !cache.ready(key) && cache.loads.over_budget(asset, key.1, streaming) {
             continue;
         }
@@ -791,7 +793,7 @@ pub(crate) fn prepare(
             if !cut_fields.contains(&key) || !used.contains(&(key.0, key.1 + 1)) {
                 continue;
             }
-            // A streamed child brings its scores with its last chunk.
+            // The last chunk of a streamed level arrives with its regional errors.
             let errors = match &*scene.assets[&key.0].0 {
                 Backing::Memory { data, .. } => data.cluster(key.1).map(|(_, errors)| errors),
                 Backing::Stream(_) => cache
@@ -854,7 +856,7 @@ pub(crate) fn prepare(
         let n = cost(key);
         let resident = cache.buffers.get_mut(&key).unwrap();
         resident.decisions = None;
-        // Nothing wants a partial mip any more. Dropping it stops its worker.
+        // Dropping an unneeded partial field also cancels its worker.
         let partial = resident.load.is_some();
         if partial || age >= 120 || padded + n.next_multiple_of(align) > quota {
             cancelled += u64::from(partial);
@@ -924,7 +926,7 @@ pub(crate) fn prepare(
         resident.decisions = tables.remove(&key);
     }
     cache.loads.stats.cancelled_levels += cancelled;
-    // Ranges have settled. Complete mips can be drawn in this same frame.
+    // With GPU ranges fixed, newly completed fields can join this frame's draws.
     cache.loads.collect(dev, streaming);
     reserved -= cache.loads.publish(
         &mut cache.buffers,
@@ -933,7 +935,7 @@ pub(crate) fn prepare(
         scene.settings.upload_bytes_per_frame,
         (dev, &queue),
     );
-    // Scenes without streamed assets have nothing to look for.
+    // Skip the search when the scene has no streamed assets.
     if loading > 0 {
         cache
             .loads
@@ -960,7 +962,7 @@ pub(crate) fn prepare(
         };
         if let Some(history) = history {
             cache.shown.insert(history, k);
-            // Keep a stand-in resident for as long as it is drawn.
+            // Keep the replacement field in GPU memory while it remains visible.
             if k != r.requested {
                 cache.buffers.get_mut(&(item.id, k)).unwrap().used = scene.frame;
             }
@@ -1175,7 +1177,7 @@ mod tests {
         };
         assert_eq!(pick(1, Some(0), &[0, 3]), Some(0));
         assert_eq!(pick(1, Some(0), &[0, 1, 3]), Some(1));
-        // An evicted previous mip still leaves the pinned fallback.
+        // Even after eviction the coarsest level remains available.
         assert_eq!(pick(1, Some(0), &[3]), Some(3));
         assert_eq!(pick(0, Some(3), &[1, 3]), Some(1));
         assert_eq!(pick(1, None, &[0, 2, 3]), Some(2));

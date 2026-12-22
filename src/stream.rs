@@ -1,8 +1,7 @@
-//! Experimental assets that keep only a directory and the coarsest mip on the
-//! CPU. Finer mips are range-read, decoded into upload buffers and dropped.
-//!
-//! The ordinary `.voxlets` loader is unaffected. The `.voxstream` container
-//! and every default here may change (issue #17).
+//! Stream experimental `.voxstream` assets one level of detail (mip) at a time. The
+//! CPU retains the directory and coarsest level as a fallback. Finer fields are read
+//! on demand and decoded into temporary upload buffers. Ordinary `.voxlets` files
+//! still load in full. The streaming format and defaults may change.
 use super::*;
 use bevy::asset::{AssetServerMode, AsyncReadExt, AsyncSeekExt};
 use std::{
@@ -23,26 +22,30 @@ use voxlets_core::{
     stream::{self, Directory},
 };
 
-/// Largest directory plus coarsest mip accepted by a loader. The decoded
-/// mip has the same limit, checked before allocating it.
+/// Maximum bytes for the directory and stored fallback together. The decoded fallback
+/// must also fit this limit on its own.
 pub const HEAD_LIMIT: u64 = 64 << 20;
 
+/// A pending range read that returns the requested bytes or an I/O error.
 pub type RangeFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send + 'a>>;
 
-/// Random access to one immutable `.voxstream` file. Reads run on Bevy's IO
-/// task pool and may block. Return exactly the requested bytes or an error.
-/// Bytes from a replaced file fail their checksums and are never drawn.
+/// Read byte ranges from one immutable `.voxstream` file. Return exactly the
+/// requested bytes or an I/O error. Keep the contents stable across reads. Chunks
+/// that fail checksum verification cannot be drawn.
 ///
-/// The future is dropped when nothing needs the bytes any more. A read that
-/// blocks its thread instead of waiting cannot be stopped that way, and keeps
-/// one IO thread until it returns.
+/// Finer reads run on Bevy's I/O pool. When all requests for a range are cancelled,
+/// the read future can be dropped. A blocking read still occupies its thread until it
+/// returns.
 pub trait RangeSource: Send + Sync + 'static {
     fn read(&self, range: Range<u64>) -> RangeFuture<'_>;
 }
 
-/// A file kept open for positioned reads.
+/// Keep a local file open and read at explicit byte offsets. Reads block and return
+/// `Unsupported` on platforms other than Unix and Windows.
 pub struct FileRanges(File);
 impl FileRanges {
+    /// Open a file for range reads. Returns the underlying I/O error if opening
+    /// fails.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         File::open(path).map(Self)
     }
@@ -84,7 +87,8 @@ impl RangeSource for FileRanges {
     }
 }
 
-/// A container already in memory, for generated assets and tests.
+/// Read ranges from a complete file held in memory. Each read copies the requested
+/// bytes.
 pub struct MemoryRanges(pub Arc<[u8]>);
 impl RangeSource for MemoryRanges {
     fn read(&self, range: Range<u64>) -> RangeFuture<'_> {
@@ -99,8 +103,8 @@ impl RangeSource for MemoryRanges {
     }
 }
 
-/// Reads through whichever Bevy asset source holds the file. Assets may be
-/// held by the server's own queues, so this must not keep the server alive.
+/// Reopen the asset through its Bevy source. A weak reference avoids keeping the
+/// server alive through its queued assets.
 struct AssetRanges {
     server: Weak<AssetServer>,
     path: bevy::asset::AssetPath<'static>,
@@ -116,7 +120,7 @@ impl RangeSource for AssetRanges {
             let source = server
                 .get_source(self.path.source())
                 .map_err(io::Error::other)?;
-            // The same reader that supplied the head.
+            // Match the processed or unprocessed source used for the initial read.
             let reader = match server.mode() {
                 AssetServerMode::Unprocessed => source.reader(),
                 AssetServerMode::Processed => {
@@ -136,7 +140,7 @@ impl RangeSource for AssetRanges {
     }
 }
 
-/// Decode one stored chunk into its final location.
+/// Verify a chunk and decode it directly into the supplied buffer.
 pub(crate) fn decode(
     decoder: &mut Decoder,
     chunk: &stream::Chunk,
@@ -146,9 +150,8 @@ pub(crate) fn decode(
     chunk.decode_into(stored, out, |frame, out| decoder.decompress(frame, out))
 }
 
-/// Decode one stored chunk in order through a small CPU buffer. Mapped upload
-/// memory is write-only, so it cannot hold the decompressor's history, and
-/// checking the output there could be very slow.
+/// Verify the stored bytes, then deliver the decoded data in order. Keep
+/// decompression history on the CPU so the upload buffer can be write-only.
 pub(crate) fn decode_parts(
     decoder: &mut Decoder,
     chunk: &stream::Chunk,
@@ -165,7 +168,7 @@ pub(crate) fn decode_parts(
     }
 }
 
-/// CPU bytes in use across all workers, with their real overlapping peak.
+/// Track current and peak CPU workspace bytes across all workers.
 #[derive(Default)]
 pub(crate) struct Gauge {
     now: AtomicU64,
@@ -176,13 +179,13 @@ impl Gauge {
         let peak = self.peak.load(Ordering::Relaxed);
         (self.now.load(Ordering::Relaxed), peak)
     }
-    /// Start a new peak from what is in use now.
+    /// Reset the peak to the current allocation, including work still in progress.
     pub fn restart(&self) {
         self.peak
             .store(self.now.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 }
-/// A share of a [`Gauge`], returned when dropped.
+/// Count an allocation in a [`Gauge`] until this handle drops.
 #[derive(Default)]
 pub(crate) struct Hold {
     gauge: Arc<Gauge>,
@@ -215,7 +218,7 @@ impl Drop for Hold {
     }
 }
 
-/// Created on the first compressed chunk. Raw files never allocate one.
+/// Allocate the Zstandard workspace only when the first compressed chunk arrives.
 #[derive(Default)]
 pub(crate) struct Decoder {
     #[cfg(feature = "zstd")]
@@ -234,14 +237,14 @@ impl Decoder {
             held: Hold::new(gauge, 0),
         }
     }
-    /// Count other memory of the same worker.
+    /// Track an additional allocation against this worker's workspace total.
     pub fn hold(&self, bytes: usize) -> Hold {
         Hold::new(&self.held.gauge, bytes)
     }
 }
 #[cfg(feature = "zstd")]
 impl Decoder {
-    // A multiple of the word size, so validation sees whole words.
+    // Keep each scratch buffer aligned to the validator's 32-bit words.
     const SCRATCH: usize = 64 << 10;
 
     fn frames(&mut self) -> Result<&mut stream::frames::Decoder, Error> {
@@ -296,16 +299,17 @@ impl Decoder {
     }
 }
 
+/// Retain the fallback and metadata needed to request finer detail.
 pub(crate) struct Stream {
     pub source: Arc<dyn RangeSource>,
     pub directory: Directory,
-    /// The coarsest field in its final GPU layout. Kept for readmission.
+    /// Keep the decoded fallback ready to upload again after eviction.
     pub fallback: Vec<u8>,
-    /// Smallest staging and compressed budgets that can finish each mip.
+    /// Minimum upload and stored byte limits for each level.
     pub needs: Vec<(u64, u64)>,
 }
 const HEADER: usize = stream::HEADER_BYTES;
-/// Bytes to read before anything can be shown, from an unverified header.
+/// Check the initial read size against the limit before trusting the header.
 fn head_size(header: &[u8]) -> Result<usize, Error> {
     let header = header
         .first_chunk::<HEADER>()
@@ -317,8 +321,8 @@ fn head_size(header: &[u8]) -> Result<usize, Error> {
     }
     Ok(len as usize)
 }
-/// Largest decoded chunk, and largest stored range that is read at once.
-/// Cut data is always read together with the last chunk of its mip.
+/// Find the largest decoded field chunk and the largest required read in bytes. The
+/// final read includes the level's cut data.
 fn needs(d: &Directory, level: usize) -> (u64, u64) {
     let chunks = d.field_chunks(level);
     let decoded = chunks.iter().map(|c| c.decoded).max().unwrap_or(0);
@@ -341,7 +345,8 @@ impl Stream {
         let directory = Directory::decode(head)?;
         let last = directory.levels().len() - 1;
         let entry = directory.levels()[last];
-        // A small frame can declare a very large field.
+        // Check the decoded size separately because compressed input can expand
+        // substantially.
         if u64::from(entry.field_bytes) > limit {
             return Err(Error::Invalid("decoded fallback exceeds the read limit"));
         }
@@ -374,7 +379,7 @@ pub(crate) enum Backing {
     Stream(Stream),
 }
 
-/// Selection metadata, identical for both kinds of asset.
+/// Grid, bounds and size information common to both asset types.
 #[derive(Clone, Copy)]
 pub(crate) struct Mip {
     pub grid: Grid,
@@ -384,44 +389,49 @@ pub(crate) struct Mip {
 }
 
 impl VoxletAsset {
-    /// Read the directory and coarsest mip. The asset can be drawn, cast
-    /// shadows and feed a far mesh as soon as this returns.
+    /// Read the directory and validate the coarsest level for immediate fallback use.
+    /// Finer reads happen on demand. Opening fails on read or format errors, invalid
+    /// fallback data or a [`HEAD_LIMIT`] violation. Compressed chunks require the
+    /// `zstd` feature.
     pub async fn open(source: Arc<dyn RangeSource>) -> Result<Self, Error> {
         Ok(Self(Arc::new(Backing::Stream(Stream::open(source).await?))))
     }
-    /// Blocking version of [`Self::open`] for a local `.voxstream` file.
+    /// Open a local `.voxstream` file and block until its fallback is ready. File
+    /// errors and [`Self::open`] errors propagate to the caller.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, Error> {
         let source = Arc::new(FileRanges::open(path)?);
         bevy::tasks::block_on(Self::open(source))
     }
-    /// Container metadata, or `None` for a fully decoded asset.
+    /// Inspect a streamed file's metadata. Fully decoded assets return `None`.
     pub fn directory(&self) -> Option<&Directory> {
         self.stream().map(|s| &s.directory)
     }
-    /// The decoded levels, or `None` for a streamed asset.
+    /// Borrow all decoded levels. Streamed assets return `None` even after finer
+    /// levels reach the GPU.
     pub fn decoded(&self) -> Option<&Voxels> {
         match &*self.0 {
             Backing::Memory { data, .. } => Some(data),
             Backing::Stream(_) => None,
         }
     }
-    /// Number of mips in the asset, whether or not they are resident.
+    /// Total number of detail levels, including those still on disk.
     pub fn mips(&self) -> usize {
         match &*self.0 {
             Backing::Memory { data, .. } => data.levels().len(),
             Backing::Stream(s) => s.directory.levels().len(),
         }
     }
-    /// Grid of one mip. Zero is the finest.
+    /// Return the grid for a detail level. Level zero is finest. Panics if `level` is
+    /// at least [`Self::mips`].
     pub fn grid(&self, level: usize) -> Grid {
         match &*self.0 {
             Backing::Memory { data, .. } => data.levels()[level].grid(),
             Backing::Stream(s) => s.directory.levels()[level].grid,
         }
     }
-    /// Coordinates of the occupied cells in the coarsest mip, within the grid
-    /// that [`Self::grid`] returns for it. This needs no GPU data and works
-    /// for streamed assets, but it scans the whole mip on every call.
+    /// List occupied cells in the coarsest grid, `self.grid(self.mips() - 1)`. This
+    /// works for streamed assets without reading from the GPU. Each call scans the
+    /// level again.
     pub fn coarsest_cells(&self) -> Vec<UVec3> {
         match &*self.0 {
             Backing::Memory { data, .. } => data
@@ -438,7 +448,8 @@ impl VoxletAsset {
                 .expect("checked when the asset was opened"),
         }
     }
-    /// CPU memory held between frames, excluding allocator overhead.
+    /// Estimate retained CPU bytes for the asset's data and metadata. Excludes
+    /// allocator overhead and memory owned by a stream's range source.
     pub fn cpu_bytes(&self) -> usize {
         size_of::<Backing>()
             + match &*self.0 {
@@ -480,10 +491,8 @@ impl VoxletAsset {
     }
 }
 
-/// Loads `.voxstream` through the asset server, reading only its head.
-///
-/// The server owns its loaders, so a loader holding the server would keep
-/// both alive forever. The world holds the only strong reference instead.
+/// Load the directory and fallback through Bevy's asset server. The world owns the
+/// strong reference so the loader and server do not keep each other alive.
 #[derive(TypePath)]
 pub(crate) struct StreamLoader(Weak<AssetServer>);
 #[derive(Resource)]
@@ -510,8 +519,7 @@ impl AssetLoader for StreamLoader {
         let len = head_size(&head)?;
         head.resize(len, 0);
         reader.read_exact(&mut head[HEADER..]).await?;
-        // Finer mips are read by position. Report that now, not on every
-        // attempt to refine.
+        // Reject a source that cannot seek before requesting finer levels.
         if reader.seekable().is_err() {
             return Err(Error::Invalid("streamed assets need a seekable source"));
         }
@@ -527,29 +535,32 @@ impl AssetLoader for StreamLoader {
     }
 }
 
-/// Limits for streamed refinement. Fully decoded assets ignore them.
-/// [`VoxletSettings::upload_bytes_per_frame`] and `resident_bytes` still
-/// apply, and stay soft.
+/// Control how streamed assets load finer detail. Fully decoded assets ignore these
+/// settings. The soft limits in [`VoxletSettings::upload_bytes_per_frame`] and
+/// `resident_bytes` still apply.
 ///
-/// `staging_bytes` and `compressed_bytes` are hard. A mip with a chunk that
-/// can never fit is skipped without reading it and keeps its fallback. See
-/// `VoxletStreamStats::over_budget_levels`. Package it with smaller chunks or
-/// raise the limit. Changes take effect in the next frame. After a reduction,
-/// running work finishes under the old limit and nothing new starts until it
-/// fits the new one.
+/// The staging and stored byte limits are hard limits for new work. If a required
+/// chunk cannot fit, the renderer skips the level and keeps a fallback visible. Check
+/// `VoxletStreamStats::over_budget_levels`, then raise the limits or package smaller
+/// chunks.
+///
+/// Changes take effect next frame. Work already running can finish under the previous
+/// limits. New jobs must fit the remaining budget.
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoxletStreaming {
-    /// Hold back every finer read and decode. Fallbacks still load.
+    /// Pause new refinement jobs. Fallbacks still load and existing jobs can finish.
     pub paused: bool,
-    /// Preferred upload buffer size. Small requests share one buffer. This
-    /// is soft: a larger chunk gets a job of its own.
+    /// Target decoded bytes per job. Small requests can share a buffer. A larger
+    /// chunk can run alone if it fits the hard limits.
     pub batch_bytes: u64,
-    /// All upload buffers: being filled, waiting, being copied or idle.
+    /// Maximum total bytes for upload buffers, including idle buffers and those
+    /// waiting for GPU copies.
     pub staging_bytes: u64,
-    /// Stored bytes in reads and decodes that have not finished.
+    /// Maximum stored bytes reserved by active jobs, including raw chunks and cut
+    /// data.
     pub compressed_bytes: u64,
-    /// Concurrent decode jobs. Each may hold one Zstandard workspace. Zero
-    /// counts as one. Use `paused` to stop.
+    /// Maximum simultaneous jobs. Each may allocate a Zstandard workspace. Zero
+    /// counts as one. Set `paused` to stop new jobs.
     pub jobs: usize,
 }
 impl Default for VoxletStreaming {
@@ -625,7 +636,7 @@ mod tests {
         }
         assert!(asset.decoded().is_none() && decoded.decoded().is_some());
         assert!(asset.cpu_bytes() < decoded.cpu_bytes());
-        // The file fixes the format of a streamed asset. Settings do not.
+        // Changing renderer settings must leave the file's layout intact.
         for encoding in [VoxletEncoding::Original, VoxletEncoding::Lossless] {
             let settings = VoxletSettings {
                 encoding,
@@ -665,7 +676,7 @@ mod tests {
             ..default()
         };
         let mut bytes = Vec::new();
-        // Tiny frames that claim a full field.
+        // Check the decoded limit even when the stored frame is tiny.
         stream::write(&voxels(), options, |_| Ok(Some(vec![1])), &mut bytes).unwrap();
         let directory = Directory::decode(&bytes).unwrap();
         let size = u64::from(directory.levels()[1].field_bytes);
@@ -688,7 +699,7 @@ mod tests {
         }
     }
 
-    /// Shares the lifetime of the server's loader registry.
+    /// Track when the server's loader registry is released.
     #[derive(TypePath)]
     struct Token(#[allow(dead_code)] Arc<()>);
     impl AssetLoader for Token {
@@ -776,7 +787,8 @@ mod tests {
             drop(handle);
             wait(&mut app, |_| backing.upgrade().is_none());
 
-            // An outstanding source must not keep the server or its loaders.
+            // Keeping a source alive must still allow the server and its loaders to
+            // drop.
             drop(app);
             assert!(read(0..8).is_err());
             let end = std::time::Instant::now() + std::time::Duration::from_secs(5);

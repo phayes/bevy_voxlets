@@ -84,11 +84,12 @@ impl From<Voxels> for VoxletAsset {
     }
 }
 impl VoxletAsset {
-    /// All decoded levels of an ordinary asset.
+    /// Borrow all levels of a fully decoded asset.
     ///
     /// # Panics
-    /// Streamed assets never hold them. Use [`Self::decoded`] or
-    /// [`Self::grid`] when the source may be a `.voxstream` file.
+    ///
+    /// Panics for streamed assets. If the source might be a `.voxstream` file, use
+    /// [`Self::decoded`] to check availability or [`Self::grid`] for grid dimensions.
     pub fn data(&self) -> &Voxels {
         self.decoded()
             .expect("a streamed asset has no decoded levels")

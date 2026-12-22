@@ -1,36 +1,35 @@
-//! Lets another GPU consumer, such as a far mesh baker, use resident mips.
+//! Access complete voxel fields on the GPU and copy them for use across frames.
 use super::*;
 
-/// A complete mip in GPU memory. Ranges can move or be evicted between
-/// frames. Use one only in this frame, or keep a [`VoxletFields::gather`] copy.
+/// A GPU field valid for the current frame. Its range can move or disappear between
+/// frames. Use [`VoxletFields::gather`] to keep a copy of the fallback.
 #[derive(Clone)]
 pub struct ResidentField {
     pub buffer: Buffer,
-    /// Byte range of the field. Offsets inside it are relative to its start.
+    /// Byte offset in `buffer`. Internal field offsets are relative to this position.
     pub offset: u64,
     pub size: u64,
     pub grid: Grid,
     pub fit: Fit,
-    /// Occupied cell faces, or `None` for an empty mip.
+    /// Bounds enclosing occupied cells, or `None` for an empty level.
     pub bounds: Option<(Vec3, Vec3)>,
-    /// Whether the records need the packed decoder instead of the v3 one.
+    /// Use the packed decoder when true and the original v3 decoder otherwise.
     pub packed: bool,
 }
 
-/// Opt-in render-world resource, filled in `RenderSystems::PrepareResources`
-/// while present. Insert it into the `RenderApp` to share the fields. Mips
-/// that are still loading never appear.
+/// Insert this resource into the `RenderApp` to access fields already on the GPU. It
+/// updates during `RenderSystems::PrepareResources` and omits incomplete levels.
 #[derive(Resource, Default)]
 pub struct VoxletFields(HashMap<Key, (usize, ResidentField)>);
 
-/// Private copy of several fields for a consumer outliving one frame.
+/// A separate GPU copy of fallback fields that remains valid across frames.
 pub struct GatheredFields {
-    /// Usable as a read-only storage buffer.
+    /// Bind the copied fields as a read-only storage buffer.
     pub buffer: Buffer,
-    /// First 32-bit word of each requested field, in request order.
+    /// Starting offsets in 32-bit words, in the order requested.
     pub offsets: Vec<u32>,
-    /// The same fields, pointing into `buffer` and not at the renderer's
-    /// ranges. They stay valid when the renderer moves or evicts its own.
+    /// Field descriptions pointing into the copy. Moving or evicting the originals
+    /// leaves these ranges valid.
     pub fields: Vec<ResidentField>,
     pub packed: bool,
 }
@@ -39,7 +38,8 @@ impl VoxletFields {
     pub fn get(&self, asset: AssetId<VoxletAsset>, level: usize) -> Option<&ResidentField> {
         self.0.get(&(asset, level)).map(|(_, f)| f)
     }
-    /// The pinned fallback, resident from the first frame an asset is visible.
+    /// Return the asset's coarsest level, or `None` until that fallback is on the
+    /// GPU.
     pub fn coarsest(&self, asset: AssetId<VoxletAsset>) -> Option<&ResidentField> {
         let (mips, _) = self
             .0
@@ -47,9 +47,10 @@ impl VoxletFields {
             .or_else(|| (1..voxlets_core::MAX_LEVELS).find_map(|k| self.0.get(&(asset, k))))?;
         self.get(asset, mips - 1)
     }
-    /// Copy the fallbacks of `assets` into one new buffer on the GPU. No field
-    /// passes through the CPU. `None` until all are resident, if original and
-    /// packed records are mixed, or if they exceed one storage binding.
+    /// Record GPU commands to copy each asset's fallback into a single new buffer.
+    /// Submit the commands before using the copy. Returns `None` for an empty list,
+    /// missing fallbacks, mixed original and packed formats, or data too large for
+    /// one storage binding.
     pub fn gather(
         &self,
         device: &wgpu::Device,
@@ -69,7 +70,8 @@ impl VoxletFields {
         let buffer = storage::allocate(device, size);
         for (f, &at) in fields.iter_mut().zip(&offsets) {
             encoder.copy_buffer_to_buffer(&f.buffer, f.offset, &buffer, at, f.size);
-            // Do not keep the renderer's whole arena alive.
+            // Point the copy at its own buffer so the original allocation can be
+            // released.
             f.buffer = buffer.clone();
             f.offset = at;
         }
@@ -104,7 +106,7 @@ impl VoxletFields {
     }
 }
 
-// Word offsets are enough, since the whole buffer is bound at once.
+// Adjacent fields need only word alignment because they share one binding.
 fn pack(sizes: &[u64], limit: u64) -> Option<(Vec<u64>, u64)> {
     let mut end = 0u64;
     let offsets = sizes

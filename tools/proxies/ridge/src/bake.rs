@@ -240,23 +240,24 @@ pub struct Baker {
     levels: w::Buffer,
 }
 
-/// Coarsest mips copied from the renderer's own GPU ranges. They need no
-/// decoded CPU asset, and stay valid while the renderer moves or evicts mips.
+/// Independent GPU copies of the coarsest tree fields. They remain usable after the
+/// renderer moves or releases the originals.
 pub struct Shared {
     assets: Vec<AssetId<VoxletAsset>>,
     fields: GatheredFields,
 }
 impl Shared {
-    /// Whether the baker must use its packed decoder.
+    /// Return true when the copied fields require packed decoding.
     pub fn packed(&self) -> bool {
         self.fields.packed
     }
-    /// Number of fields and their size in the private GPU buffer.
+    /// Return the field count and the total GPU buffer size in bytes.
     pub fn size(&self) -> (usize, u64) {
         (self.assets.len(), self.fields.buffer.size())
     }
-    /// Update until every tree's pinned fallback is resident, then copy them.
-    /// Needs a headless app, since a pipelined one owns its render world.
+    /// Advance a headless app until all placed trees have a fallback on the GPU, then
+    /// copy those fields together. Requires direct access to the render world.
+    /// Returns an error if gathering fails for 60 updates.
     pub fn gather(app: &mut App) -> Result<Self> {
         let w = app.world_mut();
         let mut assets: Vec<_> = w
@@ -313,7 +314,9 @@ impl Baker {
         Self::with_fields(d, w, source, recipe, target, None)
     }
 
-    /// Use `shared` fields already on the GPU, or upload decoded ones.
+    /// Build from the gathered GPU fields in `shared`, or upload fully decoded tree
+    /// fields when given `None`. Streamed trees require a gathered field for each
+    /// asset. Missing placements, missing fields and empty fallbacks return errors.
     pub fn with_fields(
         d: &w::Device,
         w: &mut World,
@@ -377,7 +380,8 @@ impl Baker {
                         bounds::record_cells(grid, &asset.coarsest_cells(), shape)
                     });
 
-                    // The field's entry links to the bounds stored right after it.
+                    // A nonzero link points to the bounds record immediately after
+                    // this entry.
                     let index = levels.len();
                     let link = record.as_ref().map_or(0, |_| index + 1);
                     levels.push([start, bounds::with_record(0, link)]);

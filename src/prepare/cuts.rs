@@ -18,7 +18,7 @@ pub(super) fn cut_words(fine: &Level, parent: &Level, errors: &[f32], tolerance:
         .collect()
 }
 
-/// The same table from streamed scores, without either field on the CPU.
+/// Use the tolerance, streamed errors and occupancy to choose detail per region.
 pub(super) fn streamed_words(cuts: &voxlets_core::stream::Cuts, tolerance: f32) -> Vec<u32> {
     cuts.errors
         .iter()
@@ -86,7 +86,8 @@ mod tests {
         let fine = Grid {
             lower: bevy::math::Vec3::ZERO,
             edge: 0.25,
-            // An odd block count leaves a partial parent region.
+            // An odd number of blocks leaves the final parent region only partly
+            // covered.
             dims: UVec3::new(20, 12, 8),
         };
         let cell = [0xff00, 0x3c00, 0x3c000000, 0x3c000000, 1f32.to_bits(), 0];

@@ -104,7 +104,8 @@ impl Grid {
     }
 }
 
-/// List the cells set in each (block index, low mask, high mask).
+/// Convert each block's two 32-bit occupancy masks to grid coordinates, starting with
+/// the low bits.
 fn cells_in(grid: Grid, blocks: impl Iterator<Item = (u32, [u32; 2])>) -> Vec<UVec3> {
     let mut out = vec![];
     for (block, [lo, hi]) in blocks {
@@ -198,7 +199,7 @@ impl Level {
     pub fn occupied(&self) -> usize {
         (self.words.len() - self.header()) / self.fit.stride()
     }
-    /// Coordinates of every occupied cell, in [`Grid::index`] order.
+    /// Return occupied cell coordinates in ascending [`Grid::index`] order.
     pub fn occupied_cells(&self) -> Vec<UVec3> {
         let blocks = self.words[..self.header()].as_chunks::<3>().0;
         cells_in(self.grid, (0..).zip(blocks.iter().map(|b| [b[0], b[1]])))

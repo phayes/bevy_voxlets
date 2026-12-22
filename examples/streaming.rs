@@ -1,12 +1,10 @@
-//! Load one asset through the asset server and follow it from its fallback to
-//! full detail (issue #17). Needs a GPU, not a window.
+//! Follow a single asset from its first visible level to full detail. This example
+//! needs a GPU and runs without a window.
 //!
-//! `--check` verifies camera pixels, the far mesh input and transfers over any
-//! number of trials. It times nothing. Without it every trial is timed.
-//!
-//! `.voxlets` and `.voxstream` files take the same path. Use the `stream`
-//! example to package variants. For timings, run each file in its own process
-//! and drop the file cache before every `--label cold` run.
+//! Use `--check` to verify images, distant mesh inputs and transfers without
+//! recording timings. Otherwise each trial is timed. Compare `.voxlets` files with
+//! variants produced by the `stream` example in separate processes. Clear the
+//! operating system's file cache before each `--label cold` run.
 #[path = "common/packing.rs"]
 mod packing;
 
@@ -40,43 +38,43 @@ use std::{
 const WIDTH: u32 = 1600;
 const HEIGHT: u32 = 900;
 const SETTLED_FRAMES: usize = 120;
-/// A stalled run fails instead of waiting forever.
+/// Stop waiting for a draw after this interval.
 const PATIENCE: Duration = Duration::from_secs(60);
-/// `first_draw_ms` ends with the first finished frame that submitted the
-/// asset. It does not inspect pixels, `--check` does. Peaks are per trial.
+/// `first_draw_ms` ends when the GPU finishes the first frame that submitted the
+/// asset. Use `--check` for pixel verification. Peak values reset each trial.
 const HEADER: &str = "file,label,trial,copies,pixel_error,jobs,batch_kib,staging_mib,compressed_mib,upload_mib,first_draw_ms,far_input_ms,detail_ms,frames,frame_median_ms,frame_p95_ms,frame_max_ms,settled_median_ms,settled_p95_ms,read_bytes,first_read_bytes,uploaded_bytes,decoded_bytes,read_ms,decode_ms,cpu_retained,trial_peak_staging,trial_peak_compressed,trial_peak_workspace,gpu_fields,trial_peak_gpu_fields,build";
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
 enum Cache {
-    /// The caller dropped the operating system's file cache. One trial only.
+    /// Run once after manually clearing the operating system's file cache.
     Cold,
     Warm,
 }
 
 #[derive(Parser)]
 struct Args {
-    /// A .voxlets or .voxstream file, relative to --root.
+    /// Load this .voxlets or .voxstream path relative to --root.
     file: String,
     #[arg(long, default_value = ".")]
     root: PathBuf,
-    /// For .voxstream files this must name the packaged layout.
+    /// Match the layout stored in the .voxstream file.
     #[command(flatten)]
     packing: packing::Packing,
-    /// Verify output and transfers without timing or writing anything.
+    /// Check images and transfers without timing. Use --reference or multiple trials.
     #[arg(long, conflicts_with_all = ["label", "csv"])]
     check: bool,
-    /// Another variant of the same bake, relative to --root. Its image at
-    /// full detail must be identical.
+    /// Require an identical full-detail image from this alternative file under
+    /// --root.
     #[arg(long, requires = "check")]
     reference: Option<String>,
     #[arg(long, value_enum, required_unless_present = "check")]
     label: Option<Cache>,
     #[arg(long, default_value_t = 1)]
     trials: usize,
-    /// Placements of the asset in a square block.
+    /// Arrange this many copies of the asset in a square grid.
     #[arg(long, default_value_t = 1)]
     copies: u32,
-    /// The default always requests the finest mip.
+    /// Set the allowed pixel error. The default requests the finest level.
     #[arg(long, default_value_t = 0.01)]
     pixel_error: f32,
     #[arg(long, default_value_t = 4)]
@@ -89,7 +87,7 @@ struct Args {
     compressed_mib: u32,
     #[arg(long, default_value_t = 4)]
     upload_mib: u32,
-    /// Append one row per timed trial.
+    /// Append each trial's timings to this CSV file.
     #[arg(long, default_value = "bakes/stream/timings.csv")]
     csv: PathBuf,
 }
@@ -104,7 +102,7 @@ struct Shot {
     placed: Vec<Entity>,
 }
 
-/// Place and frame the asset in the same update that finishes loading it.
+/// Position the copies and camera in the update that completes the load.
 fn place(
     mut shot: ResMut<Shot>,
     assets: Res<Assets<VoxletAsset>>,
@@ -144,14 +142,14 @@ fn stats(app: &App) -> (VoxletStats, VoxletStreamStats) {
     (*w.resource(), *w.resource())
 }
 
-/// Update and wait for the GPU to finish the image.
+/// Advance one frame and wait for the GPU to finish rendering.
 fn frame(app: &mut App, d: &RenderDevice) -> Result<()> {
     app.update();
     d.wgpu_device().poll(wgpu::PollType::wait_indefinitely())?;
     Ok(())
 }
 
-/// Milliseconds for one [`frame`]. Only `measure` may call this.
+/// Measure a full frame in milliseconds during a timed trial.
 fn timed_frame(app: &mut App, d: &RenderDevice) -> Result<f64> {
     let start = Instant::now();
     frame(app, d)?;
@@ -163,7 +161,8 @@ fn percentile(times: &mut [f64], q: usize) -> f64 {
     times[(times.len() * q).div_ceil(100).max(1) - 1]
 }
 
-/// Copy the pinned mip into a private buffer, exactly as a far baker would.
+/// Check whether the fallback can be copied into a separate GPU buffer for distant
+/// geometry.
 fn far_input(app: &App, id: AssetId<VoxletAsset>) -> Result<bool> {
     let w = app.sub_app(RenderApp).world();
     let d = w.resource::<RenderDevice>().wgpu_device();
@@ -179,7 +178,7 @@ fn far_input(app: &App, id: AssetId<VoxletAsset>) -> Result<bool> {
     Ok(ready)
 }
 
-/// Read back the camera target. Later updates render the same image.
+/// Capture the camera image after the view has settled.
 fn image(app: &mut App, d: &RenderDevice) -> Result<Vec<u8>> {
     let target = app.world().resource::<Shot>().target.clone();
     let (send, recv) = std::sync::mpsc::channel();
@@ -197,7 +196,7 @@ fn image(app: &mut App, d: &RenderDevice) -> Result<Vec<u8>> {
     bail!("capture timed out")
 }
 
-/// Start loading `file`. Counters and peaks restart with each request.
+/// Start a fresh trial for `file` with reset counters and peaks.
 fn request(app: &mut App, file: &str) -> AssetId<VoxletAsset> {
     app.sub_app_mut(RenderApp)
         .insert_resource(VoxletStreamStats::default());
@@ -207,8 +206,8 @@ fn request(app: &mut App, file: &str) -> AssetId<VoxletAsset> {
     id
 }
 
-/// Whether the camera drew the asset with nothing missing. Shadow draws alone
-/// do not count. Fails early if it never can be. `start` only limits the wait.
+/// Require a camera draw with every instance present. Shadows alone are insufficient.
+/// Fail on load errors, impossible budgets or timeout.
 fn drawn(app: &App, file: &str, id: AssetId<VoxletAsset>, start: Instant) -> Result<bool> {
     if let LoadState::Failed(e) = app.world().resource::<AssetServer>().load_state(id) {
         bail!("{file}: {e}");
@@ -234,7 +233,7 @@ fn unload(app: &mut App, d: &RenderDevice) -> Result<()> {
     for id in placed {
         w.despawn(id);
     }
-    // Idle upload buffers are released too, so every trial starts alike.
+    // Wait for idle buffers to be released before starting the next trial.
     for _ in 0..1000 {
         frame(app, d)?;
         let (s, t) = stats(app);
@@ -245,8 +244,8 @@ fn unload(app: &mut App, d: &RenderDevice) -> Result<()> {
     bail!("previous trial was not released: {:?}", stats(app))
 }
 
-/// The settings must match the file, or its pipelines compile while timing
-/// and a v3 reference would not use the same records.
+/// Reject a layout mismatch so the warm-up and reference image use the same record
+/// format as the streamed file.
 fn check_layout(asset: &VoxletAsset, settings: &VoxletSettings) -> Result<()> {
     if let Some(dir) = asset.directory() {
         let l = dir.layout();
@@ -266,7 +265,7 @@ fn loaded(app: &App, id: AssetId<VoxletAsset>) -> Result<VoxletAsset> {
         .ok_or_else(|| anyhow!("asset disappeared"))
 }
 
-/// Compile the pipelines of this record format before timing anything.
+/// Compile the selected layout's rendering pipelines before starting the timer.
 fn warm_up(app: &mut App, d: &RenderDevice) -> Result<()> {
     let grid = Grid {
         lower: Vec3::splat(-0.5),
@@ -327,8 +326,8 @@ fn build(args: &Args, root: &Path) -> App {
     {
         let mut s = w.resource_mut::<VoxletSettings>();
         args.packing.set(&mut s);
-        // Variants settle after different numbers of frames. Keep the frame
-        // number out of the samples, so their images can be compared.
+        // Keep sampling independent of frame number so different loading times do not
+        // change the comparison image.
         s.sampling = VoxletSampling::Instance;
         s.upload_bytes_per_frame = (args.upload_mib as usize) << 20;
     }
@@ -402,7 +401,7 @@ fn main() -> Result<()> {
     }
 }
 
-/// Load to full detail and read back the image.
+/// Wait for the requested detail before capturing the camera image.
 fn detailed(app: &mut App, d: &RenderDevice, file: &str) -> Result<Vec<u8>> {
     let id = request(app, file);
     finish(app, d, file, id)?;
@@ -434,7 +433,8 @@ fn check(app: &mut App, d: &RenderDevice, args: &Args, empty: &[u8]) -> Result<(
     };
     let settings = *app.world().resource::<VoxletSettings>();
     for trial in 0..args.trials {
-        // The fallback alone must be visible and feed a far mesh.
+        // Check that the fallback can appear on screen and supply distant geometry by
+        // itself.
         pause(app, true);
         let id = request(app, &args.file);
         let start = Instant::now();

@@ -100,7 +100,7 @@ fn extract(
 ) {
     list.meshes.clear();
     handoff.clear();
-    // Streamed fallbacks become resident before there is anything to bake.
+    // While streamed fallbacks load, there may be no mesh study to draw yet.
     let Some(study) = &*study else { return };
     list.masks.resize(study.groups.len(), [0; 4]);
     for g in &study.groups {

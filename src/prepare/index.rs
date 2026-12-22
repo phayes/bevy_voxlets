@@ -314,7 +314,7 @@ fn visibility_target(
     )
 }
 
-// One pipeline reads every field of an indexed view.
+// All fields in an indexed view must work with the same pipeline.
 fn shared_decoder(range: Option<(usize, usize)>) -> Option<usize> {
     range
         .filter(|&(lo, hi)| lo != 0 || hi == 0)
@@ -364,8 +364,8 @@ pub(super) fn prepare(
         let camera_list = !ray && !shadow;
         let mut data = Vec::new();
         let mut mask_work = MaskWork::default();
-        // Streamed files bring their own record format. The packed decoders
-        // read each other's flat fields, but not the original layout.
+        // Streamed layouts come from the files. Packed decoders can share flat packed
+        // fields, but original records need a separate decoder.
         let mut decoders = None;
         for (&(v, key), entries) in batches.iter() {
             if v == view_id {

@@ -59,7 +59,8 @@ fn label(name: &str, size: f32, color: Color) -> impl Bundle {
         TextColor(color),
     )
 }
-/// Add the status panels. The app may already have run some frames.
+/// Create the status panels immediately, even after startup. Return an error if setup
+/// fails.
 pub fn install(app: &mut App) -> Result<()> {
     app.add_systems(Last, (update, hints))
         .world_mut()

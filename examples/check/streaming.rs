@@ -1,5 +1,5 @@
-//! Streamed refinement against the ordinary loader, with reads that stall,
-//! fail, return damaged bytes or arrive after their asset was replaced.
+//! Compare streamed detail with fully loaded assets. Simulate delays, read failures,
+//! damaged data and replies that arrive after an asset changes.
 use super::*;
 use std::{
     future::poll_fn,
@@ -23,7 +23,7 @@ struct Control {
     wakers: Vec<Waker>,
 }
 
-/// Memory-backed file whose finer mips can be held back.
+/// An in-memory source that can delay reads beyond the fallback.
 struct Gate {
     bytes: MemoryRanges,
     head: u64,
@@ -101,7 +101,7 @@ fn settings(app: &mut App, change: impl FnOnce(&mut VoxletSettings)) {
     change(&mut app.world_mut().resource_mut::<VoxletSettings>());
 }
 
-/// Update until `done`, while the budgets must hold in every frame.
+/// Check the budgets on every frame until `done` succeeds.
 fn settle(
     app: &mut App,
     label: &str,
@@ -129,7 +129,7 @@ fn refined(s: &VoxletStats, _: &VoxletStreamStats) -> bool {
     s.fallback_instances == 0 && s.missing_cut_parents == 0 && s.deferred_cut_tables == 0
 }
 
-/// Compare the bytes in GPU memory with the ordinary encoder's output.
+/// Read the GPU field back and compare it byte for byte with the reference encoding.
 fn check_bytes(
     app: &App,
     id: AssetId<VoxletAsset>,
@@ -174,7 +174,7 @@ fn check_bytes(
             checked += 1;
         }
     }
-    // The input a far mesh baker takes, without a trip through the CPU.
+    // Copy the fallback directly on the GPU to check the input for a distant mesh.
     let mut e = d.create_command_encoder(&default());
     let far = fields
         .gather(d, &mut e, &[id])
@@ -196,8 +196,8 @@ fn check_bytes(
     Ok(checked)
 }
 
-/// Both finer mips have a packed size of 4 modulo 8, like about half of the
-/// real bakes. The second one in a batch then starts at an odd word.
+/// Both finer fields end four bytes past an eight-byte boundary. Packing them
+/// together puts the second field at an odd word offset.
 fn odd_words(seed: u32) -> Result<Voxels> {
     let fine = Grid {
         lower: Vec3::splat(-0.5),
@@ -234,8 +234,8 @@ fn odd_words(seed: u32) -> Result<Voxels> {
     anyhow::bail!("no odd field sizes")
 }
 
-/// Batch unaligned fields into one upload buffer, then use limits that are
-/// too small and limits that fit one field exactly.
+/// Exercise shared uploads with unaligned field boundaries, then check budgets just
+/// below and exactly at the size of one field.
 fn check_limits(app: &mut App) -> Result<()> {
     let layout = Layout {
         encoding: VoxletEncoding::Compact,
@@ -266,7 +266,7 @@ fn check_limits(app: &mut App) -> Result<()> {
         staging_bytes: largest / 2,
         ..default()
     };
-    // Not a multiple of the mapping alignment, and room for one field only.
+    // Fit one field exactly even though its length misses the mapping alignment.
     let exact = VoxletStreaming {
         staging_bytes: largest,
         batch_bytes: 0,
@@ -315,7 +315,7 @@ fn check_limits(app: &mut App) -> Result<()> {
                     && gates.iter().all(|g| g.finer_reads() == 0),
                 "{label}: impossible work was started {s:?} {t:?}"
             );
-            // The same requests continue once the limit is raised.
+            // Raising the limit should let the pending requests resume.
             app.insert_resource(exact);
             settle(app, label, refined)?;
             ensure!(stats(app).1.over_budget_levels == 0);
@@ -331,8 +331,8 @@ fn check_limits(app: &mut App) -> Result<()> {
     Ok(())
 }
 
-/// Stall the finest mip for longer than unused mips are kept. The middle one
-/// is drawn in its place and has to stay.
+/// Keep the middle level visible past the usual eviction deadline while the finest
+/// level is stalled.
 fn check_stand_in(
     app: &mut App,
     id: AssetId<VoxletAsset>,
@@ -355,7 +355,7 @@ fn check_stand_in(
         world.resource::<VoxletFields>().get(id, level).is_some()
     };
 
-    // Coarsen until the views ask for the middle mip and not the finest.
+    // Reduce the requested detail until the middle level is sufficient.
     let mut error = 0.01;
     let gate = loop {
         ensure!(error < 1e4, "stand-in: no view selects the middle mip");
@@ -444,7 +444,7 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
         let layout = Layout { encoding, sparse };
         let label = format!("{layout:?} {chunk_bytes:?}");
         app.insert_resource(limits);
-        // References from the ordinary loader in the same record format.
+        // Use fully loaded assets with matching record layouts as references.
         replace(app, id, decoded.clone())?;
         settings(app, |s| {
             s.encoding = encoding;
@@ -465,8 +465,8 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
         }
         ensure!(full[0] != low, "{label}: refinement is invisible");
 
-        // The camera, the light and a far mesh all work with every finer
-        // read stalled. A streamed file ignores the encoding settings.
+        // With all finer reads blocked, the fallback must support the camera, shadows
+        // and a distant mesh using the file's own encoding.
         let mut file = vec![];
         let options = Options {
             layout,
@@ -507,7 +507,7 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
             ensure!(read()? == *expected, "{label}: {method:?} changed a sample");
         }
         ensure!(check_bytes(app, id, decoded.data(), layout)? >= 2);
-        // Another traversal reuses the resident mips without any new read.
+        // Switching traversal modes should reuse the fields already on the GPU.
         let reads = gate.finer_reads();
         for (&method, expected) in methods.iter().zip(&full) {
             choose(app, method);
@@ -516,7 +516,7 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
         }
         choose(app, methods[0]);
 
-        // Evict, reload, then evict again while the reload is still pending.
+        // Force a reload and evict the level again before the read finishes.
         settings(app, |s| s.resident_bytes = 0);
         app.update();
         ensure!(read()? == low, "{label}: eviction");
@@ -545,7 +545,7 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
         settle(app, &label, refined)?;
         ensure!(read()? == full[0], "{label}: reload after cancellation");
 
-        // Damaged bytes never reach a draw, and are not requested again.
+        // Reject corrupt data before drawing and avoid retrying the same bytes.
         let bad = Gate::new(&file)?;
         bad.set(|c| c.damage = true);
         let before = stats(app).1;
@@ -563,7 +563,7 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
                 && stats(app).1.published_levels == before.published_levels,
             "{label}: damaged data was drawn or retried"
         );
-        // A failed read is retried and then recovers.
+        // A temporary read error should recover on retry.
         let flaky = Gate::new(&file)?;
         flaky.set(|c| c.fail = true);
         let before = stats(app).1;
@@ -574,8 +574,8 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
         settle(app, &label, refined)?;
         ensure!(read()? == full[0], "{label}: recovery");
 
-        // A read that never returns gives up its place once its asset has been
-        // replaced, even when only one job may run.
+        // Replacing an asset must free the only job slot even if its read never
+        // finishes.
         let stuck = Gate::new(&file)?;
         stuck.set(|c| c.closed = true);
         app.insert_resource(VoxletStreaming { jobs: 1, ..limits });
@@ -589,7 +589,7 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
         );
         app.insert_resource(limits);
 
-        // Replace the asset while its decoded bytes wait for the upload budget.
+        // Replace the asset after decoding but before the frame budget allows a copy.
         let old = Gate::new(&file)?;
         old.set(|c| c.closed = true);
         replace(app, id, old.asset()?)?;
@@ -627,8 +627,8 @@ pub(super) fn verify(app: &mut App, probe: &Probe) -> Result<()> {
 
     check_stand_in(app, id, [first, other], decoded.data())?;
 
-    // One indexed view cannot read both record formats. It must fall back to
-    // ordinary draws rather than misinterpret either field.
+    // A view mixing incompatible layouts must switch to separate draws so each field
+    // uses the correct decoder.
     app.world_mut().get_mut::<Voxlet>(other).unwrap().asset = app
         .world_mut()
         .resource_mut::<Assets<VoxletAsset>>()

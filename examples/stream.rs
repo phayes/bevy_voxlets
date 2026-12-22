@@ -1,9 +1,8 @@
-//! Package assets as experimental `.voxstream` files and audit the formats
-//! (issue #17). Everything here runs on the CPU.
+//! Package or compare experimental `.voxstream` files on the CPU.
 //!
-//! Without `--out` this compares every layout, codec policy and chunk size in
-//! memory. With `--out` it writes one variant per input for the GPU harness.
-//! Nothing is timed unless `--repeat` asks for it.
+//! Use `--out` to write one selected variant per input. Omit it to compare layouts,
+//! compression policies and chunk sizes in memory. Use `--repeat` to include decode
+//! timings.
 #[path = "common/policy.rs"]
 mod policy;
 
@@ -58,29 +57,30 @@ impl Format {
 
 #[derive(Parser)]
 struct Args {
-    /// Defaults to the seven local fixtures.
+    /// Input files. Omit to use the seven local samples.
     files: Vec<PathBuf>,
-    /// Write the variant selected below instead of comparing all of them.
-    /// File names include the variant.
+    /// Write the selected variant to this directory. Each filename includes the
+    /// variant.
     #[arg(long, conflicts_with_all = ["repeat", "csv"])]
     out: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "compact")]
     layout: Format,
     #[arg(long, value_enum, default_value = "hybrid")]
     policy: Policy,
-    /// Decoded KiB per field chunk. Zero keeps whole mips.
+    /// Set the decoded field chunk size in KiB. Zero keeps each field whole.
     #[arg(long, default_value_t = 0)]
     chunk_kib: u32,
-    /// Add columns with the median time of this many decodes.
+    /// Report median decode times over this many runs. Zero skips timing.
     #[arg(long, default_value_t = 0)]
     repeat: usize,
-    /// Defaults to bakes/stream/sizes.csv, or decode-<build>.csv with --repeat.
+    /// CSV path. Defaults to bakes/stream/sizes.csv or
+    /// bakes/stream/decode-<build>.csv with --repeat.
     #[arg(long)]
     csv: Option<PathBuf>,
 }
 
-/// Check every field and cut table against the ordinary encoder, both
-/// decoded in one piece and through the bounded buffer the renderer uses.
+/// Compare whole and incremental field decodes with the reference bytes. Check
+/// regional error scores and the amount of data read.
 fn verify(file: &[u8], data: &Voxels, profile: &Profile) -> Result<Directory> {
     let mut decoder = frames::Decoder::new()?;
     let mut scratch = vec![0; 64 << 10];
@@ -120,7 +120,8 @@ fn verify(file: &[u8], data: &Voxels, profile: &Profile) -> Result<Directory> {
     Ok(dir)
 }
 
-/// Median milliseconds. `repeat` must not be zero.
+/// Return the middle elapsed time in milliseconds after sorting. `repeat` must be
+/// positive.
 fn median(repeat: usize, mut run: impl FnMut() -> Result<()>) -> Result<f64> {
     let mut times = Vec::with_capacity(repeat);
     for _ in 0..repeat {
@@ -132,8 +133,8 @@ fn median(repeat: usize, mut run: impl FnMut() -> Result<()>) -> Result<f64> {
     Ok(times[times.len() / 2])
 }
 
-/// Checksums, decompression and validation, as done by the renderer's
-/// workers. Excludes file access. Returns fallback and finer milliseconds.
+/// Measure the fallback and finer levels separately in milliseconds. Include checksum
+/// checks, decompression and field validation. Exclude file I/O.
 fn time(file: &[u8], repeat: usize) -> Result<[f64; 2]> {
     let dir = Directory::decode(file)?;
     let last = dir.levels().len() - 1;
@@ -172,7 +173,7 @@ fn time(file: &[u8], repeat: usize) -> Result<[f64; 2]> {
     ])
 }
 
-// Linden and pine exist in two folders, so keep the parent name.
+// Include the parent directory to distinguish samples with the same tree name.
 fn name(path: &Path) -> Result<String> {
     let stem = path.file_stem().context("missing file name")?;
     let folder = path.parent().and_then(|p| p.file_name());
@@ -191,7 +192,7 @@ struct Total {
     finer_ms: f64,
 }
 
-/// `inputs` are names and v3 file contents.
+/// Compare variants for each input name and its v3 file bytes.
 fn audit(inputs: &[(String, Vec<u8>)], repeat: usize, mut out: impl Write) -> Result<()> {
     write!(
         out,
@@ -205,7 +206,7 @@ fn audit(inputs: &[(String, Vec<u8>)], repeat: usize, mut out: impl Write) -> Re
     for (name, bytes) in inputs {
         let data = Voxels::decode(bytes)?;
         let profile = Profile::new(&data);
-        // The existing loader also has to profile each asset it decodes.
+        // Include profiling in the cost of loading a v3 asset.
         let v3_ms = if repeat > 0 {
             median(repeat, || {
                 let data = Voxels::decode(bytes)?;
@@ -356,7 +357,8 @@ mod tests {
     use bevy::math::{UVec3, Vec3};
     use voxlets_core::{Fit, Grid, Level, cluster_grid};
 
-    /// Large enough for several 64 KiB chunks and for the hybrid bypass.
+    /// Use enough data to split fields into several 64 KiB chunks and exercise the
+    /// hybrid policy's size threshold.
     fn synthetic() -> Voxels {
         let mut grid = Grid {
             lower: Vec3::ZERO,
@@ -400,15 +402,16 @@ mod tests {
                 let head = |(dir, file): &(Directory, Vec<u8>)| {
                     file[dir.directory_len()..dir.head_len() as usize].to_vec()
                 };
-                // The control shares each half with one of its neighbours.
+                // RawFallback should match Raw for the fallback and Zstd for finer
+                // data.
                 assert!(finer(&fallback) == finer(&zstd));
                 assert!(head(&fallback) == head(&raw) && head(&fallback) == head(&hybrid));
                 assert!(head(&fallback).len() > head(&zstd).len());
                 assert!(finer(&fallback).len() <= finer(&hybrid).len());
                 assert!(finer(&hybrid).len() < finer(&raw).len());
 
-                // Every finer chunk follows the documented thresholds, judged
-                // by the frame that the plain policy stored for it.
+                // Use the Zstd sizes to check which finer chunks Hybrid should leave
+                // raw.
                 let chunks = |dir: &Directory| -> Vec<_> {
                     (0..dir.levels().len() - 1)
                         .flat_map(|k| dir.field_chunks(k).iter().chain(dir.cut_chunk(k)))
@@ -426,7 +429,6 @@ mod tests {
         assert!(bypassed > 0, "no chunk exercised the hybrid bypass");
     }
 
-    // cargo test --locked --example stream --features zstd -- --nocapture
     #[test]
     fn synthetic_and_local_fixtures_match_in_every_variant() {
         let mut bytes = vec![];

@@ -1,5 +1,5 @@
-//! Compression choices shared by the audit, the Ridge replay and the far mesh
-//! tool, so that files with the same label really are the same variant.
+//! Choose how to compress a streamed file. The variant name records the layout,
+//! compression policy and chunk size.
 use anyhow::{Result, ensure};
 use std::io::Write;
 use voxlets_core::{
@@ -10,20 +10,21 @@ use voxlets_core::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Policy {
-    /// No compression at all.
+    /// Store every chunk uncompressed.
     Raw,
-    /// Raw fallback, with finer chunks exactly as in `zstd`. The size
-    /// difference to `zstd` is the cost of the raw fallback alone.
+    /// Leave the coarsest level raw and apply the zstd policy to finer levels.
     RawFallback,
-    /// Raw fallback. Finer chunks also stay raw below 4 KiB, or when a frame
-    /// saves less than 1/16.
+    /// Keep the fallback raw. Compress finer chunks only at 4 KiB or more with at
+    /// least 6.25% savings.
     Hybrid,
-    /// Every chunk is a Zstandard frame unless the frame would be larger.
+    /// Use Zstandard wherever it reduces the chunk size.
     Zstd,
 }
 
 impl Policy {
-    /// Level 3 for every compressed variant. Zero `chunk_kib` keeps whole mips.
+    /// Write fields in chunks of `chunk_kib` KiB, or one chunk per level for zero.
+    /// Compression uses Zstandard level 3 and requires the `zstd` feature. Sizes
+    /// above 2²⁰ KiB return an error.
     pub fn write(
         self,
         data: &Voxels,
@@ -57,7 +58,7 @@ impl Policy {
         Ok(stream::write(data, options, compress, out)?)
     }
 
-    /// Names a variant in file names and reports.
+    /// Build the variant name from the layout, policy and chunk size.
     pub fn label(self, layout: Layout, chunk_kib: u32) -> String {
         let encoding = match layout.encoding {
             Encoding::Original => "original",

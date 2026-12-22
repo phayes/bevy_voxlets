@@ -1,8 +1,7 @@
-//! Refinement for streamed assets. A mip gets its final GPU range first and
-//! stays out of every draw until its last checked chunk has been copied.
-//!
-//! Workers decode into mapped upload buffers. Only the render thread copies,
-//! publishes and assigns work, so one frame sees one consistent set of mips.
+//! Load finer levels of detail (mips) while the previous level stays visible. Workers
+//! decode chunks into upload buffers. The render thread schedules work and copies the
+//! results into reserved GPU space. A level becomes drawable only after validation
+//! and submission of its final copy.
 use super::*;
 use crate::stream::{Decoder, Gauge, Hold, decode, decode_parts};
 use bevy::tasks::{AsyncComputeTaskPool, IoTaskPool};
@@ -24,63 +23,77 @@ use voxlets_core::{
     stream::{Cuts, Directory, FieldCheck},
 };
 
+/// Preferred allocation increment for reusable upload buffers.
 const SLOT_ALIGN: u64 = 64 << 10;
-/// Return idle upload buffers after this many frames without a request.
+/// Release unused buffers once the idle frame count exceeds this threshold.
 const IDLE_FRAMES: u32 = 120;
-/// Frames that other uploads can hold back a finished decode.
+/// After this many blocked frames, let the oldest upload exceed a positive budget.
 const HELD_FRAMES: u32 = 8;
 
-/// Render-world counters for streamed assets. Totals and peaks run from the
-/// start of the app, or from when this resource was last set to its default.
-/// The opening read of each asset is not included, see `Directory::head_len`.
+/// Streaming statistics in the render world. Totals and peaks start at app launch.
+/// Reset the resource to its default to start a new measurement. The initial
+/// directory and fallback read is excluded. See `Directory::head_len` for its byte
+/// count.
 #[derive(Resource, Default, Clone, Copy, Debug)]
 pub struct VoxletStreamStats {
-    /// Stored bytes returned by finished finer reads.
+    /// Bytes read successfully for finer levels, measured before decompression.
     pub bytes_read: u64,
-    /// Field bytes decoded, before discarding any stale result.
+    /// Successfully decoded field bytes, including results later discarded.
     pub bytes_decoded: u64,
-    /// Field bytes copied from upload buffers to their GPU ranges.
+    /// Field bytes submitted for copying to their reserved GPU locations.
     pub bytes_copied: u64,
-    /// Summed worker time waiting for reads and decoding. Jobs overlap.
+    /// Microseconds spent waiting for reads across workers. Concurrent waits overlap,
+    /// so the total can exceed elapsed time.
     pub read_us: u64,
+    /// Microseconds spent decoding across workers, including overlapping jobs.
     pub decode_us: u64,
+    /// Total number of jobs started. One job may include several levels.
     pub jobs: u64,
+    /// Total number of finer levels made available for drawing.
     pub published_levels: u64,
-    /// Mips dropped before publication because they were no longer needed.
+    /// Levels cancelled before they became drawable.
     pub cancelled_levels: u64,
-    /// Finished pieces discarded because their request had been replaced.
+    /// Pieces discarded because the original request was no longer current.
     pub stale_pieces: u64,
+    /// Failed level loads, including attempts that may be retried.
     pub failed_levels: u64,
-    /// Longest request to publication for one mip.
+    /// Longest time in microseconds from starting a level load to submitting its
+    /// final copy.
     pub max_level_us: u64,
-    /// Requests skipped this frame. The previous mip stays visible.
+    /// Level requests postponed this frame while existing detail remains visible.
     pub deferred_levels: usize,
-    /// Requests this frame that can never finish under the current
-    /// [`VoxletStreaming`] limits. They are not read at all.
+    /// Levels skipped this frame because at least one chunk cannot fit the
+    /// [`VoxletStreaming`] limits. Raise the limits or package smaller chunks to load
+    /// them.
     pub over_budget_levels: usize,
-    /// Mips with a reserved GPU range that cannot be drawn yet.
+    /// Levels with GPU space reserved but still waiting for data or a copy.
     pub loading_levels: usize,
+    /// Jobs still running or awaiting collection by the render thread.
     pub active_jobs: usize,
-    /// All upload buffers, including decoded fields awaiting publication.
+    /// Bytes allocated for all upload buffers, including idle buffers and decoded
+    /// fields awaiting a copy.
     pub staging_bytes: u64,
+    /// Largest total allocation for upload buffers, in bytes.
     pub peak_staging_bytes: u64,
+    /// Stored bytes reserved for outstanding jobs, including uncompressed chunks.
     pub compressed_bytes: u64,
+    /// Largest simultaneous reservation for stored bytes.
     pub peak_compressed_bytes: u64,
-    /// Other worker memory: Zstandard contexts and windows, their output
-    /// scratch, cut data being decoded, and decoded cut data awaiting
-    /// publication. Limited by the number of jobs, not by a byte budget.
+    /// CPU bytes used for Zstandard state, history, scratch space and temporary cut
+    /// data. This includes cuts awaiting publication. Job count limits concurrency,
+    /// but there is no separate byte cap for this memory.
     pub workspace_bytes: u64,
-    /// Largest sum that was really in use at once.
+    /// Peak combined workspace usage across workers, in bytes.
     pub peak_workspace_bytes: u64,
-    /// CPU copies of cut scores and occupancy for resident mips.
+    /// CPU bytes holding regional errors and occupancy for levels on the GPU.
     pub cut_bytes: usize,
 }
 
-/// Tells a worker that its mip is no longer wanted, even during a slow read.
+/// Signal that a level is no longer needed and wake a worker waiting for its read.
 #[derive(Default)]
 struct Cancel {
     set: AtomicBool,
-    // A mip has at most one worker at a time.
+    // One worker per level means a single stored waker is enough.
     waker: Mutex<Option<Waker>>,
 }
 impl Cancel {
@@ -93,15 +106,16 @@ impl Cancel {
     fn is_set(&self) -> bool {
         self.set.load(Ordering::SeqCst)
     }
-    /// Whether it is set. If not, wake the task once it is.
+    /// Register for a wake-up and report whether the request has been cancelled.
     fn watch(&self, cx: &Context<'_>) -> bool {
         *self.waker.lock().unwrap() = Some(cx.waker().clone());
-        // Look after storing the waker, so a change in between is not missed.
+        // Check after registration to catch cancellation during registration.
         self.is_set()
     }
 }
 
-/// Wait for `read`, or return `None` as soon as every request is cancelled.
+/// Prefer a completed read. Return `None` if the read is pending and every request
+/// has been cancelled.
 async fn unless_cancelled<T>(
     mut read: impl Future<Output = T> + Unpin,
     cancels: &[Arc<Cancel>],
@@ -110,7 +124,7 @@ async fn unless_cancelled<T>(
         if let Poll::Ready(value) = Pin::new(&mut read).poll(cx) {
             return Poll::Ready(Some(value));
         }
-        // Watch every request, not just those before the first live one.
+        // Register every request so the last cancellation always wakes this task.
         let live = cancels.iter().filter(|c| !c.watch(cx)).count();
         if live == 0 {
             Poll::Ready(None)
@@ -121,15 +135,16 @@ async fn unless_cancelled<T>(
     .await
 }
 
-/// Decides which finished decodes can be copied within one frame's budget.
+/// Select completed jobs for upload in queue order within the frame's budget.
 struct Turn {
     limit: usize,
-    /// The oldest job has waited long enough to ignore other uploads.
+    /// Allow the oldest waiting job to exceed a nonzero budget once.
     overdue: bool,
     blocked: bool,
 }
 impl Turn {
-    /// `bytes` must not be zero. Later jobs wait behind a blocked one.
+    /// Pass a positive byte count. Once a job has to wait, every later upload waits
+    /// too.
     fn admits(&mut self, bytes: usize, uploaded: usize) -> bool {
         let fits = uploaded == 0 || uploaded + bytes <= self.limit;
         self.blocked |= self.limit == 0 || !(fits || self.overdue);
@@ -140,7 +155,8 @@ impl Turn {
     }
 }
 
-/// Progress of a reserved mip. Dropping it cancels the outstanding work.
+/// Track validation and progress for one reserved level. Dropping the load cancels
+/// any unfinished work.
 pub(super) struct Load {
     id: u64,
     cancel: Arc<Cancel>,
@@ -155,16 +171,18 @@ impl Drop for Load {
     }
 }
 
+/// An upload buffer and its allocated size in bytes.
 struct Slot {
     buffer: Buffer,
     size: u64,
 }
 
-/// Consecutive chunks of one mip, and their place in the upload buffer.
+/// A run of consecutive field chunks from one level, with its file range and decoded
+/// size.
 #[derive(Clone, Debug, PartialEq)]
 struct Piece {
     chunks: Range<usize>,
-    /// Stored bytes, including cut data after the last field chunk.
+    /// File range including the cut data when this piece ends the field.
     file: Range<u64>,
     decoded: u64,
     last: bool,
@@ -175,10 +193,10 @@ impl Piece {
     }
 }
 
-/// Bytes one more job may use.
+/// Remaining batch, upload and file read allowances in bytes.
 #[derive(Clone, Copy)]
 struct Room {
-    /// Soft. The first chunk of a job may exceed it.
+    /// Target batch size. A job's first chunk may be larger.
     batch: u64,
     staging: u64,
     stored: u64,
@@ -213,8 +231,8 @@ fn piece(d: &Directory, level: usize, next: usize, room: Room, first: bool) -> O
     (out.decoded > 0).then_some(out)
 }
 
-/// Fill one job in admission order. A request that does not fit now is passed
-/// over, so it cannot hold up smaller ones.
+/// Consider requests in order, skipping any that cannot fit so smaller requests can
+/// still run.
 fn plan<'a>(
     requests: impl Iterator<Item = (Key, &'a Directory, usize)>,
     mut room: Room,
@@ -231,26 +249,28 @@ fn plan<'a>(
     batch
 }
 
-/// Size of a new upload buffer for `len` bytes, at most `room`. Leave space
-/// for the other jobs unless the request itself needs more.
+/// Choose an upload buffer size within `room`. Aim to share space across jobs while
+/// accommodating `len` bytes.
 fn slot_size(len: u64, limits: VoxletStreaming, room: u64) -> u64 {
     let share = limits.staging_bytes / limits.jobs.max(1) as u64;
     let size = len.max(limits.batch_bytes.min(share));
-    // Whole mappings need a multiple of four. Fields always are one.
+    // Round down to whole words after applying the limit. Fields always contain whole
+    // words.
     size.checked_next_multiple_of(SLOT_ALIGN)
         .unwrap_or(u64::MAX)
         .min(room)
         & !3
 }
 
+/// One request's share of a job, including the destination and validation progress.
 struct Part {
     key: Key,
     id: u64,
     asset: VoxletAsset,
     piece: Piece,
-    /// Start in the upload buffer.
+    /// Byte offset in the job's upload buffer.
     start: u64,
-    /// Start in the field.
+    /// Byte offset in the destination field.
     dest: u64,
     check: FieldCheck,
     cancel: Arc<Cancel>,
@@ -258,7 +278,7 @@ struct Part {
 
 struct Ready {
     check: FieldCheck,
-    // Counted as workspace until the mip is published.
+    // Keep these bytes in the workspace total until the level becomes drawable.
     cuts: Option<(Cuts, Hold)>,
 }
 
@@ -272,7 +292,8 @@ impl Part {
     fn directory(&self) -> &Directory {
         &self.asset.stream().expect("streamed asset").directory
     }
-    /// `write` receives consecutive decoded bytes with their offset.
+    /// Validate the field as it decodes. Pass each slice to `write` with its byte
+    /// offset within this piece.
     fn decode(
         &self,
         file: &[u8],
@@ -298,7 +319,7 @@ impl Part {
         if self.piece.last {
             check.finish()?;
             if let Some(c) = d.cut_chunk(self.key.1) {
-                // The directory fixes this size from the parent grid.
+                // The parent grid determines how many regions the cut table covers.
                 let _held = decoder.hold(c.decoded as usize);
                 let mut raw = vec![0; c.decoded as usize];
                 decode(decoder, c, stored(c), &mut raw)?;
@@ -311,9 +332,9 @@ impl Part {
     }
 }
 
-/// Decode parts sharing the read that starts at file offset `base`. `write`
-/// receives offsets in the whole upload buffer. They are only multiples of
-/// four, which is not enough to map each part separately.
+/// Decode a shared read beginning at file offset `base`. Pass `write` byte offsets
+/// relative to the entire upload buffer and return the number of field bytes decoded
+/// successfully.
 fn fill(
     parts: &mut [(Part, Option<Outcome>)],
     (base, bytes): (u64, &[u8]),
@@ -335,8 +356,7 @@ fn fill(
                 decoded += part.piece.decoded;
                 Outcome::Ready(Box::new(ready))
             }
-            // The bytes are wrong for this directory. Only a new asset can
-            // fix that.
+            // Treat invalid data as permanent for this version of the asset.
             Err(error) => Outcome::Failed {
                 error,
                 permanent: true,
@@ -349,7 +369,7 @@ fn fill(
 enum Message {
     Finished(Finished),
     Mapped(Slot),
-    /// The device refused to map a buffer again.
+    /// The GPU could not return this many bytes to the reusable buffer pool.
     Lost(u64),
 }
 
@@ -363,8 +383,8 @@ struct Finished {
     decode_us: u64,
 }
 
-/// Reports back when dropped, so an abandoned or panicking task can neither
-/// leak its upload buffer nor leave a mip waiting forever.
+/// Return the upload buffer and report unfinished parts as failures on drop, even if
+/// the worker stops early or panics.
 struct Job {
     tx: mpsc::Sender<Message>,
     slot: Option<Slot>,
@@ -399,7 +419,7 @@ impl Drop for Job {
     }
 }
 
-/// Group neighbouring ranges of the same file into one read.
+/// Find the exclusive end index and file range of adjacent parts from one asset.
 fn run_end(parts: &[(Part, Option<Outcome>)], first: usize) -> (usize, Range<u64>) {
     let mut range = parts[first].0.piece.file.clone();
     let mut end = first + 1;
@@ -413,6 +433,8 @@ fn run_end(parts: &[(Part, Option<Outcome>)], first: usize) -> (usize, Range<u64
     (end, range)
 }
 
+/// Read adjacent ranges together and decode each live part into the shared upload
+/// buffer.
 async fn work(mut job: Job, gauge: Arc<Gauge>) {
     let mut decoder = Decoder::new(&gauge);
     let mut first = 0;
@@ -430,8 +452,8 @@ async fn work(mut job: Job, gauge: Arc<Gauge>) {
         } else {
             let asset = job.parts[run.start].0.asset.clone();
             let want = range.clone();
-            // Dropping the task abandons a read that nothing needs, so a slow
-            // source cannot keep this job's budgets.
+            // Separate the read from decoding so cancellation can free the job's
+            // budget while a blocking read finishes.
             let read = IoTaskPool::get().spawn(async move {
                 let source = &asset.stream().expect("streamed asset").source;
                 source.read(want).await
@@ -467,8 +489,8 @@ async fn work(mut job: Job, gauge: Arc<Gauge>) {
         job.read_bytes += bytes.len() as u64;
         let time = Instant::now();
         let slot = job.slot.as_ref().expect("job owns its upload buffer");
-        // Map from zero. A view has to start at a multiple of eight, while
-        // half of all packed fields end at an odd word.
+        // Map from zero to meet the eight-byte alignment requirement. Individual
+        // fields can begin on four-byte boundaries.
         match slot.buffer.slice(..).get_mapped_range_mut() {
             Ok(mut view) => {
                 let write = |at: usize, bytes: &[u8]| {
@@ -507,9 +529,11 @@ impl Fault {
     }
 }
 
+/// Track pending loads, reusable upload buffers and retry state across frames.
 pub(super) struct Loads {
     tx: mpsc::Sender<Message>,
-    // A system resource must be Sync. Only the render thread receives.
+    // The mutex makes the resource thread-safe. Only the render thread drains the
+    // channel.
     rx: Mutex<mpsc::Receiver<Message>>,
     free: Vec<Slot>,
     ready: VecDeque<Finished>,
@@ -519,11 +543,11 @@ pub(super) struct Loads {
     jobs: usize,
     mapping: usize,
     idle: u32,
-    /// Consecutive frames in which the upload budget let no decode through.
+    /// Consecutive frames in which the upload budget blocked all waiting copies.
     held: u32,
     serial: u64,
     gauge: Arc<Gauge>,
-    /// Limits already reported as too small.
+    /// Last pair of limits that triggered a warning.
     warned: Option<(u64, u64)>,
     pub stats: VoxletStreamStats,
 }
@@ -551,7 +575,8 @@ impl Default for Loads {
 }
 
 impl Loads {
-    /// Continue from the public counters, which may have been reset.
+    /// Start a frame with the latest public totals and clear the per-frame request
+    /// counts.
     pub fn resume(&mut self, public: VoxletStreamStats) {
         if public.peak_workspace_bytes < self.stats.peak_workspace_bytes {
             self.gauge.restart();
@@ -563,8 +588,8 @@ impl Loads {
         };
     }
 
-    /// Whether a mip can never finish under these limits. Checked before
-    /// reserving anything for it, and again whenever the limits change.
+    /// Check whether any required chunk exceeds a hard limit before reserving space
+    /// or continuing under new limits.
     pub fn over_budget(
         &mut self,
         asset: &VoxletAsset,
@@ -588,7 +613,8 @@ impl Loads {
         over
     }
 
-    /// Whether to reserve a GPU range for another mip now.
+    /// Check the pause setting, pending load count and retry delay before reserving
+    /// GPU space.
     pub fn admits(
         &self,
         key: Key,
@@ -605,6 +631,7 @@ impl Loads {
                 .is_some_and(|f| f.blocks(asset, frame))
     }
 
+    /// Start a new request and check its material format against the fallback.
     pub fn begin(&mut self, asset: &VoxletAsset, level: usize) -> Load {
         self.serial += 1;
         let stream = asset.stream().expect("streamed asset");
@@ -619,7 +646,8 @@ impl Loads {
         }
     }
 
-    /// Take finished decodes and buffers whose copies the GPU has completed.
+    /// Collect completed jobs and reclaim upload buffers after their GPU copies
+    /// finish.
     pub fn collect(&mut self, dev: &wgpu::Device, limits: VoxletStreaming) {
         if self.mapping > 0 {
             let _ = dev.poll(wgpu::PollType::Poll);
@@ -664,7 +692,8 @@ impl Loads {
         self.staging -= self.free.swap_remove(index).size;
     }
 
-    /// Staging a new job can use, once idle buffers are replaced.
+    /// Bytes available for one new buffer after reclaiming idle buffers, capped by
+    /// the device limit.
     fn available(&self, limits: VoxletStreaming, largest: u64) -> u64 {
         let idle: u64 = self.free.iter().map(|s| s.size).sum();
         limits
@@ -673,9 +702,10 @@ impl Loads {
             .min(largest)
     }
 
-    /// `len` must not exceed [`Self::available`].
+    /// Reuse the smallest suitable buffer or allocate one. Keep `len` within
+    /// [`Self::available`].
     fn slot(&mut self, len: u64, limits: VoxletStreaming, dev: &wgpu::Device) -> Option<Slot> {
-        // A cancelled job can return a buffer made under a higher limit.
+        // A returned buffer may predate a reduction in the staging limit.
         while self.staging > limits.staging_bytes && !self.free.is_empty() {
             self.release(0);
         }
@@ -687,8 +717,7 @@ impl Loads {
         }
         let largest = dev.limits().max_buffer_size;
         let room = |used: u64| limits.staging_bytes.saturating_sub(used).min(largest);
-        // Every idle buffer is too small. Replace them before settling for
-        // a smaller one.
+        // Release undersized idle buffers to make room for the preferred allocation.
         let want = slot_size(len, limits, room(0));
         while room(self.staging) < want && !self.free.is_empty() {
             self.release(0);
@@ -710,9 +739,9 @@ impl Loads {
         })
     }
 
-    /// Copy finished pieces into their reserved ranges. Call after the ranges
-    /// have settled for this frame and before collecting draws. Returns the
-    /// field bytes of failed mips, whose ranges have been given up.
+    /// Submit copies after GPU ranges are fixed for the frame and before choosing
+    /// draws. Make complete levels available and return the number of GPU bytes
+    /// released by failed loads.
     pub fn publish(
         &mut self,
         buffers: &mut HashMap<Key, Resident>,
@@ -742,7 +771,8 @@ impl Loads {
                 .filter(|(p, o)| matches!(o, Outcome::Ready(_)) && live(buffers, p))
                 .map(|(p, _)| p.piece.decoded as usize)
                 .sum::<usize>();
-            // Failed and cancelled work costs nothing, so it never waits.
+            // Process jobs with no live copies even when the upload budget is
+            // exhausted.
             if bytes > 0 && !turn.admits(bytes, stats.uploaded_bytes) {
                 self.ready.push_back(done);
                 continue;
@@ -776,7 +806,8 @@ impl Loads {
                             let time = load.started.elapsed().as_micros() as u64;
                             self.stats.max_level_us = self.stats.max_level_us.max(time);
                             self.stats.published_levels += 1;
-                            // From here on they count as `cut_bytes`.
+                            // Transfer cut data from temporary workspace to the
+                            // resident `cut_bytes` total.
                             resident.cuts = ready.cuts.map(|(cuts, _)| Arc::new(cuts));
                             resident.load = None;
                             self.faults.remove(&part.key);
@@ -805,7 +836,7 @@ impl Loads {
                             released += r.buffer.size as usize;
                         }
                     }
-                    // The flag is set only after the request was dropped.
+                    // Cancellation follows removal of the corresponding load.
                     Outcome::Cancelled => self.stats.stale_pieces += 1,
                 }
             }
@@ -827,8 +858,8 @@ impl Loads {
         if let Some(e) = encoder {
             queue.submit([e.finish()]);
         }
-        // Mapping resolves only after the submission above has finished, so
-        // a buffer can never be overwritten under a pending copy.
+        // A buffer can be mapped for writing again only after the GPU finishes
+        // reading it.
         for slot in copied {
             self.mapping += 1;
             let tx = self.tx.clone();
@@ -845,7 +876,8 @@ impl Loads {
         released
     }
 
-    /// Start as many decodes as the budgets allow, in admission order.
+    /// Schedule waiting requests in order while job slots and memory remain
+    /// available.
     pub fn dispatch(
         &mut self,
         buffers: &mut HashMap<Key, Resident>,
@@ -918,11 +950,12 @@ impl Loads {
         }
     }
 
+    /// Refresh memory and load counts for the current frame.
     pub fn snapshot(&mut self, buffers: &HashMap<Key, Resident>) -> VoxletStreamStats {
         self.stats.active_jobs = self.jobs;
         self.stats.staging_bytes = self.staging;
         self.stats.compressed_bytes = self.stored;
-        // Work that was already running when the counters were reset.
+        // Include allocations that survived a counter reset in the new peaks.
         let s = &mut self.stats;
         s.peak_staging_bytes = s.peak_staging_bytes.max(self.staging);
         s.peak_compressed_bytes = s.peak_compressed_bytes.max(self.stored);
@@ -1021,7 +1054,7 @@ mod tests {
             assert!(piece(d, 0, next, room, true).is_none());
         }
         assert!(piece(d, 0, 0, Room { batch: 255, ..ALL }, false).is_none());
-        // Only the batch size gives way, even for the first chunk of a job.
+        // Even a job's first chunk must fit both hard limits.
         for first in [false, true] {
             for room in [
                 Room {
@@ -1062,7 +1095,7 @@ mod tests {
         }
         let both = plan([(key(0), a, 0), (key(1), b, 0)].into_iter(), ALL);
         assert_eq!(both.len(), 2);
-        // Totals never exceed a hard limit, whatever is requested.
+        // Check the combined allocations against each hard limit.
         for staging in (0..6000).step_by(236) {
             let room = Room {
                 staging,
@@ -1082,7 +1115,7 @@ mod tests {
         let base = VoxletStreaming::default();
         assert_eq!(slot_size(4, base, base.staging_bytes), 1 << 20);
         assert_eq!(slot_size(3 << 20, base, base.staging_bytes), 3 << 20);
-        // Small and unaligned limits are not rounded up.
+        // Respect the exact byte limit even below the usual alignment.
         for limit in [0, 3, 4, 42_148, 65_535, 65_537, 100_003, u64::MAX] {
             for batch_bytes in [0, 1, 70_000, u64::MAX] {
                 for jobs in [0, 1, 7, usize::MAX] {
@@ -1142,7 +1175,7 @@ mod tests {
             }
         }
         assert!(!loads.over_budget(&asset, 0, exact));
-        // Extreme values must not overflow anywhere.
+        // Check arithmetic near the largest representable sizes.
         let key = (AssetId::default(), 0);
         for n in [0, u64::MAX] {
             let limits = VoxletStreaming {
@@ -1160,7 +1193,7 @@ mod tests {
 
     #[test]
     fn batched_parts_land_at_word_offsets_in_one_mapping() {
-        // Every chunk except the last has a length of 4 modulo 8.
+        // Each nonfinal chunk shifts the next start by four bytes modulo eight.
         let bytes = file(Some(252));
         let asset = open(&bytes);
         let d = asset.directory().unwrap();
@@ -1200,7 +1233,7 @@ mod tests {
         );
         assert_eq!(decoded, start);
         assert!(slot == expected);
-        // Cut data stays counted until its mip is published.
+        // Keep temporary cut data in the workspace total until publication.
         let cuts: usize = parts
             .iter()
             .filter_map(|(_, o)| match o {
@@ -1233,7 +1266,8 @@ mod tests {
         let mut outer = Decoder::new(&gauge);
         let mut one = 0;
         decode_parts(&mut outer, &chunk, &frame, |_| {
-            // The window of this decoder exists before its first output.
+            // The first output callback should already account for the decoder's
+            // history.
             one = gauge.read().0;
             assert!(one > raw.len() as u64);
             let mut inner = Decoder::new(&gauge);
@@ -1273,7 +1307,7 @@ mod tests {
                         })
                         .unwrap();
                     assert_eq!(out.len() as u64, p.decoded);
-                    // Includes the cut data after the final chunk.
+                    // Count the final field chunk and its cut data in the same read.
                     for i in [0, source.len() / 2, source.len() - 1] {
                         let mut bad = source.to_vec();
                         bad[i] ^= 1;
@@ -1306,7 +1340,7 @@ mod tests {
             let check = FieldCheck::new(d.levels()[level], d.layout());
             (part(asset, level, p, check), None)
         };
-        // Coarser mips are requested first and stored first.
+        // Request coarser levels first to match the file order.
         let parts = [part(&a, 1), part(&a, 0), part(&b, 1), part(&b, 1)];
         let (end, range) = run_end(&parts, 0);
         assert_eq!(end, 2);
@@ -1360,7 +1394,7 @@ mod tests {
             until: 5,
             permanent: false,
         };
-        // The frame counter may wrap while a retry is pending.
+        // Check retry timing across frame counter wraparound.
         assert!(fault.blocks(&a, u32::MAX));
         assert!(fault.blocks(&a, 4) && !fault.blocks(&a, 5));
         assert!(!fault.blocks(&b, 4));
@@ -1398,7 +1432,7 @@ mod tests {
         drop(held);
     }
 
-    /// Counts wake-ups, to poll a future by hand.
+    /// Count wake-ups while polling the future manually.
     #[derive(Default)]
     struct Count(std::sync::atomic::AtomicUsize);
     impl std::task::Wake for Count {
@@ -1415,14 +1449,14 @@ mod tests {
         let cancels: [Arc<Cancel>; 2] = default();
         let mut wait = Box::pin(unless_cancelled(std::future::pending::<u8>(), &cancels));
         assert!(wait.as_mut().poll(&mut cx).is_pending());
-        // One of two mips still needs the bytes.
+        // Keep the shared read alive for the remaining level.
         cancels[1].set();
         assert_eq!(woken.0.load(Ordering::SeqCst), 1);
         assert!(wait.as_mut().poll(&mut cx).is_pending());
         cancels[0].set();
         assert_eq!(woken.0.load(Ordering::SeqCst), 2);
         assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(None));
-        // Bytes that have arrived are used whatever was cancelled.
+        // A completed read wins a race with cancellation.
         let mut done = Box::pin(unless_cancelled(std::future::ready(7), &cancels));
         assert_eq!(done.as_mut().poll(&mut cx), Poll::Ready(Some(7)));
     }
@@ -1434,15 +1468,16 @@ mod tests {
             overdue: held >= HELD_FRAMES,
             blocked: false,
         };
-        // Within the budget, or alone in the frame, a job never waits.
+        // With uploads enabled, accept a job that fits or is the frame's first
+        // upload.
         assert!(turn(0).admits(40, 60) && turn(0).admits(400, 0));
         assert!(!turn(0).admits(41, 60) && !turn(HELD_FRAMES - 1).admits(41, 60));
-        // An overdue one goes ahead, but only one, and the rest keep order.
+        // Allow one overdue copy through and preserve the remaining queue order.
         let mut late = turn(HELD_FRAMES);
         assert!(late.admits(41, 60));
         assert!(!late.admits(41, 101));
         assert!(!late.admits(1, 0));
-        // Zero turns uploads off, however long a job has waited.
+        // A zero budget prevents uploads even after the waiting threshold.
         assert!(
             !Turn {
                 limit: 0,

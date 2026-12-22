@@ -1,25 +1,17 @@
-//! Experimental range-readable container of final GPU records (issue #17).
+//! Read a voxel asset one level of detail (mip) at a time. The coarsest mip provides
+//! a fallback while finer detail loads. This experimental format is separate from v3.
 //!
-//! The version, codec and chunk policy are open. Nothing here changes v3.
+//! Read [`HEADER_BYTES`] first. [`head_len`] tells you how much of the file to fetch
+//! for the directory and fallback together. The directory lists levels from finest to
+//! coarsest. The data follows in reverse order so the fallback comes first.
 //!
-//! ```text
-//! 64-byte header | mip entries, finest first | chunk entries, disk order
-//! coarsest field | next finer field, its cut data | ... | finest field, its cut data
-//! ```
+//! Each level contains a GPU-ready field split into independently readable chunks.
+//! Offsets are relative to the start of that field. Each finer level also has a
+//! separate chunk describing where its coarser neighbour can replace it.
 //!
-//! The header states how many bytes hold the directory plus the coarsest mip,
-//! so a reader needs one short read and one range read for a usable fallback.
-//! Offsets inside a field are relative to that mip, as in [`Plan::encode`].
-//! Cut data never shares a chunk with a field. Field chunks can therefore be
-//! decoded straight into a buffer that is copied verbatim to the GPU.
-//!
-//! Checksums cover the *stored* bytes. They are verified before decompression
-//! and never need to read back a write-combined upload buffer. They detect
-//! accidental corruption and are not a signature.
-//!
-//! Compression is supplied by the caller. The `zstd` feature adds `frames`.
-//!
-//! [`Plan::encode`]: super::encoding::Plan::encode
+//! Checksums detect accidental damage to stored bytes before decompression. They do
+//! not authenticate the file. Supply your own compression callbacks or enable the
+//! `zstd` feature for the built-in encoder and decoder.
 use super::{
     Error, Fit, Grid, MAX_LEVELS, Result, Voxels, cells_in, cluster_grid,
     encoding::{CONSTANT, Encoding, GROUPS, HALF, NORMALS, Profile},
@@ -31,15 +23,15 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"VOXSTRM\x01";
-/// Read this much first, then call [`head_len`].
+/// Number of bytes to read from the start of the file for [`head_len`].
 pub const HEADER_BYTES: usize = 64;
 const LEVEL_BYTES: usize = 17 * 4;
 const CHUNK_BYTES: usize = 6 * 4;
 const CRC_AT: usize = 56;
-/// Bounds the directory allocation at under 1.6 MB.
+/// Maximum number of chunks per file. This keeps the directory under 1.6 MB.
 pub const MAX_CHUNKS: usize = 1 << 16;
 
-// Table k advances a byte through k further zero bytes.
+// Table k includes the effect of k zero bytes after the input byte.
 const CRC_TABLES: [[u32; 256]; 8] = {
     let mut t = [[0; 256]; 8];
     let mut i = 0;
@@ -69,7 +61,7 @@ const CRC_TABLES: [[u32; 256]; 8] = {
     t
 };
 
-/// CRC-32 (IEEE), as used by zip and PNG. Eight bytes per step.
+/// Compute the same IEEE CRC-32 checksum as ZIP and PNG.
 pub fn crc32(bytes: &[u8]) -> u32 {
     let t = &CRC_TABLES;
     let (blocks, tail) = bytes.as_chunks::<8>();
@@ -91,8 +83,8 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     !c
 }
 
-/// Zstandard frames for [`write()`] and [`Chunk::decode_into`]. Reuse one
-/// instance across chunks to keep its workspace.
+/// Encode and decode individual Zstandard frames. Reuse an encoder or decoder across
+/// chunks to avoid allocating a new workspace each time.
 #[cfg(feature = "zstd")]
 pub mod frames {
     use super::{Error, Result};
@@ -101,27 +93,30 @@ pub mod frames {
         zstd_safe::{self, CParameter, DCtx, DParameter, InBuffer, OutBuffer, ResetDirective},
     };
 
-    /// Largest accepted history window, as a power of two. Level 3 uses 2 MiB.
+    /// A 22-bit window limit lets the decoder refer back at most 4 MiB.
     const WINDOW_LOG: u32 = 22;
 
+    /// Compress chunks independently with a reusable Zstandard workspace.
     pub struct Encoder(bulk::Compressor<'static>);
     impl Encoder {
-        /// High levels are limited to the window that [`Decoder`] accepts.
+        /// Choose a Zstandard compression level. High levels use a smaller history
+        /// window to stay within the streaming decoder's 4 MiB limit.
         pub fn new(level: i32) -> Result<Self> {
             let mut context = bulk::Compressor::new(level)?;
-            // Defaults up to level 16 are already within the limit. Leave
-            // them alone, since an explicit value could also widen them.
+            // Keep the smaller default windows through level 16.
             if level > 16 {
                 context.set_parameter(CParameter::WindowLog(WINDOW_LOG))?;
             }
             Ok(Self(context))
         }
+        /// Return one frame in `Some` or propagate the compression error.
+        /// The writer decides whether the frame saves enough space to keep.
         pub fn compress(&mut self, raw: &[u8]) -> Result<Option<Vec<u8>>> {
             Ok(Some(self.0.compress(raw)?))
         }
     }
 
-    // The library would otherwise accept concatenated frames.
+    // Reject extra frames even when the library could decode them together.
     fn check(frame: &[u8], len: usize) -> Result<()> {
         if zstd_safe::find_frame_compressed_size(frame) != Ok(frame.len())
             || !matches!(zstd_safe::get_frame_content_size(frame),
@@ -135,8 +130,11 @@ pub mod frames {
         Error::Invalid("zstd data")
     }
 
+    /// Decode Zstandard chunks one frame at a time, either in full or in pieces.
     pub struct Decoder(DCtx<'static>);
     impl Decoder {
+        /// Allocate a decoder. Returns an error if the workspace cannot be
+        /// created or the history limit cannot be set.
         pub fn new() -> Result<Self> {
             let mut context =
                 DCtx::try_create().ok_or(Error::Invalid("zstd workspace allocation"))?;
@@ -151,18 +149,22 @@ pub mod frames {
                 .map_err(failed)
                 .map(drop)
         }
-        /// Decode exactly one frame that declares exactly `out.len()` bytes.
-        /// The output is the only history window.
+        /// Decode a single frame into `out`, using the output itself as history.
+        /// Reject invalid data, trailing bytes and frames that do not declare exactly
+        /// `out.len()` bytes. Discard the output on error.
         pub fn decompress(&mut self, frame: &[u8], out: &mut [u8]) -> Result<usize> {
             check(frame, out.len())?;
             self.reset()?;
             self.0.decompress(out, frame).map_err(failed)
         }
-        /// Decode one frame of `len` bytes through `scratch`, passing on each
-        /// full scratch buffer and then the rest. The destination is never
-        /// read, so it may be write-only memory. History stays inside the
-        /// workspace and is limited to 4 MiB for any frame size. `sink` also
-        /// receives [`Self::heap_bytes`], which is at its peak by then.
+        /// Decode one frame in order, calling `sink` with each full scratch buffer
+        /// and any final partial buffer. The second argument is the current workspace
+        /// size in bytes (see [`Self::heap_bytes`]). The decoder keeps up to 4 MiB of
+        /// history, so the destination can be write-only.
+        ///
+        /// Provide nonempty `scratch` and a frame declaring `len` decoded bytes.
+        /// Invalid input or a sink error stops decoding. Earlier calls to `sink` may
+        /// already have written data.
         pub fn decompress_parts(
             &mut self,
             frame: &[u8],
@@ -176,7 +178,7 @@ pub mod frames {
             }
             self.reset()?;
             let mut input = InBuffer::around(frame);
-            // Zero once the frame has ended and all output is flushed.
+            // Zero means the decoder has delivered all output for this frame.
             let mut left = 1;
             let mut rest = len;
             while rest > 0 {
@@ -199,7 +201,7 @@ pub mod frames {
                 sink(part, self.0.sizeof())?;
                 rest -= room;
             }
-            // Consume a checksum or an empty last block.
+            // The checksum or a final empty block can follow the last output byte.
             while left != 0 {
                 let before = input.pos;
                 let mut extra = [0u8];
@@ -214,14 +216,14 @@ pub mod frames {
             }
             Ok(())
         }
-        /// Current workspace, including any history window.
+        /// Bytes currently allocated by the decoder, including any history buffer.
         pub fn heap_bytes(&self) -> usize {
             self.0.sizeof()
         }
     }
 }
 
-/// The GPU record format shared by every mip in one file.
+/// How the file stores GPU records. All levels use this layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
     pub encoding: Encoding,
@@ -229,7 +231,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    // File values. Never renumber them, whatever order the enum uses.
+    // These numbers are part of the file format and must stay stable.
     fn tag(self) -> u32 {
         let encoding = match self.encoding {
             Encoding::Original => 0,
@@ -261,28 +263,33 @@ impl Layout {
     }
 }
 
+/// How a chunk is stored in the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Codec {
+    /// Copy the stored bytes directly.
     Raw = 0,
-    /// One complete, independent Zstandard frame.
+    /// Decode this chunk as a single, self-contained Zstandard frame.
     Zstd = 1,
 }
 
-/// An independently readable and decodable range.
+/// A byte range you can read and decode without fetching other chunks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chunk {
-    /// Absolute position in the file.
+    /// Byte offset from the beginning of the file.
     pub offset: u64,
+    /// Number of bytes to read from the file.
     pub stored: u32,
+    /// Number of bytes needed for the output buffer.
     pub decoded: u32,
-    /// CRC-32 of the stored bytes.
+    /// CRC-32 checksum before decompression.
     pub crc: u32,
     pub codec: Codec,
 }
 
 impl Chunk {
-    /// Check the lengths and checksum of the stored bytes.
+    /// Reject a wrong byte count or checksum. For raw chunks the stored and decoded
+    /// lengths must also agree.
     pub fn verify(&self, stored: &[u8]) -> Result<()> {
         if stored.len() != self.stored as usize
             || (self.codec == Codec::Raw && self.stored != self.decoded)
@@ -294,10 +301,10 @@ impl Chunk {
         }
         Ok(())
     }
-    /// Verify the stored bytes, then write exactly `decoded` bytes to `out`.
-    /// `decompress` returns its output length. It must fail rather than
-    /// exceed `out`, and must reject trailing input. On an error `out` may
-    /// be partially written and must not be published.
+    /// Check the chunk and fill `out`, which must be exactly `decoded` bytes long.
+    /// For Zstandard chunks, `decompress` must return the number of bytes written and
+    /// reject excess output or trailing input. A length mismatch, failed check or
+    /// decoder error can leave incomplete output. Discard it on error.
     pub fn decode_into(
         &self,
         stored: &[u8],
@@ -320,16 +327,17 @@ impl Chunk {
     }
 }
 
-/// Everything needed for selection, culling and admission of one mip.
+/// Size, shape and location information for one level of detail.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LevelEntry {
     pub grid: Grid,
     pub fit: Fit,
-    /// Outermost occupied cell faces. `None` for an empty mip.
+    /// Bounds along the outer faces of occupied cells, or `None` if the level is
+    /// empty.
     pub bounds: Option<(Vec3, Vec3)>,
-    /// Occupied cells.
+    /// Number of cells that contain voxel data.
     pub occupied: u32,
-    /// Size of the relocatable GPU field, excluding cut data.
+    /// Bytes needed for the decoded GPU field alone. Cut data is stored separately.
     pub field_bytes: u32,
     field_chunks: u32,
     first_chunk: usize,
@@ -340,20 +348,23 @@ impl LevelEntry {
         self.grid.cells() as usize / 64
     }
 
-    /// Size of the same mip in the v3 record layout.
+    /// Bytes this level would occupy in the original v3 layout.
     pub fn original_bytes(&self) -> usize {
         4 * (self.blocks() * 3 + self.occupied as usize * self.fit.stride())
     }
 
-    /// [`FieldCheck`] for a field that is already contiguous.
+    /// Validate a complete decoded field. Returns an error if its structure, size or
+    /// occupancy disagrees with the expected layout and level. See [`FieldCheck`] for
+    /// incremental validation.
     pub fn check_field(&self, layout: Layout, bytes: &[u8]) -> Result<()> {
         let mut check = FieldCheck::new(*self, layout);
         check.feed(bytes)?;
         check.finish()
     }
 
-    /// Coordinates of every occupied cell in a decoded field of this mip, in
-    /// [`Grid::index`] order. Fails if [`Self::check_field`] would.
+    /// Validate the field with [`Self::check_field`], then return occupied cell
+    /// coordinates in ascending [`Grid::index`] order. Invalid fields return the same
+    /// error as the check.
     pub fn occupied_cells(&self, layout: Layout, field: &[u8]) -> Result<Vec<UVec3>> {
         self.check_field(layout, field)?;
         let word = |i: usize| u32::from_le_bytes(field.as_chunks::<4>().0[i]);
@@ -361,7 +372,7 @@ impl LevelEntry {
         let start = if layout.verbatim() { 0 } else { 4 };
         let dims = self.grid.dims / 4;
 
-        // A flat directory has one row per block.
+        // In a flat directory the block index selects its row directly.
         if start == 0 || word(0) & GROUPS == 0 {
             let blocks = (0..self.blocks()).map(|i| {
                 let [lo, hi, _] = row(start + 3 * i);
@@ -370,8 +381,8 @@ impl LevelEntry {
             return Ok(cells_in(self.grid, blocks));
         }
 
-        // A sparse directory groups up to 4³ blocks. Each group's mask says
-        // which of them have a row, starting at the word in its third entry.
+        // Each sparse group covers up to 4 × 4 × 4 blocks. The first two words mark
+        // blocks with rows. The third points to the first such row.
         let groups = (dims + 3) / 4;
         let mut blocks = vec![];
         for group in 0..groups.element_product() {
@@ -394,31 +405,30 @@ impl LevelEntry {
     }
 }
 
-/// Check every offset the traversal shader follows, before publication.
-///
-/// Feed decoded bytes in field order. Chunks may arrive in different upload
-/// buffers, so nothing ever has to assemble the whole mip. Only the header
-/// and block directory are read back. Material values are not inspected.
+/// Validate a decoded field in pieces before drawing it. Feed the pieces in order and
+/// call [`Self::finish`] after the last one. The check covers the header, directory
+/// offsets and occupancy. It does not inspect material values.
 #[derive(Clone, Copy, Debug)]
 pub struct FieldCheck {
     entry: LevelEntry,
     layout: Layout,
-    // All positions are in words from the start of the field.
+    // Measure positions in 32-bit words from the field's start.
     at: usize,
     header: [u32; 4],
     prefix: usize,
     end: usize,
     row: [u32; 3],
-    // Blocks per axis divided by four, or zero for a flat directory.
+    // Group counts along each axis. A flat directory has no groups.
     groups: UVec3,
-    // Next block row expected by a group.
+    // Word offset where the next group's block rows must begin.
     cursor: usize,
     total: u32,
-    // First two header words of another mip in the same file.
+    // Header words to compare across levels of the same asset.
     sibling: Option<[u32; 2]>,
 }
 
 impl FieldCheck {
+    /// Start checking a single field against its directory entry and file layout.
     pub fn new(entry: LevelEntry, layout: Layout) -> Self {
         let prefix = if layout.verbatim() { 0 } else { 4 };
         Self {
@@ -436,9 +446,9 @@ impl FieldCheck {
         }
     }
 
-    /// Also require the same constant colour and normal format as `field`, a
-    /// checked mip of the same file. A cut can draw cells from two mips and
-    /// reads both properties from the finer one.
+    /// Compare the constant colour and normal format with a previously checked level
+    /// from the same file. This check applies to fields with headers. When two levels
+    /// appear together they share these settings.
     pub fn matching(self, field: &[u8]) -> Self {
         let words = field.as_chunks::<4>().0;
         let sibling = match words {
@@ -448,6 +458,9 @@ impl FieldCheck {
         Self { sibling, ..self }
     }
 
+    /// Supply the next piece in field order. Each piece must contain whole four-byte
+    /// words. Misaligned input, excess bytes and invalid headers or directory entries
+    /// return errors.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
         let (words, tail) = bytes.as_chunks::<4>();
         if !tail.is_empty() || self.at + words.len() > self.entry.field_bytes as usize / 4 {
@@ -477,7 +490,8 @@ impl FieldCheck {
         Ok(())
     }
 
-    /// Call once after the last byte. Only then may the mip be drawn.
+    /// Complete validation after the last piece. A missing byte, incorrect size or
+    /// wrong occupied cell count makes the field unsafe to draw and returns an error.
     pub fn finish(self) -> Result<()> {
         let words = self.entry.field_bytes as usize / 4;
         if self.at != words || words < self.end {
@@ -551,7 +565,7 @@ impl FieldCheck {
         let n = lo.count_ones() + hi.count_ones();
         let count = self.groups.element_product();
         if count == 0 {
-            // Flat directories store the running rank of each block.
+            // Each flat row records how many occupied cells precede its block.
             if value != self.total {
                 return Err(Error::Invalid("field block offset"));
             }
@@ -581,17 +595,19 @@ impl FieldCheck {
                 .checked_add(n)
                 .is_none_or(|last| last > self.entry.occupied)
         {
-            // Ranks follow the global block order, not the group order.
+            // Sparse rows arrive in group order, so check each range against the
+            // total cell count.
             return Err(Error::Invalid("field block"));
         }
-        // At most 64 per block, and blocks are bounded by the grid.
+        // Each grid block contributes at most 64 occupied cells.
         self.total += n;
         Ok(())
     }
 }
 
-/// Per-region substitution data between a mip and its parent. Together with a
-/// tolerance this is enough to build a cut table without either field.
+/// Describe where the next coarser level (the parent) can replace this level. The
+/// error and occupancy of each region let you choose a level for it without loading
+/// either field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cuts {
     pub errors: Vec<f32>,
@@ -639,7 +655,9 @@ impl Cuts {
     pub fn heap_bytes(&self) -> usize {
         4 * (self.errors.capacity() + self.occupied.capacity())
     }
-    /// Whether any (fine, parent) cell exists in this region.
+    /// Return two flags indicating whether the region contains occupied cells in the
+    /// fine level and in its parent, respectively. Use a region index below
+    /// `errors.len()`. An index beyond the occupancy storage panics.
     pub fn occupied(&self, region: usize) -> (bool, bool) {
         let bits = self.occupied[region / 16] >> (region % 16 * 2);
         (bits & 1 != 0, bits & 2 != 0)
@@ -672,13 +690,14 @@ impl Cuts {
     }
 }
 
-/// Validated metadata for one file.
+/// The checked list of levels and chunk locations in one file. Individual chunks
+/// still need verification when read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Directory {
     source: [u8; 32],
     layout: Layout,
     levels: Vec<LevelEntry>,
-    // Disk order, coarsest mip first. Cut data follows its fine field.
+    // Chunks start with the fallback. Each finer field precedes its cut data.
     chunks: Vec<Chunk>,
 }
 
@@ -703,8 +722,9 @@ fn counts(header: &[u8; HEADER_BYTES]) -> Result<(usize, usize)> {
     Ok((levels, chunks))
 }
 
-/// Bytes from the start of the file through the coarsest mip. This comes from
-/// an unverified header, so compare it with a budget before allocating.
+/// Return the length of the file prefix containing the directory and fallback.
+/// Invalid format identifiers or counts return an error. The header checksum has yet
+/// to be verified, so check the length against your budget before allocating.
 pub fn head_len(header: &[u8; HEADER_BYTES]) -> Result<u64> {
     let (levels, chunks) = counts(header)?;
     Ok(directory_len(levels, chunks) as u64 + u64::from(header_word(header, 3)))
@@ -717,36 +737,41 @@ impl Directory {
     pub fn layout(&self) -> Layout {
         self.layout
     }
-    /// Finest to coarsest, as in [`Voxels::levels`].
+    /// Levels in the same order as [`Voxels::levels`], starting with the finest.
     pub fn levels(&self) -> &[LevelEntry] {
         &self.levels
     }
-    /// Concatenated decoded chunks form the GPU field of this mip.
+    /// Decode these chunks in order to reconstruct the level's GPU field. Panics if
+    /// `level` is out of range.
     pub fn field_chunks(&self, level: usize) -> &[Chunk] {
         let l = &self.levels[level];
         &self.chunks[l.first_chunk..l.first_chunk + l.field_chunks as usize]
     }
-    /// Separate CPU-side data for substituting the parent of this mip.
+    /// Find the chunk describing where the parent can replace this level. Returns
+    /// `None` for the coarsest level. Panics if `level` is out of range.
     pub fn cut_chunk(&self, level: usize) -> Option<&Chunk> {
         let l = &self.levels[level];
         (level + 1 < self.levels.len())
             .then(|| &self.chunks[l.first_chunk + l.field_chunks as usize])
     }
-    /// One contiguous file range covering the field of this mip.
+    /// File byte range for the entire stored field, excluding cut data. Panics if
+    /// `level` is out of range.
     pub fn field_range(&self, level: usize) -> Range<u64> {
         let chunks = self.field_chunks(level);
         let last = chunks[chunks.len() - 1];
         chunks[0].offset..last.offset + u64::from(last.stored)
     }
-    /// Decode the bytes of [`Self::cut_chunk`]. `level` must have a parent.
+    /// Parse the decoded bytes of [`Self::cut_chunk`]. Returns an error for a
+    /// level without a parent, a wrong byte count or a negative or nonfinite
+    /// error score.
     pub fn decode_cuts(&self, level: usize, bytes: &[u8]) -> Result<Cuts> {
-        let parent = self
-            .levels
-            .get(level + 1)
+        let parent = level
+            .checked_add(1)
+            .and_then(|parent| self.levels.get(parent))
             .ok_or(Error::Invalid("mip has no parent"))?;
         Cuts::decode(parent.blocks(), bytes)
     }
-    /// Heap capacity of the metadata, excluding allocator overhead.
+    /// Bytes reserved for level and chunk metadata, excluding allocator overhead.
     pub fn heap_bytes(&self) -> usize {
         self.levels.capacity() * size_of::<LevelEntry>()
             + self.chunks.capacity() * size_of::<Chunk>()
@@ -754,7 +779,8 @@ impl Directory {
     pub fn directory_len(&self) -> usize {
         directory_len(self.levels.len(), self.chunks.len())
     }
-    /// End of the coarsest mip. Reading `0..head_len` gives the fallback.
+    /// Length in bytes of the file prefix containing the directory and the entire
+    /// fallback field.
     pub fn head_len(&self) -> u64 {
         self.field_range(self.levels.len() - 1).end
     }
@@ -781,7 +807,7 @@ impl Directory {
             self.chunks.len() as u32,
             self.layout.tag(),
             fallback,
-            0, // checksum, filled in below
+            0, // Reserve this word for the directory checksum.
             0,
         ]);
         for l in &self.levels {
@@ -812,7 +838,9 @@ impl Directory {
         out
     }
 
-    /// Accepts a prefix of the file holding at least the whole directory.
+    /// Parse and check the directory at the start of `bytes`. The entire directory
+    /// must be present. Truncated or inconsistent metadata and checksum mismatches
+    /// return an error. Field data may follow.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let header = bytes
             .first_chunk::<HEADER_BYTES>()
@@ -833,7 +861,7 @@ impl Directory {
         source.copy_from_slice(&header[8..40]);
         let layout = Layout::from_tag(header_word(header, 2))?;
 
-        // The exact length was checked above, so fixed-size records cannot run out.
+        // The length check covers every fixed-size entry below.
         let words: Vec<u32> = head[HEADER_BYTES..]
             .as_chunks::<4>()
             .0
@@ -896,8 +924,7 @@ impl Directory {
             });
         }
 
-        // Contiguous ranges in one fixed order leave no room for overlaps,
-        // gaps or offsets back into the directory.
+        // Each chunk must begin exactly where the directory or previous chunk ends.
         let mut end = directory_len(level_count, chunk_count) as u64;
         for c in &chunks {
             if c.offset != end
@@ -914,7 +941,7 @@ impl Directory {
         for k in (0..level_count).rev() {
             let regions = levels.get(k + 1).map(LevelEntry::blocks);
             let l = &mut levels[k];
-            // Admission relies on this bound, even for a file with a valid checksum.
+            // Bound the decoded allocation independently of the checksum.
             let most = 4 * (4 + l.blocks() as u64 * 3 + u64::from(l.occupied) * 6);
             let fields = next
                 .checked_add(l.field_chunks as usize)
@@ -953,14 +980,14 @@ impl Directory {
     }
 }
 
-/// Packaging policy. Experimental until the streaming measurements are in.
+/// Experimental settings for the layout, chunk size and fallback compression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub layout: Layout,
-    /// Decoded bytes per field chunk. `None` keeps a whole mip together.
+    /// Maximum decoded bytes per field chunk. Use a positive multiple of four or
+    /// `None` for one chunk per field.
     pub chunk_bytes: Option<u32>,
-    /// Leave the coarsest mip uncompressed. Clear it for the fully
-    /// compressed control.
+    /// Skip compression for the coarsest level so it can be copied directly.
     pub raw_fallback: bool,
 }
 impl Default for Options {
@@ -976,12 +1003,17 @@ impl Default for Options {
     }
 }
 
-/// Package an asset. `compress` returns one Zstandard frame, or `None` to
-/// keep a chunk raw. A frame that saves nothing is also stored raw.
+/// Write the asset and return its directory. Have `compress` return one Zstandard
+/// frame or `None` to store the original bytes. A frame is kept only if it saves
+/// space.
 ///
-/// Readers accept only a frame that declares its decompressed size and uses a
-/// window of at most 4 MiB. This function does not check either. The `zstd`
-/// feature's `frames::Encoder` always meets both.
+/// For streaming, frames must declare their decoded size and use at most 4 MiB of
+/// history. The writer does not verify these requirements. The built-in
+/// `frames::Encoder` meets both with the `zstd` feature enabled.
+///
+/// Invalid chunk sizes, too many chunks, unrepresentable sizes and directory
+/// validation failures return errors. Compression and I/O errors propagate to the
+/// caller.
 pub fn write(
     data: &Voxels,
     options: Options,
@@ -998,8 +1030,7 @@ pub fn write(
     let Layout { encoding, sparse } = options.layout;
     let profile = Profile::new(data);
     let last = data.levels().len() - 1;
-    // Sizes are known before encoding. Refuse a file the reader would refuse
-    // before compressing any of it.
+    // Count one cut chunk per finer level plus all field chunks before compressing.
     let mut count = last;
     for (k, l) in data.levels().iter().enumerate() {
         let bytes = profile.plan(l, k, encoding, sparse).byte_len();
@@ -1066,15 +1097,15 @@ pub fn write(
         chunks,
     }
     .encode();
-    // Never emit a file the reader would refuse.
+    // Validate the directory before writing any bytes.
     let directory = Directory::decode(&bytes)?;
     out.write_all(&bytes)?;
     out.write_all(&payload)?;
     Ok(directory)
 }
 
-/// Blocking range reader for tools and tests. Holds the stored head only.
-/// A runtime can use [`Directory`] and [`Chunk::decode_into`] directly.
+/// A blocking reader that caches the directory and stored fallback. It reads finer
+/// levels on demand from a seekable source.
 pub struct Archive<R> {
     reader: R,
     directory: Directory,
@@ -1084,10 +1115,10 @@ pub struct Archive<R> {
 }
 
 impl<R: Read + Seek> Archive<R> {
-    /// Read the directory and coarsest mip, and nothing after them. `limit`
-    /// is the largest single allocation made for this file. It applies to
-    /// this read, to each stored chunk and to decoded cut data. Decoded
-    /// fields go to a buffer of the caller.
+    /// Read and check the directory and cache the coarsest level. Opening fails on
+    /// I/O errors, invalid metadata or a prefix larger than `limit` bytes. The same
+    /// limit applies separately to each stored chunk and each decoded cut table on
+    /// later reads. You supply the decoded field buffer.
     pub fn open(mut reader: R, limit: usize) -> Result<Self> {
         let mut header = [0; HEADER_BYTES];
         reader.seek(SeekFrom::Start(0))?;
@@ -1114,8 +1145,11 @@ impl<R: Read + Seek> Archive<R> {
         self.bytes_read
     }
 
-    /// Decode a field into `out` in its final GPU layout and check it. The
-    /// coarsest mip needs no further I/O. Do not publish `out` after an error.
+    /// Fill `out` with a validated GPU field. Its length must equal
+    /// [`LevelEntry::field_bytes`]. The fallback needs no further reads.
+    /// Invalid levels, size mismatches and budget overruns return errors, as do
+    /// failed reads, decoding or validation. Discard `out` on error. See
+    /// [`Chunk::decode_into`] for the decoder contract.
     pub fn read_field(
         &mut self,
         level: usize,
@@ -1140,7 +1174,9 @@ impl<R: Read + Seek> Archive<R> {
         entry.check_field(self.directory.layout, out)
     }
 
-    /// `None` for the coarsest mip, which has no parent.
+    /// Read the level's regional substitution data. The coarsest level has no parent
+    /// and returns `None`. Invalid levels, budget overruns, read errors and invalid
+    /// data return errors. Use the decoder contract in [`Chunk::decode_into`].
     pub fn read_cuts(
         &mut self,
         level: usize,
@@ -1233,7 +1269,7 @@ mod tests {
         .unwrap()
     }
 
-    // Stand-in codec. Word runs exercise sizes and errors without a dependency.
+    // Repeated words give predictable compressed sizes without requiring Zstandard.
     fn squeeze(raw: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut out = Vec::new();
         for run in raw.as_chunks::<4>().0.chunk_by(|a, b| a == b) {
@@ -1273,7 +1309,7 @@ mod tests {
     fn checksum_matches_the_standard_vector() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         assert_eq!(crc32(b""), 0);
-        // Every split between the eight-byte loop and the tail.
+        // Cover each possible tail length after the eight-byte checksum loop.
         let bytes: Vec<u8> = (0..67u32).map(|i| (i * 37 + 11) as u8).collect();
         for n in 0..bytes.len() {
             let simple = !bytes[..n].iter().fold(!0u32, |c, &b| {
@@ -1343,7 +1379,8 @@ mod tests {
         let mut out = vec![0; source.len()];
         assert_eq!(decoder.decompress(&frame, &mut out).unwrap(), 4096);
         assert_eq!(out, source);
-        // Reject wrong sizes, truncation, trailing data and a second frame.
+        // Reject incomplete, misreported and concatenated frames, including any
+        // trailing bytes.
         assert!(decoder.decompress(&frame, &mut out[..4095]).is_err());
         assert!(decoder.decompress(&frame, &mut vec![0; 4097]).is_err());
         for n in 0..frame.len() {
@@ -1359,7 +1396,7 @@ mod tests {
                 .decompress(&[&frame[..], &frame[..]].concat(), &mut vec![0; 8192])
                 .is_err()
         );
-        // A failure must not poison the next chunk.
+        // Reuse the decoder immediately after a failed chunk.
         assert_eq!(decoder.decompress(&frame, &mut out).unwrap(), 4096);
     }
 
@@ -1373,7 +1410,7 @@ mod tests {
             let mut most = 0;
             decoder.decompress_parts(frame, len, &mut vec![0; room], |part, heap| {
                 assert!(part.len() == room || out.len() + part.len() == len);
-                // The first call must already see the full workspace.
+                // Check workspace accounting on the first output callback.
                 assert!(heap > 0 && (most == 0 || heap == most));
                 most = heap;
                 out.extend_from_slice(part);
@@ -1393,7 +1430,7 @@ mod tests {
             assert!(run(&frame[..n], 4096, 1024).is_err());
         }
         assert!(run(&[&frame[..], &frame[..]].concat(), 8192, 1024).is_err());
-        // Stopping early must not poison the next frame.
+        // A sink error must leave the decoder reusable.
         let mut stopped = frames::Decoder::new().unwrap();
         let stop = |_: &[u8], _| Err(Error::Invalid("stop"));
         assert!(
@@ -1411,7 +1448,7 @@ mod tests {
             .unwrap();
         assert_eq!(again, source);
 
-        // The workspace holds the window, not the whole mip.
+        // Memory use should track the history window even for a much larger field.
         let large: Vec<u8> = (0..4u32 << 20)
             .flat_map(|i| (i.wrapping_mul(2654435761) >> 20).to_le_bytes())
             .collect();
@@ -1423,7 +1460,7 @@ mod tests {
     #[cfg(feature = "zstd")]
     #[test]
     fn every_level_stays_within_the_accepted_window() {
-        // Larger than the limit, so an uncapped window would be declared.
+        // Use enough input to expose an uncapped history window.
         let source: Vec<u8> = (0..5u32 << 18)
             .flat_map(|i| (i >> 9).to_le_bytes())
             .collect();
@@ -1539,6 +1576,9 @@ mod tests {
                                 let cuts = a.read_cuts(k, expand).unwrap();
                                 assert_eq!(cuts, Cuts::new(&data, k));
                             }
+                            for orphan in [2, 3, usize::MAX] {
+                                assert!(dir.decode_cuts(orphan, &[]).is_err());
+                            }
                             if raw_fallback {
                                 assert!(dir.field_chunks(2).iter().all(|c| c.codec == Codec::Raw));
                             }
@@ -1555,7 +1595,7 @@ mod tests {
         for k in 0..2 {
             let cuts = Cuts::new(&data, k).unwrap();
             let (fine, parent) = (&data.levels()[k], &data.levels()[k + 1]);
-            // A region spans one 4³ parent block, or 8³ fine cells.
+            // One region covers four parent cells or eight fine cells on each axis.
             for region in 0..cuts.errors.len() {
                 let base = parent.grid().coords(region as u32 * 64);
                 let any = |l: &Level, base: UVec3, n: u32| {
@@ -1606,7 +1646,7 @@ mod tests {
         assert_eq!(a.bytes_read(), limit);
         assert!(matches!(field(&mut a, 1), Err(Error::Io(_))));
         assert!(matches!(field(&mut a, 0), Err(Error::Io(_))));
-        // The stall is not sticky. Refinement continues with the same archive.
+        // Resume finer reads on the same archive once the source responds.
         a.reader.limit = u64::MAX;
         field(&mut a, 1).unwrap();
         field(&mut a, 0).unwrap();
@@ -1660,8 +1700,8 @@ mod tests {
             edit(&mut bad);
             let decoded = Directory::decode(&bad.encode());
             if i == 5 {
-                // An incompressible frame is legal metadata. The decoder
-                // still has to produce exactly the declared bytes.
+                // The directory can describe a frame with no size savings. Its
+                // decoded length must still match.
                 let c = decoded.unwrap().chunks[0];
                 let stored = &file[c.offset as usize..][..c.stored as usize];
                 let mut out = vec![0; c.decoded as usize];
@@ -1688,8 +1728,8 @@ mod tests {
                 let entry = dir.levels()[0];
                 let check = |bytes: &[u8]| entry.check_field(options.layout, bytes);
                 check(&good).unwrap();
-                // Another mip of the same file agrees. A changed colour or
-                // normal format in it does not.
+                // Accept compatible levels and reject mismatched colour or normal
+                // settings.
                 if !options.layout.verbatim() {
                     let same = |sibling: &[u8]| {
                         let mut check = FieldCheck::new(entry, options.layout).matching(sibling);
@@ -1709,7 +1749,7 @@ mod tests {
                     }
                 }
                 assert!(check(&good[..good.len() - 4]).is_err());
-                // Break the first directory rank or group pointer.
+                // Corrupt the first block offset or sparse group pointer.
                 let prefix = if options.layout.verbatim() { 0 } else { 4 };
                 let mut bad = good.clone();
                 bad[(prefix + 2) * 4 + 3] = 0x7f;
@@ -1736,7 +1776,7 @@ mod tests {
         }
         assert!(c.decode_into(&[1; 4], &mut out, |_, _| Ok(8)).is_ok());
         assert!(c.decode_into(&[1; 4], &mut out[..4], |_, _| Ok(4)).is_err());
-        // Callers can build a raw chunk whose lengths disagree.
+        // A manually constructed raw chunk can claim two different sizes.
         let c = Chunk {
             codec: Codec::Raw,
             ..c

@@ -49,12 +49,12 @@ pub fn record(level: &Level, shape: Shape) -> Option<Vec<[u32; 2]>> {
     record_cells(level.grid(), &level.occupied_cells(), shape)
 }
 
-/// Build the same bounds as [`record`] from a list of occupied cells in `grid`.
-/// Use this when no decoded level is available, as with streamed fields.
+/// Build bounds from occupied cell coordinates in `grid` using the same format as
+/// [`record`]. Returns `None` for an empty list.
 ///
 /// # Panics
 ///
-/// Panics if `shape.slabs` exceeds [`MAX_SLABS`].
+/// Panics when `shape.slabs` is greater than [`MAX_SLABS`].
 pub fn record_cells(grid: Grid, cells: &[UVec3], shape: Shape) -> Option<Vec<[u32; 2]>> {
     assert!(shape.slabs <= MAX_SLABS, "too many slabs");
     let (lo, hi) = extent(cells.iter().copied())?;

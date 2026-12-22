@@ -1,6 +1,6 @@
 //! Cold starts, cuts between viewpoints and a temporary budget reduction.
-//! No frame timers unless --stream-timing asks for them. Poll on each frame so
-//! the deltas describe one frame in flight.
+//! Wait for the GPU after each frame so each change in the counters covers one frame.
+//! Use `--stream-timing` to record elapsed times.
 use super::*;
 use bevy::render::renderer::RenderDevice;
 use std::{
@@ -9,9 +9,9 @@ use std::{
     path::Path,
 };
 
-/// Streamed runs append their transfer counters and fail on any fault or
-/// exceeded budget. Finer mips arrive in wall time, so their frame numbers
-/// vary between runs. Times are only taken and written if `timed`.
+/// Write one row per frame. Streaming adds transfer counters and fails the run on a
+/// streaming fault or a hard budget violation. Read completion can vary between runs.
+/// Enable `timed` to include elapsed times.
 pub(super) fn run(app: &mut App, path: &Path, streamed: bool, timed: bool) -> Result<()> {
     let d = app.world().resource::<RenderDevice>().clone();
     let mut csv = BufWriter::new(File::create(path)?);
