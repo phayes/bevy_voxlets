@@ -118,8 +118,8 @@ fn round_trip_and_reject_corrupt_assets() {
     );
 }
 
-/// Opens the GPU chosen by `WGPU_BACKEND` and `WGPU_ADAPTER_NAME`, or the
-/// default one if they are unset. Panics if no GPU has the requested name.
+/// Uses the default GPU for tests. Set `WGPU_BACKEND` to choose a graphics API
+/// or `WGPU_ADAPTER_NAME` to select a GPU by name. An unmatched name fails the test.
 #[cfg(feature = "gpu")]
 fn open_gpu() -> (wgpu::Device, wgpu::Queue) {
     let options = wgpu::InstanceDescriptor::new_without_display_handle_from_env();

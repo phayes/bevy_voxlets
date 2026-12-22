@@ -187,12 +187,12 @@ fn rate(n:u32,total:u32)->f32 {
     if n==0u {return 0.;}
     return -log(max(f32(total-n),0.5)/f32(total))/cfg.edge;
 }
-// WGSL lets each GPU choose how to round half floats. Round to the nearest
-// one first, with ties to even, so that every GPU stores the same bits.
+// For consistent results across GPUs, round each value to the nearest 16-bit
+// float before packing. Halfway cases go to the value whose last bit is 0.
 fn pack_nearest(v:vec2f)->u32 {
     let bits=bitcast<vec2u>(v);
     let normal=bitcast<vec2f>((bits+0xfffu+((bits>>vec2u(13u))&vec2u(1u)))&vec2u(0xffffe000u));
-    // Below 2^-14, half floats are evenly spaced 2^-24 apart.
+    // Near zero, 16-bit floats are 2^-24 apart. Scale each step to 1 for rounding.
     let small=round(v*16777216.)/16777216.;
     return pack2x16float(select(normal,small,abs(v)<vec2f(0.00006103515625)));
 }
@@ -240,8 +240,8 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
         let reversed=(i%trials)%2u!=0u;
         let u=(f32(i%cfg.samples)+jitter(key))/f32(cfg.samples);
         let v=(f32(i%trials/cfg.samples)+jitter(key^0x71ad81d1u))/f32(cfg.samples);
-        // Direct3D's FXC compiler cannot assign to a vector component chosen
-        // by a variable, such as d[axis]. Select whole vectors instead.
+        // Build the ray's direction and starting point as whole vectors because
+        // Direct3D's FXC compiler rejects writes like d[axis] when the axis varies.
         let along=vec3u(0u,1u,2u)==vec3u(axis);
         let next=vec3u(0u,1u,2u)==vec3u((axis+1u)%3u);
         let d=select(vec3f(0.),vec3f(select(1.,-1.,reversed)),along);
