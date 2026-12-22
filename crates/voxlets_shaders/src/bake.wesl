@@ -187,6 +187,15 @@ fn rate(n:u32,total:u32)->f32 {
     if n==0u {return 0.;}
     return -log(max(f32(total-n),0.5)/f32(total))/cfg.edge;
 }
+// WGSL lets each GPU choose how to round half floats. Round to the nearest
+// one first, with ties to even, so that every GPU stores the same bits.
+fn pack_nearest(v:vec2f)->u32 {
+    let bits=bitcast<vec2u>(v);
+    let normal=bitcast<vec2f>((bits+0xfffu+((bits>>vec2u(13u))&vec2u(1u)))&vec2u(0xffffe000u));
+    // Below 2^-14, half floats are evenly spaced 2^-24 apart.
+    let small=round(v*16777216.)/16777216.;
+    return pack2x16float(select(normal,small,abs(v)<vec2f(0.00006103515625)));
+}
 fn encode(s:Accum,trials:u32)->Cell {
     var result:Cell;
     if s.weight<=0. {return result;}
@@ -199,9 +208,9 @@ fn encode(s:Accum,trials:u32)->Cell {
     let f=(off.z-c*b)/e;
     let g=sqrt(max(diag.z-c*c-f*f,0.00001));
     result.rgb=pack4x8unorm(vec4f(s.color/s.weight,0.));
-    result.ab=pack2x16float(vec2f(a,b));
-    result.ce=pack2x16float(vec2f(c,e));
-    result.fg=pack2x16float(vec2f(f,g));
+    result.ab=pack_nearest(vec2f(a,b));
+    result.ce=pack_nearest(vec2f(c,e));
+    result.fg=pack_nearest(vec2f(f,g));
     if cfg.directional!=0u {
         var rates:vec3f;
         if s.directional!=0u {
@@ -209,8 +218,8 @@ fn encode(s:Accum,trials:u32)->Cell {
         } else {
             rates=vec3f(rate(s.hits.x+s.hits.y+s.hits.z,trials*3u));
         }
-        result.k=pack2x16float(rates.xy);
-        result.z=pack2x16float(vec2f(rates.z,0.));
+        result.k=pack_nearest(rates.xy);
+        result.z=pack_nearest(vec2f(rates.z,0.));
     } else {
         result.k=bitcast<u32>(rate(s.hits.x+s.hits.y+s.hits.z,trials*3u));
     }
@@ -237,7 +246,8 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
         p[(axis+2u)%3u]=(f32(i%trials/cfg.samples)+jitter(key^0x71ad81d1u))/f32(cfg.samples);
         let hit=trace(lower+p*cfg.edge,d,reversed,group.x*bin_width());
         if hit.weight>0. {
-            sum.hits[axis]+=1u;
+            // Direct3D's FXC compiler rejects sum.hits[axis]+=1u.
+            sum.hits+=vec3u(vec3u(0u,1u,2u)==vec3u(axis));
             sum.directional|=hit.directional;
             sum.weight+=hit.weight;
             sum.color+=hit.color*hit.weight;
