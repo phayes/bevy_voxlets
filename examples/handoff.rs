@@ -1,25 +1,115 @@
 //! An opaque rock and a masked sprig, generated in memory. No downloads required.
+#[path = "common/measure.rs"]
+pub mod measure;
 #[path = "common/objects.rs"]
 mod objects;
 
+use anyhow::Result;
 use bevy::{
     anti_alias::taa::TemporalAntiAliasing,
-    camera::Hdr,
+    app::PluginsState,
+    camera::{Hdr, RenderTarget},
     core_pipeline::prepass::{DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass},
     pbr::DefaultOpaqueRendererMethod,
     prelude::*,
+    render::{RenderPlugin, pipelined_rendering::PipelinedRenderingPlugin, renderer::RenderDevice},
+    window::ExitCondition,
+    winit::WinitPlugin,
 };
 use bevy_voxlets::{VoxletHandoff, VoxletHandoffMode, VoxletsPlugin};
+use clap::Parser;
 use objects::Object;
+use std::path::{Path, PathBuf};
 
-fn main() {
-    App::new()
-        .insert_resource(DefaultOpaqueRendererMethod::deferred())
+const WIDTH: u32 = 1920;
+const HEIGHT: u32 = 1080;
+
+#[derive(Parser)]
+struct Args {
+    /// Save still images to this directory without opening a window, then exit.
+    #[arg(long)]
+    capture: Option<PathBuf>,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let mut app = App::new();
+    app.insert_resource(DefaultOpaqueRendererMethod::deferred())
         .insert_resource(ClearColor(Color::srgb(0.76, 0.84, 0.91)))
-        .add_plugins((DefaultPlugins, VoxletsPlugin))
-        .add_systems(Startup, setup)
+        .add_systems(Startup, setup);
+    if let Some(dir) = args.capture {
+        return capture(app, &dir);
+    }
+    app.add_plugins((DefaultPlugins, VoxletsPlugin))
         .add_systems(Update, controls)
         .run();
+    Ok(())
+}
+
+/// Save the mesh, the voxlets, and two distances of the automatic handoff.
+fn capture(mut app: App, dir: &Path) -> Result<()> {
+    let plugins = DefaultPlugins
+        .set(RenderPlugin {
+            synchronous_pipeline_compilation: true,
+            ..default()
+        })
+        .set(WindowPlugin {
+            primary_window: None,
+            exit_condition: ExitCondition::DontExit,
+            ..default()
+        })
+        .disable::<WinitPlugin>()
+        .disable::<PipelinedRenderingPlugin>();
+    app.add_plugins((plugins, VoxletsPlugin));
+    while app.plugins_state() == PluginsState::Adding {
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+    }
+    app.finish();
+    app.cleanup();
+    app.update();
+
+    // Send the camera's output to an image instead of a window.
+    let world = app.world_mut();
+    let target =
+        Image::new_target_texture(WIDTH, HEIGHT, wgpu::TextureFormat::Rgba8UnormSrgb, None);
+    let target = world.resource_mut::<Assets<Image>>().add(target);
+    let camera = world
+        .query_filtered::<Entity, With<Camera3d>>()
+        .single(world)?;
+    world
+        .entity_mut(camera)
+        .insert(RenderTarget::Image(target.into()));
+
+    std::fs::create_dir_all(dir)?;
+    let device = app.world().resource::<RenderDevice>().clone();
+    let timer = measure::Timer::install(&mut app, device.wgpu_device(), false)?;
+    for (name, mode, distance) in [
+        ("mesh", VoxletHandoffMode::Mesh, 3.),
+        ("voxlets", VoxletHandoffMode::Voxels, 3.),
+        ("fading", VoxletHandoffMode::Auto, 8.),
+        ("far", VoxletHandoffMode::Auto, 20.),
+    ] {
+        let world = app.world_mut();
+        for mut pair in world.query::<&mut VoxletHandoff>().iter_mut(world) {
+            pair.mode = mode;
+        }
+        let mut pose = world.get_mut::<Transform>(camera).unwrap();
+        pose.translation = pose.translation.normalize() * distance;
+
+        // Let antialiasing settle at the new view.
+        world
+            .entity_mut(camera)
+            .insert(TemporalAntiAliasing::default());
+        for _ in 0..32 {
+            app.update();
+        }
+        timer.capture(
+            &mut app,
+            device.wgpu_device(),
+            &dir.join(format!("{name}.png")),
+        )?;
+    }
+    Ok(())
 }
 
 fn setup(world: &mut World) {
