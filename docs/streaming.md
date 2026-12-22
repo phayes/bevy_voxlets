@@ -150,11 +150,16 @@ A separate reader decompressed all 336 files, seven fixtures in 48 variants,
 with libzstd. All 2,880 chunk checksums were valid. Finer payloads matched
 exactly in all 84 pairs of raw fallback and All Zstd files.
 
-The native Metal check passed, including unaligned upload batches, refusal of
-over-budget mips and recovery after raising the limit. The Ridge far capture
-below also passed. It gathered two packed tree fallbacks of 30,164 bytes in
-total for 4,219 placements, then published 70 nets with 372,808 triangles.
-The bake read no finer bytes.
+The native check passed on Metal (Apple M1 Max) and Vulkan (NVIDIA RTX 3050
+Laptop, Windows 11), including unaligned upload batches, refusal of over-budget
+mips and recovery after raising the limit. So did `streaming --check` and the
+Ridge budget replay. Direct3D 12 has not been tested.
+
+The Ridge far capture below passed on Metal. It gathered two packed tree
+fallbacks of 30,164 bytes in total for 4,219 placements, then published 70 nets
+with 372,808 triangles. The bake read no finer bytes. With original records and
+the same number of earlier frames, the image matched a capture without
+streaming exactly.
 
 ## Check
 
