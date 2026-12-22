@@ -30,6 +30,24 @@ use voxlets_core::{
     encoding::{Encoding, Profile},
 };
 const SIZE: u32 = 16;
+
+/// Open a GPU with any of the `optional` features it supports. Set `WGPU_BACKEND`
+/// to choose a graphics API and `WGPU_ADAPTER_NAME` to choose a GPU by name.
+/// Without them, this uses the default GPU. A name that matches no GPU is an error.
+fn open_gpu(optional: w::Features) -> Result<(w::Device, w::Queue)> {
+    let options = w::InstanceDescriptor::new_without_display_handle_from_env();
+    let instance = w::Instance::new(options);
+    let adapter = pollster::block_on(w::util::initialize_adapter_from_env_or_default(
+        &instance, None,
+    ))?;
+    eprintln!("{:?}", adapter.get_info());
+    let descriptor = w::DeviceDescriptor {
+        required_features: adapter.features() & optional,
+        ..Default::default()
+    };
+    Ok(pollster::block_on(adapter.request_device(&descriptor))?)
+}
+
 fn snapshot(
     d: &w::Device,
     mesh: &Mesh,
@@ -184,9 +202,7 @@ fn resident(d: &w::Device, packed: bool, gap: bool) -> Result<[w::Buffer; 3]> {
 #[test]
 #[ignore = "native GPU correctness only"]
 fn resident_pipeline() -> Result<()> {
-    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-    let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let (d, q) = open_gpu(w::Features::empty())?;
     let tile = Tile {
         world_from_tile: Mat4::IDENTITY,
         extent: Vec3::splat(4.),
@@ -356,9 +372,7 @@ fn resident_pipeline() -> Result<()> {
 #[test]
 #[ignore = "native GPU correctness only"]
 fn scaled_coverage_and_opaque_reverse_depth() -> Result<()> {
-    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-    let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let (d, q) = open_gpu(w::Features::empty())?;
     let grid = voxlets_core::Grid {
         lower: Vec3::ZERO,
         edge: 1.,
@@ -500,9 +514,7 @@ fn coarsest_specimens_match_direct_child_rays() -> Result<()> {
         words.extend_from_slice(level.words());
     }
     let scene = Scene::new(&children)?;
-    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-    let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let (d, q) = open_gpu(w::Features::empty())?;
     let upload = |s: &[u32]| {
         d.create_buffer_init(&w::util::BufferInitDescriptor {
             label: None,
@@ -624,13 +636,7 @@ fn coarsest_specimens_match_direct_child_rays() -> Result<()> {
 #[ignore = "native GPU correctness only"]
 fn projection_producers_and_progressive_publication() -> Result<()> {
     use paint::{Fit as PaintFit, Painter, Settings, Source};
-    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-    let subgroups = adapter.features() & w::Features::SUBGROUP;
-    let (d, q) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
-        required_features: subgroups,
-        ..Default::default()
-    }))?;
+    let (d, q) = open_gpu(w::Features::SUBGROUP)?;
     let tile = Tile {
         world_from_tile: Mat4::IDENTITY,
         extent: Vec3::splat(4.),
@@ -678,7 +684,7 @@ fn projection_producers_and_progressive_publication() -> Result<()> {
             (Source::Cells, 64, 2, Atomic),
             (Source::Cells, 1, 1, Atomic),
         ];
-        if !subgroups.is_empty() {
+        if d.features().contains(w::Features::SUBGROUP) {
             cases.extend([
                 (Source::Queue, 64, 1, Subgroups),
                 (Source::Queue, 64, 1, ReduceSubgroups),
@@ -771,9 +777,7 @@ fn projection_producers_and_progressive_publication() -> Result<()> {
 #[ignore = "native GPU correctness only"]
 fn projected_half_transmission_and_empty_lines() -> Result<()> {
     use paint::{Painter, Settings, Source};
-    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-    let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let (d, q) = open_gpu(w::Features::empty())?;
     let tile = Tile {
         world_from_tile: Mat4::IDENTITY,
         extent: Vec3::splat(4.),
@@ -919,9 +923,7 @@ fn projected_half_transmission_and_empty_lines() -> Result<()> {
 #[test]
 #[ignore = "native GPU correctness only"]
 fn field_bounds_drop_only_empty_rays() -> Result<()> {
-    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-    let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let (d, q) = open_gpu(w::Features::empty())?;
     let grid = voxlets_core::Grid {
         lower: Vec3::new(-4., -4., -4.),
         edge: 0.5,
