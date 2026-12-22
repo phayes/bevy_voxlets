@@ -1,9 +1,9 @@
-//! Turn level requests into instances of fields that are ready, then into batches
-//! that share one draw.
+//! Choose among the levels ready on the GPU and batch placements that can
+//! share a draw.
 use super::*;
 
-/// Draw the requested level when ready. While it loads, keep the previous finer level
-/// if available, then try coarser levels in order.
+/// Prefer the requested level. If unavailable, reuse the last level shown if
+/// it's finer and still ready. Otherwise try progressively coarser levels.
 fn available(
     requested: usize,
     mips: usize,
@@ -37,20 +37,20 @@ fn cut_band(scale: f32, old: Option<usize>) -> usize {
         .unwrap_or(bands.len())
 }
 
-/// Instances grouped by view and field.
+/// Placements that share a view and a voxel field can be drawn together.
 #[derive(Default)]
 pub(super) struct Groups {
     pub instances: HashMap<(Entity, Key), Vec<GpuInstance>>,
-    /// One mask for each instance of a group that chooses detail per region. Other
-    /// groups have no entry.
+    /// For groups that choose detail by region, one bit per instance marks
+    /// the range of projected voxel sizes (band) to use for that choice.
     bands: HashMap<(Entity, Key), Vec<u32>>,
-    /// Bands chosen in the previous frame.
+    /// Last frame's bands help keep detail stable as the view moves.
     old_bands: HashMap<(RetainedViewEntity, Entity, usize), usize>,
 }
 
 impl Groups {
-    /// Group the visible requests. A request falls back to another level while its own
-    /// is unavailable, and is left out if no level is ready.
+    /// Group each placement by the level it can draw now. Skip it in this
+    /// view if no suitable level is ready.
     pub fn collect(
         frame: &Frame,
         requests: Vec<Request>,
@@ -72,8 +72,8 @@ impl Groups {
                 continue;
             };
 
-            // Never dither a missing partner. A delayed upload or an eviction
-            // promotes the available level to full coverage immediately.
+            // Blend only when both levels are ready. Otherwise one level must
+            // cover all pixels to avoid gaps.
             let dual = r.cut != 0 && k == r.requested && ready(k + 1);
             if k != r.requested || (r.cut != 0 && !dual) {
                 stats.fallback_instances += 1;
@@ -82,7 +82,7 @@ impl Groups {
 
             if let Some(history) = history {
                 cache.shown.insert(history, k);
-                // Keep the replacement field in GPU memory while it remains visible.
+                // Mark the fallback as recently used so it can stay cached.
                 if k != r.requested {
                     cache.buffers.get_mut(&(item.id, k)).unwrap().used = frame.scene.frame;
                 }
@@ -99,7 +99,7 @@ impl Groups {
         groups
     }
 
-    /// Add one instance of level `k`, unless its bounds are outside the view.
+    /// Add level `k` to its group if its projected bounds overlap the view.
     fn push(
         &mut self,
         frame: &Frame,
@@ -113,8 +113,8 @@ impl Groups {
         let mip = r.asset.mip(k);
         let group = (r.view, (item.id, k));
 
-        // A coarser region can cover cells that are empty at this level, so cuts
-        // need the bounds of the whole grid.
+        // Test the full grid when regions can switch levels. A coarser voxel
+        // can extend into space that's empty at the finer level.
         let cuts = frame.scene.settings.for_view(r.shadow) == VoxletTraversal::Cuts;
         let proxy = if cuts {
             bounds(r.clip, mip.grid, r.size)
@@ -150,7 +150,7 @@ impl Groups {
         self.instances.entry(group).or_default().push(instance);
     }
 
-    /// Upload the groups and queue one or more draws for each of them.
+    /// Split each remaining group into draws small enough for the shader to bind.
     pub fn submit(self, frame: &Frame, cache: &mut Cache, stats: &mut VoxletStats) {
         let max = frame.limit / size_of::<GpuInstance>();
         for ((view, key), items) in self.instances {
@@ -169,8 +169,8 @@ impl Groups {
                 });
                 let instances = buffer(frame.dev, bytemuck::cast_slice(group));
                 stats.instance_bytes += instances.size() as usize;
-                // Only batches with an admitted decision table and at least
-                // one active band need the parent or a cut-aware pipeline.
+                // Only bind the coarser field and its decision table if some
+                // region in this batch can switch levels.
                 let (decisions, parent, layout) = if cuts.is_some() {
                     (
                         Some(resident.decisions.as_ref().unwrap().buffer.clone()),
@@ -197,9 +197,8 @@ impl Groups {
     }
 }
 
-/// Largest size in pixels of a cell in level `k`, whose grid is `g`. Use it to decide
-/// which regions switch to the parent. Returns `None` if the whole level must keep its
-/// own detail, and counts the reason.
+/// Estimate the largest voxel size in pixels to choose detail by region.
+/// If the whole field must stay at level `k`, record why and return `None`.
 fn region_scale(
     frame: &Frame,
     r: &Request,
@@ -222,7 +221,7 @@ fn region_scale(
         return None;
     }
 
-    // Measure at the nearest corner of the grid.
+    // Use the closest corner, where voxels can appear largest.
     let row = r.clip.row(3);
     let nearest = row.w
         + row.truncate().dot(g.lower)

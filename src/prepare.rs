@@ -375,29 +375,31 @@ type Views<'w, 's> = Query<
     Or<(With<Camera3d>, With<ShadowView>)>,
 >;
 
-/// Inputs shared by every step of [`prepare`]. They stay the same for the whole frame.
+/// Scene, views and GPU settings shared throughout [`prepare()`] for one frame.
 struct Frame<'a, 'w, 's> {
     scene: &'a Scene,
     views: &'a Views<'w, 's>,
     dev: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
-    /// Streaming limits, paused when the upload budget is zero.
+    /// Limits on file streaming. A zero upload budget pauses streaming.
     streaming: VoxletStreaming,
-    /// Largest allowed error when a region switches to its parent. Zero turns that off.
+    /// Allowed error when using coarser detail in part of a field. Zero disables
+    /// these substitutions.
     tolerance: f32,
-    /// Largest range a shader can bind.
+    /// Maximum bytes a shader can bind in a single buffer range.
     limit: usize,
     #[cfg(feature = "far-mesh")]
+    /// How voxels and distant meshes share camera pixels during a transition.
     handoff: Option<&'a crate::ProxyHandoff>,
 }
 impl Frame<'_, '_, '_> {
-    /// GPU bytes of one field in the record format it will use.
+    /// Bytes needed to store one level on the GPU in its chosen format.
     fn cost(&self, (id, k): Key) -> usize {
         let asset = &self.scene.assets[&id];
         Codec::of(&self.scene.settings, asset).bytes(asset, k)
     }
-    /// Whether `n` more bytes fit this frame's upload budget. The first upload may
-    /// exceed any budget except zero.
+    /// Can this frame accept another `n` bytes? The first upload may exceed
+    /// any nonzero budget. A zero budget blocks uploads through this check.
     fn can_upload(&self, n: usize, stats: &VoxletStats) -> bool {
         let limit = self.scene.settings.upload_bytes_per_frame;
         limit != 0 && (stats.uploaded_bytes == 0 || stats.uploaded_bytes + n <= limit)
@@ -405,14 +407,15 @@ impl Frame<'_, '_, '_> {
 }
 #[cfg(feature = "far-mesh")]
 impl Frame<'_, '_, '_> {
+    /// Look up the fade pattern and voxel share for this placement, if any.
     fn far_mesh_tag(&self, entity: Entity) -> Option<u32> {
         self.handoff.and_then(|h| h.tags.get(&entity)).copied()
     }
-    /// Whether a far mesh has taken over the whole placement in camera views.
+    /// Can camera views skip the voxels because the mesh draws every pixel?
     fn far_mesh_covers(&self, entity: Entity) -> bool {
         self.far_mesh_tag(entity).is_some_and(|tag| tag >> 16 == 0)
     }
-    /// Draw only the share of a placement that its far mesh leaves to the voxels.
+    /// Use the mesh's fade pattern so the two draws cover complementary pixels.
     fn share_with_far_mesh(&self, entity: Entity, instance: &mut GpuInstance) {
         if let Some(tag) = self.far_mesh_tag(entity) {
             instance.flags = (instance.flags & 65535) | (tag & 0xffff0000);
@@ -421,6 +424,7 @@ impl Frame<'_, '_, '_> {
     }
 }
 #[cfg(not(feature = "far-mesh"))]
+/// Without far meshes, voxels keep their full share of camera pixels.
 impl Frame<'_, '_, '_> {
     fn far_mesh_covers(&self, _: Entity) -> bool {
         false
@@ -494,7 +498,7 @@ pub(crate) fn prepare(
         ..default()
     };
 
-    // Choose levels, then make the GPU's fields match them.
+    // Choose detail for each view, then keep or load the fields those views need.
     residency::discard_replaced(&scene, cache);
     let demand = Demand::collect(&frame, phase, cache, &mut stats);
     let mut residency = Residency::admit(&frame, &demand, cache, &mut stats);
@@ -507,8 +511,8 @@ pub(crate) fn prepare(
         fields.update(&cache.buffers);
     }
 
-    // Draw what is ready. Cached shadows and shared indices take the groups they can
-    // handle, and the rest become ordinary draws.
+    // Group placements by the levels ready to draw. After shadow caching and
+    // shared indexing, submit the remaining groups as ordinary draws.
     let mut groups = Groups::collect(&frame, demand.requests, cache, &mut stats);
     cache
         .shadows

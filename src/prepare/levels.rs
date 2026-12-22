@@ -1,41 +1,48 @@
-//! Choose a level of detail for every placement in every view, and list the fields
-//! those choices need on the GPU.
+//! Choose how much detail each camera or shadow view needs for each visible
+//! object. Several views can share the same voxel field on the GPU.
 use super::*;
 
-/// One placement seen by one view, with the level it should be drawn at.
+/// The detail one view would use for a placement if all levels were ready.
 pub(super) struct Request<'a> {
     pub item: &'a Placement,
     pub asset: &'a VoxletAsset,
     pub view: Entity,
+    /// Stable view ID for tracking changes across frames.
     pub retained: RetainedViewEntity,
+    /// Preferred level of detail. Level 0 is the finest.
     pub requested: usize,
+    /// Frame number for sampling patterns that change over time, otherwise zero.
     pub phase: u32,
+    /// Offset that keeps the sampling pattern aligned with the object.
     pub shift: u32,
-    /// Share of the next coarser level, in 1/16384. Zero draws a single level.
+    /// Fraction of pixels assigned to the next coarser level, in units of
+    /// 1/16384. Zero uses only the requested level.
     pub cut: u32,
     pub shadow: bool,
+    /// Transform from the object's local coordinates to clip space.
     pub clip: Mat4,
+    /// Viewport dimensions in pixels.
     pub size: Vec2,
 }
 
-/// Everything the views ask for in this frame.
+/// This frame's requests and the fields they can share across views.
 #[derive(Default)]
 pub(super) struct Demand<'a> {
     pub requests: Vec<Request<'a>>,
-    /// Coarsest level of each visible asset. These load whatever the budget, unless
-    /// one is too large for a shader to bind.
+    /// Pin each visible asset's coarsest level as a fallback. The GPU skips
+    /// a pinned level only if it's too large for a shader to bind.
     pub pins: HashSet<Key>,
-    /// Requested levels and their dither partners.
+    /// Levels needed for drawing, including both levels during a blend.
     pub wanted: HashSet<Key>,
-    /// Coarser neighbours that regions of a requested level can switch to.
+    /// Next coarser levels (parents) that can replace parts of a finer field.
     pub parents: HashSet<Key>,
-    /// Levels that need a table choosing between themselves and their parent.
+    /// Levels that need a table to choose detail for each region.
     pub cut_fields: HashSet<Key>,
 }
 
 impl<'a> Demand<'a> {
-    /// Visit every placement in every view. Remembers each choice in `cache`, so that
-    /// the next frame does not flicker between two levels.
+    /// Choose detail separately for each view. Remember each choice to reduce
+    /// flicker when small changes in distance would switch levels repeatedly.
     pub fn collect(
         frame: &Frame<'a, '_, '_>,
         phase: u32,
@@ -63,7 +70,7 @@ impl<'a> Demand<'a> {
                     continue;
                 }
 
-                // Choose from the projected size of a cell at the centre of the grid.
+                // Estimate how many pixels a voxel spans at the grid's centre.
                 let clip = vp * item.model;
                 let asset = &scene.assets[&item.id];
                 let mips = asset.mips();
@@ -115,8 +122,8 @@ impl<'a> Demand<'a> {
         demand
     }
 
-    /// Record the fields one request can use. `dither` also draws the next coarser
-    /// level, and `regional` lets parts of a level switch to their parent.
+    /// Always request a fallback. Dithering splits pixels between two levels,
+    /// and regional selection lets parts of either level use its parent.
     fn want(&mut self, id: Id, mips: usize, requested: usize, dither: bool, regional: bool) {
         self.pins.insert((id, mips - 1));
         let drawn = requested..=requested + usize::from(dither);
@@ -129,8 +136,8 @@ impl<'a> Demand<'a> {
         }
     }
 
-    /// Finer fields in the order to admit them: requested levels, then optional
-    /// parents. Each group starts with its smallest field.
+    /// Try unpinned levels needed for drawing before optional parents. Within
+    /// each group, try the fields that use the least GPU memory first.
     pub fn refinements(&self, frame: &Frame) -> Vec<Key> {
         let mut order: Vec<_> = self.wanted.difference(&self.pins).copied().collect();
         order.sort_by_key(|&key| (frame.cost(key), key));

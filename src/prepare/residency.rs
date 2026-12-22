@@ -1,27 +1,28 @@
-//! Decide which fields fit on the GPU, then load and evict them to match.
+//! Manage GPU memory for voxel fields. Keep a coarse fallback for each visible
+//! asset and use the remaining space for more detail.
 use super::*;
 
-/// Unused fields stay on the GPU for this many frames if there is room.
+/// Evict an unused field once it reaches this age, or sooner if space runs out.
 const COLD_FRAMES: u32 = 120;
 
-/// GPU bytes promised to fields and cut tables in this frame.
+/// GPU memory reserved for fields and tables that choose detail by region.
 struct Budget {
-    /// Largest range a shader can bind.
+    /// Maximum bytes a shader can bind in one buffer range.
     limit: usize,
-    /// Most padded bytes that optional data may fill.
+    /// Total space limit, including padding, when adding optional data.
     quota: usize,
     align: usize,
     reserved: usize,
-    /// Reserved bytes including the alignment of each field.
+    /// Reserved bytes including gaps needed to align fields in GPU memory.
     padded: usize,
 }
 
 impl Budget {
-    /// Start with the pinned levels, which are never refused for lack of space.
+    /// Reserve pinned fallbacks even if they exceed the memory target. Skip only
+    /// those too large for a shader to bind.
     fn new(frame: &Frame, cache: &Cache, pins: &HashSet<Key>, stats: &mut VoxletStats) -> Self {
-        // Account for binding alignment independently of actual transfer bytes.
-        // A small streaming reserve limits repacking when a nearly full scene
-        // cycles through many differently sized levels.
+        // Leave room in large indexed scenes to reduce the need to move
+        // fields in GPU memory when levels change.
         let capacity = frame.scene.settings.resident_bytes;
         let indexed = storage::wants_index(cache, frame.dev);
         let mut budget = Self {
@@ -40,8 +41,7 @@ impl Budget {
             padded: 0,
         };
 
-        // Reserve the active coarse grids before any refinement. This also
-        // handles a budget reduction while all requests are already resident.
+        // Count cached fallbacks too, since the memory target can change.
         for n in pins.iter().map(|&key| frame.cost(key)) {
             if n <= budget.limit {
                 budget.add_field(n);
@@ -57,7 +57,7 @@ impl Budget {
         self.reserved += n;
         self.padded += n.next_multiple_of(self.align);
     }
-    // Tables have buffers of their own, so they need no padding.
+    // Each table has its own buffer and needs no alignment gap.
     fn fits_table(&self, n: usize) -> bool {
         n <= self.limit && self.padded + n <= self.quota
     }
@@ -67,8 +67,8 @@ impl Budget {
     }
 }
 
-/// Drop fields whose asset was removed, replaced by a hot reload or needs another
-/// record format.
+/// Discard cached fields when an asset disappears, reloads or changes its
+/// GPU encoding.
 pub(super) fn discard_replaced(scene: &Scene, cache: &mut Cache) {
     let cancelled = &mut cache.loads.stats.cancelled_levels;
     cache.buffers.retain(|(id, _), b| {
@@ -80,20 +80,21 @@ pub(super) fn discard_replaced(scene: &Scene, cache: &mut Cache) {
     });
 }
 
-/// The fields admitted for this frame. Call the methods in the order they appear.
+/// Fields selected for this frame. Call the methods in the order shown, from
+/// [`Self::admit`] through [`Self::bytes`]. Each step relies on earlier ones.
 pub(super) struct Residency {
     budget: Budget,
     admitted: Vec<Key>,
     used: HashSet<Key>,
-    /// Streamed levels that were waiting for data at the end of [`Self::admit`]. Later
-    /// steps can finish or cancel some of them without updating this count.
+    /// Pending streamed levels counted at admission, including new requests.
+    /// Later completions and cancellations leave this count unchanged.
     loading: usize,
 }
 
 impl Residency {
-    /// Choose the fields to keep or load. Coarse fallbacks are mandatory. Finer
-    /// fields are admitted in the order of [`Demand::refinements`] while they fit the
-    /// budget.
+    /// Choose which fields to keep or load. Take every pinned fallback a shader
+    /// can bind, then try finer levels in [`Demand::refinements`] order as the
+    /// memory and loading limits allow.
     pub fn admit(
         frame: &Frame,
         demand: &Demand,
@@ -111,11 +112,11 @@ impl Residency {
             }
             let coarse = demand.pins.contains(&key);
             let fresh = !cache.buffers.contains_key(&key);
-            // Reserve GPU space now and count streamed bytes against the upload budget
-            // when the copy runs.
+            // Reserve space for the whole streamed field now. Charge each piece
+            // to the upload budget when it's copied.
             let asset = &frame.scene.assets[&key.0];
             let streamed = !coarse && asset.stream().is_some();
-            // Release a partial field if the new limits prevent it from finishing.
+            // Skip partial loads that the current limits prevent from finishing.
             if streamed
                 && !cache.ready(key)
                 && cache.loads.over_budget(asset, key.1, frame.streaming)
@@ -133,7 +134,7 @@ impl Residency {
                 cache.loads.stats.deferred_levels += usize::from(streamed && fresh);
                 continue;
             }
-            // The budget already includes the coarse levels.
+            // Pinned fallbacks already have space reserved.
             if !coarse {
                 budget.add_field(n);
             }
@@ -153,9 +154,9 @@ impl Residency {
         }
     }
 
-    /// Build or reuse the tables that let regions of a level switch to its parent.
-    /// Pinned and requested fields have priority over tables, and tables over
-    /// fields that nothing requested.
+    /// Build or reuse tables that let individual regions use the next coarser
+    /// level. Give selected fields first claim on memory, then tables, then
+    /// unused fields that could stay cached.
     pub fn cut_tables(
         &mut self,
         frame: &Frame,
@@ -168,13 +169,13 @@ impl Residency {
             return tables;
         }
         for &key in &self.admitted {
-            // A table is useful only while both of its levels are on the GPU.
+            // A region can switch only if we keep both levels.
             if !demand.cut_fields.contains(&key) || !self.used.contains(&(key.0, key.1 + 1)) {
                 continue;
             }
             let resident = cache.buffers.get(&key);
             let backing = &*frame.scene.assets[&key.0].0;
-            // The last chunk of a streamed level arrives with its regional errors.
+            // For streamed fields, the last piece supplies the error per region.
             let errors = match backing {
                 Backing::Memory { data, .. } => data.cluster(key.1).map(|(_, errors)| errors),
                 Backing::Stream(_) => resident
@@ -222,8 +223,8 @@ impl Residency {
         tables
     }
 
-    /// Release fields that were not admitted, oldest last. Recently used ones stay
-    /// while there is room.
+    /// Free unselected fields, keeping recent, complete ones while space lasts.
+    /// Consider the most recently used fields first.
     pub fn evict(&mut self, frame: &Frame, cache: &mut Cache) {
         let mut cold: Vec<_> = cache
             .buffers
@@ -236,7 +237,7 @@ impl Residency {
             let n = frame.cost(key);
             let resident = cache.buffers.get_mut(&key).unwrap();
             resident.decisions = None;
-            // Dropping an unneeded partial field also cancels its worker.
+            // Removing an unfinished field also cancels its load.
             let partial = resident.load.is_some();
             if partial || age >= COLD_FRAMES || !self.budget.fits_field(n) {
                 cache.loads.stats.cancelled_levels += u64::from(partial);
@@ -247,8 +248,9 @@ impl Residency {
         }
     }
 
-    /// Give every admitted field its GPU range and its cut table. Uploads decoded
-    /// fields and fallbacks. A finer streamed level only gets its space here.
+    /// Assign GPU space and any decision tables to the selected fields. Upload
+    /// new decoded fields and coarse fallbacks now. Finer streamed fields get
+    /// their data in [`Self::stream`].
     pub fn load(
         &self,
         frame: &Frame,
@@ -288,8 +290,8 @@ impl Residency {
         }
     }
 
-    /// Copy finished streamed data to the GPU and start more reads. Needs the final
-    /// GPU ranges from [`Self::load`]. Completed levels can be drawn in this frame.
+    /// Copy ready pieces into the GPU space assigned by [`Self::load`], then
+    /// start more reads. Levels completed here can be drawn this frame.
     pub fn stream(&mut self, frame: &Frame, cache: &mut Cache, stats: &mut VoxletStats) {
         cache.loads.collect(frame.dev, frame.streaming);
         self.budget.reserved -= cache.loads.publish(
@@ -299,7 +301,7 @@ impl Residency {
             frame.scene.settings.upload_bytes_per_frame,
             (frame.dev, frame.queue),
         );
-        // Skip the search when the scene has no streamed assets.
+        // If no loads were pending at admission, there's no work to dispatch.
         if self.loading > 0 {
             cache.loads.dispatch(
                 &mut cache.buffers,
@@ -310,13 +312,14 @@ impl Residency {
         }
     }
 
-    /// Bytes held by fields and cut tables, without padding.
+    /// Total field and table bytes on the GPU, excluding alignment gaps.
     pub fn bytes(&self) -> usize {
         self.budget.reserved
     }
 }
 
-/// Upload a decoded level or a streamed fallback into `range`, or into a new buffer.
+/// Copy a decoded level or a streamed asset's fallback to the GPU. Allocate a
+/// buffer if no range was set aside.
 fn upload(frame: &Frame, key: Key, range: Option<Field>, stats: &mut VoxletStats) -> Field {
     let asset = &frame.scene.assets[&key.0];
     let words;
@@ -359,12 +362,12 @@ mod tests {
         };
         budget.add_field(300);
         assert_eq!((budget.reserved, budget.padded), (300, 512));
-        // 257 bytes would fit unpadded, but take up two aligned blocks.
+        // Only 488 bytes remain. A 257-byte field rounds up to 512 bytes.
         assert!(budget.fits_field(256) && !budget.fits_field(257));
         assert!(budget.fits_table(488) && !budget.fits_table(489));
         budget.add_table(100);
         assert_eq!((budget.reserved, budget.padded), (400, 612));
-        // A table must fit one binding even when the quota has room.
+        // Even with space to spare, the shader can bind only 600 bytes.
         budget.quota = 10_000;
         assert!(budget.fits_table(600) && !budget.fits_table(601));
     }
