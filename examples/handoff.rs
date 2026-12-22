@@ -26,7 +26,7 @@ const HEIGHT: u32 = 1080;
 
 #[derive(Parser)]
 struct Args {
-    /// Save still images to this directory without opening a window, then exit.
+    /// Save four PNG images to this directory and exit without opening a window.
     #[arg(long)]
     capture: Option<PathBuf>,
 }
@@ -46,7 +46,9 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Save the mesh, the voxlets, and two distances of the automatic handoff.
+/// Save two close-ups to compare the original models (meshes) with their voxel
+/// versions (voxlets). Two more views show how the demo switches between them
+/// automatically as the camera moves farther away.
 fn capture(mut app: App, dir: &Path) -> Result<()> {
     let plugins = DefaultPlugins
         .set(RenderPlugin {
@@ -68,7 +70,7 @@ fn capture(mut app: App, dir: &Path) -> Result<()> {
     app.cleanup();
     app.update();
 
-    // Send the camera's output to an image instead of a window.
+    // Render each view to an image in memory so it can be saved without a window.
     let world = app.world_mut();
     let target =
         Image::new_target_texture(WIDTH, HEIGHT, wgpu::TextureFormat::Rgba8UnormSrgb, None);
@@ -96,7 +98,8 @@ fn capture(mut app: App, dir: &Path) -> Result<()> {
         let mut pose = world.get_mut::<Transform>(camera).unwrap();
         pose.translation = pose.translation.normalize() * distance;
 
-        // Let antialiasing settle at the new view.
+        // Render several frames before saving so the camera can combine them
+        // to smooth jagged edges.
         world
             .entity_mut(camera)
             .insert(TemporalAntiAliasing::default());
