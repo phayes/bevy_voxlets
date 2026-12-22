@@ -118,7 +118,7 @@ tools deliberately synchronize for validation.
 ## Geometry and appearance
 
 Three axis rays per support cell estimate mean blocked fraction.
-Pecania's `workgroup::binary_nets` averages the sign-changing edge
+Pecania's `pecania::field::binary_nets::binary_net` averages the sign-changing edge
 midpoints of an eight-corner support mask. The inward fit uses
 conditional first-hit distances where a run is thick enough. Shared
 vertices preserve connectivity. Adjacent faces veto candidate folds.

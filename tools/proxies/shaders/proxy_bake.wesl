@@ -3,7 +3,7 @@
 import package::scene::Instance;
 import package::render::{items,word,PACKED,EMPTY,Events,Ray,RayBounds,walk,factor,transfer,Transfer};
 import package::proxy_common::{Grid,axis,index_of,chart_coord,tangents,lattice};
-import pecania::workgroup::binary_nets::binary_net;
+import pecania::field::binary_nets::binary_net;
 
 @group(0) @binding(0) var<uniform> g:Grid;
 @group(0) @binding(1) var<storage,read> fields:array<vec2u>;
