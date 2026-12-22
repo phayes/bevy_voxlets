@@ -94,8 +94,7 @@ impl Streaming {
             if let Some(start) = start {
                 time += start.elapsed();
             }
-            // On Unix the open file remains readable after its name is removed.
-            #[cfg(unix)]
+            // The open file remains readable after its name is removed.
             fs::remove_file(&path)?;
             after += asset.cpu_bytes();
             assets.insert(id, asset)?;

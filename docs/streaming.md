@@ -1,8 +1,9 @@
 # Streaming mips from disk
 
 **Experimental and opt-in.** The `.voxstream` version, chunk policy and
-defaults are open. Nothing below has been timed, so no policy is recommended
-yet. The v3 `.voxlets` format, its loader and its defaults are unchanged.
+defaults may still change. For now, package files with the hybrid policy and
+whole mips ([timings](#timings)). The v3 `.voxlets` format, its loader and its
+defaults are unchanged.
 
 A streamed asset reads its directory and coarsest mip, then draws, casts
 shadows and can feed a far mesh. Finer mips are range-read on demand,
@@ -144,6 +145,45 @@ stay smaller, at 2,674,764 against 3,492,444 bytes.
 Rendering cost depends on the GPU layout. The storage policy does not change
 it. See [Field memory](memory.md) for that comparison.
 
+## Timings
+
+Measured on 2026-12-22 on a Windows 11 laptop with an NVIDIA RTX 3050 Laptop GPU
+(Vulkan, driver 566.07) and a Ryzen 9 5900HX. Each load time is the median of 30
+warm loads in three rounds, with the versions interleaved. Medians of 10 loads
+repeated within about 5%. Cold loads are tracked in
+[issue 21](https://github.com/phayes/bevy_voxlets/issues/21).
+
+One Compact asset with the default limits, in milliseconds. "First" ends when
+the asset is first drawn and "full" when its finest mip is drawn.
+
+| File | Forest linden: first | Full | Bytes read | Whole pine: first | Full | Bytes read |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v3 `.voxlets` | 32.1 | 32.1 | 3,570,228 | 14.6 | 14.6 | 962,180 |
+| Raw | 14.0 | 24.4 | 1,351,480 | 12.7 | 20.2 | 590,268 |
+| Raw fallback | 13.6 | 25.2 | 604,757 | 12.7 | 20.1 | 247,273 |
+| Hybrid | 13.6 | 24.8 | 604,757 | 12.8 | 20.1 | 247,273 |
+| Hybrid, 128 KiB | 13.2 | 33.2 | 599,396 | 12.9 | 20.6 | 251,416 |
+| All Zstd | 13.7 | 25.1 | 604,308 | 13.1 | 20.6 | 237,656 |
+
+- **Streaming helps large files most.** The linden appeared in less than half
+  the time. The smaller pine appeared slightly sooner but took 5.5 ms longer to
+  reach full detail. After loading, the linden kept 15,568 bytes on the CPU
+  instead of 3,570,632.
+- **Compression is almost free here.** The four whole-mip policies finished
+  within 1 ms of each other. Raw spent less time decoding but read about twice
+  as many bytes.
+- **Smaller chunks did not help.** Chunks of 128 KiB delayed full detail by
+  8.4 ms on the linden.
+
+The Ridge budget replay ran three times with each of Raw, Hybrid and All Zstd.
+Median frame times were 37.4 to 38.7 ms and did not separate the policies.
+Hybrid read 4,323,390 bytes for finer mips and Raw read 11,717,332.
+
+Ordinary `.voxlets` assets draw as fast as before streaming was added. Over six
+alternating pairs of runs with 256 trees, median GPU frame time averaged 8.02 ms
+before and 8.02 ms after. A comparison of whole runs with 4,096 small trees was
+too noisy to detect CPU changes below roughly 5%.
+
 ## Verified
 
 A separate reader decompressed all 336 files, seven fixtures in 48 variants,
@@ -203,7 +243,9 @@ Benchmark timers run only on request, with `stream --repeat 21`,
   the asset. Only `streaming --check` inspects pixels.
 - `far_input_ms` ends when the gathered fallback is ready on the GPU, before
   any mesh is baked. `--time-far` reports the far input and the first finished
-  mesh, both from the end of scene setup.
+  mesh, both from the end of scene setup. With `--streamed` that includes the
+  app's first frames, which took about 13 seconds on the Windows laptop. Without
+  it they run after the timer, so don't compare the two.
 - The Ridge tools write their files in the same run, so opening them always
   hits a warm file cache. `--stream-timing` prints that time separately.
   `--time-far` starts later and does not measure it.
