@@ -206,7 +206,10 @@ fn cards(a: &Args) -> Result<Source> {
 }
 fn init_gpu() -> Result<GpuBaker> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))?;
     println!("GPU {}", adapter.get_info().name);
     // Whole trees can exceed wgpu's portable 128 MiB binding limit.
     // Request just the adapter's buffer limits, keeping the other defaults.

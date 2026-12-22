@@ -259,7 +259,11 @@ fn render(
 fn main() -> Result<()> {
     fs::create_dir_all("frames")?;
     let inst = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(inst.request_adapter(&Default::default()))?;
+    let adapter = pollster::block_on(inst.request_adapter(&w::RequestAdapterOptions {
+        power_preference: w::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))?;
+    println!("GPU {}", adapter.get_info().name);
     let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let ([ins, blocks, levels], count) = inputs(&d)?;
     let reference = Reference::new(&d, &ins, &blocks, count, false);

@@ -45,7 +45,8 @@ cargo run --release --locked --example grove -- \
   bakes/production/linden.voxlets bakes/production/pine.voxlets
 ```
 
-`--next` lets the two jobs share one GPU device and its pipelines.
+`--gpu` uses the high-performance GPU on a machine with more than one, and prints
+its name. `--next` lets the two jobs share one GPU device and its pipelines.
 Omit both `--gpu` flags to bake on the CPU. Add `--compare` to a GPU job
 to check each level against a CPU bake and verify the file round trip.
 
