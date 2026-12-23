@@ -1,4 +1,6 @@
 use super::*;
+use wgpu::util::DeviceExt;
+
 #[test]
 fn proxy_shaders_validate() {
     for text in [

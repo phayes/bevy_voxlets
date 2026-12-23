@@ -1,0 +1,919 @@
+//! Checks the meshes that replace the voxels of whole groups of models.
+use super::*;
+use bevy_voxlets::{VoxletFarGroup, VoxletFarMember};
+
+const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
+/// The width of a far mesh's cells.
+const PITCH: f32 = 0.05;
+const SEEDS: [u32; 3] = [0x5a17_93c1, 0x0bad_cafe, 0x7777_1234];
+
+/// Adds models to a group. Each seed gives a model its pattern of samples.
+fn spawn(
+    check: &mut Check,
+    asset: &Handle<VoxletModelAsset>,
+    poses: &[Transform],
+    seeds: &[u32],
+    group: Option<Entity>,
+) -> Vec<Entity> {
+    let world = check.app.world_mut();
+    let models = poses.iter().zip(seeds).map(|(&pose, &seed)| {
+        let mut model = VoxletModel::new(asset.clone());
+        model.seed = Some(seed);
+        let mut entity = world.spawn((model, pose));
+        if let Some(group) = group {
+            entity.insert(VoxletFarMember(group));
+        }
+        entity.id()
+    });
+    models.collect()
+}
+
+fn despawn(check: &mut Check, entities: Vec<Entity>) {
+    for entity in entities {
+        check.app.world_mut().despawn(entity);
+    }
+    check.app.update();
+}
+
+fn group(check: &mut Check, group: Entity, change: impl FnOnce(&mut VoxletFarGroup)) {
+    let mut own = check.app.world_mut().get_mut(group).unwrap();
+    change(&mut own);
+}
+
+/// Draws without moving anything but the camera, which moves a little to test motion.
+fn view(check: &mut Check, shot: &Shot) -> Result<Pixels> {
+    let mut before = shot.clone();
+    before.camera.translation += Vec3::new(0.01, 0.02, -0.01);
+    check.look(&before);
+    check.app.update();
+    check.app.update();
+    check.look(shot);
+    check.app.update();
+    check.read()
+}
+
+/// Updates until no camera needs another mesh, and new ones have taken over.
+fn settle(check: &mut Check) -> Result<VoxletModelStats> {
+    check.wait()?;
+    let start = Instant::now();
+    let mut calm = 0;
+    while calm < 12 {
+        check.app.update();
+        check.read()?;
+        let stats = check.stats();
+        calm = if stats.far_waiting == 0 { calm + 1 } else { 0 };
+        ensure!(
+            start.elapsed() < Duration::from_secs(60),
+            "a far mesh never appeared {stats:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(check.stats())
+}
+
+/// Returns the box around boxes that were moved.
+fn around(boxes: impl IntoIterator<Item = (Mat4, (Vec3, Vec3))>) -> (Vec3, Vec3) {
+    let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    boxes.into_iter().fold(start, |all, (world, (low, high))| {
+        (0..8).fold(all, |(a, b), i| {
+            let pick = Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32);
+            let corner = world.transform_point3(low + pick * (high - low));
+            (a.min(corner), b.max(corner))
+        })
+    })
+}
+
+/// How large a cell looks in pixels, where the box is nearest.
+fn cell_size(shot: &Shot, (low, high): (Vec3, Vec3)) -> f32 {
+    let eye = shot.camera.translation;
+    let half = SIDE as f32 / 2.;
+    PITCH
+        * match &shot.projection {
+            Projection::Perspective(p) => {
+                half / (0.5 * p.fov).tan() / eye.distance(eye.clamp(low, high))
+            }
+            // The view is one unit wide.
+            _ => 2. * half,
+        }
+}
+
+/// The mesh's share, from 0 to 65,535, for how large a cell is compared with halfway.
+fn share(size: f32) -> f64 {
+    let t = ((1.21 - f64::from(size)) / 0.42).clamp(0., 1.);
+    65535. * t * t * (3. - 2. * t)
+}
+
+/// The pattern that a group shares its samples with.
+fn salt(group: Entity) -> u32 {
+    let bits = group.to_bits();
+    let seed = (bits ^ (bits >> 32)) as u32;
+    (seed.wrapping_mul(31337).wrapping_add(1) & 32767) << 1
+}
+
+/// The seed with which an ordinary model samples like one with this seed in a group.
+fn grouped(seed: u32, salt: u32) -> u32 {
+    let high = seed.wrapping_mul(0x9e37_79b9) >> 16;
+    high << 16 | (high ^ salt >> 1)
+}
+
+fn poses() -> [Transform; 3] {
+    [
+        Transform::from_xyz(-0.22, 0.12, 0.).with_scale(Vec3::splat(0.55)),
+        Transform::from_xyz(0.2, -0.05, 0.1)
+            .with_rotation(Quat::from_rotation_z(0.6))
+            .with_scale(Vec3::new(0.4, 0.8, 0.5)),
+        Transform::from_xyz(-0.05, -0.28, -0.2)
+            .with_rotation(Quat::from_rotation_x(1.1))
+            .with_scale(Vec3::splat(-0.4)),
+    ]
+}
+
+pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let settings = *check.app.world().resource::<VoxletSettings>();
+    let set = |check: &mut Check, sampling| {
+        let mut own = check.app.world_mut().resource_mut::<VoxletSettings>();
+        (own.sampling, own.temporal_sampling) = (sampling, true);
+    };
+    set(check, VoxletSampling::Instance);
+    fades(check, baker)?;
+    changes(check, baker)?;
+    kept(check, baker)?;
+    waits(check, baker)?;
+    several(check, baker)?;
+    budget(check, baker)?;
+    reload(check, baker)?;
+    parallel(check, baker)?;
+    set(check, VoxletSampling::Temporal);
+    temporal(check, baker)?;
+    check.app.insert_resource(settings);
+    Ok(())
+}
+
+/// What a set of pixels looks like on the whole.
+#[derive(Debug, Default)]
+struct Look {
+    pixels: f32,
+    center: Vec2,
+    depth: f32,
+    color: Vec3,
+    normal: Vec3,
+}
+
+impl Look {
+    fn new(image: &Pixels) -> Self {
+        let mut out = Self::default();
+        for (i, p) in image.iter().enumerate().filter(|(_, p)| p[0] != 0) {
+            out.pixels += 1.;
+            out.center += UVec2::new(i as u32 % SIDE, i as u32 / SIDE).as_vec2();
+            out.depth += f32::from_bits(p[0]);
+            let [r, g, b, _] = p[8].to_le_bytes().map(f32::from);
+            out.color += Vec3::new(r, g, b);
+            out.normal += unpack(p[11]);
+        }
+        out.normal /= out.pixels;
+        out.center /= out.pixels;
+        out.depth /= out.pixels;
+        out.color /= out.pixels;
+        out
+    }
+}
+
+/// The mesh looks like the voxels, and each pixel has exactly one owner while it takes over.
+fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let model = rock(12, false).bake_with(baker, &settings)?;
+    let bounds = model.voxels[0].as_ref().unwrap();
+    let bounds = bounds.profile.occupied_bounds(2).unwrap();
+    let asset = check.add(model);
+    let poses = poses();
+    let place = around(poses.iter().map(|p| (p.to_matrix(), bounds)));
+
+    let id = check.app.world_mut().spawn_empty().id();
+    let salt = salt(id);
+    let alike = SEEDS.map(|seed| grouped(seed, salt));
+    let mut seen = [0; 2];
+    for shot in &shots()[..3] {
+        // Without the group, sampled as usual and then as in the group.
+        let mut alone = |seeds: &[u32]| {
+            let models = spawn(check, &asset, &poses, seeds, None);
+            check.look(shot);
+            check.wait()?;
+            let image = view(check, shot);
+            despawn(check, models);
+            image
+        };
+        let (plain, voxels) = (alone(&SEEDS)?, alone(&alike)?);
+
+        // Then only the mesh.
+        let settings = VoxletFarGroup {
+            switch: f32::INFINITY,
+            ..VoxletFarGroup::new(PITCH)
+        };
+        check.app.world_mut().entity_mut(id).insert(settings);
+        let models = spawn(check, &asset, &poses, &SEEDS, Some(id));
+        check.look(shot);
+        let stats = settle(check)?;
+        ensure!(
+            stats.far_ready == 1 && stats.far_draws == 1 && stats.far_bytes > 0,
+            "{}: {stats:?}",
+            shot.name
+        );
+        let mesh = view(check, shot)?;
+        ensure!(check.stats().camera_voxels == 0, "voxels were drawn too");
+        let [a, b] = [&voxels, &mesh].map(Look::new);
+        println!("  {}: voxels {a:?}, mesh {b:?}", shot.name);
+        let name = shot.name;
+        ensure!(
+            a.pixels > 1000. && (b.pixels / a.pixels - 1.).abs() < 0.2,
+            "{name}: the mesh covers {} pixels instead of {}",
+            b.pixels,
+            a.pixels
+        );
+        ensure!(
+            a.center.distance(b.center) < 1.5
+                && a.normal.distance(b.normal) < 0.1
+                && a.color.distance(b.color) < 6.,
+            "{name}: the mesh looks different, {a:?} {b:?}"
+        );
+        // The mesh encloses the largest voxels, which are 0.08 wide in these poses, and up to
+        // a cell more.
+        let far = |depth: f32| match &shot.projection {
+            Projection::Perspective(p) => p.near / depth,
+            _ => 12. - 11.99 * depth,
+        };
+        let closer = far(a.depth) - far(b.depth);
+        ensure!(
+            (0. ..0.08 + PITCH).contains(&closer),
+            "{name}: the mesh is {closer} closer than the voxels"
+        );
+
+        // Then every step in between. The last few are before and after the change.
+        for step in 0..=14 {
+            let ratio = 0.72 + 0.04 * step as f32;
+            let title = format!("{name}, step {step}");
+            group(check, id, |g| g.switch = cell_size(shot, place) / ratio);
+            let mixed = view(check, shot)?;
+            let share = share(ratio);
+            ensure!(
+                check.stats().far_draws == usize::from(share > 0.),
+                "{title}"
+            );
+            let owner = |i: usize, change: f64| {
+                let own = 65535 - (share + change).clamp(0., 65535.) as u32;
+                own == 65535 || owns(i as u32, own << 16 | salt, 0)
+            };
+            for (i, pixel) in mixed.iter().enumerate() {
+                // Shadows always come from the voxels, sampled as usual.
+                ensure!(pixel[4] == plain[i][4], "{title}: another shadow at {i}");
+                // Rounding may change the share by a few steps.
+                if owner(i, -40.) != owner(i, 40.) {
+                    continue;
+                }
+                let own = owner(i, 0.);
+                let expected = match (share == 0., own) {
+                    (true, _) => &plain,
+                    (_, true) => &voxels,
+                    _ => &mesh,
+                }[i];
+                ensure!(
+                    pixel[..4] == expected[..4] && pixel[8..] == expected[8..],
+                    "{title}: pixel {i} should come from the {} {pixel:x?} {expected:x?}",
+                    if own { "voxels" } else { "mesh" }
+                );
+                seen[usize::from(own)] += usize::from(expected[0] != 0);
+            }
+        }
+        despawn(check, models);
+        let stats = check.stats();
+        ensure!(stats.far_ready == 0 && stats.far_bytes == 0, "{stats:?}");
+    }
+    ensure!(seen.iter().all(|&n| n > 5000), "{seen:?}");
+    check.app.world_mut().despawn(id);
+    println!("Far meshes and voxels share every pixel exactly, and shadows stay the same.");
+    Ok(())
+}
+
+/// Makes sure that the image is the same as without the group.
+fn ungrouped(check: &mut Check, id: Entity, shot: &Shot, name: &str) -> Result<()> {
+    let own = view(check, shot)?;
+    let stats = check.stats();
+    let settings = check.app.world_mut().entity_mut(id).take();
+    let settings: VoxletFarGroup = settings.unwrap();
+    let plain = view(check, shot)?;
+    check.app.world_mut().entity_mut(id).insert(settings);
+    let apart = own.iter().zip(&plain).filter(|(a, b)| a != b).count();
+    ensure!(
+        stats.far_draws == 0 && apart == 0,
+        "{name}: {apart} pixels differ from the models themselves {stats:?}"
+    );
+    ensure!(own.iter().any(|p| p[0] != 0), "{name}: nothing was drawn");
+    Ok(())
+}
+
+/// A mesh never shows something that has moved, changed or gone.
+fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let settings = format!("{EDGES}\ndefaults: {{ use: both, switch: 1000 }}");
+    let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
+    let shot = shots().remove(1);
+    check.look(&shot);
+    let settings = VoxletFarGroup {
+        switch: f32::INFINITY,
+        ..VoxletFarGroup::new(PITCH)
+    };
+    let id = check.app.world_mut().spawn(settings).id();
+    let mut models = spawn(check, &asset, &poses(), &SEEDS, Some(id));
+    let extra = models.pop().unwrap();
+    check.app.world_mut().despawn(extra);
+
+    // Shows the members in the first frame after a change, before a new mesh can be ready.
+    type Change = fn(&mut World, Entity, Entity);
+    let cases: [(&str, Change); 9] = [
+        ("moved", |world, model, _| {
+            world.get_mut::<Transform>(model).unwrap().translation.x += 0.1;
+        }),
+        ("hidden", |world, model, _| {
+            world.entity_mut(model).insert(Visibility::Hidden);
+        }),
+        ("shown", |world, model, _| {
+            world.entity_mut(model).insert(Visibility::Inherited);
+        }),
+        ("meshlets", |world, model, _| {
+            world.get_mut::<VoxletModel>(model).unwrap().mode = VoxletHandoffMode::Mesh;
+        }),
+        ("automatic", |world, model, _| {
+            world.get_mut::<VoxletModel>(model).unwrap().mode = VoxletHandoffMode::Auto;
+        }),
+        ("another seed", |world, model, _| {
+            world.get_mut::<VoxletModel>(model).unwrap().seed = Some(99);
+        }),
+        ("left the group", |world, model, _| {
+            world.entity_mut(model).remove::<VoxletFarMember>();
+        }),
+        ("joined the group", |world, model, group| {
+            world.entity_mut(model).insert(VoxletFarMember(group));
+        }),
+        ("another pitch", |world, _, group| {
+            world.get_mut::<VoxletFarGroup>(group).unwrap().pitch = 0.04;
+        }),
+    ];
+    for (name, change) in cases {
+        let stats = settle(check)?;
+        ensure!(
+            stats.far_ready == 1 && stats.far_draws == 1,
+            "{name}: no mesh before {stats:?}"
+        );
+        change(check.app.world_mut(), models[0], id);
+        check.app.update();
+        let (own, stats) = (check.read()?, check.stats());
+        let grows = ["shown", "automatic", "joined the group"].contains(&name);
+        if grows {
+            // The old mesh still shows the others.
+            ensure!(stats.far_draws == 1, "{name}: the mesh is gone {stats:?}");
+        } else {
+            ensure!(stats.far_draws == 0, "{name}: an old mesh {stats:?}");
+        }
+        // Neither case leaves out a model or draws one twice.
+        let taken = check.app.world_mut().entity_mut(id).take();
+        let settings: VoxletFarGroup = taken.unwrap();
+        check.app.update();
+        let plain = check.read()?;
+        check.app.world_mut().entity_mut(id).insert(settings);
+        if grows {
+            let [a, b] = [&own, &plain].map(Look::new);
+            ensure!(
+                (a.pixels / b.pixels - 1.).abs() < 0.15 && a.center.distance(b.center) < 1.5,
+                "{name}: {a:?} {b:?}"
+            );
+        } else {
+            // Something that moved has motion in only one of the two.
+            let same = |(a, b): (&[u32; 16], &[u32; 16])| {
+                a[0] == b[0] && a[4] == b[4] && (a[8], a[11]) == (b[8], b[11])
+            };
+            let apart = own.iter().zip(&plain).filter(|&p| !same(p)).count();
+            ensure!(apart == 0, "{name}: {apart} pixels are out of date");
+        }
+    }
+
+    // A group that needs too many cells says so, and comes back with a larger pitch.
+    // Only the GPU can tell how many faces there are.
+    for (pitch, name) in [
+        (-1., "a negative pitch"),
+        (0.001, "too many cells"),
+        (0.0055, "too much memory"),
+        (0.0074, "too many faces"),
+    ] {
+        group(check, id, |g| g.pitch = pitch);
+        let stats = settle(check)?;
+        ensure!(
+            stats.far_failed == 1 && stats.far_ready == 0,
+            "{name}: it worked {stats:?}"
+        );
+        ungrouped(check, id, &shot, name)?;
+    }
+    group(check, id, |g| g.pitch = PITCH);
+    let stats = settle(check)?;
+    ensure!(
+        stats.far_failed == 0 && stats.far_draws == 1,
+        "the group didn't recover {stats:?}"
+    );
+
+    // Without its group, everything draws itself.
+    check.app.world_mut().despawn(id);
+    check.app.update();
+    let stats = check.stats();
+    ensure!(
+        stats.far_ready == 0 && stats.far_draws == 0 && stats.camera_voxels == 0,
+        "{stats:?}"
+    );
+    let image = view(check, &shot)?;
+    ensure!(Look::new(&image).pixels > 500., "nothing was drawn");
+    despawn(check, models);
+    println!("Far meshes never show something that moved, changed or went away.");
+    Ok(())
+}
+
+/// Some parts and models never become part of a mesh, and keep drawing themselves.
+fn kept(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let shot = shots().remove(1);
+    check.look(&shot);
+    let subject = rock(12, false);
+    let settings = VoxletFarGroup {
+        switch: f32::INFINITY,
+        ..VoxletFarGroup::new(PITCH)
+    };
+    let id = check.app.world_mut().spawn(settings).id();
+    let mut bake = |settings: &str| -> Result<_> {
+        let settings = format!("{EDGES}\ndefaults: {{ {settings} }}");
+        Ok(check.add(subject.bake_with(baker, &settings)?))
+    };
+    let solid = bake("use: meshlets")?;
+    let left_out = bake("use: voxlets, far: false")?;
+    let included = bake("use: voxlets")?;
+    let poses = poses();
+
+    // A group of only those has no mesh.
+    let mut models = spawn(check, &solid, &poses[..1], &SEEDS[..1], Some(id));
+    models.extend(spawn(
+        check,
+        &left_out,
+        &poses[1..2],
+        &SEEDS[1..2],
+        Some(id),
+    ));
+    let stats = settle(check)?;
+    ensure!(stats.far_ready == 0 && stats.far_failed == 0, "{stats:?}");
+    ungrouped(check, id, &shot, "nothing to replace")?;
+
+    // Beside another model that has one, they look the same as before.
+    let before = view(check, &shot)?;
+    models.extend(spawn(check, &included, &poses[2..], &SEEDS[2..], Some(id)));
+    let stats = settle(check)?;
+    ensure!(stats.far_ready == 1 && stats.far_draws == 1, "{stats:?}");
+    let after = view(check, &shot)?;
+    let (mut same, mut covered) = (0, 0);
+    for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+        // The new one can only add pixels, or cover others. Depth is reversed.
+        let [old, new] = [a[0], b[0]].map(f32::from_bits);
+        ensure!(new >= old, "pixel {i} lost a model outside the mesh");
+        same += usize::from(a[0] != 0 && a[..4] == b[..4] && a[8..] == b[8..]);
+        covered += usize::from(new > old);
+    }
+    ensure!(same > 500 && covered > 100, "{same} {covered}");
+    despawn(check, models);
+    check.app.world_mut().despawn(id);
+    println!("Parts that far meshes leave out keep drawing themselves.");
+    Ok(())
+}
+
+/// A mesh waits until every part that it replaces is all voxels, for each camera by itself.
+fn waits(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let settings = format!("{EDGES}\ndefaults: {{ use: both, switch: 2 }}");
+    let model = rock(12, false).bake_with(baker, &settings)?;
+    let bounds = model.voxels[0].as_ref().unwrap();
+    let bounds = bounds.profile.occupied_bounds(2).unwrap();
+    let asset = check.add(model);
+    // The largest copy is the last to become voxels.
+    let poses = [
+        Transform::from_xyz(-0.2, 0., 0.).with_scale(Vec3::splat(0.4)),
+        Transform::from_xyz(0.2, 0., 0.).with_scale(Vec3::splat(0.8)),
+    ];
+    let place = around(poses.iter().map(|p| (p.to_matrix(), bounds)));
+    let id = check.app.world_mut().spawn(VoxletFarGroup {
+        switch: f32::INFINITY,
+        ..VoxletFarGroup::new(PITCH)
+    });
+    let id = id.id();
+    let away = |distance: f32| {
+        let mut shot = shots().remove(1);
+        shot.camera.translation = distance * shot.camera.translation.normalize();
+        shot
+    };
+    let models = spawn(check, &asset, &poses, &SEEDS, Some(id));
+
+    // The finest voxel of the largest copy is all voxels at 1.58 pixels. The mesh starts then.
+    let starts = |shot: &Shot| {
+        let size = cell_size(shot, place) / PITCH * 0.025 * 0.8;
+        size < 2. * 0.79
+    };
+    let mut drawn = [0; 2];
+    let mut images = vec![];
+    for step in 0..16 {
+        let shot = away(1.2 * 1.12f32.powi(step));
+        check.look(&shot);
+        settle(check)?;
+        let image = view(check, &shot)?;
+        let stats = check.stats();
+        let expected = starts(&shot);
+        ensure!(
+            stats.far_draws == usize::from(expected),
+            "step {step}: {expected} {stats:?}"
+        );
+        drawn[usize::from(expected)] += 1;
+        if !expected {
+            ungrouped(check, id, &shot, &format!("step {step}"))?;
+            settle(check)?;
+        }
+        images.push((shot, image));
+    }
+    ensure!(drawn.iter().all(|&n| n > 3), "{drawn:?}");
+
+    // Coming closer again changes back. A second camera elsewhere makes no difference.
+    for other in [1.2, 5.] {
+        let world = check.app.world_mut();
+        let second = world.entity_mut(check.camera).clone_and_spawn();
+        world.get_mut::<Camera>(second).unwrap().order = -1;
+        *world.get_mut::<Transform>(second).unwrap() = away(other).camera;
+        for (step, (shot, expected)) in images.iter().enumerate().rev() {
+            check.look(shot);
+            settle(check)?;
+            let image = view(check, shot)?;
+            // The last choice of level has a margin, which may show where voxels are drawn.
+            let apart = image.iter().zip(expected).filter(|(a, b)| a != b).count();
+            ensure!(
+                apart < 200,
+                "step {step}: {apart} pixels differ with a camera at {other}"
+            );
+        }
+        check.app.world_mut().despawn(second);
+        check.app.update();
+    }
+    despawn(check, models);
+    check.app.world_mut().despawn(id);
+    println!("Far meshes wait for the slowest part, and each camera decides for itself.");
+    Ok(())
+}
+
+/// Groups don't affect each other, and one that never stands still doesn't hold up the rest.
+fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let model = rock(12, false).bake_with(baker, &settings)?;
+    let bounds = model.voxels[0].as_ref().unwrap();
+    let bounds = bounds.profile.occupied_bounds(2).unwrap();
+    let asset = check.add(model);
+    let shot = shots().remove(0);
+    check.look(&shot);
+
+    // One group is on the left of the image and the other on the right.
+    let poses = [-0.25, 0.25]
+        .map(|x| [0.2, -0.2].map(|y| Transform::from_xyz(x, y, 0.).with_scale(Vec3::splat(0.45))));
+    let mut models = vec![];
+    let ids = poses.map(|poses| {
+        let id = check.app.world_mut().spawn(VoxletFarGroup::new(PITCH)).id();
+        models.push(spawn(check, &asset, &poses, &SEEDS[..2], Some(id)));
+        id
+    });
+    let sizes =
+        poses.map(|poses| cell_size(&shot, around(poses.iter().map(|p| (p.to_matrix(), bounds)))));
+    let take = |check: &mut Check, id: Entity| -> VoxletFarGroup {
+        check.app.world_mut().entity_mut(id).take().unwrap()
+    };
+    for (a, b) in [(0.7, 1.05), (1.05, 0.9), (0.95, 0.7), (0.9, 1.3)] {
+        let shares = [a, b];
+        for i in 0..2 {
+            group(check, ids[i], |g| g.switch = sizes[i] / shares[i]);
+        }
+        let stats = settle(check)?;
+        ensure!(stats.far_ready == 2, "{a}, {b}: {stats:?}");
+        let both = view(check, &shot)?;
+        let shown = shares.iter().filter(|&&s| s < 1.21).count();
+        ensure!(check.stats().far_draws == shown, "{a}, {b}");
+        for (i, &id) in ids.iter().enumerate() {
+            // Without the other group, this side of the image stays the same.
+            let other = take(check, ids[1 - i]);
+            let alone = view(check, &shot)?;
+            let own = take(check, id);
+            let plain = view(check, &shot)?;
+            let mut changed = 0;
+            for (p, pixel) in both.iter().enumerate() {
+                ensure!(pixel[4] == plain[p][4], "{a}, {b}: another shadow at {p}");
+                let x = p % SIDE as usize;
+                if (x < 60 && i == 0) || (x > 68 && i == 1) {
+                    ensure!(*pixel == alone[p], "{a}, {b}: pixel {p} changed");
+                    changed += usize::from(*pixel != plain[p]);
+                }
+            }
+            ensure!((changed > 300) == (shares[i] < 1.21), "{a}, {b}: {changed}");
+            for (id, settings) in [(ids[1 - i], other), (id, own)] {
+                check.app.world_mut().entity_mut(id).insert(settings);
+            }
+            settle(check)?;
+        }
+    }
+
+    // The first group needs its mesh more, but one of its models moves in every frame.
+    for (i, ratio) in [0.5, 0.9].into_iter().enumerate() {
+        group(check, ids[i], |g| {
+            (g.switch, g.pitch) = (0.04 / PITCH * sizes[i] / ratio, 0.04);
+        });
+    }
+    let start = Instant::now();
+    loop {
+        let moving = models[0][0];
+        let mut place = check.app.world_mut().get_mut::<Transform>(moving).unwrap();
+        place.translation.z += 0.0001;
+        check.app.update();
+        check.read()?;
+        let stats = check.stats();
+        if stats.far_ready == 1 && stats.far_draws == 1 {
+            ensure!(stats.far_waiting == 1, "{stats:?}");
+            break;
+        }
+        ensure!(
+            stats.far_ready < 2 && start.elapsed() < Duration::from_secs(20),
+            "a moving group holds up another one {stats:?}"
+        );
+    }
+
+    // Two such groups take turns to move, so there is always one that has just stood still.
+    let third = check
+        .app
+        .world_mut()
+        .spawn(VoxletFarGroup {
+            pitch: 0.04,
+            switch: 1000.,
+        })
+        .id();
+    models.push(spawn(check, &asset, &poses[0], &SEEDS[..2], Some(third)));
+    group(check, ids[0], |g| g.switch = 1000.);
+    group(check, ids[1], |g| g.pitch = 0.041);
+    check.app.update();
+    let start = Instant::now();
+    for frame in 0.. {
+        let moving = models[2 * (frame % 2)][0];
+        let mut place = check.app.world_mut().get_mut::<Transform>(moving).unwrap();
+        place.translation.z += 0.0001;
+        check.app.update();
+        check.read()?;
+        let stats = check.stats();
+        if stats.far_ready == 1 {
+            ensure!(stats.far_waiting == 2, "{stats:?}");
+            break;
+        }
+        ensure!(
+            stats.far_ready == 0 && start.elapsed() < Duration::from_secs(20),
+            "groups that take turns to move hold up another one {stats:?}"
+        );
+    }
+    check.app.world_mut().despawn(third);
+    for models in models {
+        despawn(check, models);
+    }
+    for id in ids {
+        check.app.world_mut().despawn(id);
+    }
+    println!("Far groups don't affect each other.");
+    Ok(())
+}
+
+/// Meshes make room for others that a camera needs more.
+fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
+    // Only one of them is ever in view.
+    let places = [-20., 0., 20.];
+    let mut models = vec![];
+    let ids = places.map(|x| {
+        let settings = VoxletFarGroup {
+            switch: 1000.,
+            ..VoxletFarGroup::new(PITCH)
+        };
+        let id = check.app.world_mut().spawn(settings).id();
+        let pose = [Transform::from_xyz(x, 0., 0.)];
+        models.extend(spawn(check, &asset, &pose, &SEEDS[..1], Some(id)));
+        id
+    });
+    let limit = |check: &mut Check, far_bytes| {
+        check.app.insert_resource(VoxletModelSettings {
+            far_bytes,
+            ..default()
+        });
+    };
+    let look = |check: &mut Check, x: f32| {
+        let mut shot = shots().remove(0);
+        shot.camera.translation.x += x;
+        check.look(&shot);
+        for _ in 0..40 {
+            check.app.update();
+            check.read()?;
+        }
+        Ok::<_, anyhow::Error>(check.stats())
+    };
+    limit(check, 0);
+    let stats = look(check, 0.)?;
+    ensure!(
+        stats.far_ready == 0 && stats.far_waiting == 3 && stats.far_bytes == 0,
+        "{stats:?}"
+    );
+    // Enough for one, wherever the camera looks.
+    limit(check, 1);
+    for x in [0., 20., -20., 0.] {
+        let start = Instant::now();
+        loop {
+            let stats = look(check, x)?;
+            ensure!(stats.far_ready <= 1, "{x}: {stats:?}");
+            if stats.far_draws == 1 {
+                break;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(20),
+                "{x}: no room for the group in view {stats:?}"
+            );
+        }
+    }
+    limit(check, VoxletModelSettings::default().far_bytes);
+    let stats = settle(check)?;
+    ensure!(stats.far_ready == 3 && stats.far_draws == 1, "{stats:?}");
+
+    // A smaller limit applies to meshes that are already there. The one in view stays.
+    limit(check, 1);
+    check.app.update();
+    check.app.update();
+    let stats = look(check, 0.)?;
+    ensure!(
+        stats.far_ready == 1 && stats.far_draws == 1 && stats.far_waiting == 2,
+        "{stats:?}"
+    );
+
+    // Another group in view needs a mesh more, but can't have one. The first group can still
+    // replace its own.
+    let settings = VoxletFarGroup {
+        switch: 2000.,
+        ..VoxletFarGroup::new(PITCH)
+    };
+    let greedy = check.app.world_mut().spawn(settings).id();
+    let pose = [Transform::IDENTITY];
+    models.extend(spawn(check, &asset, &pose, &SEEDS[1..2], Some(greedy)));
+    let stats = look(check, 0.)?;
+    ensure!(
+        stats.far_ready == 1 && stats.far_draws == 1 && stats.far_waiting == 3,
+        "{stats:?}"
+    );
+    models.extend(spawn(check, &asset, &pose, &SEEDS[2..], Some(ids[1])));
+    check.app.update();
+    check.app.update();
+    ensure!(check.stats().far_waiting == 4, "{:?}", check.stats());
+    let start = Instant::now();
+    while look(check, 0.)?.far_waiting != 3 {
+        ensure!(
+            start.elapsed() < Duration::from_secs(20),
+            "a group can't replace its own mesh {:?}",
+            check.stats()
+        );
+    }
+    limit(check, VoxletModelSettings::default().far_bytes);
+    despawn(check, models);
+    for id in ids.into_iter().chain([greedy]) {
+        check.app.world_mut().despawn(id);
+    }
+    println!("Far meshes stay within their memory budget.");
+    Ok(())
+}
+
+/// A model that is replaced doesn't take memory from the next one.
+fn reload(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let file = rock(12, false).bake_with(baker, &settings)?;
+    let file = baker.read(&file, [7; 16])?;
+    let before = check.stats().voxel_bytes;
+    let asset = check.add(file.clone());
+    check.look(&shots()[0]);
+    let settings = VoxletFarGroup {
+        switch: f32::INFINITY,
+        ..VoxletFarGroup::new(PITCH)
+    };
+    let id = check.app.world_mut().spawn(settings).id();
+    let pose = [Transform::IDENTITY];
+    let models = spawn(check, &asset, &pose, &SEEDS[..1], Some(id));
+    settle(check)?;
+    let used = check.stats().voxel_bytes - before;
+    check.app.insert_resource(VoxletModelSettings {
+        voxel_bytes: before + used,
+        ..default()
+    });
+    for _ in 0..4 {
+        let world = check.app.world_mut();
+        let mut assets = world.resource_mut::<Assets<VoxletModelAsset>>();
+        assets.insert(asset.id(), file.clone().into())?;
+        check.app.update();
+        let stats = settle(check)?;
+        ensure!(
+            stats.voxel_bytes == before + used && stats.missing_parts == 0,
+            "the new model has fewer voxels {stats:?}"
+        );
+        ensure!(stats.far_ready == 1 && stats.far_draws == 1, "{stats:?}");
+    }
+    check.app.insert_resource(VoxletModelSettings::default());
+    despawn(check, models);
+    check.app.world_mut().despawn(id);
+    println!("A model that is replaced makes room for the next one.");
+    Ok(())
+}
+
+/// In an orthographic view, moving the camera back changes nothing but the depth.
+fn parallel(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
+    let subject = card(&mut images);
+    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets, fit: directional }}");
+    let asset = check.add(subject.bake_with(baker, &settings)?);
+    let settings = VoxletFarGroup {
+        switch: f32::INFINITY,
+        ..VoxletFarGroup::new(PITCH)
+    };
+    let id = check.app.world_mut().spawn(settings).id();
+    let pose = [Transform::from_rotation(Quat::from_rotation_y(1.2))];
+    let models = spawn(check, &asset, &pose, &SEEDS[..1], Some(id));
+    let mut image = |distance: f32| {
+        let mut shot = shots().remove(0);
+        shot.camera.translation *= distance;
+        check.look(&shot);
+        let stats = settle(check)?;
+        ensure!(stats.far_draws == 1, "{stats:?}");
+        view(check, &shot)
+    };
+    let [near, far] = [image(1.)?, image(5.)?];
+    let surface = |p: &[u32; 16]| (p[0] != 0, p[8], p[11]);
+    let covered = near.iter().filter(|p| p[0] != 0).count();
+    let pairs = near.iter().zip(&far);
+    let apart = pairs.filter(|(a, b)| surface(a) != surface(b)).count();
+    ensure!(
+        covered > 1000 && apart <= covered / 100,
+        "{apart} of {covered} pixels depend on the distance"
+    );
+    despawn(check, models);
+    check.app.world_mut().despawn(id);
+    println!("Far meshes look the same from any distance in an orthographic view.");
+    Ok(())
+}
+
+/// With temporal sampling, the pattern of the mesh moves together with the voxels'.
+fn temporal(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let model = rock(12, false).bake_with(baker, &settings)?;
+    let bounds = model.voxels[0].as_ref().unwrap();
+    let bounds = bounds.profile.occupied_bounds(2).unwrap();
+    let asset = check.add(model);
+    let pose = [Transform::IDENTITY];
+    let place = around([(Mat4::IDENTITY, bounds)]);
+    let shot = shots().remove(2);
+    check.look(&shot);
+    let id = check.app.world_mut().spawn(VoxletFarGroup {
+        switch: f32::INFINITY,
+        ..VoxletFarGroup::new(PITCH)
+    });
+    let id = id.id();
+    let models = spawn(check, &asset, &pose, &SEEDS, Some(id));
+    settle(check)?;
+    let mesh = view(check, &shot)?;
+    group(check, id, |g| g.switch = cell_size(&shot, place));
+    let mut last = None;
+    for _ in 0..4 {
+        let image = view(check, &shot)?;
+        let frames = check.app.world();
+        let frames = frames.resource::<bevy::diagnostic::FrameCount>().0;
+        let matches = |phase: u32| {
+            let mut counts = [[0; 2]; 2];
+            for (i, (a, b)) in image.iter().zip(&mesh).enumerate() {
+                if b[0] != 0 {
+                    let own = owns(i as u32, 32767 << 16 | salt(id), phase);
+                    // The mesh has other normals and edges in each frame, but the same depth.
+                    let same = a[..4] == b[..4];
+                    counts[usize::from(own)][usize::from(same)] += 1;
+                }
+            }
+            counts
+        };
+        // Many mesh pixels are the same as without voxels, and voxel pixels aren't.
+        let right = |[[_, b], [c, d]]: [[usize; 2]; 2]| b > 300 && c > 300 && d <= c / 100;
+        let phases: Vec<_> = (frames - 4..=frames)
+            .filter(|&p| right(matches(p)))
+            .collect();
+        let all = (frames - 4..=frames).map(matches).collect::<Vec<_>>();
+        ensure!(phases.len() == 1, "{phases:?} of {all:?}");
+        ensure!(last != Some(phases[0]), "the pattern stood still");
+        last = Some(phases[0]);
+    }
+    despawn(check, models);
+    check.app.world_mut().despawn(id);
+    println!("Temporal sampling moves the pattern of far meshes too.");
+    Ok(())
+}

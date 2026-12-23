@@ -46,6 +46,9 @@ pub struct Settings {
     /// Count queued rays and rays that hit material in [`Painting::counters`].
     /// Disable this when timing because it adds a GPU pass to each batch.
     pub count_jobs: bool,
+    /// The most temporary memory to use, in bytes. Starting a job that needs more is an
+    /// error. This leaves out what [`Source::Cells`] and [`Source::Bricks`] need on top.
+    pub most_scratch: u64,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -57,6 +60,7 @@ impl Default for Settings {
             cell_budget: 1 << 20,
             bricks_per_bin: 2048,
             count_jobs: false,
+            most_scratch: u64::MAX,
         }
     }
 }
@@ -183,6 +187,8 @@ struct Steps {
     splats: w::RenderPipeline,
 }
 const ATTACHMENT: w::TextureFormat = w::TextureFormat::R8Unorm;
+/// Bytes for counting what happens in a job.
+const STATS: u64 = 256;
 impl Painter {
     pub fn new(d: &w::Device, packed: bool) -> Self {
         Self::with_reservation(d, packed, Reservation::Atomic)
@@ -400,6 +406,30 @@ impl Painter {
         );
         let texels =
             u64::from(mesh.quality.quad_budget) * u64::from(mesh.quality.chart_side).pow(2);
+
+        // Refuse jobs that need too much memory before allocating anything.
+        let bin_size = if matches!(source, Source::Trace | Source::Queue) {
+            4 * bins * (1 + u64::from(mesh.tile.count.min(256)))
+        } else {
+            4
+        };
+        let [line_size, span_size, evidence_size] = [4 * samples, 16 * 40 * samples, 80 * texels];
+        let queue_sizes = (source == Source::Queue).then(|| {
+            let capacity = (samples * 4)
+                .min(u64::from(settings.ray_budget))
+                .min(max / 112);
+            [8 + 128 * samples, 112 * capacity]
+        });
+        let needed = [bin_size, line_size, span_size, evidence_size];
+        let needed = needed.iter().chain(queue_sizes.iter().flatten());
+        let needed = STATS + needed.sum::<u64>() + u64::from(extent.element_product());
+        ensure!(
+            needed <= settings.most_scratch,
+            "painting needs {} MiB of temporary memory, but the limit is {} MiB",
+            needed.div_ceil(1 << 20),
+            settings.most_scratch >> 20
+        );
+
         // Only a serial stream may recycle these buffers. The painting
         // owns a reference to the pipelines until the next frame arrives.
         let mut pool = self.workspace.as_ref().map(|w| w.lock().unwrap());
@@ -437,24 +467,16 @@ impl Painter {
             }
             Ok(buffer)
         };
-        let stats = buf("paint counters", 256, B::COPY_SRC | B::COPY_DST)?;
-        let bin_size = if matches!(source, Source::Trace | Source::Queue) {
-            4 * bins * (1 + u64::from(mesh.tile.count.min(256)))
-        } else {
-            4
-        };
+        let stats = buf("paint counters", STATS, B::COPY_SRC | B::COPY_DST)?;
         let placements = buf("projected instance bins", bin_size, B::COPY_DST)?;
-        let lines = buf("line counts", 4 * samples, B::COPY_SRC | B::COPY_DST)?;
+        let lines = buf("line counts", line_size, B::COPY_SRC | B::COPY_DST)?;
 
-        let spans = buf("intervals", 16 * 40 * samples, B::COPY_SRC)?;
-        let evidence = buf("gathered material", 80 * texels, B::empty())?;
-        let queue = if source == Source::Queue {
-            let capacity = (samples * 4)
-                .min(u64::from(settings.ray_budget))
-                .min(max / 112);
+        let spans = buf("intervals", span_size, B::COPY_SRC)?;
+        let evidence = buf("gathered material", evidence_size, B::empty())?;
+        let queue = if let Some([heads, rays]) = queue_sizes {
             Some((
-                buf("Span heads", 8 + 128 * samples, B::COPY_SRC | B::COPY_DST)?,
-                buf("Ray queue", 112 * capacity, B::empty())?,
+                buf("Span heads", heads, B::COPY_SRC | B::COPY_DST)?,
+                buf("Ray queue", rays, B::empty())?,
             ))
         } else {
             None
@@ -590,6 +612,10 @@ pub struct Painting {
 impl Painting {
     pub fn completed_views(&self) -> usize {
         self.next
+    }
+    /// The mesh that is being painted.
+    pub fn mesh(&self) -> &Mesh {
+        &self.mesh
     }
 
     fn bind(

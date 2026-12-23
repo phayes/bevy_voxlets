@@ -27,9 +27,13 @@ use std::sync::Arc;
 use voxlets_far::{DEFERRED_DRAW, Mesh};
 use wgpu::{self as w, util::DeviceExt};
 
+/// Bytes between uniform rows.
+const ROW: u32 = 256;
+
 #[derive(Resource, Default)]
 struct List {
-    meshes: Vec<Arc<Mesh>>,
+    /// Each mesh with its row in `masks`.
+    meshes: Vec<(u32, Arc<Mesh>)>,
     masks: Vec<[u32; 4]>,
 }
 #[derive(Resource)]
@@ -112,7 +116,7 @@ fn extract(
         let tag = handoff.insert_group(&g.members, i, g.share);
         // Use the same deferred material words as the individual trees.
         list.masks[i as usize] = [tag, 0, 0, 0x00ff004d];
-        list.meshes.push(mesh.clone());
+        list.meshes.push((i, mesh.clone()));
     }
 }
 
@@ -158,15 +162,16 @@ fn draw(
         return;
     };
     let d = device.wgpu_device();
-    let mut data = list.masks.clone();
     // The ridge camera uses temporal sampling, like prepare::sample_mode.
-    for m in &mut data {
-        m[1] = frame.0;
-    }
+    let data = list.masks.iter().map(|m| {
+        let mut row = [0u32; ROW as usize / 4];
+        row[..4].copy_from_slice(&[m[0], frame.0, m[2], m[3]]);
+        row
+    });
     let masks = d.create_buffer_init(&w::util::BufferInitDescriptor {
         label: Some("Ridge camera mask and material"),
-        contents: bytemuck::cast_slice(&data),
-        usage: w::BufferUsages::STORAGE,
+        contents: bytemuck::cast_slice(&data.collect::<Vec<_>>()),
+        usage: w::BufferUsages::UNIFORM,
     });
     let e = ctx.command_encoder();
     {
@@ -184,10 +189,10 @@ fn draw(
         });
         let pipeline = &pipeline.0;
         pass.set_pipeline(pipeline);
-        let layout = pipeline.get_bind_group_layout(0);
-        for mesh in &list.meshes {
+        let layouts = [0, 1].map(|i| pipeline.get_bind_group_layout(i));
+        for (index, mesh) in &list.meshes {
             let geom = mesh.geometry();
-            let entries = [
+            let frame = [
                 w::BindGroupEntry {
                     binding: 0,
                     resource: uniform(views, off.offset, 512),
@@ -198,31 +203,35 @@ fn draw(
                 },
                 w::BindGroupEntry {
                     binding: 2,
-                    resource: masks.as_entire_binding(),
+                    resource: uniform(&masks, index * ROW, 16),
                 },
+            ];
+            let own = [
                 w::BindGroupEntry {
-                    binding: 3,
+                    binding: 0,
                     resource: mesh.grid().as_entire_binding(),
                 },
                 w::BindGroupEntry {
-                    binding: 4,
+                    binding: 1,
                     resource: geom.positions.as_entire_binding(),
                 },
                 w::BindGroupEntry {
-                    binding: 6,
-                    resource: w::BindingResource::TextureView(&geom.material),
-                },
-                w::BindGroupEntry {
-                    binding: 5,
+                    binding: 2,
                     resource: geom.charts.as_entire_binding(),
                 },
+                w::BindGroupEntry {
+                    binding: 3,
+                    resource: w::BindingResource::TextureView(&geom.material),
+                },
             ];
-            let group = d.create_bind_group(&w::BindGroupDescriptor {
-                label: None,
-                layout: &layout,
-                entries: &entries,
-            });
-            pass.set_bind_group(0, &group, &[]);
+            for (i, entries) in [&frame[..], &own].into_iter().enumerate() {
+                let group = d.create_bind_group(&w::BindGroupDescriptor {
+                    label: None,
+                    layout: &layouts[i],
+                    entries,
+                });
+                pass.set_bind_group(i as u32, &group, &[]);
+            }
             pass.set_index_buffer(geom.indices.slice(..), w::IndexFormat::Uint32);
             pass.draw_indexed_indirect(mesh.commands(), 0);
         }

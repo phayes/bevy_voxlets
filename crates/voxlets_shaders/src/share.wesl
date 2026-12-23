@@ -1,7 +1,7 @@
 // Shares each pixel between the meshlets and voxels of a combined model. Run `decide` once
 // for a camera. Then run `fill` for the camera and each of its shadow maps to list the
 // voxels to draw.
-import package::scene::{Instance, part_seed};
+import package::scene::{Instance, far_seed, part_seed};
 
 const NONE: u32 = 0xffffffffu;
 // A share that the CPU left for `decide` to work out.
@@ -30,7 +30,8 @@ struct Part {
     // Finest first.
     first_level: u32,
     levels: u32,
-    fit: u32,
+    // How voxels store coverage, and whether far meshes include the part.
+    flags: u32,
     // The size in pixels of the finest voxel halfway through the change to voxels.
     switch_size: f32,
 }
@@ -50,7 +51,13 @@ struct Object {
     old_share: u32,
     // The largest voxel to draw, in pixels.
     voxel_size: f32,
+    // Which samples a far mesh leaves to the voxels in the camera, as a tag for
+    // `volume_pixel`. NONE if there is no far mesh.
+    far: u32,
 }
+
+const DIRECTIONAL: u32 = 1u;
+const FAR: u32 = 2u;
 
 struct Eye {
     clip_from_world: mat4x4f,
@@ -183,8 +190,16 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
     let m = eye.clip_from_world * object.world;
     for (var p = thread; p < object.parts; p += THREADS) {
         let part = parts[object.first_part + p];
-        let own = state[object.first_share + p];
+        var own = state[object.first_share + p];
         if own == 0u || part.levels == 0u { continue; }
+
+        // A far mesh only takes over from parts that are all voxels already.
+        var seed = part_seed(object.seed, p);
+        if eye.shadow == 0u && object.far != NONE && (part.flags & FAR) != 0u {
+            own = object.far >> 16u;
+            if own == 0u { continue; }
+            seed = far_seed(seed, object.far);
+        }
 
         // Use the coarsest level that is fine enough. Changing the last choice needs a margin.
         var last = 0u;
@@ -210,8 +225,8 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         items[item] = Instance(
             object.world, object.inverse, object.previous,
             select(0u, anchor(m, finest.lower), eye.anchored != 0u), bounds.nearest, bounds.rect,
-            level.lower, level.edge, level.dims, (own << 16u) | part.fit,
-            part_seed(object.seed, p), eye.phase, eye.surface,
+            level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL),
+            seed, eye.phase, eye.surface,
         );
         let list = p * object.levels + k;
         let n = atomicAdd(&counts[4u * (sight.first_count + list) + 1u], 1u);

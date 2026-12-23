@@ -25,8 +25,8 @@ use bevy::{
     winit::WinitPlugin,
 };
 use bevy_voxlets::{
-    SkipHiddenMeshlets, VoxletHandoffMode, VoxletModel, VoxletModelAsset, VoxletModelStats,
-    VoxletsPlugin, models::ModelFile,
+    SkipHiddenMeshlets, VoxletFarGroup, VoxletFarMember, VoxletHandoffMode, VoxletModel,
+    VoxletModelAsset, VoxletModelSettings, VoxletModelStats, VoxletsPlugin, models::ModelFile,
 };
 use clap::Parser;
 use std::{
@@ -53,6 +53,13 @@ struct Args {
     /// Skip meshlets that other things hide.
     #[arg(long)]
     skip_hidden: bool,
+    /// Draw the voxels of nearby copies as one mesh when they are far away. This is the width
+    /// of the mesh's cells, in the model's units.
+    #[arg(long)]
+    far: Option<f32>,
+    /// Copies along each side of the squares that share a far mesh.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..))]
+    block: u32,
     /// Save images to this directory and print GPU times, without opening a window.
     #[arg(long)]
     capture: Option<PathBuf>,
@@ -92,6 +99,11 @@ fn main() -> Result<()> {
         .insert_resource(ClearColor(Color::srgb(0.76, 0.84, 0.91)))
         .insert_resource(bounds);
     if let Some(dir) = &args.capture {
+        // Make every far mesh, however many there are.
+        app.insert_resource(VoxletModelSettings {
+            far_bytes: u64::MAX,
+            ..default()
+        });
         return capture(app, file, &args, dir);
     }
     app.add_plugins((DefaultPlugins, VoxletsPlugin));
@@ -112,11 +124,18 @@ fn spawn(world: &mut World, file: ModelFile, args: &Args) {
         "voxels" => VoxletHandoffMode::Voxels,
         _ => VoxletHandoffMode::Auto,
     };
+    let blocks = args.copies.div_ceil(args.block);
+    let groups: Vec<_> = match args.far {
+        Some(pitch) => (0..blocks * blocks)
+            .map(|_| world.spawn(VoxletFarGroup::new(pitch)).id())
+            .collect(),
+        None => vec![],
+    };
     for i in 0..args.copies * args.copies {
         let (x, z) = (i % args.copies, i / args.copies);
         let middle = (args.copies / 2) as f32;
         let turn = Quat::from_rotation_y(2.4 * i as f32);
-        world.spawn((
+        let mut model = world.spawn((
             VoxletModel {
                 pixel_error: args.pixel_error,
                 mode,
@@ -125,6 +144,10 @@ fn spawn(world: &mut World, file: ModelFile, args: &Args) {
             Transform::from_xyz((x as f32 - middle) * step, 0., -(z as f32) * step)
                 .with_rotation(turn),
         ));
+        let block = x / args.block + z / args.block * blocks;
+        if let Some(&group) = groups.get(block as usize) {
+            model.insert(VoxletFarMember(group));
+        }
     }
 
     let ground = Plane3d::default().mesh().size(500. * step, 500. * step);
@@ -239,6 +262,18 @@ fn capture(mut app: App, file: ModelFile, args: &Args, dir: &Path) -> Result<()>
         world
             .entity_mut(camera)
             .insert(TemporalAntiAliasing::default());
+        // Far meshes are made once a camera needs them.
+        let start = Instant::now();
+        app.update();
+        app.update();
+        while stats(&app).far_waiting > 0 {
+            app.update();
+            ensure!(
+                start.elapsed() < Duration::from_secs(120),
+                "a far mesh never appeared {:?}",
+                stats(&app)
+            );
+        }
         let mut times = vec![];
         for frame in 0..48 {
             app.update();

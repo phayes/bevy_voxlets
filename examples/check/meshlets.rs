@@ -19,6 +19,7 @@ use bevy_voxlets::{
 };
 use std::time::{Duration, Instant};
 
+mod far;
 mod hidden;
 mod joined;
 mod small;
@@ -645,6 +646,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     casters(&mut check, &baker)?;
     joined::verify(&mut check, &baker)?;
     small::verify(&mut check, &baker)?;
+    far::verify(&mut check, &baker)?;
     hidden::verify(&mut check, &baker)?;
     lifecycle(&mut check, &baker)?;
 

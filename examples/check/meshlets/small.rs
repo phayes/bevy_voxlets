@@ -54,16 +54,22 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         })
         .sum();
     let width = (area / 4.).sqrt();
-    let mut bake = |others: &[f32], fade_out: f32| -> Result<_> {
+    let mut bake = |others: &[f32], settings: &str| -> Result<_> {
         let others = others.iter();
         let others = others.map(|&x| Mat4::from_translation(Vec3::new(x, 0., 0.)));
         subject.placements = std::iter::once(Mat4::IDENTITY).chain(others).collect();
-        let model = subject.bake_with(baker, &format!("defaults: {{ fade_out: {fade_out} }}"))?;
+        let model = subject.bake_with(baker, &format!("defaults: {{ {settings} }}"))?;
         let center = model.tables[0].limits.sphere.truncate();
         Ok((check.add(model), center))
     };
-    let whole = bake(&[], 0.)?.0;
-    let models = [bake(&[], HALFWAY)?, bake(&[-1000.], HALFWAY)?];
+    let whole = bake(&[], "fade_out: 0")?.0;
+    // In the last one, every copy is a part of its own.
+    let fades = format!("fade_out: {HALFWAY}");
+    let models = [
+        bake(&[], &fades)?,
+        bake(&[-1000.], &fades)?,
+        bake(&[-1000.], &format!("{fades}, split: 1"))?,
+    ];
 
     let mut shots = shots();
     shots.truncate(3);
@@ -94,7 +100,9 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                     ensure!(check.rounds == 0, "{title}: something was still drawn");
                 }
 
-                let seed = SEED ^ number.wrapping_mul(0x9e37_79b9);
+                // The part and the copy each change the pattern in their own way.
+                let (part, copy) = [(0, 0), (0, 1), (1, 1)][number as usize];
+                let seed = SEED ^ (0x9e37_79b9 * part) ^ (0x85eb_ca6b * copy);
                 let salt = ((seed ^ (seed >> 16)) << 1) & 65534;
                 // Rounding may change the share by a few steps.
                 let leaves = |i: usize, change: f64| {

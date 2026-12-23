@@ -22,10 +22,12 @@ use std::{
     ops::Range,
     sync::{Arc, Mutex, PoisonError},
 };
+use voxlets_core::Grid;
 use voxlets_model::{GpuModel, Use};
 use wgpu::{self as w, BufferUsages as U};
 
-const NONE: u32 = u32::MAX;
+/// Stands for a missing row or tag.
+pub(super) const NONE: u32 = u32::MAX;
 /// A share that the GPU still has to work out.
 pub(super) const UNDECIDED: u32 = u32::MAX;
 /// Workgroups in one row of a dispatch, as in `share.wesl`.
@@ -36,7 +38,7 @@ const STRIDE: u64 = 256;
 const COUNTS: u64 = 16;
 /// How much the size of the finest voxel varies while a part changes, as a part of the size
 /// halfway. The same as in `share.wesl`.
-const WIDTH: f32 = 0.42;
+pub(super) const WIDTH: f32 = 0.42;
 
 /// Matches `Level` in `share.wesl`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -58,9 +60,11 @@ struct LevelRow {
 struct PartRow {
     first_level: u32,
     levels: u32,
-    fit: u32,
+    flags: u32,
     switch_size: f32,
 }
+/// Set in [`PartRow::flags`] if far meshes include the part. The lowest bit is its [`Fit`].
+const FAR: u32 = 2;
 
 /// Matches `Object` in `share.wesl`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -76,7 +80,7 @@ struct ObjectRow {
     first_share: u32,
     old_share: u32,
     voxel_size: f32,
-    pad: u32,
+    far: u32,
 }
 
 /// A camera or shadow map. Matches `Eye` in `share.wesl`, with space at the end to fill a
@@ -131,6 +135,17 @@ impl Eye {
         self.phase
     }
 
+    /// Pixels per unit where a box in the world is nearest to the view.
+    pub fn pixels_per_unit(&self, low: Vec3, high: Vec3) -> f32 {
+        let mut apart = 1.;
+        if self.origin.w != 0. {
+            let eye = self.origin.truncate();
+            apart = eye.distance(eye.clamp(low, high));
+        }
+        let image = Vec2::new(self.viewport.z, self.viewport.w);
+        crate::pixel_scale(self.clip_from_world, image, apart)
+    }
+
     /// Everything that sharing pixels depends on.
     pub fn place(&self) -> (Mat4, Vec4, Vec4) {
         (self.clip_from_world, self.viewport, self.origin)
@@ -157,9 +172,30 @@ struct Level {
 struct Part {
     /// How the loaded part can be drawn. `None` if it can't.
     uses: Option<Use>,
-    fit: u32,
+    flags: u32,
     switch: f32,
     levels: Vec<Level>,
+    /// `None` if far meshes leave the part out, or if it is empty.
+    coarsest: Option<Coarsest>,
+}
+
+/// The largest voxels of a part, from which far meshes are made.
+pub(super) struct Coarsest {
+    pub grid: Grid,
+    /// The box around the voxels that hold something.
+    pub bounds: (Vec3, Vec3),
+    pub buffer: w::Buffer,
+    /// How much of the buffer to read.
+    pub words: u32,
+}
+
+/// A part that far meshes include.
+pub(super) struct FarPart<'a> {
+    pub number: usize,
+    pub coarsest: &'a Coarsest,
+    pub fit: u32,
+    /// The part is all voxels when a unit of the model covers at most this many pixels.
+    pub pixels_per_unit: f32,
 }
 
 /// The voxels of a loaded model.
@@ -218,11 +254,24 @@ impl ModelVoxels {
                     (Use::Both, true) => Some(Use::Meshlets),
                     (uses, _) => Some(uses),
                 };
+                let last = voxels.as_ref().filter(|_| policy.far && !levels.is_empty());
+                let coarsest = last.and_then(|v| {
+                    let level = v.levels.last()?;
+                    Some(Coarsest {
+                        grid: level.grid,
+                        bounds: v.profile.occupied_bounds(v.levels.len() - 1)?,
+                        buffer: level.buffer.clone(),
+                        words: level.words,
+                    })
+                });
                 Part {
                     uses,
-                    fit: policy.fit as u32,
+                    // Small voxels can hold something that the largest ones missed. Such a part
+                    // isn't in the far mesh, so it has to keep drawing itself.
+                    flags: policy.fit as u32 | if coarsest.is_some() { FAR } else { 0 },
                     switch: policy.switch,
                     levels,
+                    coarsest,
                 }
             })
             .collect();
@@ -244,6 +293,25 @@ impl ModelVoxels {
     /// Returns whether a part's meshlets can share pixels with voxels.
     pub fn fades(&self, part: usize) -> bool {
         self.parts[part].uses == Some(Use::Both)
+    }
+
+    /// Lists the parts that a far mesh can take over from an object drawn in this mode.
+    pub fn far_parts(&self, mode: VoxletHandoffMode) -> impl Iterator<Item = FarPart<'_>> {
+        self.parts.iter().enumerate().filter_map(move |(i, part)| {
+            let pixels_per_unit = match (part.uses?, mode) {
+                (Use::Meshlets, _) | (Use::Both, VoxletHandoffMode::Mesh) => return None,
+                (Use::Voxlets, _) | (Use::Both, VoxletHandoffMode::Voxels) => f32::INFINITY,
+                (Use::Both, VoxletHandoffMode::Auto) => {
+                    (1. - 0.5 * WIDTH) * part.switch / part.levels[0].row.edge
+                }
+            };
+            Some(FarPart {
+                number: i,
+                coarsest: part.coarsest.as_ref()?,
+                fit: part.flags & !FAR,
+                pixels_per_unit,
+            })
+        })
     }
 }
 
@@ -302,6 +370,32 @@ impl Object<'_> {
                 _ => UNDECIDED,
             }
         })
+    }
+}
+
+/// The voxels' share of every part for a camera, from 0 to [`ALL`], or [`UNDECIDED`].
+pub(super) struct Shares {
+    values: Vec<u32>,
+    /// Each object's first row in `values`.
+    first: Vec<u32>,
+}
+
+impl Shares {
+    /// Decides what the camera's distance settles already.
+    pub fn new(objects: &[Object], camera: &Eye) -> Self {
+        let (mut values, mut first) = (vec![], vec![]);
+        for object in objects {
+            first.push(values.len() as u32);
+            values.extend(object.decide(object.world.inverse(), camera));
+        }
+        Self { values, first }
+    }
+
+    /// The share of each part of an object.
+    pub fn of(&self, object: usize) -> &[u32] {
+        let start = self.first[object] as usize;
+        let end = self.first.get(object + 1);
+        &self.values[start..end.map_or(self.values.len(), |&end| end as usize)]
     }
 }
 
@@ -631,30 +725,33 @@ struct Lists {
 }
 
 impl Lists {
-    /// `shares` holds a row for every part of every object, and `rows` each object's first.
-    /// `seen` tells whether an object's voxels may be in a view.
+    /// `far` holds the tag that a far mesh gives each object, or [`NONE`]. `seen` tells
+    /// whether an object's voxels may be in a view.
     ///
     /// Returns an error if a list is too long for the device.
     fn new(
         device: &w::Device,
         views: usize,
         objects: &[Object],
-        (shares, rows): (&[u32], &[u32]),
+        (shares, far): (&Shares, &[u32]),
         seen: impl Fn(usize, usize) -> bool,
     ) -> Result<Self> {
-        // Whether a part of an object may be drawn as voxels.
-        let used = |o: usize, p: usize| {
-            shares[rows[o] as usize + p] != 0 && !objects[o].voxels.parts[p].levels.is_empty()
+        // Whether a part of an object may be drawn as voxels. Only the camera, which is view
+        // 0, sees far meshes.
+        let used = |view: usize, o: usize, p: usize| {
+            let part = &objects[o].voxels.parts[p];
+            let gone = view == 0 && far[o] >> 16 == 0 && part.flags & FAR != 0;
+            shares.of(o)[p] != 0 && !part.levels.is_empty() && !gone
         };
-        let mut order: Vec<_> = (0..objects.len())
-            .filter(|&o| (0..objects[o].voxels.parts.len()).any(|p| used(o, p)))
-            .collect();
+        let any = |view, o: usize| (0..objects[o].voxels.parts.len()).any(|p| used(view, o, p));
+        let mut order: Vec<_> = (0..objects.len()).collect();
         order.sort_by_key(|&o| objects[o].model);
 
         let mut lists = Self::default();
         for view in 0..views {
             let start = lists.sights.len();
-            let own: Vec<_> = order.iter().copied().filter(|&o| seen(view, o)).collect();
+            let own = order.iter().copied();
+            let own: Vec<_> = own.filter(|&o| any(view, o) && seen(view, o)).collect();
             for own in own.chunk_by(|&a, &b| objects[a].model == objects[b].model) {
                 let voxels = objects[own[0]].voxels;
                 let (room, count) = (own.len(), voxels.parts.len());
@@ -669,7 +766,7 @@ impl Lists {
                     lists.items += count as u64;
                 }
                 for (p, part) in voxels.parts.iter().enumerate() {
-                    if !own.iter().any(|&o| used(o, p)) {
+                    if !own.iter().any(|&o| used(view, o, p)) {
                         continue;
                     }
                     for level in 0..part.levels.len() {
@@ -722,9 +819,8 @@ pub(super) struct Frame {
     tables: w::BindGroup,
     /// For the camera and for shadows.
     views: [w::BindGroup; 2],
-    shares: Vec<u32>,
-    /// Each object's first row in `shares`, and the number of the first one on the GPU.
-    first: Vec<u32>,
+    shares: Shares,
+    /// The number of the first share on the GPU.
     base: u32,
     forgot: bool,
     history: History,
@@ -740,7 +836,8 @@ pub(super) struct Targets<'a> {
 impl Frame {
     /// Uploads what the GPU needs to share pixels and list voxels. The first of `eyes` is
     /// the camera, which decides for its shadows too. `views` describes the same views, and
-    /// `ids` tells them apart from frame to frame.
+    /// `ids` tells them apart from frame to frame. `far` holds the tag that a far mesh gives
+    /// each object, or [`NONE`].
     ///
     /// Returns an error if there is more than the device can hold.
     pub fn new(
@@ -748,7 +845,7 @@ impl Frame {
         pipelines: &Pipelines,
         uploads: &mut Uploads,
         (views, eyes, ids): (&[View], &[Eye], &[RetainedViewEntity]),
-        objects: &[Object],
+        (objects, shares, far): (&[Object], Shares, &[u32]),
         models: &[Arc<DrawModel>],
         targets: Targets,
     ) -> Result<Self> {
@@ -756,16 +853,7 @@ impl Frame {
         let parts: u64 = objects.iter().map(|o| o.voxels.parts.len() as u64).sum();
         let bytes = parts.max(1).saturating_mul(8 * (1 + eyes.len() as u64));
         check(device, bytes)?;
-
-        // Decide what the camera's distance settles already. Shares for every part of every
-        // object follow each other.
-        let inverses: Vec<_> = objects.iter().map(|o| o.world.inverse()).collect();
-        let (mut shares, mut first) = (vec![], vec![]);
-        for (object, &inverse) in objects.iter().zip(&inverses) {
-            first.push(shares.len() as u32);
-            shares.extend(object.decide(inverse, &eyes[0]));
-        }
-        let count = shares.len() as u32;
+        let count = shares.values.len() as u32;
 
         // Find last frame's half of the state, unless a larger buffer replaces it.
         let size = uploads.state.size();
@@ -779,7 +867,8 @@ impl Frame {
         let place = |second| if second { half } else { 0 };
         let base = place(!old.second_half);
         let old_base = place(old.second_half);
-        queue.write_buffer(&state, 4 * u64::from(base), bytemuck::cast_slice(&shares));
+        let values = bytemuck::cast_slice(&shares.values);
+        queue.write_buffer(&state, 4 * u64::from(base), values);
 
         // Leave out objects whose voxels a view can't see.
         let lenses: Vec<_> = views.iter().map(Lens::new).collect();
@@ -790,7 +879,7 @@ impl Frame {
             (object.shadows || !views[v].shadow)
                 && lenses[v].sees_inside(view_from_object, voxels.center, voxels.radius)
         };
-        let lists = Lists::new(device, eyes.len(), objects, (&shares, &first), seen)?;
+        let lists = Lists::new(device, eyes.len(), objects, (&shares, far), seen)?;
 
         // Describe every model, object and view.
         let (mut parts, mut levels, mut first_part) = (vec![], vec![], vec![]);
@@ -800,16 +889,16 @@ impl Frame {
                 parts.push(PartRow {
                     first_level: levels.len() as u32,
                     levels: part.levels.len() as u32,
-                    fit: part.fit,
+                    flags: part.flags,
                     switch_size: part.switch,
                 });
                 levels.extend(part.levels.iter().map(|l| l.row));
             }
         }
-        let rows = objects.iter().zip(inverses).zip(&first);
-        let rows = rows.map(|((object, inverse), &row)| ObjectRow {
+        let rows = objects.iter().zip(far).zip(&shares.first);
+        let rows = rows.map(|((object, &far), &row)| ObjectRow {
             world: object.world,
-            inverse,
+            inverse: object.world.inverse(),
             previous: [0, 1, 2].map(|i| object.previous.row(i)),
             seed: object.seed,
             first_part: first_part[object.model],
@@ -818,7 +907,7 @@ impl Frame {
             first_share: base + row,
             old_share: old.rows.get(&object.key).map_or(NONE, |r| old_base + r),
             voxel_size: object.voxel_size,
-            pad: 0,
+            far,
         });
         let rows: Vec<_> = rows.collect();
         // The first row is for `decide`, and the others for `fill`.
@@ -921,7 +1010,11 @@ impl Frame {
             clear: 4 * choices..4 * (choices + u64::from(count) * views.len() as u64),
             history: History {
                 second_half: !old.second_half,
-                rows: objects.iter().map(|o| o.key).zip(first.clone()).collect(),
+                rows: objects
+                    .iter()
+                    .map(|o| o.key)
+                    .zip(shares.first.clone())
+                    .collect(),
                 parts: count,
                 views: ids.to_vec(),
             },
@@ -929,7 +1022,6 @@ impl Frame {
             state,
             counts,
             shares,
-            first,
             base,
             forgot,
         })
@@ -944,10 +1036,8 @@ impl Frame {
     /// The share of each of an object's parts, if it is known already, and the number of the
     /// first one on the GPU.
     pub fn shares(&self, object: usize) -> (&[u32], u32) {
-        let start = self.first[object] as usize;
-        let end = self.first.get(object + 1);
-        let end = end.map_or(self.shares.len(), |&end| end as usize);
-        (&self.shares[start..end], self.base + start as u32)
+        let first = self.base + self.shares.first[object];
+        (self.shares.of(object), first)
     }
 
     /// The shares on the GPU, for choosing meshlets.

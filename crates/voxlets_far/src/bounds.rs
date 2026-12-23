@@ -93,6 +93,17 @@ pub fn record_cells(grid: Grid, cells: &[UVec3], shape: Shape) -> Option<Vec<[u3
     Some(out)
 }
 
+/// Build bounds from the box around the occupied cells, for when the cells themselves are only
+/// on the GPU. `low` and `high` are corners of cells in `grid`, in the same space as its
+/// `lower`. The format is the same as for [`record`].
+pub fn record_box(grid: Grid, low: Vec3, high: Vec3) -> Vec<[u32; 2]> {
+    // Go back to whole cells, so that each face rounds the same way as in the ray tracer.
+    let cell = |p: Vec3| ((p - grid.lower) / grid.edge).round() * grid.edge;
+    let (a, b) = (cell(low).to_array(), cell(high).to_array());
+    let faces = [0, 1, 2].map(|k| [a[k].to_bits(), b[k].to_bits()]);
+    [[0; 2]].into_iter().chain(faces).collect()
+}
+
 /// Pack the level's relative mip shift and bounds index into the second
 /// word of the coarsest level's entry.
 ///
@@ -159,6 +170,21 @@ mod tests {
         let r = record(&level, shape).unwrap();
         assert_eq!((r[0], r.len()), ([0, 2], 1 + 3 + 6));
         assert!(record(&field(&[]), shape).is_none());
+    }
+
+    #[test]
+    fn a_box_gives_the_same_bounds_as_its_cells() {
+        // An edge that floating point can't hold exactly.
+        let grid = Grid {
+            lower: Vec3::new(-3.3, 1.7, 7.1),
+            edge: 0.1,
+            dims: UVec3::splat(64),
+        };
+        let cells = [UVec3::new(3, 60, 7), UVec3::new(41, 11, 63)];
+        let corner = |c: UVec3| grid.lower + c.as_vec3() * grid.edge;
+        let (low, high) = (corner(UVec3::new(3, 11, 7)), corner(UVec3::new(42, 61, 64)));
+        let expected = record_cells(grid, &cells, Shape::default()).unwrap();
+        assert_eq!(record_box(grid, low, high), expected);
     }
 
     #[test]

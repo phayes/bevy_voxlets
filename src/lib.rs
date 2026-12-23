@@ -44,8 +44,9 @@
 //! enables the WESL baker.
 //!
 //! The `models` feature adds `VoxletModel`, which draws a whole tagged model from
-//! one `.voxmodel` file, or from a bake that never leaves the GPU. For now it draws
-//! only the model's triangles, in as much detail as the screen can show.
+//! one `.voxmodel` file, or from a bake that never leaves the GPU. Nearby it draws
+//! triangles, and further away it can change to voxels. `VoxletFarGroup` then draws the
+//! voxels of many models as one mesh.
 #[cfg(feature = "bake")]
 pub mod bake;
 #[cfg(feature = "far-mesh")]
@@ -56,7 +57,8 @@ pub use far::ProxyHandoff;
 mod meshlets;
 #[cfg(feature = "models")]
 pub use meshlets::{
-    SkipHiddenMeshlets, VoxletModel, VoxletModelAsset, VoxletModelSettings, VoxletModelStats,
+    SkipHiddenMeshlets, VoxletFarGroup, VoxletFarMember, VoxletModel, VoxletModelAsset,
+    VoxletModelSettings, VoxletModelStats,
 };
 /// Bakes, saves and loads the models that [`VoxletModel`] draws.
 #[cfg(feature = "models")]

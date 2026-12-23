@@ -23,13 +23,18 @@ impl ProxyHandoff {
     /// Use the same sampling phase as the voxel camera and a stable group seed.
     #[must_use = "the far mesh needs the same tag to take complementary samples"]
     pub fn insert_group(&mut self, members: &[Entity], seed: u32, mesh_share: u16) -> u32 {
-        let salt = (seed.wrapping_mul(31337) + 1) & 32767;
-        let tag = (u32::from(u16::MAX - mesh_share) << 16) | (salt << 1);
+        let tag = Self::tag(seed, mesh_share);
         if mesh_share != 0 {
             self.tags
                 .extend(members.iter().map(|&entity| (entity, tag)));
         }
         tag
+    }
+
+    /// The samples that a far mesh with this share leaves to its members.
+    pub(crate) fn tag(seed: u32, mesh_share: u16) -> u32 {
+        let salt = seed.wrapping_mul(31337).wrapping_add(1) & 32767;
+        (u32::from(u16::MAX - mesh_share) << 16) | (salt << 1)
     }
 
     /// Preserve independent first-hit samples while making render::owns

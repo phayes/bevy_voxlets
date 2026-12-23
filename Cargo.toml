@@ -39,11 +39,12 @@ bake = ["dep:voxlets_bake", "dep:anyhow"]
 gpu-bake = ["bake", "voxlets_bake/gpu"]
 # Draw combined models from .voxmodel files.
 models = [
-    "bevy/multi_threaded", "dep:anyhow","dep:pecania", "dep:voxlets_bake", "dep:voxlets_model",
-    "voxlets_bake/gpu", "voxlets_shaders/meshlets"
+    "bevy/multi_threaded", "dep:anyhow", "dep:pecania", "dep:voxlets_bake", "dep:voxlets_far",
+    "dep:voxlets_model", "far-mesh", "voxlets_bake/gpu", "voxlets_shaders/meshlets"
 ]
 
 [dependencies]
+voxlets_far = { path = "crates/voxlets_far", optional = true }
 voxlets_model = { path = "crates/voxlets_model", optional = true }
 pecania = { workspace = true, optional = true }
 voxlets_bake = { workspace = true, optional = true }

@@ -33,6 +33,7 @@ use voxlets_model::{GpuModel, ModelBaker, ModelFile, ModelUpload};
 use wgpu as w;
 
 mod draw;
+mod far;
 mod hidden;
 mod model;
 mod plan;
@@ -40,11 +41,13 @@ mod shadow;
 mod voxels;
 
 use draw::{ENTRIES, Frame, Lists, Pipelines, Pose, Report, Uploads};
+use far::{Groups, Member};
+pub use far::{VoxletFarGroup, VoxletFarMember};
 use hidden::Pyramid;
 use model::DrawModel;
 use plan::{Fade, Gauge, Lens, Object, Plan, View};
 use shadow::Layer;
-use voxels::{Eye, Memory, Sizes, Targets};
+use voxels::{Eye, Memory, Shares, Sizes, Targets};
 
 /// A combined model, loaded from a `.voxmodel` file or made from a [`ModelFile`] or
 /// [`GpuModel`].
@@ -164,6 +167,13 @@ pub struct VoxletModelSettings {
     /// decided when a model loads. Models made from a [`GpuModel`] are counted, but always
     /// keep all their voxels.
     pub voxel_bytes: u64,
+    /// How much memory to aim for with the meshes of every [`VoxletFarGroup`]. Defaults to
+    /// 512 MiB.
+    ///
+    /// When it runs out, a group gets no mesh until those of groups that need theirs less
+    /// have made room, and its models draw themselves. The last mesh can go over this, and
+    /// making one takes up to about 750 MiB more for a moment.
+    pub far_bytes: u64,
 }
 
 impl Default for VoxletModelSettings {
@@ -171,6 +181,7 @@ impl Default for VoxletModelSettings {
         Self {
             list_bytes: 64 << 20,
             voxel_bytes: 256 << 20,
+            far_bytes: 512 << 20,
         }
     }
 }
@@ -219,6 +230,16 @@ pub struct VoxletModelStats {
     /// counts as well.
     pub camera_voxels: u64,
     pub shadow_voxels: u64,
+    /// Groups with a mesh to draw when they are far away. See [`VoxletFarGroup`].
+    pub far_ready: usize,
+    /// Groups that a camera needs a new mesh for. Their models draw themselves meanwhile.
+    pub far_waiting: usize,
+    /// Groups that no mesh can be made for. The log says why.
+    pub far_failed: usize,
+    /// Far meshes drawn in this frame, for all cameras.
+    pub far_draws: usize,
+    /// Memory used by far meshes, and for making them.
+    pub far_bytes: u64,
     /// Meshlets that didn't fit in the lists since the app started, and so weren't drawn.
     /// Anything but zero is a bug in Voxlets.
     pub missed: u64,
@@ -237,12 +258,15 @@ struct Placed {
     voxel_size: f32,
     mode: VoxletHandoffMode,
     seed: u32,
+    /// The entity of its far group.
+    group: Option<Entity>,
 }
 
 /// What the render world copies from the main world.
 #[derive(Resource, Default)]
 struct Scene {
     objects: Vec<Placed>,
+    groups: HashMap<Entity, VoxletFarGroup>,
     poses: HashMap<(Entity, Id), Mat4>,
     settings: VoxletModelSettings,
     voxlets: VoxletSettings,
@@ -276,6 +300,7 @@ struct Shared {
 struct Models {
     states: HashMap<Id, (VoxletModelAsset, State)>,
     shared: Arc<Shared>,
+    groups: Groups,
     lists: Lists,
     uploads: HashMap<Entity, Uploads>,
     reports: Vec<Report>,
@@ -317,6 +342,7 @@ type Instances<'w, 's> = Query<
         &'static VoxletModel,
         &'static GlobalTransform,
         &'static InheritedVisibility,
+        Option<&'static VoxletFarMember>,
     ),
 >;
 
@@ -324,15 +350,20 @@ fn extract(
     mut scene: ResMut<Scene>,
     mut models: ResMut<Models>,
     items: Extract<Instances>,
+    groups: Extract<Query<(Entity, &VoxletFarGroup)>>,
     assets: Extract<Res<Assets<VoxletModelAsset>>>,
-    settings: Extract<Res<VoxletModelSettings>>,
-    voxlets: Extract<Res<VoxletSettings>>,
+    (settings, voxlets): (
+        Extract<Res<VoxletModelSettings>>,
+        Extract<Res<VoxletSettings>>,
+    ),
     (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
 ) {
     let last = std::mem::take(&mut scene.poses);
     scene.objects.clear();
     scene.settings = **settings;
     scene.voxlets = **voxlets;
+    scene.groups.clear();
+    scene.groups.extend(groups.iter().map(|(id, g)| (id, *g)));
 
     // Forget models that were removed or replaced.
     let current = |id: &Id, old: &VoxletModelAsset| {
@@ -342,7 +373,7 @@ fn extract(
     };
     models.states.retain(|id, (asset, _)| current(id, asset));
 
-    for (entity, item, transform, visible) in &items {
+    for (entity, item, transform, visible, member) in &items {
         let world = transform.to_matrix();
         if !visible.get() || !world.inverse().is_finite() {
             continue;
@@ -362,6 +393,7 @@ fn extract(
             voxel_size: item.voxel_size.max(0.),
             mode: item.mode,
             seed: item.seed.unwrap_or_else(|| crate::entity_seed(entity)),
+            group: member.map(|m| m.0),
         });
     }
 }
@@ -492,6 +524,7 @@ fn load(
     mut models: ResMut<Models>,
     mut stats: ResMut<VoxletModelStats>,
     views: Query<Entity, With<ExtractedView>>,
+    (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
 ) {
     let models = &mut *models;
     let mut next = VoxletModelStats {
@@ -521,6 +554,42 @@ fn load(
     }
     let waiting = scene.objects.iter();
     next.waiting = waiting.filter(|o| models.ready(o.id).is_none()).count();
+
+    // Continue making far meshes, now that it's known which models are ready.
+    if let Some(pipelines) = models.shared.pipelines.get() {
+        let mut update = far::Update {
+            settings: scene.groups.clone(),
+            most_bytes: scene.settings.far_bytes,
+            ..default()
+        };
+        for object in &scene.objects {
+            let Some(group) = object.group else {
+                continue;
+            };
+            match models.states.get(&object.id) {
+                Some((_, State::Ready(model))) => {
+                    let member = Member {
+                        key: (object.entity, model.id),
+                        world: object.world,
+                        seed: object.seed,
+                        mode: object.mode,
+                    };
+                    update.members.push((group, member, model));
+                }
+                Some((_, State::Starting(_) | State::Loading(_))) => {
+                    update.loading.insert(group);
+                }
+                // Don't wait for a file, which may never come.
+                Some((_, State::Failed)) | None => {}
+            }
+        }
+        let gpu = (device.wgpu_device(), &**queue);
+        let totals = models.groups.update(gpu, &pipelines.far, update);
+        next.far_ready = totals.ready;
+        next.far_waiting = totals.waiting;
+        next.far_failed = totals.failed;
+        next.far_bytes = totals.bytes;
+    }
 
     models.reports.retain_mut(|report| match report.take() {
         Ok(None) => true,
@@ -752,6 +821,24 @@ fn draw_models(
             shadows: object.shadows,
             key: (object.entity, ready[model].id),
         });
+        let objects: Vec<_> = objects.collect();
+        let shares = Shares::new(&objects, &eyes[0]);
+
+        // Far meshes take over voxels that have replaced their meshlets already.
+        let members = placed
+            .iter()
+            .zip(&objects)
+            .map(|(&(model, _), own)| (own.key, own.mode, &ready[model]));
+        let members: Vec<_> = members.collect();
+        let choice = models.groups.choose((&all[0], &eyes[0]), &members, &shares);
+        let far = models.groups.prepare(
+            (device, &queue),
+            &pipelines.far,
+            &mut uploads.far,
+            (now, before),
+            (&choice, eyes[0].phase()),
+        )?;
+
         let targets = Targets {
             view: now,
             previous: before,
@@ -762,7 +849,7 @@ fn draw_models(
             &pipelines.voxels,
             &mut uploads.voxels,
             (&all, &eyes, &ids),
-            &objects.collect::<Vec<_>>(),
+            (&objects, shares, &choice.tags),
             &ready,
             targets,
         )?;
@@ -857,9 +944,9 @@ fn draw_models(
             ),
         )?;
         voxels.draw_only(drawn);
-        anyhow::Ok((voxels, plan, meshlets, layers))
+        anyhow::Ok((voxels, far, plan, meshlets, layers))
     })();
-    let (mut voxels, plan, meshlets, layers) = match prepared {
+    let (mut voxels, far, plan, meshlets, layers) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             if models.too_large.insert(id) {
@@ -874,7 +961,9 @@ fn draw_models(
         Some(meshlets) if meshlets.skips() => plan.batches.iter().filter(|b| b.view == 0).count(),
         _ => 0,
     };
-    stats.draws += plan.batches.len() + late_draws + voxel_draws;
+    let far_draws = far.as_ref().map_or(0, far::Frame::draws);
+    stats.far_draws += far_draws;
+    stats.draws += plan.batches.len() + late_draws + voxel_draws + far_draws;
     stats.rounds += plan.rounds.len();
 
     let canvas = Canvas {
@@ -938,6 +1027,13 @@ fn draw_models(
         if view == 0 {
             copy_depth(encoder);
         }
+    }
+
+    if let Some(far) = &far {
+        let mut pass = canvas.begin(encoder, 0);
+        far.draw(&pipelines.far, &mut pass, offsets);
+        drop(pass);
+        copy_depth(encoder);
     }
 
     // Now that everything else is there, draw the meshlets that turn out to show.

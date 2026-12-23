@@ -1,6 +1,6 @@
 //! Shaders and passes that choose and draw meshlets.
 use super::{
-    hidden,
+    far, hidden,
     model::{Batch, DrawModel, NEW_DEPTH, SKIP_HIDDEN},
     plan::{Item, Lengths, Pair, Plan},
     voxels::{self, binding_limit},
@@ -79,6 +79,7 @@ pub(super) struct Pipelines {
     pub blank: w::TextureView,
     pub voxels: voxels::Pipelines,
     pub hidden: hidden::Pipelines,
+    pub far: far::Pipelines,
 }
 
 pub(super) fn buffer_entry(
@@ -246,6 +247,7 @@ impl Pipelines {
             blank: blank.create_view(&Default::default()),
             voxels: voxels::Pipelines::new(device),
             hidden: hidden::Pipelines::new(device),
+            far: far::Pipelines::new(device),
         }
     }
 
@@ -402,6 +404,8 @@ pub(super) struct Uploads {
     counts: Growing,
     steps: Growing,
     pub voxels: voxels::Uploads,
+    /// Which samples each far mesh gets.
+    pub far: Growing,
     pub shadows: super::shadow::Shadows,
     pub last: hidden::Last,
     /// Whether the camera drew models since the last check.

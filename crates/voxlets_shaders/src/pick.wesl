@@ -8,7 +8,7 @@ import pecania::meshlets::cull::{
 };
 import pecania::meshlets::layout::{Meshlet, MeshletGroup, MeshletNode};
 import package::drawing::{Batch, Item, NEW_DEPTH, Pair, Placed, SKIP_HIDDEN, TWO_SIDED};
-import package::scene::part_seed;
+import package::scene::{part_seed, placement_seed};
 import nibe_gpu::geom::plane::Plane;
 
 // How far each batch has come. The first four words are the arguments of its draw call.
@@ -133,7 +133,7 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
         // own pattern, or they would all lose the same pixels.
         share = faded(pair, placement, view.stretch, item.fade_out);
         if share == 65535u { return; }
-        seed = part_seed(seed, placement);
+        seed = placement_seed(seed, placement);
     }
     let tag = (share << 16u) | (((seed ^ (seed >> 16u)) << 1u) & 65534u);
     let n = atomicAdd(&counts[batch.row].placed, 1u);

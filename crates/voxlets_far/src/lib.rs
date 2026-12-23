@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, UVec3, Vec3, Vec4};
-use wgpu::{self as w, util::DeviceExt};
+use wgpu as w;
 
 const BAKE: &str = include_str!(concat!(env!("OUT_DIR"), "/proxy_bake.wgsl"));
 /// Deferred companion for the unsimplified ridge study.
@@ -344,12 +344,27 @@ impl Renderer {
     }
 }
 
+/// Creates a buffer with these contents, which must be a multiple of 4 bytes long.
+///
+/// If there isn't enough memory, the device reports an error and the buffer can't be used.
+/// wgpu's own `create_buffer_init` panics then.
+pub fn filled(d: &w::Device, label: &str, contents: &[u8], usage: w::BufferUsages) -> w::Buffer {
+    let buffer = d.create_buffer(&w::BufferDescriptor {
+        label: Some(label),
+        size: contents.len() as u64,
+        usage,
+        mapped_at_creation: true,
+    });
+    if let Ok(mut range) = buffer.get_mapped_range_mut(..) {
+        range.slice(..).copy_from_slice(contents);
+    }
+    buffer.unmap();
+    buffer
+}
+
 fn uniform(d: &w::Device, value: &impl Pod) -> w::Buffer {
-    d.create_buffer_init(&w::util::BufferInitDescriptor {
-        label: Some("proxy uniforms"),
-        usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
-        contents: bytemuck::bytes_of(value),
-    })
+    let usage = w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST;
+    filled(d, "proxy uniforms", bytemuck::bytes_of(value), usage)
 }
 
 fn group<'a>(

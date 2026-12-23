@@ -14,3 +14,12 @@ struct Instance {
 }
 // Gives each part of an object a seed of its own.
 fn part_seed(seed:u32,part:u32)->u32 { return seed^(part*0x9e3779b9u); }
+// Does the same for each placement in a part. The factor differs, because a placement and its
+// part often have the same number.
+fn placement_seed(seed:u32,placement:u32)->u32 { return seed^(placement*0x85ebca6bu); }
+// Changes a seed so that `owns` uses the pattern in a far mesh's tag. The same as
+// `ProxyHandoff::seed`.
+fn far_seed(seed:u32,tag:u32)->u32 {
+    let high=(seed*0x9e3779b9u)>>16u;
+    return (high<<16u)|(high^((tag>>1u)&32767u));
+}
