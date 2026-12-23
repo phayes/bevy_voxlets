@@ -15,20 +15,29 @@
 //! print!("{}", plan.describe(&model.scene));
 //! # anyhow::Ok(())
 //! ```
+//!
+//! `ModelBaker` then bakes the plan into a `GpuModel`, which is ready to draw. To keep the
+//! result, turn it into a `ModelFile` and save that. These need the `gpu` feature, which is
+//! on by default.
 mod config;
+mod fingerprint;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod import;
+mod layout;
 mod model;
 mod plan;
 mod tangents;
 mod textures;
 
 pub use config::{MeshletSettings, ModelConfig, Policy, Switch, TagPolicy, Use, VoxletSettings};
+pub use fingerprint::file_identity;
 #[cfg(feature = "gpu")]
 pub use gpu::{
-    GeneratedMesh, GeneratedModel, GeneratedPlacement, GpuSource, GpuSurface, Import, Importer,
-    Region, TriangleCount, TriangleMaterial,
+    GeneratedMesh, GeneratedModel, GeneratedPlacement, GpuLod, GpuModel, GpuSource, GpuSurface,
+    GpuTables, Import, Importer, ModelBaker, ModelFile, ModelUpload, Region, TriangleCount,
+    TriangleMaterial,
 };
+pub use layout::{ModelLayout, ModelLod, ModelMesh};
 pub use model::{Image, Material, Model, Placement, Scene, Surface};
 pub use plan::{ModelPlan, Part, TagOrigin, divide};

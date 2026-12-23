@@ -225,27 +225,92 @@ impl GpuVoxels {
         Ok((output, plan))
     }
 
+    /// Uploads voxels that were baked earlier, such as from a file.
+    ///
+    /// Returns an error if a buffer would be larger than the device allows.
+    pub fn upload(baker: &GpuBaker, voxels: &Voxels) -> Result<Self> {
+        let shared = &baker.0;
+        let usage = U::STORAGE | U::COPY_SRC | U::COPY_DST;
+        let levels = voxels.levels().iter().enumerate().map(|(k, level)| {
+            // Each level but the finest is followed by the errors of drawing it early.
+            let errors = k.checked_sub(1).and_then(|finer| voxels.cluster(finer));
+            let errors: &[u32] = errors.map_or(&[], |(_, e)| bytemuck::cast_slice(e));
+            let words = level.words();
+            let buffer = shared.empty("voxels", (words.len() + errors.len()) as u64 * 4, usage)?;
+            let end = words.len() as u64 * 4;
+            shared
+                .queue
+                .write_buffer(&buffer, 0, bytemuck::cast_slice(words));
+            shared
+                .queue
+                .write_buffer(&buffer, end, bytemuck::cast_slice(errors));
+            Ok(GpuLevel {
+                grid: level.grid(),
+                buffer,
+                words: words.len() as u32,
+                cells: level.occupied() as u32,
+            })
+        });
+        Ok(Self {
+            fit: voxels.levels()[0].fit(),
+            levels: levels.collect::<Result<_>>()?,
+            profile: Profile::new(voxels),
+        })
+    }
+
     /// Copies the voxels back to the CPU to save them, and waits for the copy. `source`
     /// identifies the model and settings, and is stored with the voxels.
     pub fn read(&self, baker: &GpuBaker, source: [u8; 16]) -> Result<Voxels> {
         let shared = &baker.0;
         let mut encoder = shared.device.create_command_encoder(&Default::default());
-        let copies: Vec<_> = self
-            .levels
-            .iter()
-            .map(|l| Readback::record(&shared.device, &mut encoder, &l.buffer))
-            .collect();
+        let copy = self.record_copy(&shared.device, &mut encoder);
         let submission = shared.submit(encoder)?;
         shared.device.poll(w::PollType::Wait {
             submission_index: Some(submission),
             timeout: None,
         })?;
+        copy.wait(source)
+    }
 
+    /// Records copying the voxels back to the CPU. Use this to copy several sets of voxels
+    /// in one submission. Submit the encoder and wait for it with
+    /// [`Device::poll`](w::Device::poll), then call [`VoxelCopy::wait`].
+    pub fn record_copy(&self, device: &w::Device, encoder: &mut w::CommandEncoder) -> VoxelCopy {
+        let copy = |level: &GpuLevel| VoxelLevelCopy {
+            grid: level.grid,
+            words: level.words as usize,
+            read: Readback::record(device, encoder, &level.buffer),
+        };
+        VoxelCopy {
+            fit: self.fit,
+            levels: self.levels.iter().map(copy).collect(),
+        }
+    }
+}
+
+/// Voxels on their way back to the CPU, from [`GpuVoxels::record_copy`].
+pub struct VoxelCopy {
+    fit: Fit,
+    levels: Vec<VoxelLevelCopy>,
+}
+
+struct VoxelLevelCopy {
+    grid: Grid,
+    /// Words that describe voxels. The errors of drawing the level early come after them.
+    words: usize,
+    read: Readback,
+}
+
+impl VoxelCopy {
+    /// Waits for the voxels. The copy must have been submitted and finished, or another
+    /// thread must be polling the device. `source` identifies the model and settings, and
+    /// is stored with the voxels.
+    pub fn wait(self, source: [u8; 16]) -> Result<Voxels> {
         let mut levels = vec![];
         let mut errors = vec![];
-        for (level, copy) in self.levels.iter().zip(copies) {
-            let mut words: Vec<u32> = copy.wait()?;
-            let tail = words.split_off(level.words as usize);
+        for level in self.levels {
+            let mut words: Vec<u32> = level.read.wait()?;
+            let tail = words.split_off(level.words);
             if !levels.is_empty() {
                 errors.push(tail.into_iter().map(f32::from_bits).collect());
             }

@@ -8,7 +8,10 @@ description = "Tagged glTF models and bake settings for combined meshlets and vo
 
 [features]
 default = ["gpu"]
-gpu = ["dep:bytemuck", "dep:pecania", "dep:voxlets_shaders", "dep:wgpu", "voxlets_bake/gpu"]
+gpu = [
+    "dep:bytemuck", "dep:image", "dep:pecania", "dep:voxlets_shaders", "dep:wgpu",
+    "voxlets_bake/gpu"
+]
 
 [dependencies]
 voxlets_bake = { workspace = true, features = ["serde"] }
@@ -22,8 +25,10 @@ bevy_mikktspace = "1"
 gltf = { version = "1.4", default-features = false, features = [
     "import", "names", "utils", "extras", "KHR_texture_transform"
 ] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+twox-hash.workspace = true
 yaml_serde = "0.10.7"
 
 [dev-dependencies]

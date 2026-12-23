@@ -215,29 +215,8 @@ fn init_gpu(ray_tracing: bool) -> Result<GpuBaker> {
         ..Default::default()
     }))?;
     println!("GPU {}", adapter.get_info().name);
-    // Large trees can exceed wgpu's default 128 MiB storage buffer limit.
-    // Request the full buffer sizes the GPU supports.
-    let supported = adapter.limits();
-    let mut device = wgpu::DeviceDescriptor {
-        required_limits: wgpu::Limits {
-            max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
-            max_buffer_size: supported.max_buffer_size,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    // Ray queries need both the feature and the GPU's limits for ray tracing scenes.
-    let rays = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
-    if ray_tracing && adapter.features().contains(rays) {
-        device.required_features |= rays;
-        device.required_limits = device
-            .required_limits
-            .using_acceleration_structure_values(supported);
-        // SAFETY: We accept the risk of bugs in wgpu's experimental ray queries.
-        // The baker builds every scene it traces.
-        device.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
-    }
-    let (d, q) = pollster::block_on(adapter.request_device(&device))?;
+    let options = GpuBaker::device_options(&adapter, ray_tracing);
+    let (d, q) = pollster::block_on(adapter.request_device(&options))?;
     let gpu = GpuBaker::new(&d, &q)?;
     println!(
         "Ray tracing {}",

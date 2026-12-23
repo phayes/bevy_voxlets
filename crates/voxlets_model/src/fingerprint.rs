@@ -1,0 +1,142 @@
+//! Tells whether a saved bake is still up to date.
+use crate::{ModelConfig, import::used_images};
+use anyhow::{Context, Result};
+use gltf::{Gltf, buffer, image};
+use std::{fs, path::Path};
+use twox_hash::XxHash3_128;
+
+/// Change this whenever the same model and settings can bake to a different file.
+const REVISION: u32 = 1;
+
+impl ModelConfig {
+    /// Identifies a model baked with these settings. `identity` must change whenever the
+    /// model does, such as a recipe and seed for a generated one. For a model from a file,
+    /// use [`file_identity`].
+    pub fn fingerprint(&self, identity: &[u8]) -> Result<[u8; 16]> {
+        let mut hash = XxHash3_128::new();
+        add(&mut hash, &REVISION.to_le_bytes());
+        add(&mut hash, identity);
+        add(&mut hash, &serde_json::to_vec(self)?);
+        Ok(hash.finish_128().to_le_bytes())
+    }
+}
+
+/// Identifies the contents of a glTF file and the files that affect its bake. Changing the
+/// name or folder of the model makes no difference. Neither do separate image files that the
+/// bake ignores, such as roughness maps.
+pub fn file_identity(path: &Path) -> Result<[u8; 16]> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let context = || format!("reading the files that {} uses", path.display());
+    let document = Gltf::from_slice(&bytes).with_context(context)?.document;
+    let mut hash = XxHash3_128::new();
+    add(&mut hash, &bytes);
+
+    // Embedded data is already part of the file.
+    let buffers = document.buffers().filter_map(|b| match b.source() {
+        buffer::Source::Uri(uri) => Some(uri),
+        buffer::Source::Bin => None,
+    });
+    let used = used_images(&document, &bytes).with_context(context)?;
+    let images = document.images().filter(|i| used.contains(&i.index()));
+    let images = images.filter_map(|i| match i.source() {
+        image::Source::Uri { uri, .. } => Some(uri),
+        image::Source::View { .. } => None,
+    });
+    for uri in buffers
+        .chain(images)
+        .filter(|uri| !uri.starts_with("data:"))
+    {
+        let data = buffer::Data::from_source(buffer::Source::Uri(uri), path.parent());
+        add(&mut hash, &data.with_context(|| format!("reading {uri}"))?);
+    }
+    Ok(hash.finish_128().to_le_bytes())
+}
+
+/// Adds bytes with their length, so that moving bytes from one input to the next changes
+/// the result.
+fn add(hash: &mut XxHash3_128, bytes: &[u8]) {
+    hash.write(&(bytes.len() as u64).to_le_bytes());
+    hash.write(bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_input_changes_the_fingerprint() {
+        let base = ModelConfig::from_yaml("tags: { Leaf: { use: both } }\nvoxlets: { edges: [1] }");
+        let base = base.unwrap();
+        let first = base.fingerprint(b"tree 1").unwrap();
+        assert_eq!(first, base.clone().fingerprint(b"tree 1").unwrap());
+        assert_ne!(first, base.fingerprint(b"tree 2").unwrap());
+
+        let changes: [fn(&mut ModelConfig); 6] = [
+            |c| c.voxlets.edges[0] = 2.,
+            |c| c.voxlets.seed = 2,
+            |c| c.meshlets.group_size = 8,
+            |c| c.defaults.keep_area = Some(0.5),
+            |c| c.tags.get_mut("Leaf").unwrap().uv_weight = Some(0.),
+            |c| c.tags.extend([("Wood".into(), Default::default())]),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut config = base.clone();
+            change(&mut config);
+            assert_ne!(first, config.fingerprint(b"tree 1").unwrap(), "{i}");
+        }
+    }
+
+    #[test]
+    fn a_model_includes_the_files_it_uses() {
+        let dir = std::env::temp_dir().join(format!("voxlets-identity-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("rock.gltf");
+        let json = |name: &str| {
+            format!(
+                r#"{{"asset": {{"version": "2.0"}}, "scene": 0, "scenes": [{{"nodes": [0]}}],
+                "nodes": [{{"name": "{name}", "mesh": 0}}],
+                "accessors": [{{
+                    "bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 3,
+                    "min": [0, 0, 0], "max": [0, 0, 0]
+                }}],
+                "meshes": [{{"primitives": [{{
+                    "attributes": {{"POSITION": 0}}, "material": 0
+                }}]}}],
+                "materials": [
+                    {{"pbrMetallicRoughness": {{
+                        "baseColorTexture": {{"index": 0}},
+                        "metallicRoughnessTexture": {{"index": 1}}
+                    }}}},
+                    {{"normalTexture": {{"index": 2}}}}
+                ],
+                "textures": [{{"source": 2}}, {{"source": 0}}, {{"source": 1}}],
+                "images": [
+                    {{"uri": "missing roughness.png"}},
+                    {{"uri": "missing and unused.png"}},
+                    {{"uri": "rock.png"}}
+                ],
+                "bufferViews": [{{"buffer": 0, "byteLength": 36}}],
+                "buffers": [{{"uri": "rock%201.bin", "byteLength": 36}}]}}"#
+            )
+        };
+        let write = |name: &str, bytes: &[u8]| fs::write(dir.join(name), bytes).unwrap();
+        write("rock.gltf", json("a").as_bytes());
+        write("rock 1.bin", &[1; 36]);
+        write("rock.png", &[5]);
+
+        let first = file_identity(&model).unwrap();
+        assert_eq!(first, file_identity(&model).unwrap());
+        write("rock 1.bin", &[2; 36]);
+        let second = file_identity(&model).unwrap();
+        write("rock.png", &[6]);
+        let third = file_identity(&model).unwrap();
+        write("rock.gltf", json("b").as_bytes());
+        let fourth = file_identity(&model).unwrap();
+        let all = std::collections::BTreeSet::from([first, second, third, fourth]);
+        assert_eq!(all.len(), 4);
+
+        fs::remove_file(dir.join("rock.png")).unwrap();
+        assert!(file_identity(&model).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

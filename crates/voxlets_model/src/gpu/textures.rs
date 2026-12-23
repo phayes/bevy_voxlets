@@ -2,15 +2,43 @@
 use super::Shared;
 use crate::Image;
 use anyhow::{Result, ensure};
+use voxlets_bake::Readback;
 use wgpu as w;
 
 const COLORS: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const VALUES: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 
-/// Draws each texture at half its size until it is one pixel wide.
+/// Draws each texture at half its size until it is one pixel wide, and copies textures to
+/// save them.
 pub(super) struct Shrink {
     colors: w::RenderPipeline,
     values: w::RenderPipeline,
+    same_colors: w::RenderPipeline,
+    same_values: w::RenderPipeline,
+}
+
+/// The pixels of a texture on their way back to the CPU.
+pub(super) struct Picture {
+    size: w::Extent3d,
+    srgb: bool,
+    /// Bytes in each row, including unused ones at the end.
+    stride: u32,
+    read: Readback,
+}
+
+impl Picture {
+    /// Waits for the pixels. The copy must have been submitted and finished.
+    pub fn wait(self) -> Result<Image> {
+        let bytes: Vec<u8> = self.read.wait()?;
+        let rows = bytes.chunks(self.stride as usize);
+        let used = 4 * self.size.width as usize;
+        Ok(Image {
+            width: self.size.width,
+            height: self.size.height,
+            rgba: rows.flat_map(|row| &row[..used]).copied().collect(),
+            srgb: self.srgb,
+        })
+    }
 }
 
 impl Shrink {
@@ -45,16 +73,88 @@ impl Shrink {
         Self {
             colors: pipeline("colors", COLORS),
             values: pipeline("values", VALUES),
+            same_colors: pipeline("same", COLORS),
+            same_values: pipeline("same", VALUES),
         }
     }
 
+    /// Records copying a texture to the CPU at its full size, with four bytes per pixel.
+    /// `srgb` says whether it holds colours.
+    ///
+    /// Returns an error if the texture doesn't fit in one of the device's buffers.
+    pub fn read(
+        &self,
+        shared: &Shared,
+        encoder: &mut w::CommandEncoder,
+        view: &w::TextureView,
+        srgb: bool,
+    ) -> Result<Picture> {
+        let device = &shared.device;
+        let format = if srgb { COLORS } else { VALUES };
+        let mut texture = view.texture().clone();
+        let size = w::Extent3d {
+            depth_or_array_layers: 1,
+            ..texture.size()
+        };
+
+        // Copy the pixels as they are if possible. Otherwise draw them in the right format.
+        if texture.format() != format || !texture.usage().contains(w::TextureUsages::COPY_SRC) {
+            texture = device.create_texture(&w::TextureDescriptor {
+                label: Some("Voxlets model texture"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format,
+                usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let pipeline = if srgb {
+                &self.same_colors
+            } else {
+                &self.same_values
+            };
+            let target = texture.create_view(&Default::default());
+            draw(device, encoder, pipeline, view, &target);
+        }
+
+        // Rows in a buffer start at multiples of 256 bytes.
+        let stride = (4 * size.width).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let bytes = u64::from(stride) * u64::from(size.height);
+        let limit = device.limits().max_buffer_size;
+        ensure!(
+            bytes <= limit,
+            "saving a texture needs a buffer of {bytes} bytes, but the device allows {limit}"
+        );
+        let read = Readback::record_with(device, encoder, bytes, |encoder, buffer| {
+            let layout = w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            };
+            let target = w::TexelCopyBufferInfo { buffer, layout };
+            encoder.copy_texture_to_buffer(texture.as_image_copy(), target, size);
+        });
+        Ok(Picture {
+            size,
+            srgb,
+            stride,
+            read,
+        })
+    }
+
     /// Uploads every image with a full set of smaller copies.
-    pub fn upload(&self, shared: &Shared, images: &[Image]) -> Result<Vec<w::TextureView>> {
+    pub fn upload<'a>(
+        &self,
+        shared: &Shared,
+        images: impl IntoIterator<Item = &'a Image>,
+    ) -> Result<Vec<w::TextureView>> {
         let Shared { device, queue, .. } = shared;
         let limit = device.limits().max_texture_dimension_2d;
         let mut encoder = device.create_command_encoder(&Default::default());
         let views = images
-            .iter()
+            .into_iter()
             .map(|image| {
                 let size = w::Extent3d {
                     width: image.width,
@@ -117,28 +217,44 @@ impl Shrink {
             })
         };
         for target in 1..texture.mip_level_count() {
-            let group = device.create_bind_group(&w::BindGroupDescriptor {
-                label: Some("Voxlets shrink"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[w::BindGroupEntry {
-                    binding: 0,
-                    resource: w::BindingResource::TextureView(&level(target - 1)),
-                }],
-            });
-            let view = level(target);
-            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-                label: Some("Voxlets shrink"),
-                color_attachments: &[Some(w::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Default::default(),
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.draw(0..3, 0..1);
+            draw(
+                device,
+                encoder,
+                pipeline,
+                &level(target - 1),
+                &level(target),
+            );
         }
     }
+}
+
+/// Records filling `target` from `source`.
+fn draw(
+    device: &w::Device,
+    encoder: &mut w::CommandEncoder,
+    pipeline: &w::RenderPipeline,
+    source: &w::TextureView,
+    target: &w::TextureView,
+) {
+    let group = device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("Voxlets shrink"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[w::BindGroupEntry {
+            binding: 0,
+            resource: w::BindingResource::TextureView(source),
+        }],
+    });
+    let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+        label: Some("Voxlets shrink"),
+        color_attachments: &[Some(w::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Default::default(),
+        })],
+        ..Default::default()
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.draw(0..3, 0..1);
 }

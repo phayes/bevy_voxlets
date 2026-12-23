@@ -1,0 +1,363 @@
+//! Works out which meshlets each part of a model needs, without repeating any.
+use crate::{Part, Scene};
+use anyhow::{Result, ensure};
+use glam::{Mat4, Vec3};
+
+/// Meshlets to build from one surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelLod {
+    /// Position in [`Scene::surfaces`].
+    pub surface: usize,
+    /// How strongly simplification protects shading.
+    pub normal_weight: f32,
+    /// How strongly simplification protects texture positions. Zero if the material has no
+    /// texture.
+    pub uv_weight: f32,
+}
+
+/// Meshlets as some parts draw them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelMesh {
+    /// Position in [`ModelLayout::lods`].
+    pub lod: usize,
+    /// Never draw simpler triangles that keep less than this share of the surface.
+    pub keep_area: f32,
+}
+
+/// Everything a combined model contains, apart from its triangles, voxels and images.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelLayout {
+    pub scene: Scene,
+    /// The same as [`ModelPlan::parts`](crate::ModelPlan::parts). Numbers stay the same
+    /// when the model is saved and loaded.
+    pub parts: Vec<Part>,
+    pub lods: Vec<ModelLod>,
+    pub meshes: Vec<ModelMesh>,
+    /// For each part, the position in `meshes` for each of its placements. Empty for parts
+    /// without meshlets.
+    pub part_meshes: Vec<Vec<usize>>,
+}
+
+impl ModelLayout {
+    /// Returns an error if a number refers to something missing, a transform can't be
+    /// undone, or the parts don't cover every placement once.
+    pub fn new(scene: Scene, parts: Vec<Part>) -> Result<Self> {
+        check(&scene, &parts)?;
+        let mut lods = vec![];
+        let mut meshes = vec![];
+        let part_meshes = parts
+            .iter()
+            .map(|part| {
+                let placements = part.placements.iter();
+                let placements = placements.filter(|_| part.policy.uses.meshlets());
+                placements
+                    .map(|&id| {
+                        let surface = scene.placements[id].surface;
+                        let material = &scene.materials[scene.surfaces[surface].material];
+                        // Seams don't matter where there is no texture to stretch.
+                        let textured = material.textured();
+                        let lod = place(
+                            &mut lods,
+                            ModelLod {
+                                surface,
+                                normal_weight: part.policy.normal_weight,
+                                uv_weight: if textured { part.policy.uv_weight } else { 0. },
+                            },
+                        );
+                        let keep_area = part.policy.keep_area;
+                        place(&mut meshes, ModelMesh { lod, keep_area })
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(Self {
+            scene,
+            parts,
+            lods,
+            meshes,
+            part_meshes,
+        })
+    }
+
+    /// Returns the box around every placement in a part, as its lower and upper corners.
+    pub fn part_bounds(&self, part: usize) -> (Vec3, Vec3) {
+        let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let placements = self.parts[part].placements.iter();
+        placements.fold(start, |(low, high), &id| {
+            let placement = &self.scene.placements[id];
+            let (a, b) = transformed(
+                &placement.transform,
+                self.scene.surfaces[placement.surface].bounds,
+            );
+            (low.min(a), high.max(b))
+        })
+    }
+
+    /// Returns whether meshlets need each of the model's textures. Voxels already contain
+    /// their colours.
+    pub fn used_textures(&self) -> Vec<bool> {
+        let textures = |m: &crate::Material| [m.color_texture, m.normal_texture];
+        let count = self.scene.materials.iter().flat_map(textures).flatten();
+        let mut used = vec![false; count.max().map_or(0, |last| last + 1)];
+        for lod in &self.lods {
+            let material = self.scene.surfaces[lod.surface].material;
+            for id in textures(&self.scene.materials[material])
+                .into_iter()
+                .flatten()
+            {
+                used[id] = true;
+            }
+        }
+        used
+    }
+
+    /// Returns whether a texture holds sRGB colours rather than a normal map.
+    pub fn is_color(&self, texture: usize) -> bool {
+        let mut materials = self.scene.materials.iter();
+        materials.any(|m| m.color_texture == Some(texture))
+    }
+
+    /// Returns whether a material uses the opacity in a texture.
+    pub(crate) fn is_masked(&self, texture: usize) -> bool {
+        let mut materials = self.scene.materials.iter();
+        materials.any(|m| m.color_texture == Some(texture) && m.cutoff.is_some())
+    }
+
+    /// Lists sets of surfaces that one object places together, so they may touch. Each has
+    /// at least two, and no surface is in more than one set.
+    pub(crate) fn neighbours(&self) -> Vec<Vec<usize>> {
+        // Give every surface a set of its own, then merge the sets that share an object.
+        let mut sets: Vec<_> = (0..self.scene.surfaces.len()).collect();
+        let find = |sets: &[usize], mut at: usize| {
+            while sets[at] != at {
+                at = sets[at];
+            }
+            at
+        };
+        let mut objects = std::collections::BTreeMap::new();
+        for p in &self.scene.placements {
+            let first = *objects.entry(p.node).or_insert(p.surface);
+            let (a, b) = (find(&sets, first), find(&sets, p.surface));
+            sets[a.max(b)] = a.min(b);
+        }
+
+        // Only surfaces with meshlets are simplified.
+        let mut members = vec![vec![]; sets.len()];
+        for surface in 0..sets.len() {
+            if self.lods.iter().any(|lod| lod.surface == surface) {
+                members[find(&sets, surface)].push(surface);
+            }
+        }
+        members.retain(|m| m.len() > 1);
+        members
+    }
+}
+
+/// Returns the position of `value`, adding it if it's new.
+fn place<T: PartialEq>(list: &mut Vec<T>, value: T) -> usize {
+    list.iter().position(|v| *v == value).unwrap_or_else(|| {
+        list.push(value);
+        list.len() - 1
+    })
+}
+
+/// Returns the box around a transformed box.
+fn transformed(transform: &Mat4, (low, high): (Vec3, Vec3)) -> (Vec3, Vec3) {
+    let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    (0..8).fold(start, |(a, b), corner| {
+        let pick = glam::BVec3::new(corner & 1 != 0, corner & 2 != 0, corner & 4 != 0);
+        let p = transform.transform_point3(Vec3::select(pick, high, low));
+        (a.min(p), b.max(p))
+    })
+}
+
+/// The most textures a model can have, so that a damaged file can't ask for a huge list.
+const MAX_TEXTURES: usize = 1 << 16;
+
+fn check(scene: &Scene, parts: &[Part]) -> Result<()> {
+    for (i, material) in scene.materials.iter().enumerate() {
+        material.check()?;
+        ensure!(
+            material.cutoff.is_none_or(|c| c.is_finite() && c >= 0.),
+            "material {i} has an invalid cutoff"
+        );
+        let mut textures = [material.color_texture, material.normal_texture]
+            .into_iter()
+            .flatten();
+        ensure!(
+            textures.all(|t| t < MAX_TEXTURES),
+            "material {i} uses a texture numbered {MAX_TEXTURES} or more"
+        );
+    }
+    for (i, surface) in scene.surfaces.iter().enumerate() {
+        let (low, high) = surface.bounds;
+        ensure!(
+            surface.material < scene.materials.len()
+                && surface.triangles > 0
+                && low.is_finite()
+                && high.is_finite()
+                && low.cmple(high).all(),
+            "surface {i} has no material, no triangles or invalid bounds"
+        );
+    }
+    for (i, placement) in scene.placements.iter().enumerate() {
+        let m = &placement.transform;
+        ensure!(
+            placement.surface < scene.surfaces.len()
+                && m.is_finite()
+                && m.row(3) == glam::Vec4::W
+                && m.inverse().is_finite(),
+            "placement {i} has no surface or an invalid transform"
+        );
+    }
+
+    let mut owned = vec![false; scene.placements.len()];
+    for &id in parts.iter().flat_map(|p| &p.placements) {
+        let taken = owned.get_mut(id).map(|o| std::mem::replace(o, true));
+        ensure!(
+            taken == Some(false),
+            "placement {id} is missing or in two parts"
+        );
+    }
+    ensure!(owned.iter().all(|&o| o), "a placement isn't in any part");
+    ensure!(
+        parts.iter().all(|p| !p.placements.is_empty()),
+        "a part has no placements"
+    );
+    for (i, part) in parts.iter().enumerate() {
+        part.policy.validate(&format!("part {i}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Material, ModelConfig, ModelPlan, Placement, Surface};
+
+    /// Two objects made of wood and leaves, then a separate rock.
+    fn scene() -> Scene {
+        let material = |tag: &str, texture| Material {
+            tag: Some(tag.into()),
+            color_texture: texture,
+            ..Default::default()
+        };
+        let surface = |material| Surface {
+            name: None,
+            tag: None,
+            mesh_tag: None,
+            material,
+            triangles: 1,
+            bounds: (Vec3::ZERO, Vec3::new(1., 2., 3.)),
+        };
+        let place = |surface, node, x: f32| Placement {
+            surface,
+            transform: Mat4::from_translation(Vec3::X * x),
+            node,
+            node_name: None,
+            node_tag: None,
+        };
+        Scene {
+            materials: vec![
+                material("Wood", None),
+                material("Leaf", Some(1)),
+                material("Rock", Some(3)),
+            ],
+            surfaces: vec![surface(0), surface(1), surface(2)],
+            placements: vec![
+                place(0, 0, 0.),
+                place(1, 0, 0.),
+                place(0, 1, 5.),
+                place(1, 1, 5.),
+                place(2, 2, 9.),
+            ],
+        }
+    }
+
+    fn layout(yaml: &str) -> ModelLayout {
+        let config = ModelConfig::from_yaml(yaml).unwrap();
+        let scene = scene();
+        let plan = ModelPlan::new(&scene, &config).unwrap();
+        ModelLayout::new(scene, plan.parts).unwrap()
+    }
+
+    #[test]
+    fn parts_share_the_meshlets_they_can() {
+        let layout = layout(
+            "voxlets: { edges: [0.1] }
+tags: { Wood: {}, Leaf: { use: both, split: 1, uv_weight: 2 }, Rock: { use: voxlets } }",
+        );
+        // Each tree's leaves are a part of their own, but both use the same meshlets.
+        assert_eq!(layout.parts.len(), 4);
+        let lod = |surface, uv_weight| ModelLod {
+            surface,
+            normal_weight: 0.5,
+            uv_weight,
+        };
+        let mut lods = layout.lods.clone();
+        lods.sort_by_key(|l| l.surface);
+        assert_eq!(lods, [lod(0, 0.), lod(1, 2.)]);
+        assert_eq!(layout.meshes.len(), 2);
+        for (part, meshes) in layout.parts.iter().zip(&layout.part_meshes) {
+            let expected = match part.tag.as_deref() {
+                Some("Rock") => 0,
+                _ => part.placements.len(),
+            };
+            assert_eq!(meshes.len(), expected);
+            for (&id, &mesh) in part.placements.iter().zip(meshes) {
+                let surface = layout.lods[layout.meshes[mesh].lod].surface;
+                assert_eq!(surface, layout.scene.placements[id].surface);
+            }
+        }
+        // Voxels don't need the rock's texture.
+        assert_eq!(layout.used_textures(), [false, true, false, false]);
+        // Wood and leaves of one tree may touch.
+        assert_eq!(layout.neighbours(), [[0, 1]]);
+
+        let wood = layout
+            .parts
+            .iter()
+            .position(|p| p.tag.as_deref() == Some("Wood"));
+        let bounds = layout.part_bounds(wood.unwrap());
+        assert_eq!(bounds, (Vec3::ZERO, Vec3::new(6., 2., 3.)));
+    }
+
+    #[test]
+    fn different_area_limits_share_one_build() {
+        let mut scene = scene();
+        scene.placements[2].node_tag = Some("Bare".into());
+        let config = ModelConfig::from_yaml(
+            "tags: { Wood: {}, Bare: { keep_area: 0.5 }, Leaf: {}, Rock: {} }",
+        );
+        let plan = ModelPlan::new(&scene, &config.unwrap()).unwrap();
+        let layout = ModelLayout::new(scene, plan.parts).unwrap();
+        assert_eq!((layout.lods.len(), layout.meshes.len()), (3, 4));
+    }
+
+    #[test]
+    fn broken_layouts_are_errors() {
+        let good = layout("tags: { Wood: {}, Leaf: {}, Rock: {} }");
+        ModelLayout::new(good.scene.clone(), good.parts.clone()).unwrap();
+        let breaks: [fn(&mut ModelLayout); 14] = [
+            |l| l.scene.materials[0].color_texture = Some(1 << 16),
+            |l| l.scene.materials[0].normal_texture = Some(usize::MAX / 2),
+            |l| l.scene.materials[2].color_texture = Some(usize::MAX),
+            |l| l.parts[0].policy.split = Some(0),
+            |l| l.parts[0].policy.fade_out = -5.,
+            |l| l.parts[0].policy.switch = crate::Switch::Pixels(-1.),
+            |l| l.parts[0].policy.uv_weight = -1.,
+            |l| l.parts[0].placements.push(0),
+            |l| l.parts[0].placements.truncate(1),
+            |l| l.parts[0].placements.push(99),
+            |l| l.scene.placements[0].surface = 3,
+            |l| l.scene.placements[0].transform.x_axis.x = 0.,
+            |l| l.scene.surfaces[0].material = 3,
+            |l| l.scene.surfaces[0].bounds.0.x = f32::NAN,
+        ];
+        for (i, change) in breaks.into_iter().enumerate() {
+            let mut bad = good.clone();
+            change(&mut bad);
+            assert!(ModelLayout::new(bad.scene, bad.parts).is_err(), "{i}");
+        }
+    }
+}

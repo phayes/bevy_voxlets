@@ -1,0 +1,344 @@
+//! Builds meshlets with levels of detail, and limits how far they may be simplified.
+use super::*;
+use crate::{MeshletSettings, ModelLayout, ModelLod};
+use pecania::workgroup::{
+    MeshletGroup, MeshletHierarchy, MeshletLodOptions, MeshletNode, MeshletOptions,
+    gpu::{MeshletInput, MeshletLod, MeshletLodInput, VertexAttributes},
+};
+
+/// Matches `Params` in `split.wesl`.
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+#[repr(C)]
+struct SplitParams {
+    width: u32,
+    count: u32,
+    first: u32,
+    surface: u32,
+    surfaces: u32,
+    slots: u32,
+    pad: [u32; 2],
+}
+
+pub(super) struct Pipelines {
+    split: w::ComputePipeline,
+    join: w::ComputePipeline,
+    claim: w::ComputePipeline,
+    lock: w::ComputePipeline,
+}
+
+impl Pipelines {
+    pub fn new(compile: impl Fn(&'static str) -> w::ComputePipeline) -> Self {
+        Self {
+            split: compile("split"),
+            join: compile("join"),
+            claim: compile("claim"),
+            lock: compile("lock"),
+        }
+    }
+}
+
+/// A surface's vertices as Pecania reads them.
+struct Prepared {
+    positions: w::Buffer,
+    attributes: w::Buffer,
+    /// Vertices that must stay in place, because another surface touches them.
+    locks: Option<w::Buffer>,
+}
+
+impl Shared {
+    /// Builds the meshlets for every entry in [`ModelLayout::lods`]. Waits for the GPU many
+    /// times.
+    pub(super) fn lods(
+        &self,
+        source: &GpuSource,
+        layout: &ModelLayout,
+        settings: &MeshletSettings,
+    ) -> Result<Vec<MeshletLod>> {
+        let options = MeshletLodOptions {
+            meshlets: MeshletOptions {
+                max_vertices: settings.max_vertices,
+                max_triangles: settings.max_triangles,
+                min_triangles: MeshletOptions::default()
+                    .min_triangles
+                    .min(settings.max_triangles),
+                ..Default::default()
+            },
+            group_size: settings.group_size,
+            ..Default::default()
+        };
+
+        // Prepare each surface once, even if several builds use it.
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut prepared: Vec<Option<Prepared>> = vec![];
+        prepared.resize_with(source.surfaces.len(), || None);
+        for &ModelLod { surface, .. } in &layout.lods {
+            if prepared[surface].is_none() {
+                let ready = self.split(&mut encoder, &source.surfaces[surface]);
+                prepared[surface] = Some(ready.with_context(|| label(source, surface))?);
+            }
+        }
+        for surfaces in layout.neighbours() {
+            self.lock(&mut encoder, source, &surfaces, &mut prepared)?;
+        }
+        self.submit(encoder)?;
+
+        let lods = layout.lods.iter().map(|lod| {
+            let ready = prepared[lod.surface].as_ref().unwrap();
+            let [n, t] = [lod.normal_weight, lod.uv_weight];
+            let input = MeshletLodInput {
+                mesh: MeshletInput {
+                    positions: &ready.positions,
+                    indices: &source.surfaces[lod.surface].indices,
+                },
+                attributes: Some(VertexAttributes {
+                    values: &ready.attributes,
+                    weights: &[n, n, n, t, t],
+                }),
+                locks: ready.locks.as_ref(),
+            };
+            let triangles = source.scene.surfaces[lod.surface].triangles;
+            let built = self
+                .runtime
+                .build_meshlet_lod(&self.queue, input, triangles, options);
+            let built = built.with_context(|| label(source, lod.surface))?;
+            validate(&built.hierarchy).with_context(|| label(source, lod.surface))?;
+            Ok(built)
+        });
+        lods.collect()
+    }
+
+    /// Records separating positions from the values that simplification protects.
+    fn split(&self, encoder: &mut w::CommandEncoder, surface: &GpuSurface) -> Result<Prepared> {
+        let count = surface.vertex_count;
+        let positions = self.output(u64::from(count) * 16)?;
+        let attributes = self.output(u64::from(count) * 20)?;
+        let params = SplitParams {
+            width: self.width(count),
+            count,
+            ..Default::default()
+        };
+        let entries = [
+            (1, surface.vertices.as_entire_binding()),
+            (2, positions.as_entire_binding()),
+            (3, attributes.as_entire_binding()),
+        ];
+        self.dispatch(encoder, &self.lod.split, &params, count, &entries);
+        Ok(Prepared {
+            positions,
+            attributes,
+            locks: None,
+        })
+    }
+
+    /// Records finding the vertices where surfaces touch.
+    fn lock(
+        &self,
+        encoder: &mut w::CommandEncoder,
+        source: &GpuSource,
+        surfaces: &[usize],
+        prepared: &mut [Option<Prepared>],
+    ) -> Result<()> {
+        // Match the positions of all of them together.
+        let counts = surfaces.iter().map(|&s| source.surfaces[s].vertex_count);
+        let total = counts
+            .clone()
+            .try_fold(0u32, |sum, n| sum.checked_add(n))
+            .context("an object has too many vertices")?;
+        let all = self.output(u64::from(total) * 16)?;
+        let mut first = 0;
+        let mut jobs = vec![];
+        for (i, (&surface, count)) in surfaces.iter().zip(counts).enumerate() {
+            let ready = prepared[surface].as_mut().unwrap();
+            let [start, bytes] = [first, count].map(|n| u64::from(n) * 16);
+            encoder.copy_buffer_to_buffer(&ready.positions, 0, &all, start, bytes);
+            let locks = self.output(u64::from(count) * 4)?;
+            ready.locks = Some(locks.clone());
+            let params = SplitParams {
+                width: self.width(count),
+                count,
+                first,
+                surface: i as u32,
+                surfaces: surfaces.len() as u32,
+                ..Default::default()
+            };
+            jobs.push((params, locks));
+            first += count;
+        }
+        let slots = total.checked_mul(2);
+        let slots = slots.context("an object has too many vertices")?;
+        let table = self.output(u64::from(slots) * 4)?;
+        let places = self.output(u64::from(total) * 4)?;
+        let params = SplitParams {
+            width: self.width(total),
+            count: total,
+            slots,
+            ..Default::default()
+        };
+        let entries = [
+            (2, all.as_entire_binding()),
+            (7, table.as_entire_binding()),
+            (8, places.as_entire_binding()),
+        ];
+        self.dispatch(encoder, &self.lod.join, &params, total, &entries);
+
+        // Find the surfaces at each position, then lock the positions with several.
+        let owners = self.output(u64::from(total) * 8)?;
+        let places = (4, places.as_entire_binding());
+        let owners = (5, owners.as_entire_binding());
+        for (params, _) in &jobs {
+            let entries = [places.clone(), owners.clone()];
+            self.dispatch(encoder, &self.lod.claim, params, params.count, &entries);
+        }
+        for (params, locks) in &jobs {
+            let entries = [
+                places.clone(),
+                owners.clone(),
+                (6, locks.as_entire_binding()),
+            ];
+            self.dispatch(encoder, &self.lod.lock, params, params.count, &entries);
+        }
+        Ok(())
+    }
+}
+
+fn label(source: &GpuSource, surface: usize) -> String {
+    let name = source.scene.surfaces[surface].name.as_deref();
+    format!(
+        "building meshlets for {}",
+        crate::import::label("surface", surface, name)
+    )
+}
+
+/// Checks everything about the tables that drawing relies on.
+pub(super) fn validate(hierarchy: &MeshletHierarchy) -> Result<()> {
+    if let Err(fault) = hierarchy.validate() {
+        bail!("the meshlet tables are damaged: {fault:?}");
+    }
+    ensure!(
+        hierarchy
+            .groups
+            .iter()
+            .all(|g| g.area_left.is_finite() && g.area_left >= 0.),
+        "a meshlet group has an invalid area"
+    );
+    let finite = |values: &[f32]| values.iter().all(|x| x.is_finite());
+    ensure!(
+        hierarchy.bounds.iter().all(|b| {
+            finite(&b.cone)
+                && finite(&b.low)
+                && finite(&b.high)
+                && b.area.is_finite()
+                && b.area >= 0.
+                && (0..3).all(|k| b.low[k] <= b.high[k])
+        }),
+        "a meshlet has invalid bounds"
+    );
+    // Limits spread from finer groups to coarser ones, so the finer ones must come first.
+    let ordered = |m: &pecania::workgroup::Meshlet| m.source == u32::MAX || m.source < m.group;
+    ensure!(
+        hierarchy.meshlets.iter().all(ordered),
+        "a meshlet comes before the group it was made from"
+    );
+    Ok(())
+}
+
+/// Returns the groups and nodes to draw with, so that simpler triangles never keep less
+/// than `keep_area` of the surface. The tables must have passed [`validate`].
+///
+/// Pecania draws a meshlet if its source's error is acceptable and its own group's isn't.
+/// A group that may not be replaced gets the error of a group without a replacement. So
+/// does every coarser group that would have used its replacement, or those would be drawn
+/// over it.
+pub(super) fn limited(
+    hierarchy: &MeshletHierarchy,
+    keep_area: f32,
+) -> (Vec<MeshletGroup>, Vec<MeshletNode>) {
+    let mut groups = hierarchy.groups.clone();
+    for i in 0..groups.len() {
+        let group = groups[i];
+        let start = group.first_meshlet as usize;
+        let own = &hierarchy.meshlets[start..start + group.meshlet_count as usize];
+        let blocked = |m: &pecania::workgroup::Meshlet| {
+            m.source != u32::MAX && groups[m.source as usize].error == f32::MAX
+        };
+        if group.area_left < keep_area || own.iter().any(blocked) {
+            groups[i].error = f32::MAX;
+        }
+    }
+
+    // Raise the tree to match, from the leaves up. Children come after their parents.
+    let mut nodes = hierarchy.nodes.clone();
+    for i in (0..nodes.len()).rev() {
+        let node = nodes[i];
+        nodes[i].error = if node.child_count == 0 {
+            groups[node.group as usize].error
+        } else {
+            let first = node.first_child as usize;
+            let children = &nodes[first..first + node.child_count as usize];
+            let blocked = children.iter().any(|c| c.error == f32::MAX);
+            if blocked { f32::MAX } else { node.error }
+        };
+    }
+    (groups, nodes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pecania::workgroup::{Meshlet, MeshletGroupStatus};
+
+    /// Builds tables by hand: each group gives its error, share of area left and the
+    /// sources of its meshlets.
+    fn tables(groups: &[(f32, f32, &[u32])]) -> MeshletHierarchy {
+        let mut tables = MeshletHierarchy::default();
+        for (g, &(error, area_left, sources)) in groups.iter().enumerate() {
+            let mut group: MeshletGroup = Zeroable::zeroed();
+            group.error = error;
+            group.area_left = area_left;
+            group.first_meshlet = tables.meshlets.len() as u32;
+            group.meshlet_count = sources.len() as u32;
+            tables.groups.push(group);
+            tables
+                .meshlets
+                .extend(sources.iter().map(|&source| Meshlet {
+                    group: g as u32,
+                    source,
+                    ..Zeroable::zeroed()
+                }));
+        }
+        assert_eq!(tables.groups[0].status(), MeshletGroupStatus::Simplified);
+        tables
+    }
+
+    /// Lists the meshlets to draw at one error limit.
+    fn drawn(tables: &MeshletHierarchy, groups: &[MeshletGroup], limit: f32) -> Vec<usize> {
+        let coarse = |g: u32| g == u32::MAX || groups[g as usize].error <= limit;
+        let picks = |m: &Meshlet| coarse(m.source) && !coarse(m.group);
+        let meshlets = tables.meshlets.iter().enumerate();
+        meshlets.filter(|(_, m)| picks(m)).map(|(i, _)| i).collect()
+    }
+
+    #[test]
+    fn a_limit_spreads_to_every_coarser_group() {
+        const NONE: u32 = u32::MAX;
+        // Groups 0 and 1 merge into 2, and 2 into 3. Only group 0 loses too much.
+        let tables = tables(&[
+            (1., 0.5, &[NONE, NONE]),
+            (2., 0.9, &[NONE]),
+            (3., 0.9, &[0, 1]),
+            (f32::MAX, 0.9, &[2]),
+        ]);
+        let (free, _) = limited(&tables, 0.);
+        assert_eq!(free, tables.groups);
+        assert_eq!(drawn(&tables, &free, 0.5), [0, 1, 2]);
+        assert_eq!(drawn(&tables, &free, 1.5), [2, 3]);
+        assert_eq!(drawn(&tables, &free, 2.5), [3, 4]);
+        assert_eq!(drawn(&tables, &free, 9.), [5]);
+
+        // Group 0 stays detailed. Group 1 may still change, but nothing coarser may.
+        let (held, _) = limited(&tables, 0.8);
+        assert_eq!(drawn(&tables, &held, 1.5), [0, 1, 2]);
+        assert_eq!(drawn(&tables, &held, 2.5), [0, 1, 4]);
+        assert_eq!(drawn(&tables, &held, 9.), [0, 1, 4]);
+    }
+}

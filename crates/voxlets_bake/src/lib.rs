@@ -15,11 +15,12 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 #[cfg(feature = "gpu")]
 pub use gpu::{
     GpuBake, GpuBaker, GpuInput, GpuLevel, GpuMaterial, GpuMesh, GpuScene, GpuVoxels, Readback,
+    VoxelCopy,
 };
 use twox_hash::XxHash3_128;
 pub use voxlets_core::{Fit, Grid, Level, MAX_LEVELS, Voxels};
 
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct Vertex {
     pub position: Vec3,
@@ -57,6 +58,11 @@ impl Texel {
 }
 /// What a texture shows at positions outside 0 to 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
 #[repr(u32)]
 pub enum Wrap {
     /// The nearest edge pixel.

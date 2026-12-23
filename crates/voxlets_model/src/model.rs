@@ -1,5 +1,6 @@
 //! A model in memory, independent of where it came from.
 use glam::{Mat4, Vec3, Vec4};
+use serde::{Deserialize, Serialize};
 use voxlets_bake::{Mesh, Wrap};
 
 /// Decoded pixels, four bytes each, from the top row down.
@@ -16,7 +17,8 @@ pub struct Image {
 }
 
 /// Surface colour, cutouts and small bumps.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Material {
     pub name: Option<String>,
     /// The material's own `bake_tag`.
@@ -76,7 +78,8 @@ impl Material {
 
 /// Describes triangles that share one material. A mesh with several materials
 /// becomes several surfaces.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Surface {
     /// The name of the mesh this came from.
     pub name: Option<String>,
@@ -92,7 +95,8 @@ pub struct Surface {
 }
 
 /// One copy of a surface, placed in the model.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Placement {
     /// Position in [`Scene::surfaces`].
     pub surface: usize,
@@ -106,7 +110,8 @@ pub struct Placement {
 
 /// What a model contains and where everything goes, without its triangles or images.
 /// Repeated objects share one [`Surface`].
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scene {
     pub materials: Vec<Material>,
     pub surfaces: Vec<Surface>,

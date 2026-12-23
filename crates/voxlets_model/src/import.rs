@@ -39,6 +39,17 @@ struct Raw {
     animations: Vec<serde::de::IgnoredAny>,
 }
 
+impl Raw {
+    /// Reads a whole `.glb` or `.gltf` file.
+    fn read(bytes: &[u8]) -> Result<Self> {
+        Ok(if bytes.starts_with(b"glTF") {
+            serde_json::from_slice(&gltf::Glb::from_slice(bytes)?.json)?
+        } else {
+            serde_json::from_slice(bytes)?
+        })
+    }
+}
+
 /// Double-precision transforms. Rounding them early moves deeply nested objects.
 #[derive(serde::Deserialize)]
 struct RawNode {
@@ -141,11 +152,7 @@ impl Model {
     /// `None` if it has none.
     pub fn from_gltf(bytes: &[u8], folder: Option<&Path>) -> Result<Self> {
         let Gltf { document, blob } = Gltf::from_slice(bytes)?;
-        let raw: Raw = if bytes.starts_with(b"glTF") {
-            serde_json::from_slice(&gltf::Glb::from_slice(bytes)?.json)?
-        } else {
-            serde_json::from_slice(bytes)?
-        };
+        let raw = Raw::read(bytes)?;
         let buffers = gltf::import_buffers(&document, folder, blob)?;
 
         let mut model = Self::default();
@@ -171,11 +178,7 @@ impl Model {
         buffers: &[gltf::buffer::Data],
         meshes: &[(gltf::Mesh, String)],
     ) -> Result<BTreeMap<usize, usize>> {
-        let used: BTreeSet<_> = meshes
-            .iter()
-            .flat_map(|(mesh, _)| mesh.primitives())
-            .filter_map(|p| p.material().index())
-            .collect();
+        let used = used_materials(meshes);
         let mut places = BTreeMap::new();
         // Decode each picture once for each way of using it.
         let mut loaded = BTreeMap::new();
@@ -186,8 +189,7 @@ impl Model {
             let name = material.name().map(str::to_owned);
             let label = label("material", id, name.as_deref());
             let pbr = material.pbr_metallic_roughness();
-            let color = pbr.base_color_texture().map(|t| t.texture());
-            let normal = material.normal_texture().map(|t| t.texture());
+            let [color, normal] = maps(&material);
 
             // One set of texture positions serves both maps.
             if let (Some(a), Some(b)) = (
@@ -407,6 +409,32 @@ fn used_meshes<'a>(document: &'a Document, objects: &[Object]) -> Vec<(gltf::Mes
             Some((mesh, format!("{mesh_label} in {owner}")))
         })
         .collect()
+}
+
+/// Returns the positions of the materials that meshes use.
+fn used_materials(meshes: &[(gltf::Mesh, String)]) -> BTreeSet<usize> {
+    let primitives = meshes.iter().flat_map(|(mesh, _)| mesh.primitives());
+    primitives.filter_map(|p| p.material().index()).collect()
+}
+
+/// Returns a material's colour and normal maps. The bake ignores any others.
+fn maps<'a>(material: &gltf::Material<'a>) -> [Option<gltf::Texture<'a>>; 2] {
+    let pbr = material.pbr_metallic_roughness();
+    [
+        pbr.base_color_texture().map(|t| t.texture()),
+        material.normal_texture().map(|t| t.texture()),
+    ]
+}
+
+/// Returns the positions of the images that [`Model::from_gltf`] reads. `bytes` is the
+/// whole glTF file, and `document` is what it contains.
+pub(crate) fn used_images(document: &Document, bytes: &[u8]) -> Result<BTreeSet<usize>> {
+    let objects = objects(document, &Raw::read(bytes)?)?;
+    let used = used_materials(&used_meshes(document, &objects));
+    let materials = document.materials().enumerate();
+    let materials = materials.filter(|(id, _)| used.contains(id));
+    let textures = materials.flat_map(|(_, m)| maps(&m)).flatten();
+    Ok(textures.map(|t| t.source().index()).collect())
 }
 
 /// Lists the objects in the scene, parents before children, in file order.

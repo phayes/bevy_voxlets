@@ -1,5 +1,5 @@
 [workspace]
-members = ["tools/reference", "tools/bake", "crates/*"]
+members = ["tools/reference", "tools/bake", "tools/model_bake", "crates/*"]
 resolver = "3"
 
 [workspace.package]

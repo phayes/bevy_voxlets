@@ -181,7 +181,7 @@ fn streamed_file_reload_matches_the_ordinary_loader() {
 
 fn reload(name: &'static str) {
     let path = std::env::temp_dir().join(format!(
-        "voxlets-{}-{}",
+        "voxlets-{name}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

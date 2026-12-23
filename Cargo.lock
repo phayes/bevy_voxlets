@@ -4790,10 +4790,23 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "twox-hash",
  "voxlets_bake",
  "voxlets_shaders",
  "wgpu",
  "yaml_serde",
+]
+
+[[package]]
+name = "voxlets_model_cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "pollster",
+ "voxlets_bake",
+ "voxlets_model",
+ "wgpu",
 ]
 
 [[package]]

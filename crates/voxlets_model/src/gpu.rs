@@ -9,7 +9,13 @@ use voxlets_bake::{Readback, Vertex};
 use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 
 mod bake;
+mod combined;
+mod file;
+mod meshlets;
 mod textures;
+
+pub use combined::{GpuLod, GpuModel, GpuTables, ModelBaker, ModelUpload};
+pub use file::ModelFile;
 
 /// Part of a buffer, from `offset` to the end. The offset must be a multiple of the
 /// device's `min_storage_buffer_offset_alignment`, usually 256 bytes.
@@ -172,6 +178,8 @@ struct Shared {
     queue: w::Queue,
     runtime: Runtime,
     pipelines: Pipelines,
+    lod: meshlets::Pipelines,
+    unpacked: w::ComputePipeline,
     shrink: textures::Shrink,
     /// Stands in for buffers a mesh doesn't have.
     empty: w::Buffer,
@@ -214,7 +222,7 @@ impl Importer {
                 cache: None,
             })
         };
-        let gather = load(voxlets_shaders::GATHER);
+        let [gather, split] = [voxlets_shaders::GATHER, voxlets_shaders::SPLIT].map(load);
         let pipeline = |entry| compile(&gather, entry);
         let blank = device.create_texture(&w::TextureDescriptor {
             label: Some("Voxlets import"),
@@ -239,6 +247,8 @@ impl Importer {
                 emit_vertices: pipeline("emit_vertices"),
                 texels: compile(&load(voxlets_shaders::TEXELS), "main"),
             },
+            lod: meshlets::Pipelines::new(|entry| compile(&split, entry)),
+            unpacked: compile(&load(voxlets_shaders::UNPACKED), "main"),
             shrink: textures::Shrink::new(device),
             empty: storage(device, 16),
             blank: blank.create_view(&Default::default()),
@@ -934,14 +944,33 @@ impl Shared {
         items: u32,
         entries: &[Entry],
     ) {
+        params.width = self.width(items);
+        self.dispatch(encoder, pipeline, &params, items, entries);
+    }
+
+    /// Returns how many threads to put in each row to run `items` of them.
+    fn width(&self, items: u32) -> u32 {
+        let most = self.device.limits().max_compute_workgroups_per_dimension;
+        items.div_ceil(64).min(most) * 64
+    }
+
+    /// Records one shader over `items` threads in rows of [`Shared::width`]. The parameters
+    /// go in binding 0 and must include that width.
+    fn dispatch(
+        &self,
+        encoder: &mut w::CommandEncoder,
+        pipeline: &w::ComputePipeline,
+        params: &impl Pod,
+        items: u32,
+        entries: &[Entry],
+    ) {
         let groups = items.div_ceil(64);
-        let across = groups.min(self.device.limits().max_compute_workgroups_per_dimension);
-        params.width = across * 64;
+        let across = self.width(items) / 64;
         let params = self
             .device
             .create_buffer_init(&w::util::BufferInitDescriptor {
                 label: Some("Voxlets import"),
-                contents: bytemuck::bytes_of(&params),
+                contents: bytemuck::bytes_of(params),
                 usage: U::UNIFORM,
             });
         let entries: Vec<_> = std::iter::once((0, params.as_entire_binding()))

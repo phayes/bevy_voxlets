@@ -1,0 +1,18 @@
+[package]
+name = "voxlets_model_cli"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "voxlets"
+path = "src/main.rs"
+
+[dependencies]
+voxlets_bake = { workspace = true, features = ["gpu"] }
+voxlets_model = { path = "../../crates/voxlets_model" }
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+pollster.workspace = true
+wgpu.workspace = true

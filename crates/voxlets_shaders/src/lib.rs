@@ -14,7 +14,11 @@ pub const FIELD: &str = include_str!(concat!(env!("OUT_DIR"), "/field.wgsl"));
 pub const ENCODE: &str = include_str!(concat!(env!("OUT_DIR"), "/encode.wgsl"));
 /// Compute shader that checks generated triangles and divides them by material.
 pub const GATHER: &str = include_str!(concat!(env!("OUT_DIR"), "/gather.wgsl"));
-/// Draws a texture at half its size.
+/// Compute shader that prepares vertices for building meshlets.
+pub const SPLIT: &str = include_str!(concat!(env!("OUT_DIR"), "/split.wgsl"));
+/// Compute shader that checks meshlets after unpacking them.
+pub const UNPACKED: &str = include_str!(concat!(env!("OUT_DIR"), "/unpacked.wgsl"));
+/// Draws a texture at half its size or at the same size.
 pub const SHRINK: &str = include_str!(concat!(env!("OUT_DIR"), "/shrink.wgsl"));
 /// Compute shader that converts colour and normal maps for the baker.
 pub const TEXELS: &str = include_str!(concat!(env!("OUT_DIR"), "/texels.wgsl"));
@@ -32,6 +36,8 @@ fn shaders_validate() {
         GATHER,
         SHRINK,
         TEXELS,
+        SPLIT,
+        UNPACKED,
         BAKE,
         BAKE_RAYS,
         BIN,

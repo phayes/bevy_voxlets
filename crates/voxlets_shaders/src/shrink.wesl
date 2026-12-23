@@ -45,3 +45,9 @@ fn colors(@builtin(position) place: vec4f) -> @location(0) vec4f {
 fn values(@builtin(position) place: vec4f) -> @location(0) vec4f {
     return average(place).plain;
 }
+
+// Copies the picture at its own size, to change its format.
+@fragment
+fn same(@builtin(position) place: vec4f) -> @location(0) vec4f {
+    return textureLoad(picture, vec2i(place.xy), 0);
+}

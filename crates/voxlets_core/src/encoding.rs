@@ -23,7 +23,7 @@ pub(crate) const HALF: u32 = 4;
 pub(crate) const GROUPS: u32 = 8;
 
 /// What a field's voxels have in common, which decides how compactly they can be stored.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     color: Option<u32>,
     half: bool,

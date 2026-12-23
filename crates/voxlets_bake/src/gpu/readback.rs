@@ -18,13 +18,27 @@ impl Readback {
     /// Records a copy of the whole of `source`, which needs `COPY_SRC`. Submit the
     /// encoder afterwards, then call [`Readback::take`] on later frames.
     pub fn record(device: &w::Device, encoder: &mut w::CommandEncoder, source: &w::Buffer) -> Self {
+        Self::record_with(device, encoder, source.size(), |encoder, staging| {
+            encoder.copy_buffer_to_buffer(source, 0, staging, 0, source.size());
+        })
+    }
+
+    /// Records a copy that `copy` writes to the buffer it is given, such as from a texture.
+    /// The buffer has `size` bytes, which must be within the device's `max_buffer_size`.
+    /// Submit the encoder afterwards.
+    pub fn record_with(
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        size: u64,
+        copy: impl FnOnce(&mut w::CommandEncoder, &w::Buffer),
+    ) -> Self {
         let staging = device.create_buffer(&w::BufferDescriptor {
             label: Some("Voxlets report"),
-            size: source.size(),
+            size,
             usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        encoder.copy_buffer_to_buffer(source, 0, &staging, 0, source.size());
+        copy(encoder, &staging);
         let (tx, done) = channel();
         encoder.map_buffer_on_submit(&staging, w::MapMode::Read, .., move |result| {
             let _ = tx.send(result);
@@ -52,7 +66,7 @@ impl Readback {
 
     /// Waits for the data. The submission must have finished, or another thread must be
     /// polling the device.
-    pub(super) fn wait<T: Pod>(mut self) -> Result<Vec<T>> {
+    pub fn wait<T: Pod>(mut self) -> Result<Vec<T>> {
         let done = self.done.get_mut().unwrap_or_else(PoisonError::into_inner);
         // Another thread that polled first may still be about to send this.
         done.recv().context("a GPU report was lost")??;

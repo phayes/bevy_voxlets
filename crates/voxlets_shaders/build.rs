@@ -32,6 +32,8 @@ fn main() {
         "gather",
         "shrink",
         "texels",
+        "split",
+        "unpacked",
         "bin",
         "masks",
         "composite",

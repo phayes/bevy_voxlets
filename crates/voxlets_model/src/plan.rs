@@ -42,7 +42,8 @@ impl fmt::Display for TagOrigin {
 }
 
 /// A set of placements that share settings and change detail together.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Part {
     /// `None` for placements without a tag.
     pub tag: Option<String>,

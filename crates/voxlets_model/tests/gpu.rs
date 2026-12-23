@@ -9,6 +9,7 @@ use voxlets_bake::{GpuBaker, Settings, Vertex, Voxels, Wrap};
 use voxlets_model::*;
 use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 
+mod combined;
 #[allow(dead_code)]
 mod glb;
 use glb::Glb;

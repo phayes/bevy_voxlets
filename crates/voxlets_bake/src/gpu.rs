@@ -14,7 +14,7 @@ mod rays;
 mod readback;
 mod scene;
 mod tree;
-pub use field::{GpuLevel, GpuVoxels};
+pub use field::{GpuLevel, GpuVoxels, VoxelCopy};
 pub use job::GpuBake;
 pub use readback::Readback;
 pub use scene::{GpuInput, GpuMaterial, GpuMesh, GpuScene};
@@ -140,6 +140,35 @@ impl GpuBaker {
             shared.compute();
         }
         Ok(Self(Arc::new(shared)))
+    }
+
+    /// Returns settings for a device that can bake the largest models this adapter allows.
+    /// Create the device with them, then pass it to [`GpuBaker::new`].
+    ///
+    /// With `ray_tracing`, the device traces rays in hardware if the adapter can. This
+    /// turns on an experimental part of wgpu, which may have bugs.
+    pub fn device_options(adapter: &w::Adapter, ray_tracing: bool) -> w::DeviceDescriptor<'static> {
+        let supported = adapter.limits();
+        let mut options = w::DeviceDescriptor {
+            required_limits: w::Limits {
+                max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
+                max_buffer_size: supported.max_buffer_size,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Ray queries need both the feature and the adapter's limits for ray tracing scenes.
+        let rays = w::Features::EXPERIMENTAL_RAY_QUERY;
+        if ray_tracing && adapter.features().contains(rays) {
+            options.required_features |= rays;
+            options.required_limits = options
+                .required_limits
+                .using_acceleration_structure_values(supported);
+            // SAFETY: The caller asked for ray tracing, and the baker builds every scene
+            // it traces.
+            options.experimental_features = unsafe { w::ExperimentalFeatures::enabled() };
+        }
+        options
     }
 
     /// Returns whether hardware ray tracing is enabled. A model too large

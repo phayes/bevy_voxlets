@@ -138,7 +138,8 @@ pub struct TagPolicy {
 }
 
 /// Complete settings for a part, with every default filled in.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     /// How to draw the part. Meshlets by default.
     pub uses: Use,
@@ -270,6 +271,24 @@ impl ModelConfig {
             policy.validate(&format!("tags.{name}"))?;
         }
         Ok(())
+    }
+}
+
+impl Policy {
+    /// Returns an error if any value is out of range.
+    pub(crate) fn validate(&self, place: &str) -> Result<()> {
+        TagPolicy {
+            uses: Some(self.uses),
+            switch: Some(self.switch),
+            keep_area: Some(self.keep_area),
+            fade_out: Some(self.fade_out),
+            split: self.split,
+            fit: Some(self.fit),
+            normal_weight: Some(self.normal_weight),
+            uv_weight: Some(self.uv_weight),
+            far: Some(self.far),
+        }
+        .validate(place)
     }
 }
 
