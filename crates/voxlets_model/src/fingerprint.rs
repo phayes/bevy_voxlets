@@ -6,7 +6,7 @@ use std::{fs, path::Path};
 use twox_hash::XxHash3_128;
 
 /// Change this whenever the same model and settings can bake to a different file.
-const REVISION: u32 = 1;
+const REVISION: u32 = 2;
 
 impl ModelConfig {
     /// Identifies a model baked with these settings. `identity` must change whenever the

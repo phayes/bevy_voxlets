@@ -257,6 +257,20 @@ fn gpu_mirrored_copies_show_the_same_side() {
 }
 
 #[test]
+fn unusable_voxel_widths_say_what_is_wrong() {
+    let source = cards(false, false).prepare().unwrap();
+    let error = |edge| source.grid(edge).unwrap_err().to_string();
+
+    // The card is one unit wide and high, and flat.
+    let large = error(0.0001);
+    assert!(large.contains("10004 × 10004 × 4"), "{large}");
+    for edge in [0., -1., f32::NAN] {
+        let invalid = error(edge);
+        assert!(invalid.contains("positive width"), "{invalid}");
+    }
+    assert_eq!(source.grid(0.25).unwrap().dims, UVec3::new(8, 8, 4));
+}
+#[test]
 fn a_cutoff_above_one_hides_everything() {
     let mut source = cards(false, false);
     source.materials[0].cutoff = 1.1;

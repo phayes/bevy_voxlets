@@ -344,7 +344,7 @@ tags: { Wood: {}, Leaf: { use: both, split: 1, uv_weight: 2 }, Rock: { use: voxl
             |l| l.scene.materials[2].color_texture = Some(usize::MAX),
             |l| l.parts[0].policy.split = Some(0),
             |l| l.parts[0].policy.fade_out = -5.,
-            |l| l.parts[0].policy.switch = crate::Switch::Pixels(-1.),
+            |l| l.parts[0].policy.switch = -1.,
             |l| l.parts[0].policy.uv_weight = -1.,
             |l| l.parts[0].placements.push(0),
             |l| l.parts[0].placements.truncate(1),

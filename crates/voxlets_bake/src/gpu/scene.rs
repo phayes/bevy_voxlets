@@ -137,10 +137,10 @@ pub(super) struct Finish {
 }
 
 impl GpuScene {
-    /// Returns a grid of cells with this edge length that covers the model.
+    /// Returns a grid of cells with this edge length that covers the model. Fails if that
+    /// takes too many cells.
     pub fn grid(&self, edge: f32) -> Result<Grid> {
-        let Bounds(low, high) = self.0.bounds;
-        Ok(Grid::covering(low, high, edge)?)
+        crate::grid_over(self.0.bounds, edge)
     }
 }
 

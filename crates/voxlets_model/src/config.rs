@@ -1,6 +1,6 @@
 //! Bake settings shared by model files and geometry already on the GPU.
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
@@ -32,50 +32,18 @@ impl Use {
     }
 }
 
-/// When a part that uses both changes from triangles to voxels.
-/// In YAML, write `auto` or a number of pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Switch {
-    /// Change once simpler triangles would lose too much of the surface.
-    #[default]
-    Auto,
-    /// Change when the smallest voxel is this many pixels wide on screen.
-    Pixels(f32),
-}
-
-impl Serialize for Switch {
-    fn serialize<S: Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Auto => out.serialize_str("auto"),
-            Self::Pixels(size) => out.serialize_f32(*size),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Switch {
-    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Value {
-            Pixels(f32),
-            Word(String),
-        }
-        match Value::deserialize(input)? {
-            Value::Pixels(size) => Ok(Self::Pixels(size)),
-            Value::Word(word) if word == "auto" => Ok(Self::Auto),
-            Value::Word(word) => Err(serde::de::Error::custom(format!(
-                "expected `auto` or a size in pixels, got `{word}`"
-            ))),
-        }
-    }
-}
-
 /// Voxel sizes and sampling, shared by the whole model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VoxletSettings {
     /// Voxel widths in model units, finest first. Each must be twice the one before.
     /// Required if any part uses voxels.
+    ///
+    /// The finest width decides how near the camera a part can turn into voxels. With the
+    /// default [`Policy::switch`], that happens about 1,300 widths away in a 1080-pixel-high
+    /// image with a 45° view: 65 m for 5 cm voxels. If a model with many small triangles is
+    /// slow to draw at middle distances, add a finer width. Each one roughly takes four times
+    /// the space of the last.
     pub edges: Vec<f32>,
     /// Rays per voxel are three times the square of this number, which can be 1 to 32.
     pub samples_per_axis: u32,
@@ -127,7 +95,7 @@ impl Default for MeshletSettings {
 pub struct TagPolicy {
     #[serde(rename = "use")]
     pub uses: Option<Use>,
-    pub switch: Option<Switch>,
+    pub switch: Option<f32>,
     pub keep_area: Option<f32>,
     pub fade_out: Option<f32>,
     pub split: Option<u32>,
@@ -143,8 +111,10 @@ pub struct TagPolicy {
 pub struct Policy {
     /// How to draw the part. Meshlets by default.
     pub uses: Use,
-    /// When a part using both changes to voxels. Automatic by default.
-    pub switch: Switch,
+    /// How wide the finest voxel is on screen, in pixels, when a part using both is halfway
+    /// from triangles to voxels. The default is 1, where leaves look about as close to the
+    /// original either way. A larger number changes sooner, which is often faster but softer.
+    pub switch: f32,
     /// The share of surface area that simpler triangles must keep, from 0 to 1.
     /// Zero sets no limit. The default is 0.8 for parts using both and 0 for others.
     pub keep_area: f32,
@@ -221,7 +191,7 @@ impl ModelConfig {
         let keep = if uses == Use::Both { 0.8 } else { 0. };
         Policy {
             uses,
-            switch: own.switch.or(base.switch).unwrap_or_default(),
+            switch: own.switch.or(base.switch).unwrap_or(1.),
             keep_area: own.keep_area.or(base.keep_area).unwrap_or(keep),
             fade_out: own.fade_out.or(base.fade_out).unwrap_or(1.),
             split: own.split.or(base.split),
@@ -294,12 +264,10 @@ impl Policy {
 
 impl TagPolicy {
     fn validate(&self, place: &str) -> Result<()> {
-        if let Some(Switch::Pixels(size)) = self.switch {
-            ensure!(
-                size.is_finite() && size > 0.,
-                "{place}.switch must be `auto` or a positive size in pixels"
-            );
-        }
+        ensure!(
+            self.switch.is_none_or(|x| x.is_finite() && x > 0.),
+            "{place}.switch must be a positive size in pixels"
+        );
         ensure!(
             self.keep_area.is_none_or(|x| (0. ..=1.).contains(&x)),
             "{place}.keep_area must be 0 to 1"
@@ -344,7 +312,7 @@ tags:
 
         let foliage = config.policy(Some("Foliage"));
         assert_eq!(foliage.uses, Use::Both);
-        assert_eq!(foliage.switch, Switch::Pixels(1.5));
+        assert_eq!(foliage.switch, 1.5);
         assert_eq!((foliage.keep_area, foliage.uv_weight), (0.8, 0.));
         assert_eq!(foliage.split, Some(256));
 
@@ -355,6 +323,7 @@ tags:
 
         let moss = config.policy(Some("Moss"));
         assert_eq!((moss.fit, moss.far), (Fit::Directional, false));
+        assert_eq!(moss.switch, 1.);
     }
 
     #[test]

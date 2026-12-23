@@ -22,7 +22,7 @@ use std::{
     ops::Range,
     sync::{Arc, Mutex, PoisonError},
 };
-use voxlets_model::{GpuModel, Switch, Use};
+use voxlets_model::{GpuModel, Use};
 use wgpu::{self as w, BufferUsages as U};
 
 const NONE: u32 = u32::MAX;
@@ -34,11 +34,8 @@ const ROW: u32 = 32768;
 const STRIDE: u64 = 256;
 /// Bytes in the arguments of a draw call.
 const COUNTS: u64 = 16;
-/// The size in pixels of the finest voxel at which a part changes when its settings leave
-/// that open.
-const AUTO_SWITCH: f32 = 1.;
-/// How much that size varies during the change, as a part of the size halfway. The same as
-/// in `share.wesl`.
+/// How much the size of the finest voxel varies while a part changes, as a part of the size
+/// halfway. The same as in `share.wesl`.
 const WIDTH: f32 = 0.42;
 
 /// Matches `Level` in `share.wesl`.
@@ -224,10 +221,7 @@ impl ModelVoxels {
                 Part {
                     uses,
                     fit: policy.fit as u32,
-                    switch: match policy.switch {
-                        Switch::Auto => AUTO_SWITCH,
-                        Switch::Pixels(size) => size,
-                    },
+                    switch: policy.switch,
                     levels,
                 }
             })

@@ -206,18 +206,37 @@ fn validate_edges(edges: &[f32]) -> Result<()> {
     Ok(())
 }
 
+/// Returns a grid of cells with this edge length that covers the bounds.
+fn grid_over(accel::Bounds(low, high): accel::Bounds, edge: f32) -> Result<Grid> {
+    ensure!(
+        edge.is_finite() && edge > 0.,
+        "a voxel must have a positive width, not {edge}"
+    );
+
+    // Whole blocks of four cells, with half a cell of space below the lowest corner.
+    let cells = 4. * (((high - low) / edge + 0.5) / 4.).floor() + 4.;
+    let [x, y, z] = cells.to_array();
+    ensure!(
+        !cells.is_finite()
+            || cells.as_dvec3().element_product() <= f64::from(voxlets_core::MAX_CELLS),
+        "voxels {edge} wide need a grid of about {x} × {y} × {z}, and a grid can have at most \
+         {} voxels. Use wider voxels or a smaller model",
+        voxlets_core::MAX_CELLS
+    );
+    Ok(Grid::covering(low, high, edge)?)
+}
+
 /// Returns a grid for each edge, finest first, that lines up with the one before it.
 fn aligned_grids(bounds: accel::Bounds, edges: &[f32]) -> Result<Vec<Grid>> {
     validate_edges(edges)?;
-    let finest = Grid::covering(bounds.0, bounds.1, edges[0])?;
+    let finest = grid_over(bounds, edges[0])?;
     let grids = std::iter::successors(Some(finest), |g| Some(voxlets_core::cluster_grid(*g)));
     Ok(grids.take(edges.len()).collect())
 }
 
 impl Prepared {
     pub fn grid(&self, edge: f32) -> Result<Grid> {
-        let accel::Bounds(low, high) = self.placed.bounds;
-        Ok(Grid::covering(low, high, edge)?)
+        grid_over(self.placed.bounds, edge)
     }
     pub fn bake(&self, edges: &[f32], settings: Settings) -> Result<Voxels> {
         // Trace every resolution against the source. Only the grid
