@@ -1,5 +1,6 @@
-//! Read a voxel asset one level of detail (mip) at a time. The coarsest mip provides
-//! a fallback while finer detail loads. This experimental format is separate from v3.
+//! Read a voxel asset one level of detail (mip) at a time. Display the coarsest
+//! mip while finer detail loads. This requires an experimental `.voxstream` file
+//! instead of a standard `.voxlets` file.
 //!
 //! Read [`HEADER_BYTES`] first. [`head_len`] tells you how much of the file to fetch
 //! for the directory and fallback together. The directory lists levels from finest to
@@ -24,10 +25,10 @@ use std::{
 
 const MAGIC: &[u8; 8] = b"VOXSTRM\x01";
 /// Number of bytes to read from the start of the file for [`head_len`].
-pub const HEADER_BYTES: usize = 64;
+pub const HEADER_BYTES: usize = 48;
 const LEVEL_BYTES: usize = 17 * 4;
 const CHUNK_BYTES: usize = 6 * 4;
-const CRC_AT: usize = 56;
+const CRC_AT: usize = 40;
 /// Maximum number of chunks per file. This keeps the directory under 1.6 MB.
 pub const MAX_CHUNKS: usize = 1 << 16;
 
@@ -348,7 +349,7 @@ impl LevelEntry {
         self.grid.cells() as usize / 64
     }
 
-    /// Bytes this level would occupy in the original v3 layout.
+    /// Bytes needed for this level in a `.voxlets` file, excluding headers and error data.
     pub fn original_bytes(&self) -> usize {
         4 * (self.blocks() * 3 + self.occupied as usize * self.fit.stride())
     }
@@ -694,7 +695,7 @@ impl Cuts {
 /// still need verification when read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Directory {
-    source: [u8; 32],
+    source: [u8; 16],
     layout: Layout,
     levels: Vec<LevelEntry>,
     // Chunks start with the fallback. Each finer field precedes its cut data.
@@ -706,7 +707,7 @@ fn directory_len(levels: usize, chunks: usize) -> usize {
 }
 
 fn header_word(header: &[u8; HEADER_BYTES], i: usize) -> u32 {
-    let at = 40 + i * 4;
+    let at = 24 + i * 4;
     u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
 }
 
@@ -731,7 +732,7 @@ pub fn head_len(header: &[u8; HEADER_BYTES]) -> Result<u64> {
 }
 
 impl Directory {
-    pub fn source_hash(&self) -> [u8; 32] {
+    pub fn source_hash(&self) -> [u8; 16] {
         self.source
     }
     pub fn layout(&self) -> Layout {
@@ -857,8 +858,8 @@ impl Directory {
         if header_word(header, 5) != 0 {
             return Err(Error::Invalid("reserved stream field"));
         }
-        let mut source = [0; 32];
-        source.copy_from_slice(&header[8..40]);
+        let mut source = [0; 16];
+        source.copy_from_slice(&header[8..24]);
         let layout = Layout::from_tag(header_word(header, 2))?;
 
         // The length check covers every fixed-size entry below.
@@ -1259,7 +1260,7 @@ mod tests {
             |g: Grid, ids: &[u32]| Level::pack(g, fit, ids.iter().map(|&i| (i, r))).unwrap();
         let n = fine.cells();
         Voxels::exact(
-            [7; 32],
+            [7; 16],
             vec![
                 level(fine, &[0, 31, 32, 63, 65, n - 17, n - 1]),
                 level(mid, &[0, 9, mid.cells() - 1]),
@@ -1504,7 +1505,7 @@ mod tests {
         let cell = [0xff00, 0x3c00, 0x3c000000, 0x3c000000, 1f32.to_bits(), 0];
         let cells = (0..grid.cells() / 8).map(|i| (i * 8, cell));
         let data = Voxels::exact(
-            [0; 32],
+            [0; 16],
             vec![Level::pack(grid, Fit::Scalar, cells).unwrap()],
         )
         .unwrap();

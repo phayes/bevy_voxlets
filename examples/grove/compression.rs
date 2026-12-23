@@ -24,7 +24,7 @@ pub(super) fn run(
         "format,round,frame,full,camera,s0,s1,copy,original,fields,shared,instances,index,tables,uploads,moved,peak,scratch,levels"
     )?;
     let mut cases = [
-        ("v3", Original, false),
+        ("original", Original, false),
         ("constant", Lossless, false),
         ("half", HalfRate, false),
         ("normal", Normals8, false),
@@ -95,7 +95,7 @@ pub(super) fn run(
             }
             // An entire jitter cycle outside the timing interval.
             for frame in 0..8 {
-                if (round == 0 || id == "v3") && frame < 3 {
+                if (round == 0 || id == "original") && frame < 3 {
                     let label = if round == 0 { id } else { "repeat" };
                     timer.capture(app, d, &path.join(format!("{label}-{frame}.png")))?;
                 } else {

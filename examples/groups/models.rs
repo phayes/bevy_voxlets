@@ -201,7 +201,7 @@ pub fn group(levels: &[Level], slots: &[Placement], size: usize) -> Result<Group
         let a = aggregate::asset(field)?;
         let id = *ids.entry(a.source_hash()).or_insert_with(|| {
             let id = fields.len();
-            bytes += a.levels()[0].byte_len() + 80;
+            bytes += a.levels()[0].byte_len() + 64;
             fields.push(a);
             id
         });

@@ -99,7 +99,7 @@ mod tests {
             .map(|i| [0., 0.01, 0.2, f32::MAX][i as usize % 4])
             .collect();
         let data = Voxels::from_calibrated(
-            [5; 32],
+            [5; 16],
             vec![
                 field(fine, &[0, 64 * 4, 64 * 17 + 3, fine.cells() - 1]).unwrap(),
                 field(coarse, &[1, 64, 64 * 3 + 9]).unwrap(),

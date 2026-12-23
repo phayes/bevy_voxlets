@@ -13,7 +13,7 @@ pub struct ResidentField {
     pub fit: Fit,
     /// Bounds enclosing occupied cells, or `None` for an empty level.
     pub bounds: Option<(Vec3, Vec3)>,
-    /// Use the packed decoder when true and the original v3 decoder otherwise.
+    /// If `true`, read this field with the packed decoder. Otherwise, use the original decoder.
     pub packed: bool,
 }
 

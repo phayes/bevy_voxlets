@@ -1,4 +1,4 @@
-//! Common upload controls. These operate on the same v3 files.
+//! Try different GPU upload formats without changing the input files.
 use bevy_voxlets::{VoxletEncoding, VoxletSettings};
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Format {

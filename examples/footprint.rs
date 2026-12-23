@@ -52,7 +52,7 @@ fn main() -> Result<()> {
         }
         drop(bytes);
         for (label, encoding, grouped) in [
-            ("v3", Original, false),
+            ("original", Original, false),
             ("constant", Lossless, false),
             ("half", HalfRate, false),
             ("normal", Normals8, false),
@@ -112,7 +112,7 @@ fn main() -> Result<()> {
                     plan.normals8()
                 );
                 if let Some(path) = &args.emit
-                    && matches!(label, "v3" | "packed" | "combined")
+                    && matches!(label, "original" | "packed" | "combined")
                 {
                     let folder = path.join(format!("{name}-{label}"));
                     fs::create_dir_all(&folder)?;

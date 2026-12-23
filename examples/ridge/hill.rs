@@ -2,8 +2,8 @@
 //! coloured surface. The voxel shell stops incident rays from above.
 use super::*;
 use half::f16;
-use sha2::{Digest, Sha256};
 use terrain::Surface;
+use twox_hash::XxHash3_128;
 
 const SIDE: usize = 64;
 const STEP: f32 = 0.25;
@@ -146,11 +146,11 @@ fn field(mesh: &Surface) -> Result<Voxels> {
         levels.push(Level::pack(grid, Fit::Scalar, cells)?);
         grid = voxlets_core::cluster_grid(grid);
     }
-    let mut hash = Sha256::new();
-    hash.update(b"ridge-terrain-v1");
-    hash.update(bytemuck::cast_slice(&mesh.positions));
-    hash.update(bytemuck::cast_slice(&mesh.colors));
-    Ok(Voxels::exact(hash.finalize().into(), levels)?)
+    let mut hash = XxHash3_128::new();
+    hash.write(b"ridge-terrain-v1");
+    hash.write(bytemuck::cast_slice(&mesh.positions));
+    hash.write(bytemuck::cast_slice(&mesh.colors));
+    Ok(Voxels::exact(hash.finish_128().to_be_bytes(), levels)?)
 }
 
 pub fn spawn(w: &mut World, camera: Entity, ground: &Surface) -> Result<()> {

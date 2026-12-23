@@ -8,7 +8,7 @@ use glam::{IVec3, Mat3};
 pub use glam::{Mat4, UVec3, Vec3};
 use half::f16;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
+use twox_hash::XxHash3_128;
 use voxlets_core::{Fit, Grid, Level, Voxels};
 
 #[derive(Clone, Copy)]
@@ -299,9 +299,8 @@ impl Scratch {
                 r[5] = pack(z, 0.);
             }
         }
-        // Grazing transformed cells can contribute a tiny positive sliver
-        // along one axis. A record whose rates all round to zero has the
-        // same transfer as empty space and is invalid in a v3 field.
+        // A tiny overlap can round all light absorption rates to zero.
+        // Skip the cell in that case because it behaves like empty space.
         (r[4] | r[5] != 0).then_some(r)
     }
 }
@@ -355,11 +354,11 @@ impl<'a> Scene<'a> {
     }
 }
 
-/// Content address the actual reconstructed field, independent of the
-/// source mesh IDs. One ordinary v3 level, no fabricated cut errors.
+/// Create a standalone asset with one level of detail. Its fingerprint depends
+/// only on the resulting voxel field, so different meshes can share the same asset.
 pub fn asset(level: Level) -> Result<Voxels> {
-    let mut hash = Sha256::new();
-    hash.update(b"voxlets-aggregate-v1");
+    let mut hash = XxHash3_128::new();
+    hash.write(b"voxlets-aggregate-v1");
     let g = level.grid();
     for x in g
         .lower
@@ -370,9 +369,10 @@ pub fn asset(level: Level) -> Result<Voxels> {
         .chain(g.dims.to_array())
         .chain(level.words().iter().copied())
     {
-        hash.update(x.to_le_bytes());
+        hash.write(&x.to_le_bytes());
     }
-    Ok(Voxels::exact(hash.finalize().into(), vec![level])?)
+    let id = hash.finish_128().to_be_bytes();
+    Ok(Voxels::exact(id, vec![level])?)
 }
 
 #[cfg(test)]

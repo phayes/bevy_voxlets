@@ -411,8 +411,10 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
    block and uses CPU scoring when a pair exceeds the device limits.
    See [GPU baker performance](baker-performance.md) and the
    [shared-mip experiment](mip-cuts.md).
-   A `.voxlets` file starts with `VOXLETS`, version byte 3, a 32-byte
-   source and settings digest and a little-endian level count. Each
+   A `.voxlets` file starts with `VOXLETS`, version byte 1, a 16-byte
+   fingerprint of the source and settings (128-bit XXH3) and a
+   little-endian level count. The fingerprint tells files apart but offers no
+   protection against tampering. Each
    36-byte directory entry holds origin, edge, dimensions, fit and word
    count. The fields follow from finest to coarsest. Each 4³ block has
    two mask words and a base record offset. Active cells occupy 20 or

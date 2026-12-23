@@ -166,7 +166,7 @@ fn slab() -> VoxletAsset {
     ];
     let l = Level::pack(g, Fit::Scalar, [(0, packed)]).unwrap();
     let parent = Level::pack(voxlets_core::cluster_grid(g), Fit::Scalar, [(0, packed)]).unwrap();
-    Voxels::exact([0; 32], vec![l, parent]).unwrap().into()
+    Voxels::exact([0; 16], vec![l, parent]).unwrap().into()
 }
 // Two 50% sheets. The near sheet changes from green to red only in
 // cheap clusters. The rear sheet stays fine and uses a separate colour.
@@ -215,7 +215,7 @@ fn stacked() -> Result<VoxletAsset> {
     // No ordinary adjacent substitution into the last level. The independent
     // hierarchy test below supplies its own direct error for that level.
     Ok(Voxels::from_calibrated(
-        [1; 32],
+        [1; 16],
         vec![
             fine,
             field(coarse, 2, 6, 0x0000ff)?,
@@ -738,7 +738,7 @@ fn main() -> Result<()> {
     let sparse = app
         .world_mut()
         .resource_mut::<Assets<VoxletAsset>>()
-        .add(VoxletAsset::from(Voxels::exact([2; 32], vec![level])?));
+        .add(VoxletAsset::from(Voxels::exact([2; 16], vec![level])?));
     app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = sparse;
     for sign in [-1., 1.] {
         app.world_mut().get_mut::<Transform>(c).unwrap().scale.z = sign;
@@ -1176,7 +1176,7 @@ fn main() -> Result<()> {
             ],
         )],
     )?;
-    let lod = VoxletAsset::from(Voxels::exact([9; 32], vec![fine, coarse])?);
+    let lod = VoxletAsset::from(Voxels::exact([9; 16], vec![fine, coarse])?);
     let lod = app
         .world_mut()
         .resource_mut::<Assets<VoxletAsset>>()
@@ -1278,7 +1278,7 @@ fn main() -> Result<()> {
     ];
     levels.push(Level::pack(terminal, Fit::Scalar, [(0, record)])?);
     let chain = VoxletAsset::from(Voxels::from_calibrated(
-        [12; 32],
+        [12; 16],
         levels,
         vec![vec![0.], vec![0.]],
     )?);

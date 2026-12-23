@@ -358,7 +358,7 @@ mod tests {
             );
             g = voxlets_core::cluster_grid(g);
         }
-        Voxels::from_calibrated([3; 32], levels, vec![vec![0., 0., 0.1, 0.4], vec![0., 0.]])
+        Voxels::from_calibrated([3; 16], levels, vec![vec![0., 0., 0.1, 0.4], vec![0., 0.]])
             .unwrap()
             .into()
     }

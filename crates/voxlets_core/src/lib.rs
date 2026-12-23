@@ -9,7 +9,7 @@ use half::f16;
 use std::io::{Cursor, Read, Write};
 use thiserror::Error;
 
-const MAGIC: &[u8; 8] = b"VOXLETS\x03";
+const MAGIC: &[u8; 8] = b"VOXLETS\x01";
 pub const MAX_LEVELS: usize = 32;
 pub const MAX_CELLS: u32 = 1 << 26;
 
@@ -257,14 +257,14 @@ impl Level {
 /// have a 2:1 edge ratio. Only the upper faces may acquire extra padding.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Voxels {
-    source: [u8; 32],
+    source: [u8; 16],
     levels: Vec<Level>,
     errors: Vec<Vec<f32>>,
 }
 impl Voxels {
     /// Hand-authored fields without an error model never permit a local
     /// substitution. Whole-level selection still works as usual.
-    pub fn exact(source: [u8; 32], levels: Vec<Level>) -> Result<Self> {
+    pub fn exact(source: [u8; 16], levels: Vec<Level>) -> Result<Self> {
         let errors = levels
             .iter()
             .skip(1)
@@ -276,7 +276,7 @@ impl Voxels {
     /// One error per 8³ region for each adjacent pair. The coarsest level
     /// has no parent and no errors.
     pub fn from_calibrated(
-        source: [u8; 32],
+        source: [u8; 16],
         levels: Vec<Level>,
         errors: Vec<Vec<f32>>,
     ) -> Result<Self> {
@@ -325,7 +325,7 @@ impl Voxels {
                 .sum::<usize>()
     }
 
-    pub fn source_hash(&self) -> [u8; 32] {
+    pub fn source_hash(&self) -> [u8; 16] {
         self.source
     }
     pub fn levels(&self) -> &[Level] {
@@ -366,7 +366,7 @@ impl Voxels {
         if &tag != MAGIC {
             return Err(Error::Invalid("magic or version"));
         }
-        let mut source = [0; 32];
+        let mut source = [0; 16];
         r.read_exact(&mut source)?;
         let mut u = || -> Result<u32> {
             let mut word = [0; 4];

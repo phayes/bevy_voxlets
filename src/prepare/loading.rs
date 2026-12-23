@@ -1000,7 +1000,7 @@ mod tests {
             ..default()
         };
         stream::write(
-            &Voxels::exact([3; 32], levels).unwrap(),
+            &Voxels::exact([3; 16], levels).unwrap(),
             options,
             |_| Ok(None),
             &mut out,

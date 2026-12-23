@@ -221,7 +221,7 @@ fn odd_words(seed: u32) -> Result<Voxels> {
                 Level::pack(g, Fit::Scalar, cells)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let data = Voxels::exact([seed as u8; 32], levels)?;
+        let data = Voxels::exact([seed as u8; 16], levels)?;
         let profile = Profile::new(&data);
         let odd = |k: usize| {
             let plan = profile.plan(&data.levels()[k], k, VoxletEncoding::Compact, false);

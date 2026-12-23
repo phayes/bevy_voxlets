@@ -605,7 +605,7 @@ mod tests {
             .unwrap()
         };
         let asset =
-            VoxletAsset::from(Voxels::exact([0; 32], vec![field(fine), field(coarse)]).unwrap());
+            VoxletAsset::from(Voxels::exact([0; 16], vec![field(fine), field(coarse)]).unwrap());
         let mut settings = VoxletSettings {
             resident_bytes: 0,
             upload_bytes_per_frame: 0,

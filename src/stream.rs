@@ -589,7 +589,7 @@ mod tests {
         let cell = [0xff00, 0x3c00, 0x3c000000, 0x3c000000, 1f32.to_bits(), 0];
         let coarse = voxlets_core::cluster_grid(fine);
         Voxels::exact(
-            [4; 32],
+            [4; 16],
             vec![
                 Level::pack(fine, Fit::Scalar, [(0, cell), (700, cell)]).unwrap(),
                 Level::pack(coarse, Fit::Scalar, [(0, cell), (80, cell)]).unwrap(),

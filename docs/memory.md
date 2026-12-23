@@ -4,7 +4,7 @@
 duplicate index payload and preserves the existing images. Keep the original
 record layout as the default. Try `Compact` first when memory limits force
 coarser fields. Leave the sparse directory off unless the smaller footprint
-is worth an extra traversal lookup. These choices use the same v3 assets,
+is worth an extra traversal lookup. These choices use the same assets,
 including directional cards, and leave the traversal and opaque clipping
 policies independent.
 

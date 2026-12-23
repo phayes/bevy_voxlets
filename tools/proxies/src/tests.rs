@@ -171,7 +171,7 @@ fn resident(d: &w::Device, packed: bool, gap: bool) -> Result<[w::Buffer; 3]> {
     };
     let fine = level(8, 0.5, 0xff00, false)?;
     let coarse = level(4, 1., 0xff, gap)?;
-    let asset = Voxels::exact([0; 32], vec![fine, coarse])?;
+    let asset = Voxels::exact([0; 16], vec![fine, coarse])?;
     let mut words = Vec::new();
     let mut levels = vec![1u32, 2];
     let profile = Profile::new(&asset);
@@ -384,7 +384,7 @@ fn scaled_coverage_and_opaque_reverse_depth() -> Result<()> {
         Fit::Scalar,
         (0..64).map(|i| (i, [0xff, 0x3c00, 0x3c000000, 0x3c000000, k.to_bits(), 0])),
     )?;
-    let asset = Voxels::exact([1; 32], vec![level])?;
+    let asset = Voxels::exact([1; 16], vec![level])?;
     let level = &asset.levels()[0];
     let data = Profile::new(&asset)
         .plan(level, 0, Encoding::Compact, true)

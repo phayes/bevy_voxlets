@@ -10,7 +10,7 @@ fn replacement() -> Result<VoxletAsset> {
     let red = [0x0000ff, 0x3c00, 0x3c000000, 0x3c000000, 12f32.to_bits(), 0];
     let level = Level::pack(grid, Fit::Scalar, [(0, red), (5, red), (58, red)])?;
     // Deliberately match the old source hash. Identity alone cannot detect a change.
-    Ok(Voxels::exact([0; 32], vec![level])?.into())
+    Ok(Voxels::exact([0; 16], vec![level])?.into())
 }
 
 fn stats(app: &App) -> VoxletStats {

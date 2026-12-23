@@ -22,7 +22,7 @@ def summaries(path):
         assert col('uploads').max()==0 and col('moved').max()==0
         actual=pixels(path,codec)
         diff=actual-ref
-        if codec in ('v3','constant','sparse'):
+        if codec in ('original','constant','sparse'):
             assert not diff.any(), f'{path} {codec} differs from the repeat'
         if codec=='combined':
             assert np.array_equal(actual,pixels(path,'packed')), f'{path} directory mismatch'

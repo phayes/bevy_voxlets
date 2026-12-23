@@ -64,7 +64,7 @@ fn grating() -> Result<Voxels> {
         ))
     });
     Ok(Voxels::exact(
-        [2; 32],
+        [2; 16],
         vec![Level::pack(grid, Fit::Scalar, cells)?],
     )?)
 }

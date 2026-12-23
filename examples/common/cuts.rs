@@ -54,7 +54,7 @@ impl Candidate {
 }
 
 pub fn candidates(asset: &VoxletAsset, path: &Path) -> Result<Vec<Candidate>> {
-    let (hash, scores): ([u8; 32], Vec<Vec<f32>>) = serde_json::from_slice(&fs::read(path)?)?;
+    let (hash, scores): ([u8; 16], Vec<Vec<f32>>) = serde_json::from_slice(&fs::read(path)?)?;
     let data = asset
         .decoded()
         .ok_or_else(|| anyhow!("cut replays need a decoded .voxlets asset, not a streamed one"))?;

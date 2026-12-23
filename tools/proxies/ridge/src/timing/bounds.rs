@@ -98,7 +98,7 @@ fn scenery(w: &mut World) -> Result<Vec<Voxels>> {
                 Some((i, cell))
             });
             Ok(Voxels::exact(
-                [0; 32],
+                [0; 16],
                 vec![Level::pack(grid, Fit::Scalar, cells)?],
             )?)
         })
@@ -127,7 +127,7 @@ fn industrial(pipes: bool) -> Result<Voxels> {
         solid.then_some((i, [rgb, 0x3c00, 0x3c000000, 0x3c000000, rate.to_bits(), 0]))
     });
     Ok(Voxels::exact(
-        [0; 32],
+        [0; 16],
         vec![Level::pack(grid, Fit::Scalar, cells)?],
     )?)
 }

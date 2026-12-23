@@ -26,7 +26,7 @@ mod tests {
         assert_eq!(c.lower, g.lower);
         let empty = |grid| Level::pack(grid, Fit::Scalar, []).unwrap();
         let asset =
-            Voxels::from_calibrated([0; 32], vec![empty(g), empty(c)], vec![vec![0.2; 4]]).unwrap();
+            Voxels::from_calibrated([0; 16], vec![empty(g), empty(c)], vec![vec![0.2; 4]]).unwrap();
         let mut buf = vec![];
         asset.write(&mut buf).unwrap();
         assert_eq!(asset, Voxels::decode(&buf).unwrap());
@@ -37,9 +37,9 @@ mod tests {
         buf[n - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(Voxels::decode(&buf).is_err());
         assert!(
-            Voxels::from_calibrated([0; 32], vec![empty(g), empty(g)], vec![vec![0.2; 4]]).is_err()
+            Voxels::from_calibrated([0; 16], vec![empty(g), empty(g)], vec![vec![0.2; 4]]).is_err()
         );
-        assert!(Voxels::from_calibrated([0; 32], vec![empty(g), empty(c)], vec![]).is_err());
+        assert!(Voxels::from_calibrated([0; 16], vec![empty(g), empty(c)], vec![]).is_err());
         for bad in [
             Grid {
                 lower: Vec3::ZERO,
@@ -51,9 +51,9 @@ mod tests {
                 ..c
             },
         ] {
-            assert!(Voxels::exact([1; 32], vec![empty(g), empty(bad)]).is_err());
+            assert!(Voxels::exact([1; 16], vec![empty(g), empty(bad)]).is_err());
         }
-        let exact = Voxels::exact([9; 32], vec![empty(g), empty(c)]).unwrap();
+        let exact = Voxels::exact([9; 16], vec![empty(g), empty(c)]).unwrap();
         assert!(exact.cluster(1).is_none());
         assert!(std::ptr::eq(
             exact.cluster(0).unwrap().0,

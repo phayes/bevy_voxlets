@@ -185,29 +185,29 @@ fn name(path: &Path) -> Result<String> {
 
 #[derive(Clone, Copy, Default)]
 struct Total {
-    v3: u64,
+    ordinary: u64,
     file: u64,
     head: u64,
     gpu: u64,
     finer_ms: f64,
 }
 
-/// Compare variants for each input name and its v3 file bytes.
+/// Compare streaming options for each asset and report total sizes relative to the input files.
 fn audit(inputs: &[(String, Vec<u8>)], repeat: usize, mut out: impl Write) -> Result<()> {
     write!(
         out,
-        "asset,layout,policy,chunk_kib,v3_file,file,directory,first_read,fallback_gpu,gpu,finer_gpu,finer_stored,cuts,cuts_stored,chunks,zstd_chunks,largest_stored"
+        "asset,layout,policy,chunk_kib,ordinary_file,file,directory,first_read,fallback_gpu,gpu,finer_gpu,finer_stored,cuts,cuts_stored,chunks,zstd_chunks,largest_stored"
     )?;
     if repeat > 0 {
-        write!(out, ",repeat,fallback_ms,finer_ms,v3_ms,build")?;
+        write!(out, ",repeat,fallback_ms,finer_ms,ordinary_ms,build")?;
     }
     writeln!(out)?;
     let mut totals: Vec<((Format, Policy, u32), Total)> = vec![];
     for (name, bytes) in inputs {
         let data = Voxels::decode(bytes)?;
         let profile = Profile::new(&data);
-        // Include profiling in the cost of loading a v3 asset.
-        let v3_ms = if repeat > 0 {
+        // Time both decoding the `.voxlets` file and scanning its voxels to build the profile.
+        let ordinary_ms = if repeat > 0 {
             median(repeat, || {
                 let data = Voxels::decode(bytes)?;
                 std::hint::black_box(Profile::new(&data));
@@ -253,7 +253,7 @@ fn audit(inputs: &[(String, Vec<u8>)], repeat: usize, mut out: impl Write) -> Re
                         [fallback_ms, finer_ms] = time(&file, repeat)?;
                         write!(
                             out,
-                            ",{repeat},{fallback_ms:.4},{finer_ms:.4},{v3_ms:.4},{BUILD}"
+                            ",{repeat},{fallback_ms:.4},{finer_ms:.4},{ordinary_ms:.4},{BUILD}"
                         )?;
                     }
                     writeln!(out)?;
@@ -263,7 +263,7 @@ fn audit(inputs: &[(String, Vec<u8>)], repeat: usize, mut out: impl Write) -> Re
                         totals.len() - 1
                     });
                     let t = &mut totals[i].1;
-                    t.v3 += bytes.len() as u64;
+                    t.ordinary += bytes.len() as u64;
                     t.file += file.len() as u64;
                     t.head += dir.head_len();
                     t.gpu += gpu(last) + finer;
@@ -276,7 +276,7 @@ fn audit(inputs: &[(String, Vec<u8>)], repeat: usize, mut out: impl Write) -> Re
     out.flush()?;
     print!(
         "{:<14}{:<12}{:>9}{:>12}{:>8}{:>12}{:>12}",
-        "layout", "policy", "chunk KiB", "file", "of v3", "first read", "GPU fields"
+        "layout", "policy", "chunk KiB", "file", "of orig", "first read", "GPU fields"
     );
     println!("{}", if repeat > 0 { "   finer ms" } else { "" });
     for ((format, policy, kib), t) in totals {
@@ -285,7 +285,7 @@ fn audit(inputs: &[(String, Vec<u8>)], repeat: usize, mut out: impl Write) -> Re
             format!("{format:?}"),
             format!("{policy:?}"),
             t.file,
-            100. * t.file as f64 / t.v3 as f64,
+            100. * t.file as f64 / t.ordinary as f64,
             t.head,
             t.gpu,
         );
@@ -376,7 +376,7 @@ mod tests {
             levels.push(Level::pack(grid, Fit::Scalar, cells).unwrap());
             grid = cluster_grid(grid);
         }
-        Voxels::exact([5; 32], levels).unwrap()
+        Voxels::exact([5; 16], levels).unwrap()
     }
 
     #[test]

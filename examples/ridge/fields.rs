@@ -3,12 +3,12 @@
 use super::*;
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy_voxlets::bake::{self, GpuBaker};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{BufWriter, Write},
     path::Path,
 };
+use twox_hash::XxHash3_128;
 
 pub struct Fields {
     dir: PathBuf,
@@ -38,16 +38,13 @@ impl Fields {
         edge: f32,
         source: impl FnOnce() -> Result<bake::Source>,
     ) -> Result<Voxels> {
-        let mut hash = Sha256::new();
-        hash.update(b"ridge-v1");
-        hash.update(key.as_bytes());
-        hash.update(edge.to_le_bytes());
-        hash.update(fingerprint);
-        let id = hash.finalize();
-        let path = self.dir.join(format!(
-            "{key}-{:016x}.voxlets",
-            u64::from_le_bytes(id[..8].try_into()?)
-        ));
+        let mut hash = XxHash3_128::new();
+        hash.write(b"ridge-v1");
+        hash.write(key.as_bytes());
+        hash.write(&edge.to_le_bytes());
+        hash.write(fingerprint);
+        let id = hash.finish_128();
+        let path = self.dir.join(format!("{key}-{id:032x}.voxlets"));
         if let Ok(bytes) = fs::read(&path)
             && let Ok(data) = Voxels::decode(&bytes)
         {
@@ -229,11 +226,11 @@ pub fn shell(data: Voxels, wood: Option<Color>) -> Result<Voxels> {
         }
         levels.push(Level::pack(g, Fit::Scalar, list)?);
     }
-    let mut id = Sha256::new();
-    id.update(b"ridge-shell-v1");
-    id.update(data.source_hash());
-    id.update(bark.unwrap_or(u32::MAX).to_le_bytes());
-    Ok(Voxels::exact(id.finalize().into(), levels)?)
+    let mut id = XxHash3_128::new();
+    id.write(b"ridge-shell-v1");
+    id.write(&data.source_hash());
+    id.write(&bark.unwrap_or(u32::MAX).to_le_bytes());
+    Ok(Voxels::exact(id.finish_128().to_be_bytes(), levels)?)
 }
 
 fn sections(mut surface: terrain::Surface, kind: Kind) -> Vec<terrain::Surface> {
@@ -289,13 +286,13 @@ pub fn scenery(w: &mut World, camera: Entity, cache: &mut Fields) -> Result<()> 
                 Kind::Grass => 0.04,
                 _ => 0.065,
             };
-            let mut hash = Sha256::new();
-            hash.update(bytemuck::cast_slice(&part.positions));
-            hash.update(bytemuck::cast_slice(&part.colors));
-            hash.update(bytemuck::cast_slice(&part.indices));
+            let mut hash = XxHash3_128::new();
+            hash.write(bytemuck::cast_slice(&part.positions));
+            hash.write(bytemuck::cast_slice(&part.colors));
+            hash.write(bytemuck::cast_slice(&part.indices));
             let data = cache.get(
                 &format!("{}-{i}", kind.name()),
-                &hash.finalize(),
+                &hash.finish_128().to_be_bytes(),
                 edge,
                 || Ok(patch_source(&part)),
             )?;

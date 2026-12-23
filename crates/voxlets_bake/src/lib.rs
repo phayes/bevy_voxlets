@@ -14,6 +14,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 #[cfg(feature = "gpu")]
 pub use gpu::GpuBaker;
+use twox_hash::XxHash3_128;
 pub use voxlets_core::{Fit, Grid, Level, Voxels};
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -168,18 +169,17 @@ impl Prepared {
             |f, c| Ok(options::calibration::calibrate(self, f, c)),
         )
     }
-    fn source_key(&self, edges: &[f32], s: Settings) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-        let mut key = Sha256::new();
-        key.update(b"bevy_voxlets/bake/3");
-        key.update(self.hash);
+    fn source_key(&self, edges: &[f32], s: Settings) -> [u8; 16] {
+        let mut key = XxHash3_128::new();
+        key.write(b"bevy_voxlets/bake/1");
+        key.write(&self.hash);
         for word in [s.fit as u32, s.samples, s.seed]
             .into_iter()
             .chain(edges.iter().map(|e| e.to_bits()))
         {
-            key.update(word.to_le_bytes());
+            key.write(&word.to_le_bytes());
         }
-        key.finalize().into()
+        key.finish_128().to_be_bytes()
     }
     fn levels(
         &self,

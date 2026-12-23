@@ -16,7 +16,7 @@ const DRAW: &str = include_str!(concat!(env!("OUT_DIR"), "/proxy_draw.wgsl"));
 pub struct Resident<'a> {
     /// Array of 256-byte scene::Instance records, including affine inverses.
     pub instances: &'a w::Buffer,
-    /// Raw v3 or packed renderer words, according to the pipeline variant.
+    /// Supply voxel data in the format the selected pipeline expects (original or packed).
     pub blocks: &'a w::Buffer,
     /// An array of u32 pairs. Each instance indexes a (start, count) header.
     /// Follow it to (word offset, relative mip shift) pairs, sorted finest

@@ -89,7 +89,7 @@ pub(super) fn check_automatic_split(app: &mut App, probe: &Probe) -> Result<()> 
             };
             let packed = [0x66aa88, 0x3c00, 0x3c000000, 0x3c000000, 8f32.to_bits(), 0];
             let field = Level::pack(grid, Fit::Scalar, (0..256).map(|i| (i, packed)))?;
-            let volume = VoxletAsset::from(Voxels::exact([8; 32], vec![field])?);
+            let volume = VoxletAsset::from(Voxels::exact([8; 16], vec![field])?);
             app.world_mut()
                 .resource_mut::<Assets<VoxletAsset>>()
                 .insert(asset.id(), volume)
@@ -196,7 +196,7 @@ pub(super) fn check_projection(
     let sample = app
         .world_mut()
         .resource_mut::<Assets<VoxletAsset>>()
-        .add(VoxletAsset::from(Voxels::exact([3; 32], vec![field])?));
+        .add(VoxletAsset::from(Voxels::exact([3; 16], vec![field])?));
     app.world_mut().get_mut::<Voxlet>(c).unwrap().asset = sample;
     let saved_pose = *app.world().get::<Transform>(c).unwrap();
     app.world_mut().get_mut::<Transform>(c).unwrap().rotation = Quat::from_rotation_y(0.43);

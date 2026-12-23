@@ -20,7 +20,7 @@ fn field(edge: f32) -> VoxletAsset {
     };
     let cell = [0xff00, 0x3c00, 0x3c000000, 0x3c000000, 1f32.to_bits(), 0];
     let l = Level::pack(g, Fit::Scalar, [(0, cell)]).unwrap();
-    Voxels::exact([0; 32], vec![l]).unwrap().into()
+    Voxels::exact([0; 16], vec![l]).unwrap().into()
 }
 
 fn scene(asset_plugin: AssetPlugin) -> (App, Entity, Entity, Entity) {

@@ -25,7 +25,7 @@ bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 gltf = { version = "1.4", default-features = false, features = ["names", "utils"] }
 png = "0.18"
-sha2 = "0.10"
+twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_128"] }
 half = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 

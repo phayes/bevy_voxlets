@@ -20,7 +20,7 @@ glam.workspace = true
 half.workspace = true
 bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 rayon = "1"
-sha2 = "0.10"
+twox-hash.workspace = true
 serde = { version = "1", optional = true, features = ["derive"] }
 wgpu = { workspace = true, optional = true }
 

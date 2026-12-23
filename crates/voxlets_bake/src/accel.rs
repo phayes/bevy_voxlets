@@ -1,6 +1,5 @@
 use super::*;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
 /// Matches nibe_gpu::spatial::bvh::BvhNode. Internal links are relative to the tree root.
@@ -256,7 +255,7 @@ pub struct Prepared {
     pub(crate) texels: Vec<Texel>,
     pub(crate) root: u32,
     pub(crate) bounds: Bounds,
-    pub(crate) hash: [u8; 32],
+    pub(crate) hash: [u8; 16],
     candidates: Vec<Bounds>,
 }
 
@@ -474,7 +473,7 @@ impl Prepared {
             nodes
         };
         let hash_inputs = || {
-            let mut hash = Sha256::new();
+            let mut hash = XxHash3_128::new();
             for bytes in [
                 bytemuck::cast_slice::<_, u8>(&vertices),
                 bytemuck::cast_slice(&faces),
@@ -482,10 +481,10 @@ impl Prepared {
                 bytemuck::cast_slice(&surfaces),
                 bytemuck::cast_slice(&texels),
             ] {
-                hash.update((bytes.len() as u64).to_le_bytes());
-                hash.update(bytes);
+                hash.write(&(bytes.len() as u64).to_le_bytes());
+                hash.write(bytes);
             }
-            hash.finalize().into()
+            hash.finish_128().to_be_bytes()
         };
         let (small_nodes, hash) = rayon::join(build_trees, hash_inputs);
         Ok(Self {

@@ -12,8 +12,8 @@ Track release evidence and the versioned Git tag in [#16](https://github.com/pha
 
 1. **Set the release boundary.** The workspace is [dual-licensed](../README.md#license)
    under MIT or Apache 2.0. Choose a Git tag for the first alpha. The crates
-   currently have `publish = false`. Keep the asset format at v3 for this
-   rename and say explicitly when a future change needs a rebake.
+   currently have `publish = false`. The asset format is version 1. Say
+   explicitly when a future change needs a rebake.
    Check attribution before distributing any example assets. The small
    demo generates its own.
 2. **[Verify installation](https://github.com/phayes/bevy_voxlets/issues/14).**
@@ -58,7 +58,8 @@ Track release evidence and the versioned Git tag in [#16](https://github.com/pha
 
 [Issue 8](https://github.com/phayes/bevy_voxlets/issues/8) changes Rust
 names. Update imports, queries, material assets and extension registrations.
-There are no compatibility aliases. Existing v3 `.voxlets` files still work.
+There are no compatibility aliases. Bake `.voxlets` files
+again if they were made before the format was reset to version 1.
 
 | Old | New | Use |
 | --- | --- | --- |

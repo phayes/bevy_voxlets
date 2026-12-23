@@ -2,7 +2,7 @@
 
 **Experimental and opt-in.** The `.voxstream` version, chunk policy and
 defaults may still change. For now, package files with the hybrid policy and
-whole mips ([timings](#timings)). The v3 `.voxlets` format, its loader and its
+whole mips ([timings](#timings)). The `.voxlets` format, its loader and its
 defaults are unchanged.
 
 A streamed asset reads its directory and coarsest mip, then draws, casts
@@ -29,10 +29,10 @@ archive or a network cache.
 
 ## File
 
-`voxlets_core::stream` documents the layout. After a 64-byte header come the
+`voxlets_core::stream` documents the layout. After a 48-byte header come the
 mip and chunk entries, the coarsest field, then each finer field followed by
 its cut data. The header gives the length of the directory plus fallback, so
-opening takes one 64-byte read and one range read. Field offsets are relative
+opening takes one 48-byte read and one range read. Field offsets are relative
 to their mip. Moving a field in GPU memory never rewrites a record.
 
 Each chunk has a CRC-32 of its stored bytes, checked before decompression.
@@ -65,7 +65,7 @@ Insert `VoxletFields` in the render world to use the resident mips in another
 GPU pass. `gather` copies pinned fallbacks into a private buffer without
 passing through the CPU. Its metadata points into that buffer, so it stays
 valid when the renderer moves or evicts its own copy. A far mesh bake can also
-use the same field bounds as for a v3 asset, because
+use the same field bounds as for a `.voxlets` asset, because
 `VoxletAsset::coarsest_cells` lists the occupied cells of the fallback.
 
 ## Limits
@@ -114,7 +114,7 @@ Files may hold up to 65,536 chunks. The writer checks this before compressing.
 ## Sizes
 
 All seven local fixtures, level 3, in bytes. Every field in all 48 variants
-matched the ordinary encoder exactly. The v3 files total 6,297,216 bytes.
+matched the ordinary encoder exactly. The `.voxlets` files total 6,297,216 bytes.
 
 | GPU layout | Policy | Whole mips | 64 KiB | 128 KiB | 256 KiB |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -158,7 +158,7 @@ the asset is first drawn and "full" when its finest mip is drawn.
 
 | File | Forest linden: first | Full | Bytes read | Whole pine: first | Full | Bytes read |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| v3 `.voxlets` | 32.1 | 32.1 | 3,570,228 | 14.6 | 14.6 | 962,180 |
+| `.voxlets` | 32.1 | 32.1 | 3,570,228 | 14.6 | 14.6 | 962,180 |
 | Raw | 14.0 | 24.4 | 1,351,480 | 12.7 | 20.2 | 590,268 |
 | Raw fallback | 13.6 | 25.2 | 604,757 | 12.7 | 20.1 | 247,273 |
 | Hybrid | 13.6 | 24.8 | 604,757 | 12.8 | 20.1 | 247,273 |
@@ -216,7 +216,7 @@ cargo run --locked --features zstd --example stream -- \
 # The rest needs a GPU. Stalled, damaged, cancelled and replaced reads,
 # unaligned batches and hard limits.
 cargo run --locked --features zstd,bake --example check
-# Camera pixels, far mesh input and full detail against the v3 file.
+# Camera pixels, far mesh input and full detail against the .voxlets file.
 cargo run --locked --features zstd --example streaming -- \
   bakes/stream/files/forest-linden-compact-hybrid-whole.voxstream \
   --encoding compact --check --trials 3 --reference bakes/forest/linden.voxlets

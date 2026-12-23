@@ -1,10 +1,10 @@
-//! Optional upload formats for v3 fields. The CPU and disk representation stays exact.
+//! Choose how to store voxel data on the GPU. The data in CPU memory and on disk stays unchanged.
 //! A profile scans the immutable asset once, never in the per-view selection loop.
 use super::*;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
-    /// Bind v3 words verbatim.
+    /// Upload voxel data to the GPU without repacking it.
     #[default]
     Original,
     /// Elide a constant albedo only when all levels agree.
@@ -266,8 +266,8 @@ impl Plan {
         std::borrow::Cow::Owned(out)
     }
 
-    // Independent CPU reader for verifying every packed address and measuring
-    // quantization before the GPU trials. Return the canonical v3 record.
+    // Decode a cell on the CPU into the original six-word layout so tests can
+    // check cell locations and measure precision loss before running on the GPU.
     pub fn decode(self, l: &Level, words: &[u32], c: UVec3) -> Option<[u32; 6]> {
         if c.cmpge(l.grid.dims).any() {
             return None;
@@ -351,7 +351,7 @@ mod tests {
             r[0] = 0x102030;
         }
         let coarse = Level::pack(cluster_grid(g), fit, [(0, r)]).unwrap();
-        Voxels::exact([0; 32], vec![fine, coarse]).unwrap()
+        Voxels::exact([0; 16], vec![fine, coarse]).unwrap()
     }
     #[test]
     fn occupied_bounds_follow_cell_faces_each_mip() {
@@ -365,7 +365,7 @@ mod tests {
             Some((g.lower, g.lower + Vec3::splat(g.edge)))
         );
         let empty = Level::pack(g, Fit::Scalar, []).unwrap();
-        let data = Voxels::exact([0; 32], vec![empty]).unwrap();
+        let data = Voxels::exact([0; 16], vec![empty]).unwrap();
         assert!(Profile::new(&data).occupied_bounds(0).is_none());
     }
     #[test]

@@ -66,7 +66,7 @@ struct Args {
     /// Integrate the child and parent fields without a GPU.
     #[arg(long)]
     quality: bool,
-    /// Bake overlapping, rotated sources into ordinary standalone v3 files.
+    /// Bake overlapping, rotated models into standalone `.voxlets` files at several resolutions.
     #[arg(long, conflicts_with_all=["quality","work","capture"])]
     irregular: bool,
     #[command(flatten)]

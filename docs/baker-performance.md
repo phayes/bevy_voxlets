@@ -3,7 +3,7 @@
 **Reuse the device across assets.** Keep a `GpuBaker` in the host application
 or chain CLI jobs with [`--next`](implementation.md#bake-the-trees). A batch
 shares the device and pipelines. Each job gets its own source, recipe,
-buffers and output file. The CPU and GPU produce the same v3 layout.
+buffers and output file. The CPU and GPU produce the same layout.
 The runtime and traversal methods still consume the same asset.
 
 ## What changed
@@ -147,7 +147,8 @@ reading the source file.
 | Linden | 108 | 43 | 245 | 134 |
 | Scots pine | 37 | 14 | 54 | 43 |
 
-The tables above cover the GPU bake only, and were measured before these changes.
+This table was measured before the fingerprint change described below. The earlier
+tables cover the GPU bake only, and were measured before all of these changes.
 
 - **Search tree on the GPU.** The baker needs its own search tree even with ray tracing
   hardware, to list the triangles near each voxel. The GPU now builds it for any mesh
@@ -164,12 +165,15 @@ The tables above cover the GPU bake only, and were measured before these changes
   about 115 to 59 ms. Sharing the copy between threads did not help further.
 - **Other preparation.** Several threads now copy and check triangles and find the
   voxels they might touch. The input's fingerprint is computed at the same time as
-  the trees. On the M1 Max the fingerprint takes about 54 of the linden's 72 ms of
-  preparation, so it is the next thing to improve there.
+  the trees.
+- **Fingerprint.** The fingerprint only identifies the input and settings, so it
+  now uses 128-bit XXH3 instead of SHA-256, which is built for security and much
+  slower. On the M1 Max this took the linden's preparation from 72 to 19 ms and the
+  pine's from 13 to 10 ms.
 
-On the M1 Max, preparation went from 114 to 72 ms for the linden and from 32 to 13 ms
-for the pine. Its GPU bake times improved by about 10% for the linden and did not
-change for the pine.
+Together, on the M1 Max, preparation went from 114 to 19 ms for the linden and from
+32 to 10 ms for the pine. GPU bake times there improved by about 10% for the linden
+and did not change for the pine.
 
 **Ray tracing results are not always repeatable on Metal.** Two bakes of the same
 80,000-triangle test sheet differed very slightly in 1 of 7,717 voxels at one level.

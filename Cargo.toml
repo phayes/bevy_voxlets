@@ -13,6 +13,7 @@ anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.33", features = ["bytemuck"] }
 half = "2"
+twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_128"] }
 wgpu = { version = "30", default-features = false, features = ["std", "metal", "dx12", "vulkan", "wgsl"] }
 pollster = "0.4"
 
@@ -78,8 +79,8 @@ features = ["derive"]
 [dev-dependencies.half]
 workspace = true
 
-[dev-dependencies.sha2]
-version = "0.10"
+[dev-dependencies.twox-hash]
+workspace = true
 
 [[example]]
 name = "stream"

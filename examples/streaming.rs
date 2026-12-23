@@ -274,7 +274,7 @@ fn warm_up(app: &mut App, d: &RenderDevice) -> Result<()> {
     };
     let cell = [0xff00, 0x3c00, 0x3c000000, 0x3c000000, 1f32.to_bits(), 0];
     let level = Level::pack(grid, Fit::Scalar, (0..64).map(|i| (i, cell)))?;
-    let asset = VoxletAsset::from(Voxels::exact([0; 32], vec![level])?);
+    let asset = VoxletAsset::from(Voxels::exact([0; 16], vec![level])?);
     let w = app.world_mut();
     let handle = w.resource_mut::<Assets<VoxletAsset>>().add(asset);
     w.resource_mut::<Shot>().asset = handle;

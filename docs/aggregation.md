@@ -14,7 +14,7 @@ Enable `aggregate-study` to use `bevy_voxlets::bake::aggregate` and the
 and invertible affine transforms. It uses no source geometry or vegetation
 tags. The caller chooses a grid, one or three extinction rates, and the
 number of strata along each side of a face. The supplied grid clips the
-scene. `asset` produces a normal content-addressed, single-level v3 asset.
+scene. `asset` produces a normal content-addressed, single-level asset.
 The existing renderer, compression settings and traversal methods need no
 special handling.
 
@@ -144,7 +144,7 @@ tradeoff. The individual models use just two small allocations. At the
 original resolution a single parent grew from 287,208 to 39,886,656
 field bytes. Calibration and assembly times are single CPU observations
 for these reusable slots. The table separates the two when rays are
-needed. File sizes add 80 bytes per one-level v3 asset.
+needed. File sizes here include 80 bytes per one-level asset, now 64.
 
 ### Density alone misses the empty-space cost
 
