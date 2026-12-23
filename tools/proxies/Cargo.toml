@@ -19,7 +19,7 @@ wgpu = { version = "=31.0.0", default-features = false, features = ["std", "meta
 
 [build-dependencies]
 pecania = { git = "ssh://git@github.com/phayes/pecania.git", rev = "4fda23b5bd8bac73e0fd02779dd3c901b7688303" }
-nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "ee8b009a3aef71d2daeff83cfe504c0b38adf30f" }
+nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "c015cdd783b728859e7e312d8cb8f7d95479f639" }
 workgroup = "0.1"
 wesl = { version = "=0.6.0", features = ["naga-ext"] }
 
