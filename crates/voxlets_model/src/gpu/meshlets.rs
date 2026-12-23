@@ -277,6 +277,10 @@ pub struct MeshletLimits {
     source: Vec<f32>,
     /// Encloses every group, as a center and a radius.
     pub sphere: glam::Vec4,
+    /// How large the mesh looks: the side of a square that covers about as much of an image
+    /// as the mesh does, on average over every direction. A long thin twig is much smaller
+    /// than its sphere.
+    pub width: f32,
 }
 
 impl MeshletLimits {
@@ -289,18 +293,24 @@ impl MeshletLimits {
         });
         let error = |g: u32| groups.get(g as usize).map_or(0., |g| g.error);
         let meshlets = hierarchy.meshlets.iter();
-        let limits = Self::from_errors(
+        let mut limits = Self::from_errors(
             groups.iter().map(|g| g.error).collect(),
             meshlets.map(|m| [error(m.group), error(m.source)]),
             hierarchy.nodes.first().map_or([0.; 4], |n| n.sphere).into(),
         );
+
+        // From a random direction, a closed convex shape covers a quarter of its surface.
+        let original = hierarchy.meshlets.iter().zip(&hierarchy.bounds);
+        let original = original.filter(|(m, _)| m.source == u32::MAX);
+        let area: f64 = original.map(|(_, b)| f64::from(b.area)).sum();
+        limits.width = (area / 4.).sqrt() as f32;
         (limits, order)
     }
 
     /// Makes limits from the error of each group, and for each meshlet the errors of the
     /// group that simplifies it and the group it came from. Use zero for an original
     /// meshlet's source, and `f32::MAX` for a group that nothing simplifies. `sphere`
-    /// encloses the mesh, with its center first and its radius last.
+    /// encloses the mesh, with its center first and its radius last. The width is zero.
     pub fn from_errors(
         mut groups: Vec<f32>,
         meshlets: impl IntoIterator<Item = [f32; 2]>,
@@ -316,6 +326,7 @@ impl MeshletLimits {
             own,
             source,
             sphere,
+            width: 0.,
         }
     }
 
@@ -370,6 +381,21 @@ mod tests {
         let picks = |m: &Meshlet| coarse(m.source) && !coarse(m.group);
         let meshlets = tables.meshlets.iter().enumerate();
         meshlets.filter(|(_, m)| picks(m)).map(|(i, _)| i).collect()
+    }
+
+    #[test]
+    fn only_original_meshlets_count_towards_the_width() {
+        const NONE: u32 = u32::MAX;
+        let mut tables = tables(&[(1., 0.5, &[NONE, NONE]), (f32::MAX, 1., &[0])]);
+        let areas = [40., 24., 32.];
+        tables.bounds = areas
+            .map(|area| pecania::workgroup::MeshletBounds {
+                area,
+                ..Zeroable::zeroed()
+            })
+            .to_vec();
+        let (limits, _) = MeshletLimits::new(&tables, &tables.groups);
+        assert_eq!(limits.width, 4.);
     }
 
     #[test]

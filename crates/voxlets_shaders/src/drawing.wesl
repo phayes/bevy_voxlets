@@ -50,7 +50,12 @@ struct Batch {
     near: f32,
     // Keep what is between a light and its near plane, because it still casts a shadow.
     shadow: u32,
-    pad: array<vec4u, 3>,
+    // How wide the mesh looks, in its own units.
+    width: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    pad: array<vec4u, 2>,
 }
 // An object in a view.
 struct Pair {
@@ -63,10 +68,31 @@ struct Pair {
     seed: u32,
     // The object's first row among the shares.
     first_share: u32,
+    gauge: Gauge,
+}
+
+// Measures how large placements look to the camera, in this view and in its shadow maps.
+struct Gauge {
+    // Where the camera is, in the object's space. The last number is zero if its rays are
+    // parallel.
+    eye: vec4f,
+    // Pixels per unit, at a distance of one for a perspective camera.
+    scale: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 }
 
 // Placements next to each other in the list, all in one part of an object and one view.
-struct Item { pair: u32, first: u32, count: u32, share: u32 }
+struct Item {
+    pair: u32,
+    first: u32,
+    count: u32,
+    share: u32,
+    // How wide a placement looks to the camera, in pixels, when half of it has faded out. Zero
+    // if none of these has started to fade.
+    fade_out: f32,
+}
 
 // A placement that is in view.
 struct Placed {
@@ -77,7 +103,8 @@ struct Placed {
     placement: u32,
     // Triangles appear to turn the other way.
     mirrored: u32,
-    // The voxels' share of its pixels and the pattern they use, for `volume_pixel`.
+    // The share of its pixels to leave out, for voxels or because it is fading out, and the
+    // pattern to use, for `volume_pixel`.
     tag: u32,
 }
 

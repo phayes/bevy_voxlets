@@ -42,7 +42,7 @@ mod voxels;
 use draw::{ENTRIES, Frame, Lists, Pipelines, Pose, Report, Uploads};
 use hidden::Pyramid;
 use model::DrawModel;
-use plan::{Object, Plan, View};
+use plan::{Fade, Gauge, Lens, Object, Plan, View};
 use shadow::Layer;
 use voxels::{Eye, Memory, Sizes, Targets};
 
@@ -767,8 +767,27 @@ fn draw_models(
             targets,
         )?;
 
+        // Find what is too small to draw. An object that keeps every detail keeps this too.
+        let lens = Lens::new(&all[0]);
+        let mut fades = vec![];
+        let gauges = placed.iter().map(|&(model, object)| {
+            let (model, world) = (&ready[model], object.world.as_dmat4());
+            let start = fades.len();
+            let gauge = Gauge::new(&all[0], &lens, world);
+            if object.error > 0. {
+                let camera = (&all[0], &lens);
+                gauge.fades(camera, world, &model.sections, &model.limits, &mut fades);
+            } else {
+                let chunks = model.sections.iter().map(|s| s.chunks.len()).sum::<usize>();
+                fades.resize(start + chunks, Fade::None);
+            }
+            (gauge, start..fades.len())
+        });
+        let gauges: Vec<_> = gauges.collect();
+
         let objects = placed.iter().enumerate().map(|(i, &(model, object))| {
             let (shares, first_share) = voxels.shares(i);
+            let (gauge, own_fades) = gauges[i].clone();
             Object {
                 model,
                 sections: &ready[model].sections,
@@ -781,6 +800,8 @@ fn draw_models(
                 error: object.error,
                 shares,
                 first_share,
+                fades: &fades[own_fades],
+                gauge,
                 seed: object.seed,
             }
         });
@@ -798,6 +819,7 @@ fn draw_models(
                 voxel_size: object.voxel_size,
             },
             shares: own.shares,
+            fades: own.fades,
             shadows: object.shadows,
         });
         let off = scene.voxlets.shadow_cache == ShadowCache::Off;

@@ -1,7 +1,7 @@
 //! Stores the shadows of models that stay the same, so that they aren't drawn every frame.
 use super::{
     model::DrawModel,
-    plan::{Lens, View},
+    plan::{Fade, Lens, View},
     voxels::{Eye, Key, UNDECIDED},
 };
 use bevy::{
@@ -20,6 +20,8 @@ pub(super) struct Object<'a> {
     pub values: Values,
     /// The voxels' share of each part, if it is already known.
     pub shares: &'a [u32],
+    /// Which placements are too small for the camera.
+    pub fades: &'a [Fade],
     pub shadows: bool,
 }
 
@@ -39,10 +41,11 @@ pub(super) struct Values {
 struct Scene {
     view: View,
     eye: [u32; 64],
-    /// The camera, if it decides how much of any part is voxels.
+    /// The camera, if any part is changing to voxels or fading out with its distance.
     camera: Option<(Mat4, Vec4, Vec4)>,
     objects: Vec<Values>,
     shares: Vec<u32>,
+    fades: Vec<Fade>,
 }
 
 /// A stored shadow map with only the models in it.
@@ -185,6 +188,7 @@ impl Scene {
             camera: None,
             objects: vec![],
             shares: vec![],
+            fades: vec![],
         };
         let lens = Lens::new(view);
         let (mut low, mut high) = (Vec2::ONE, -Vec2::ONE);
@@ -206,11 +210,12 @@ impl Scene {
                 }
             }
             if seen {
-                if object.shares.contains(&UNDECIDED) {
+                if object.shares.contains(&UNDECIDED) || object.fades.contains(&Fade::Some) {
                     scene.camera = Some(camera.place());
                 }
                 scene.objects.push(object.values);
                 scene.shares.extend(object.shares);
+                scene.fades.extend(object.fades);
             }
         }
 

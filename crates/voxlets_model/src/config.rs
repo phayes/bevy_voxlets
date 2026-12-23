@@ -118,8 +118,10 @@ pub struct Policy {
     /// The share of surface area that simpler triangles must keep, from 0 to 1.
     /// Zero sets no limit. The default is 0.8 for parts using both and 0 for others.
     pub keep_area: f32,
-    /// The size in pixels at which a part drawn only as triangles fades out.
-    /// Zero never fades it. The default is 1.
+    /// How small something drawn only as triangles can look before it fades out, so that
+    /// distant twigs cost nothing. Each placement fades by itself when it covers about as
+    /// much of the image as a square with sides of this many pixels. A long thin twig can
+    /// be much longer than that. Zero never fades anything. The default is 1.
     pub fade_out: f32,
     /// Most placements in one part. A tag with more is divided into nearby groups that
     /// change detail separately. `None`, the default, never divides.

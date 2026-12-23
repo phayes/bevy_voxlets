@@ -87,6 +87,28 @@ fn plan(@builtin(workgroup_id) id: vec3u) {
     counts[own.row].late_corners = own.corners;
 }
 
+// How much the width of a placement varies while it fades out, as a part of the width halfway.
+// The same as in `plan.rs`.
+const FADE: f32 = 0.42;
+
+const NEAREST: f32 = 1e-5;
+
+// The share of its pixels, from 0 to 65535, that a placement has lost by being too small.
+// `stretch` is how much the whole transform enlarges the mesh.
+fn faded(pair: Pair, placement: u32, stretch: f32, halfway: f32) -> u32 {
+    var apart = 1.;
+    if pair.gauge.eye.w != 0. {
+        // Every view turns the object without changing its size, so any view gives the
+        // distance to the camera.
+        let inside = (placements[placement] * vec4f(batch.sphere.xyz, 1.)).xyz;
+        let away = pair.view_from_object * vec4f(inside - pair.gauge.eye.xyz, 0.);
+        apart = max(length(away.xyz), NEAREST);
+    }
+    let width = batch.width * stretch * pair.gauge.scale / apart;
+    let t = clamp(0.5 + (1. - width / halfway) / FADE, 0., 1.);
+    return u32(round(65535. * t * t * (3. - 2. * t)));
+}
+
 // Tests whether each placement is in view. One workgroup per item.
 @compute @workgroup_size(THREADS)
 fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
@@ -94,10 +116,9 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     if thread >= item.count { return; }
     let pair = pairs[item.pair];
     // Voxels may own some or all of the part's pixels.
-    let share = shares[item.share];
+    var share = shares[item.share];
     if share == 65535u { return; }
-    let seed = part_seed(pair.seed, item.share - pair.first_share);
-    let tag = (share << 16u) | (((seed ^ (seed >> 16u)) << 1u) & 65534u);
+    var seed = part_seed(pair.seed, item.share - pair.first_share);
     let placement = item.first + thread;
     let view_from_mesh = pair.view_from_object * placements[placement];
     let flat = batch.clip_from_view;
@@ -107,6 +128,14 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     // The cone lets triangles face any way.
     let whole = MeshletBounds(batch.sphere, vec4f(0., 0., 0., 1.), batch.low, 0., batch.high);
     if !in_view(view, whole) { return; }
+    if item.fade_out > 0. {
+        // Only parts without voxels fade out, so the share is free. Each placement gets its
+        // own pattern, or they would all lose the same pixels.
+        share = faded(pair, placement, view.stretch, item.fade_out);
+        if share == 65535u { return; }
+        seed = part_seed(seed, placement);
+    }
+    let tag = (share << 16u) | (((seed ^ (seed >> 16u)) << 1u) & 65534u);
     let n = atomicAdd(&counts[batch.row].placed, 1u);
     if n >= batch.most_placed {
         atomicAdd(&counts[batch.row].missed, 1u);

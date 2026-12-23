@@ -17,6 +17,11 @@ const MOST_WASTED: u64 = 1 << 18;
 /// The largest error to accept. From 1e30 on, an error means that there is nothing simpler
 /// to draw.
 const MOST_ERROR: f32 = 1e30f32.next_down();
+/// How much the width of a placement varies while it fades out, as a part of the width
+/// halfway. The same as in `pick.wesl`.
+const FADE: f32 = 0.42;
+/// The shortest distance at which to measure a placement. The same as in `pick.wesl`.
+const NEAREST: f32 = 1e-5;
 /// The voxels' share of a part that is all voxels.
 pub(super) const ALL: u32 = 65535;
 
@@ -42,6 +47,9 @@ pub(super) struct Section {
     pub mesh: usize,
     /// Position in the model's list of parts.
     pub part: usize,
+    /// How wide a placement looks in pixels when half of it has faded out, or zero if it
+    /// never fades. Must be zero if the part also has voxels.
+    pub fade_out: f32,
     pub chunks: Vec<Chunk>,
 }
 
@@ -137,7 +145,86 @@ pub(super) struct Object<'a> {
     pub shares: &'a [u32],
     /// Where the GPU keeps the first of those shares.
     pub first_share: u32,
+    /// Which placements are too small to draw, from [`Gauge::fades`].
+    pub fades: &'a [Fade],
+    pub gauge: Gauge,
     pub seed: u32,
+}
+
+/// How much of a chunk has faded out for being too small.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fade {
+    None,
+    /// Some placements may have started to fade.
+    Some,
+    All,
+}
+
+/// Measures how large the placements of an object look to a camera. Its shadow maps use the
+/// same measure, so that nothing in the image loses its shadow. Matches `Gauge` in
+/// `drawing.wesl`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub(super) struct Gauge {
+    /// Where the camera is, in the object's space. The last number is zero if its rays are
+    /// parallel.
+    eye: Vec4,
+    /// Pixels per unit, at a distance of one for a perspective camera.
+    scale: f32,
+    pad: [f32; 3],
+}
+
+impl Gauge {
+    pub fn new(camera: &View, lens: &Lens, world: DMat4) -> Self {
+        let object_from_view = (camera.view_from_world * world).inverse();
+        let eye = object_from_view.transform_point3(lens.eye.as_dvec3());
+        Self {
+            eye: eye.as_vec3().extend(lens.perspective.into()),
+            scale: lens.scale / camera.error_scale,
+            pad: [0.; 3],
+        }
+    }
+
+    /// Adds how much of each chunk has faded out, for every section in turn. `limits` has a
+    /// row for every mesh.
+    pub fn fades(
+        &self,
+        (camera, lens): (&View, &Lens),
+        world: DMat4,
+        sections: &[Section],
+        limits: &[Arc<MeshletLimits>],
+        fades: &mut Vec<Fade>,
+    ) {
+        let view_from_object = camera.view_from_world * world;
+        let own = Stretch::new(lens, view_from_object);
+        for section in sections {
+            let halfway = section.fade_out;
+            if halfway <= 0. {
+                fades.extend(section.chunks.iter().map(|_| Fade::None));
+                continue;
+            }
+            let scale = limits[section.mesh].width * self.scale;
+            fades.extend(section.chunks.iter().map(|chunk| {
+                let mut distances = [1., 1.];
+                if lens.perspective {
+                    let center = view_from_object.transform_point3(chunk.center.as_dvec3());
+                    let apart = center.as_vec3().distance(lens.eye);
+                    let radius = own.reach(chunk.center, chunk.radius);
+                    distances = [0.999 * apart - radius, 1.001 * apart + radius];
+                    distances = distances.map(|d| d.max(NEAREST));
+                }
+                let most = 1.01 * scale * own.most * chunk.stretch[1] / distances[0];
+                let least = 0.99 * scale * own.least * chunk.stretch[0] / distances[1];
+                if most <= halfway * (1. - 0.5 * FADE) {
+                    Fade::All
+                } else if least >= halfway * (1. + 0.5 * FADE) {
+                    Fade::None
+                } else {
+                    Fade::Some
+                }
+            }));
+        }
+    }
 }
 
 /// Matches `Pair` in `drawing.wesl`.
@@ -150,6 +237,7 @@ pub(super) struct Pair {
     object: u32,
     seed: u32,
     first_share: u32,
+    gauge: Gauge,
 }
 
 /// Matches `Item` in `drawing.wesl`.
@@ -161,6 +249,7 @@ pub(super) struct Item {
     pub count: u32,
     /// Where the GPU keeps the voxels' share of the part.
     pub share: u32,
+    pub fade_out: f32,
 }
 
 /// Lengths of the three lists: placements in view, groups to look into and meshlets to draw.
@@ -172,7 +261,7 @@ pub(super) struct Batch {
     pub view: usize,
     pub model: usize,
     pub mesh: usize,
-    /// Whether voxels may own some of its pixels.
+    /// Whether some of its pixels may be left out, for voxels or because it is fading out.
     pub fades: bool,
     pub items: Range<u32>,
     /// Groups to test for each placement.
@@ -382,6 +471,7 @@ impl Plan {
                         object: o as u32,
                         seed: object.seed,
                         first_share: object.first_share,
+                        gauge: object.gauge,
                     });
                 }
             }
@@ -509,7 +599,7 @@ impl Need {
 }
 
 /// Passes on every chunk of an object that may be in view, with its mesh, and returns how
-/// many there are.
+/// many there are. `threshold` is the largest error to accept, in pixels.
 fn needs(
     lens: &Lens,
     view_from_object: DMat4,
@@ -522,13 +612,20 @@ fn needs(
     }
     let own = Stretch::new(lens, view_from_object);
     let mut count = 0;
+    let mut fades = object.fades;
     for section in object.sections {
+        let own_fades;
+        (own_fades, fades) = fades.split_at(section.chunks.len());
         let share = object.shares[section.part];
         if share == ALL {
             continue;
         }
         let limits = &object.limits[section.mesh];
-        for chunk in &section.chunks {
+        for (chunk, &fade) in section.chunks.iter().zip(own_fades) {
+            if fade == Fade::All {
+                continue;
+            }
+            let fading = fade == Fade::Some;
             let center = view_from_object.transform_point3(DVec3::from(chunk.center));
             let center = center.as_vec3();
             let radius = own.reach(chunk.center, chunk.radius);
@@ -568,8 +665,9 @@ fn needs(
                         first: chunk.first,
                         count: chunk.count,
                         share: object.first_share + section.part as u32,
+                        fade_out: if fading { section.fade_out } else { 0. },
                     },
-                    fades: share != 0,
+                    fades: share != 0 || fading,
                     tests: limits.groups(near),
                     meshlets: limits.meshlets(near, far),
                 },
@@ -589,6 +687,7 @@ mod tests {
         Section {
             mesh,
             part: mesh,
+            fade_out: 0.,
             chunks: chunks(placements, 0, sphere),
         }
     }
@@ -635,6 +734,9 @@ mod tests {
             error: 1.,
             shares: &[0; 2],
             first_share: 0,
+            // Enough for every chunk in these tests.
+            fades: &[Fade::None; 200],
+            gauge: Gauge::default(),
             seed: 0,
         }
     }
@@ -671,6 +773,74 @@ mod tests {
         let plan = plan(&[view(false)], &objects, [1000; 3]);
         let batches = plan.batches.iter().map(|b| (b.fades, b.items.len()));
         assert_eq!(batches.collect::<Vec<_>>(), [(false, 2), (true, 1)]);
+    }
+
+    #[test]
+    fn small_placements_fade_out_and_are_then_left_out() {
+        // Something 0.1 units wide covers 50 / z pixels, so it is 2 pixels wide at 25 units.
+        // The fade starts at 2.42 pixels, 20.7 units away, and ends at 1.58, after 31.6.
+        let mut limits = MeshletLimits::from_errors(vec![], [], Vec4::new(0., 0., 0., 0.1));
+        limits.width = 0.1;
+        let limits = [Arc::new(limits)];
+        let world = DMat4::from_scale(DVec3::splat(0.5));
+        let found = |z: f32, camera: View| {
+            // The object is drawn at half its size, so its placement is twice as large.
+            let placement = Mat4::from_translation(Vec3::new(0., 0., -2. * z))
+                * Mat4::from_scale(Vec3::splat(2.));
+            let sections = [
+                section(1, &row(65, -5.)),
+                Section {
+                    fade_out: 2.,
+                    chunks: chunks(&[placement], 0, limits[0].sphere),
+                    ..section(0, &[])
+                },
+            ];
+            let lens = Lens::new(&camera);
+            let gauge = Gauge::new(&camera, &lens, world);
+            let mut fades = vec![];
+            let both = [limits[0].clone(), limits[0].clone()];
+            gauge.fades((&camera, &lens), world, &sections, &both, &mut fades);
+            assert_eq!(fades[..2], [Fade::None; 2]);
+            let object = Object {
+                fades: &fades,
+                gauge,
+                world,
+                ..object(&sections, &both)
+            };
+
+            // A shadow map leaves out the same things, whatever size they are in it.
+            let shadow = View {
+                clip_from_view: parallel() * Mat4::from_scale(Vec3::splat(0.001)),
+                ..view(true)
+            };
+            let plan = plan(&[camera, shadow], &[object], [1000; 3]);
+            let mut own = [None; 2];
+            for batch in plan.batches.iter().filter(|b| b.mesh == 0) {
+                let items = &plan.items[batch.items.start as usize..batch.items.end as usize];
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].fade_out, if batch.fades { 2. } else { 0. });
+                own[batch.view] = Some(batch.fades);
+            }
+            assert_eq!(own[0], own[1], "{z}");
+            own[0]
+        };
+        for (z, fades) in [
+            (5., Some(false)),
+            (20., Some(false)),
+            (21., Some(true)),
+            (31., Some(true)),
+            (33., None),
+        ] {
+            assert_eq!(found(z, view(false)), fades, "{z}");
+        }
+        // A camera that accepts larger errors loses small things sooner.
+        let coarse = View {
+            error_scale: 2.,
+            ..view(false)
+        };
+        assert_eq!(found(9., coarse), Some(false));
+        assert_eq!(found(12., coarse), Some(true));
+        assert_eq!(found(17., coarse), None);
     }
 
     #[test]
@@ -912,6 +1082,7 @@ mod tests {
             let sections = [Section {
                 mesh: 0,
                 part: 0,
+                fade_out: 0.,
                 chunks: chunks(&[own.as_mat4()], 0, mesh),
             }];
             let view = View {
@@ -970,6 +1141,7 @@ mod tests {
             let sections = [Section {
                 mesh: 0,
                 part: 0,
+                fade_out: 0.,
                 chunks: chunks(&[own], 0, mesh),
             }];
             let view_from_object = DMat4::from_translation(DVec3::new(0., 0., -1e5 - camera));
@@ -1002,6 +1174,7 @@ mod tests {
             let sections = [Section {
                 mesh: 0,
                 part: 0,
+                fade_out: 0.,
                 chunks: chunks(&[own], 0, mesh),
             }];
             let view_from_object = DMat4::from_translation(DVec3::new(0., 0., camera));

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 mod hidden;
 mod joined;
+mod small;
 
 type Pixels = Vec<[u32; 16]>;
 
@@ -643,6 +644,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     crowd(&mut check, &baker)?;
     casters(&mut check, &baker)?;
     joined::verify(&mut check, &baker)?;
+    small::verify(&mut check, &baker)?;
     hidden::verify(&mut check, &baker)?;
     lifecycle(&mut check, &baker)?;
 

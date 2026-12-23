@@ -56,7 +56,8 @@ pub(super) struct Batch {
     pub image: Vec2,
     pub near: f32,
     pub shadow: u32,
-    pub pad: [u32; 12],
+    pub width: f32,
+    pub pad: [u32; 11],
 }
 const _: () = assert!(size_of::<Batch>() == 256);
 
@@ -103,6 +104,12 @@ impl DrawModel {
         let mut sections = vec![];
         let mut fades = vec![false; layout.meshes.len()];
         for (p, (part, meshes)) in layout.parts.iter().zip(&layout.part_meshes).enumerate() {
+            // Parts with voxels turn into those instead of fading out.
+            let fade_out = if voxels.fades(p) {
+                0.
+            } else {
+                part.policy.fade_out
+            };
             let mut uses: Vec<_> = meshes.iter().zip(&part.placements).collect();
             uses.sort_unstable();
             for own in uses.chunk_by(|a, b| a.0 == b.0) {
@@ -113,10 +120,11 @@ impl DrawModel {
                 sort(&mut rows[first..]);
                 let first = u32::try_from(first)?;
                 let chunks = chunks(&rows[first as usize..], first, sphere);
-                fades[mesh] |= voxels.fades(p);
+                fades[mesh] |= voxels.fades(p) || fade_out > 0.;
                 sections.push(Section {
                     mesh,
                     part: p,
+                    fade_out,
                     chunks,
                 });
             }
@@ -203,6 +211,7 @@ impl DrawMesh {
             flags: set(material.double_sided, TWO_SIDED)
                 | set(material.color_texture.is_some(), COLOR_MAP)
                 | set(material.normal_texture.is_some(), NORMAL_MAP),
+            width: tables.limits.width,
             corners: 3 * triangles.context("a mesh has no meshlets")?,
             surface: SURFACE,
             ..Zeroable::zeroed()
