@@ -204,6 +204,7 @@ fn cards(a: &Args) -> Result<Source> {
             cutoff: a.cutoff,
             bilinear: a.bilinear,
             double_sided: true,
+            wrap: [Wrap::Clamp; 2],
         },
     ))
 }

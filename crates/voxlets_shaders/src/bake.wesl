@@ -14,7 +14,7 @@ struct Params {
     dims: vec3u, root: u32,
     count: u32, samples: u32, seed: u32, directional: u32,
 }
-struct Instance { inv: mat4x4f, base: u32, count: u32, flip: u32, force_scalar: u32 }
+struct Instance { inv: mat4x4f, base: u32, count: u32, pad: u32, force_scalar: u32 }
 struct Vertex { p: vec3f, u: f32, v_n: vec4f, t: vec4f }
 struct Surface { base: u32, width: u32, height: u32, flags: u32, cutoff: f32, a: u32, b: u32, c: u32 }
 struct Texel { rgba: vec4f, normal: vec3f, pad: f32 }
@@ -29,15 +29,35 @@ struct Cell { rgb: u32, ab: u32, ce: u32, fg: u32, k: u32, z: u32 }
 @group(0) @binding(7) var<storage,read> active_cells: array<u32>;
 @group(0) @binding(8) var<storage,read_write> cells: array<Cell>;
 
+// Texture edges clamp (0), repeat (1) or mirror (2). Flags store the choice
+// across from bit 2 and down from bit 4.
+fn edges(m:Surface)->vec2u {return (vec2u(m.flags)>>vec2u(2u,4u))&vec2u(3u);}
+fn wrap(i:i32,size:i32,edge:u32)->i32 {
+    if edge==1u {return ((i%size)+size)%size;}
+    if edge==2u {
+        let k=((i%(2*size))+2*size)%(2*size);
+        return min(k,2*size-1-k);
+    }
+    return clamp(i,0,size-1);
+}
+// Move a position to the first copy of the texture. Mirroring repeats every two.
+fn place(uv:f32,edge:u32)->f32 {
+    if edge==1u {return uv-floor(uv);}
+    if edge==2u {return uv-2.*floor(0.5*uv);}
+    return clamp(uv,0.,1.);
+}
 fn load(m:Surface,p:vec2i)->Texel {
-    let q=vec2u(clamp(p,vec2i(0),vec2i(i32(m.width)-1,i32(m.height)-1)));
-    return texels[m.base+q.y*m.width+q.x];
+    let edge=edges(m);
+    let x=wrap(p.x,i32(m.width),edge.x);
+    let y=wrap(p.y,i32(m.height),edge.y);
+    return texels[m.base+u32(y)*m.width+u32(x)];
 }
 fn blend(a:Texel,b:Texel,t:f32)->Texel {
     return Texel(mix(a.rgba,b.rgba,t),mix(a.normal,b.normal,t),0.);
 }
 fn texel(m:Surface,uv:vec2f)->Texel {
-    let st=clamp(uv,vec2f(0.),vec2f(1.))*vec2f(f32(m.width),f32(m.height));
+    let edge=edges(m);
+    let st=vec2f(place(uv.x,edge.x),place(uv.y,edge.y))*vec2f(f32(m.width),f32(m.height));
     if (m.flags&2u)==0u {return load(m,vec2i(st));}
     let p=st-0.5;
     let base=vec2i(floor(p));
@@ -112,7 +132,8 @@ fn consider(best:ptr<function,Closest>,origin:vec3f,dir:vec3f,reversed:bool,leng
     if !hit.hit || hit.t==select(length,0.,reversed) {return false;}
     if hit.t==(*best).depth && (placement>(*best).winner.x || (placement==(*best).winner.x && triangle>=(*best).winner.y)) {return false;}
     let m=surfaces[face.w];
-    if (m.flags&1u)==0u && hit.front==(item.flip!=0u) {return false;}
+    // Mirroring a placement doesn't change which side of its surfaces shows.
+    if (m.flags&1u)==0u && !hit.front {return false;}
     let w=hit.weights;
     let v_n=a.v_n*w.x+b.v_n*w.y+c.v_n*w.z;
     let sample=texel(m,vec2f(dot(vec3f(a.u,b.u,c.u),w),v_n.x));

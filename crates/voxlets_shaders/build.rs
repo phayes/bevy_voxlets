@@ -13,6 +13,8 @@ fn main() {
         "bake",
         "bake_rays",
         "tree",
+        "gather",
+        "shrink",
         "bin",
         "masks",
         "composite",

@@ -13,9 +13,9 @@ use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 #[cfg(feature = "gpu")]
-pub use gpu::GpuBaker;
+pub use gpu::{GpuBaker, Readback};
 use twox_hash::XxHash3_128;
-pub use voxlets_core::{Fit, Grid, Level, Voxels};
+pub use voxlets_core::{Fit, Grid, Level, MAX_LEVELS, Voxels};
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -53,15 +53,55 @@ impl Texel {
         }
     }
 }
+/// What a texture shows at positions outside 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Wrap {
+    /// The nearest edge pixel.
+    #[default]
+    Clamp = 0,
+    /// The same picture again.
+    Repeat = 1,
+    /// The picture again, with every other copy reversed.
+    Mirror = 2,
+}
+impl Wrap {
+    /// Returns the pixel shown at `index` along a side that is `size` pixels long.
+    /// `size` must be positive.
+    pub fn index(self, index: i32, size: i32) -> i32 {
+        match self {
+            Self::Clamp => index.clamp(0, size - 1),
+            Self::Repeat => index.rem_euclid(size),
+            Self::Mirror => {
+                let k = index.rem_euclid(2 * size);
+                k.min(2 * size - 1 - k)
+            }
+        }
+    }
+    /// Moves a texture position to the first copy of the picture.
+    pub(crate) fn place(self, uv: f32) -> f32 {
+        match self {
+            Self::Clamp => uv.clamp(0., 1.),
+            Self::Repeat => uv - uv.floor(),
+            Self::Mirror => uv - 2. * (0.5 * uv).floor(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Material {
     pub width: u32,
     pub height: u32,
     /// Provide the mip appropriate for this specimen or bake scale.
     pub texels: Vec<Texel>,
+    /// Texels with less alpha than this are holes. Values above 1 hide everything.
     pub cutoff: f32,
     pub bilinear: bool,
+    /// Show the back of each triangle too. The front is the side where its corners
+    /// run anticlockwise, and mirroring a placement doesn't swap the two.
     pub double_sided: bool,
+    /// What texture positions outside 0 to 1 show, across and down.
+    pub wrap: [Wrap; 2],
 }
 impl Material {
     /// Constant linear RGB, two-sided geometry and no alpha rejection.
@@ -73,6 +113,7 @@ impl Material {
             cutoff: 0.,
             bilinear: false,
             double_sided: true,
+            wrap: [Wrap::Clamp; 2],
         }
     }
 }

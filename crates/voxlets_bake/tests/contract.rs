@@ -26,6 +26,7 @@ fn cards(behind: bool, filtered: bool) -> Source {
         cutoff: 0.5,
         bilinear: filtered,
         double_sided: true,
+        wrap: [Wrap::Clamp; 2],
     };
     let mut placements = vec![Placement {
         mesh: 0,
@@ -78,6 +79,193 @@ fn masked_holes_pass_through_to_a_second_surface() {
     assert!(behind.rate(UVec3::ZERO, Vec3::Z) > 4.);
     assert_eq!(behind.record(UVec3::ZERO).unwrap()[0], 0xff00);
     assert_ne!(accepted.record(UVec3::ZERO).unwrap()[0], 0xff00);
+}
+
+/// A flat card showing four pixels in a row: a hole, then red, green and blue.
+/// `tiles` is how many copies fit across the card.
+fn strip(wrap: Wrap, start: f32, tiles: f32) -> Source {
+    let mut card = quad(0.5, 0);
+    for v in &mut card.vertices {
+        v.uv.x = start + tiles * v.uv.x;
+    }
+    let texels = [
+        [0., 0., 0., 0.],
+        [1., 0., 0., 1.],
+        [0., 1., 0., 1.],
+        [0., 0., 1., 1.],
+    ]
+    .map(|c| Texel::new(c.into(), Vec3::ZERO));
+    Source::single(
+        card.vertices,
+        card.faces,
+        Material {
+            width: 4,
+            height: 1,
+            texels: texels.to_vec(),
+            cutoff: 0.5,
+            bilinear: false,
+            double_sided: true,
+            wrap: [wrap, Wrap::Clamp],
+        },
+    )
+}
+
+/// Reads the colour of each eighth of a card, or `None` where there is a hole.
+fn colors(level: &Level) -> [Option<u32>; 8] {
+    std::array::from_fn(|x| {
+        let cell = UVec3::new(x as u32, 4, 3);
+        level.record(cell).map(|r| r[0] & 0xffffff)
+    })
+}
+
+/// Cells whose sides line up with the pixels of two copies of the strip.
+fn eighths() -> Grid {
+    Grid {
+        lower: Vec3::Z * 0.03,
+        edge: 0.125,
+        dims: UVec3::splat(12),
+    }
+}
+
+const NONE: Option<u32> = None;
+const RED: Option<u32> = Some(0xff);
+const GREEN: Option<u32> = Some(0xff00);
+const BLUE: Option<u32> = Some(0xff0000);
+
+/// Each wrap mode, where the card starts in the texture, and what it should show.
+const WRAPPED: [(Wrap, f32, [Option<u32>; 8]); 5] = [
+    (
+        Wrap::Repeat,
+        0.,
+        [NONE, RED, GREEN, BLUE, NONE, RED, GREEN, BLUE],
+    ),
+    (
+        Wrap::Repeat,
+        -1.25,
+        [BLUE, NONE, RED, GREEN, BLUE, NONE, RED, GREEN],
+    ),
+    (
+        Wrap::Mirror,
+        0.,
+        [NONE, RED, GREEN, BLUE, BLUE, GREEN, RED, NONE],
+    ),
+    (
+        Wrap::Mirror,
+        -1.,
+        [BLUE, GREEN, RED, NONE, NONE, RED, GREEN, BLUE],
+    ),
+    (
+        Wrap::Clamp,
+        0.25,
+        [RED, GREEN, BLUE, BLUE, BLUE, BLUE, BLUE, BLUE],
+    ),
+];
+
+#[test]
+fn textures_repeat_mirror_and_clamp() {
+    for (wrap, start, expected) in WRAPPED {
+        let source = strip(wrap, start, 2.).prepare().unwrap();
+        let level = source.cpu_level(eighths(), Settings::default()).unwrap();
+        assert_eq!(colors(&level), expected, "{wrap:?} from {start}");
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_textures_repeat_mirror_and_clamp() {
+    for gpu in open_gpu() {
+        for (wrap, start, expected) in WRAPPED {
+            let source = strip(wrap, start, 2.).prepare().unwrap();
+            let level = gpu.level(&source, eighths(), Settings::default()).unwrap();
+            assert_eq!(colors(&level), expected, "{wrap:?} from {start}");
+        }
+        // Blending across the join must read the first copy's far side.
+        for (wrap, expected) in [(Wrap::Repeat, 0x7f007f), (Wrap::Mirror, 0xff)] {
+            let mut source = strip(wrap, 1., 0.);
+            source.materials[0].bilinear = true;
+            source.materials[0].texels[0].rgba = Vec4::new(1., 0., 0., 1.);
+            if wrap == Wrap::Mirror {
+                source.materials[0].texels[3].rgba = Vec4::new(1., 0., 0., 1.);
+            }
+            let source = source.prepare().unwrap();
+            let cpu = source.cpu_level(eighths(), Settings::default()).unwrap();
+            let device = gpu.level(&source, eighths(), Settings::default()).unwrap();
+            for level in [cpu, device] {
+                let color = colors(&level)[3].unwrap();
+                for (a, b) in color
+                    .to_le_bytes()
+                    .into_iter()
+                    .zip(u32::to_le_bytes(expected))
+                {
+                    assert!(a.abs_diff(b) <= 1, "{wrap:?}: {color:06x}");
+                }
+            }
+        }
+    }
+}
+
+/// A red card that shows only its +Z side, under a green card that hides it from +Z.
+/// Red appears only when `transform` turns the red card over.
+fn covered(transform: Mat4) -> Source {
+    let mut red = Material::opaque(Vec3::X);
+    red.double_sided = false;
+    let card = |mesh, transform| Placement { mesh, transform };
+    Source {
+        meshes: vec![quad(0., 0), quad(0.75, 1)],
+        placements: vec![
+            card(0, Mat4::from_translation(Vec3::Z * 0.5) * transform),
+            card(1, Mat4::IDENTITY),
+        ],
+        materials: vec![red, Material::opaque(Vec3::Y)],
+    }
+}
+
+/// Each placement of the red card and whether it turns over.
+fn turned() -> [(Mat4, bool); 3] {
+    let mirrored = Mat4::from_translation(Vec3::X) * Mat4::from_scale(Vec3::new(-1., 1., 1.));
+    [
+        (Mat4::IDENTITY, false),
+        (mirrored, false),
+        (Mat4::from_scale(Vec3::new(1., 1., -1.)), true),
+    ]
+}
+
+fn check_sides(level: &Level, turned: bool) {
+    let color = level.record(UVec3::ZERO).unwrap()[0] & 0xffffff;
+    assert_eq!(color != 0xff00, turned, "{color:06x}");
+}
+
+#[test]
+fn mirrored_copies_show_the_same_side() {
+    for (transform, turned) in turned() {
+        let source = covered(transform).prepare().unwrap();
+        check_sides(&source.cpu_level(grid(), settings()).unwrap(), turned);
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_mirrored_copies_show_the_same_side() {
+    for gpu in open_gpu() {
+        for (transform, turned) in turned() {
+            let source = covered(transform).prepare().unwrap();
+            check_sides(&gpu.level(&source, grid(), settings()).unwrap(), turned);
+        }
+    }
+}
+
+#[test]
+fn a_cutoff_above_one_hides_everything() {
+    let mut source = cards(false, false);
+    source.materials[0].cutoff = 1.1;
+    let level = source
+        .prepare()
+        .unwrap()
+        .cpu_level(grid(), settings())
+        .unwrap();
+    assert_eq!(level.occupied(), 0);
 }
 
 #[test]

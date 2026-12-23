@@ -1,0 +1,31 @@
+[package]
+name = "voxlets_model"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Tagged glTF models and bake settings for combined meshlets and voxlets"
+
+[features]
+default = ["gpu"]
+gpu = ["dep:bytemuck", "dep:pecania", "dep:voxlets_shaders", "dep:wgpu", "voxlets_bake/gpu"]
+
+[dependencies]
+voxlets_bake = { workspace = true, features = ["serde"] }
+voxlets_shaders = { workspace = true, optional = true }
+pecania = { workspace = true, optional = true }
+anyhow.workspace = true
+bytemuck = { workspace = true, optional = true }
+glam = { workspace = true, features = ["serde"] }
+wgpu = { workspace = true, optional = true }
+bevy_mikktspace = "1"
+gltf = { version = "1.4", default-features = false, features = [
+    "import", "names", "utils", "extras", "KHR_texture_transform"
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+yaml_serde = "0.10.7"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+pollster.workspace = true

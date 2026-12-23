@@ -77,11 +77,17 @@ impl Prepared {
     }
     fn texel(&self, m: Surface, uv: Vec2) -> Texel {
         let size = IVec2::new(m.width as i32, m.height as i32);
+        let wrap = [m.flags >> 2, m.flags >> 4].map(|flags| match flags & 3 {
+            1 => Wrap::Repeat,
+            2 => Wrap::Mirror,
+            _ => Wrap::Clamp,
+        });
         let load = |p: IVec2| {
-            let xy = p.clamp(IVec2::ZERO, size - IVec2::ONE);
-            self.texels[(m.base + xy.y as u32 * m.width + xy.x as u32) as usize]
+            let x = wrap[0].index(p.x, size.x) as u32;
+            let y = wrap[1].index(p.y, size.y) as u32;
+            self.texels[(m.base + y * m.width + x) as usize]
         };
-        let st = uv.clamp(Vec2::ZERO, Vec2::ONE) * size.as_vec2();
+        let st = Vec2::new(wrap[0].place(uv.x), wrap[1].place(uv.y)) * size.as_vec2();
         if m.flags & 2 == 0 {
             return load(st.as_ivec2());
         }
@@ -105,8 +111,8 @@ impl Prepared {
                 inv,
                 base,
                 count,
-                flip,
                 force_scalar,
+                ..
             } = self.instances[inst_id as usize];
             let local = Ray {
                 o: inv.transform_point3(ray.o),
@@ -121,7 +127,8 @@ impl Prepared {
                 let cross = local.d.cross(v);
                 let det = u.dot(cross);
                 let m = self.surfaces[mat as usize];
-                if det == 0. || (m.flags & 1 == 0 && ((det > 0.) == (flip != 0))) {
+                // Mirroring a placement doesn't change which side of its surfaces shows.
+                if det == 0. || (m.flags & 1 == 0 && det < 0.) {
                     return;
                 }
                 let delta = local.o - a.position;

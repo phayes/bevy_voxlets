@@ -147,6 +147,7 @@ pub fn card(
         cutoff,
         bilinear,
         double_sided,
+        wrap: [Wrap::Clamp; 2],
     })
 }
 

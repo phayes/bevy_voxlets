@@ -21,7 +21,7 @@ pub(crate) struct Instance {
     pub inv: Mat4,
     pub base: u32,
     pub count: u32,
-    pub flip: u32,
+    pub pad: u32,
     pub force_scalar: u32,
 }
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -327,7 +327,8 @@ impl Prepared {
                 m.width > 0
                     && m.height > 0
                     && m.width.checked_mul(m.height) == u32::try_from(m.texels.len()).ok()
-                    && (0.0..=1.0).contains(&m.cutoff)
+                    && m.cutoff.is_finite()
+                    && m.cutoff >= 0.
                     && m.texels.iter().all(|t| t.rgba.is_finite()
                         && t.normal.is_finite()
                         && t.rgba.min_element() >= 0.
@@ -338,7 +339,10 @@ impl Prepared {
                 base: texels.len().try_into()?,
                 width: m.width,
                 height: m.height,
-                flags: u32::from(m.double_sided) + 2 * u32::from(m.bilinear),
+                flags: u32::from(m.double_sided)
+                    | u32::from(m.bilinear) << 1
+                    | (m.wrap[0] as u32) << 2
+                    | (m.wrap[1] as u32) << 4,
                 cutoff: m.cutoff,
                 pad: [0; 3],
             });
@@ -433,7 +437,7 @@ impl Prepared {
                 inv,
                 base,
                 count,
-                flip: u32::from(m.determinant() < 0.),
+                pad: 0,
                 force_scalar: u32::from(selection.is_some_and(|(fits, layout)| {
                     layout == Fit::Directional && fits[p.mesh] == Some(Fit::Scalar)
                 })),

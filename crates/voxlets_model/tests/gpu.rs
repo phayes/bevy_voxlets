@@ -1,0 +1,806 @@
+//! Compares geometry made on the GPU with the same geometry loaded from a file.
+//! These need a GPU, so run them with `--ignored`.
+#![cfg(feature = "gpu")]
+use bytemuck::Pod;
+use glam::{Mat4, Vec3, Vec4};
+use serde_json::json;
+use std::collections::HashSet;
+use voxlets_bake::{Vertex, Wrap};
+use voxlets_model::*;
+use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
+
+#[allow(dead_code)]
+mod glb;
+use glb::Glb;
+
+fn open() -> (w::Device, w::Queue) {
+    let options = w::InstanceDescriptor::new_without_display_handle_from_env();
+    let instance = w::Instance::new(options);
+    let adapter = pollster::block_on(w::util::initialize_adapter_from_env_or_default(
+        &instance, None,
+    ))
+    .unwrap();
+    eprintln!("{:?}", adapter.get_info());
+    // Whole trees need larger buffers than the defaults allow.
+    let most = adapter.limits();
+    let options = w::DeviceDescriptor {
+        required_limits: w::Limits {
+            max_buffer_size: most.max_buffer_size,
+            max_storage_buffer_binding_size: most.max_storage_buffer_binding_size,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    pollster::block_on(adapter.request_device(&options)).unwrap()
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter and local tree files"]
+fn whole_trees_keep_their_triangles() {
+    let (device, queue) = open();
+    let importer = Importer::new(&device, &queue).unwrap();
+    for name in ["TICO5.glb", "PISY5.glb"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/local/rami")
+            .join(name);
+        if !path.exists() {
+            eprintln!("skipping {}, which isn't here", path.display());
+            continue;
+        }
+        let model = Model::load(&path).unwrap();
+        let start = std::time::Instant::now();
+        let source = importer.upload(&model).unwrap().finish().unwrap();
+        eprintln!("{name}: {:.3}s", start.elapsed().as_secs_f32());
+        assert_eq!(source.scene, model.scene);
+        for (surface, mesh) in source.surfaces.iter().zip(&model.meshes) {
+            eprintln!(
+                "  {} triangles, {} vertices, {} after joining",
+                mesh.faces.len(),
+                mesh.vertices.len(),
+                surface.vertex_count
+            );
+            let expected: Vec<_> = mesh
+                .faces
+                .as_flattened()
+                .iter()
+                .map(|&i| mesh.vertices[i as usize])
+                .collect();
+            assert!(close(&corners(&device, &queue, surface), &expected));
+        }
+    }
+}
+
+fn buffer(device: &w::Device, bytes: &[u8]) -> w::Buffer {
+    device.create_buffer_init(&w::util::BufferInitDescriptor {
+        label: None,
+        contents: bytes,
+        usage: U::STORAGE | U::COPY_SRC | U::INDIRECT,
+    })
+}
+
+fn read<T: Pod>(device: &w::Device, queue: &w::Queue, buffer: &w::Buffer) -> Vec<T> {
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut copy = voxlets_bake::Readback::record(device, &mut encoder, buffer);
+    queue.submit([encoder.finish()]).unwrap();
+    device.poll(w::PollType::wait_indefinitely()).unwrap();
+    copy.take().unwrap().unwrap()
+}
+
+/// Lists every triangle corner in order, so shared vertices don't matter.
+fn corners(device: &w::Device, queue: &w::Queue, surface: &GpuSurface) -> Vec<Vertex> {
+    let vertices: Vec<Vertex> = read(device, queue, &surface.vertices);
+    let indices: Vec<u32> = read(device, queue, &surface.indices);
+    assert_eq!(vertices.len(), surface.vertex_count as usize);
+    indices.iter().map(|&i| vertices[i as usize]).collect()
+}
+
+fn bits(v: &Vertex) -> [u32; 12] {
+    // Adding zero turns negative zero into zero.
+    bytemuck::cast::<_, [f32; 12]>(*v).map(|x| (x + 0.).to_bits())
+}
+
+fn close(a: &[Vertex], b: &[Vertex]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| bits(a) == bits(b))
+}
+
+const MOST: usize = 4096;
+const LEAF: [[u8; 4]; 4] = [[30, 140, 20, 255], [0; 4], [40, 160, 30, 255], [0; 4]];
+
+fn materials() -> Vec<Material> {
+    vec![
+        Material {
+            tag: Some("Wood".into()),
+            color: Vec4::new(0.4, 0.3, 0.2, 1.),
+            ..Default::default()
+        },
+        Material {
+            tag: Some("Leaf".into()),
+            color_texture: Some(0),
+            cutoff: Some(0.5),
+            double_sided: true,
+            wrap: [Wrap::Clamp; 2],
+            ..Default::default()
+        },
+    ]
+}
+
+/// Runs the growing shader. Unused space in the buffers holds invalid numbers.
+fn grow(device: &w::Device, queue: &w::Queue) -> GeneratedModel {
+    let vertices = buffer(device, &vec![0xff; MOST * 3 * size_of::<Vertex>()]);
+    let ids = buffer(device, &vec![0xff; MOST * 4]);
+    // Put the draw arguments partway into a larger buffer.
+    let draw = buffer(device, &[0xff; 512]);
+
+    let module = device.create_shader_module(w::include_wgsl!("grow.wgsl"));
+    let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: None,
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let group = device.create_bind_group(&w::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            w::BindGroupEntry {
+                binding: 0,
+                resource: vertices.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 1,
+                resource: ids.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 2,
+                resource: w::BindingResource::Buffer(w::BufferBinding {
+                    buffer: &draw,
+                    offset: 256,
+                    size: None,
+                }),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut pass = encoder.begin_compute_pass(&Default::default());
+    pass.set_pipeline(&pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.dispatch_workgroups(1, 1, 1);
+    drop(pass);
+    queue.submit([encoder.finish()]).unwrap();
+
+    let texture = device.create_texture_with_data(
+        queue,
+        &w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8UnormSrgb,
+            usage: w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        },
+        Default::default(),
+        LEAF.as_flattened(),
+    );
+    GeneratedModel {
+        materials: materials(),
+        textures: vec![texture.create_view(&Default::default())],
+        meshes: vec![GeneratedMesh {
+            name: Some("Tree".into()),
+            vertices: vertices.into(),
+            vertex_count: 3 * MOST as u32,
+            indices: None,
+            triangles: TriangleCount::OnGpu {
+                count: Region {
+                    buffer: draw,
+                    offset: 256,
+                },
+                corners: true,
+                capacity: MOST as u32,
+            },
+            material: TriangleMaterial::PerTriangle(ids.into()),
+        }],
+        placements: [0., 5.]
+            .map(|x| GeneratedPlacement {
+                mesh: 0,
+                transform: Mat4::from_translation(Vec3::X * x),
+                name: None,
+                tag: None,
+            })
+            .to_vec(),
+    }
+}
+
+/// Reads the grown triangles back and saves them as an ordinary file, divided by material.
+fn save(device: &w::Device, queue: &w::Queue, model: &GeneratedModel) -> (Vec<u8>, usize) {
+    let mesh = &model.meshes[0];
+    let TriangleCount::OnGpu { count, .. } = &mesh.triangles else {
+        unreachable!()
+    };
+    let TriangleMaterial::PerTriangle(ids) = &mesh.material else {
+        unreachable!()
+    };
+    let live = read::<u32>(device, queue, &count.buffer)[64] as usize / 3;
+    let vertices: Vec<Vertex> = read(device, queue, &mesh.vertices.buffer);
+    let ids: Vec<u32> = read(device, queue, &ids.buffer);
+    let mut glb = Glb::default();
+    let parts: Vec<_> = [0, 1]
+        .map(|material| {
+            let own: Vec<_> = (0..live)
+                .filter(|&t| ids[t] == material)
+                .flat_map(|t| &vertices[3 * t..3 * t + 3])
+                .collect();
+            let position: Vec<_> = own.iter().map(|v| v.position.to_array()).collect();
+            let normal: Vec<_> = own.iter().map(|v| v.normal.to_array()).collect();
+            let uv: Vec<_> = own.iter().map(|v| v.uv.to_array()).collect();
+            let mut attributes = json!({
+                "POSITION": glb.floats(&position), "NORMAL": glb.floats(&normal)
+            });
+            if material == 1 {
+                attributes["TEXCOORD_0"] = json!(glb.floats(&uv));
+            }
+            json!({"attributes": attributes, "material": material})
+        })
+        .into();
+    let picture = glb.png(2, &LEAF);
+    let edge = json!({"wrapS": 33071, "wrapT": 33071});
+    let bytes = glb.finish(json!({
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [{"mesh": 0}, {"mesh": 0, "translation": [5, 0, 0]}],
+        "meshes": [{"name": "Tree", "primitives": parts}],
+        "images": [{"bufferView": picture, "mimeType": "image/png"}],
+        "samplers": [edge],
+        "textures": [{"source": 0, "sampler": 0}],
+        "materials": [
+            {"extras": {"bake_tag": "Wood"}, "pbrMetallicRoughness": {
+                "baseColorFactor": [0.4, 0.3, 0.2, 1], "metallicFactor": 0}},
+            {"extras": {"bake_tag": "Leaf"}, "alphaMode": "MASK", "doubleSided": true,
+             "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0}}
+        ]
+    }));
+    (bytes, live)
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn a_grown_tree_matches_the_same_tree_from_a_file() {
+    let (device, queue) = open();
+    let importer = Importer::new(&device, &queue).unwrap();
+    let grown = grow(&device, &queue);
+    let (file, live) = save(&device, &queue, &grown);
+    assert!((500..MOST).contains(&live), "{live} triangles");
+
+    // Only call `advance`, as an app would, and count the frames.
+    let mut job = importer.start(grown).unwrap();
+    let mut frames = 0;
+    let source = loop {
+        if let Some(source) = job.advance().unwrap() {
+            break source;
+        }
+        frames += 1;
+        assert!(frames < 10_000, "the import never finished");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(job.advance().is_err(), "the result must be given only once");
+
+    let model = Model::from_gltf(&file, None).unwrap();
+    let uploaded = importer.upload(&model).unwrap().finish().unwrap();
+    assert_eq!(uploaded.scene, model.scene);
+    assert_eq!(source.scene, model.scene);
+
+    // Both give the same parts.
+    let config = ModelConfig::from_yaml(
+        "voxlets: { edges: [0.1] }
+tags: { Wood: {}, Leaf: { use: both, split: 1 } }",
+    )
+    .unwrap();
+    let plan = ModelPlan::new(&source.scene, &config).unwrap();
+    assert_eq!(plan, ModelPlan::new(&model.scene, &config).unwrap());
+    // Wood on both trees, then the leaves of each tree alone.
+    let mut parts: Vec<_> = plan.parts.iter().map(|p| p.placements.clone()).collect();
+    parts.sort();
+    assert_eq!(parts, [vec![0, 2], vec![1], vec![3]]);
+
+    // Both hold the triangles from the file, sharing every vertex they can.
+    let mut total = 0;
+    for ((made, sent), mesh) in source
+        .surfaces
+        .iter()
+        .zip(&uploaded.surfaces)
+        .zip(&model.meshes)
+    {
+        let expected: Vec<_> = mesh
+            .faces
+            .as_flattened()
+            .iter()
+            .map(|&i| mesh.vertices[i as usize])
+            .collect();
+        assert!(close(&corners(&device, &queue, made), &expected));
+        assert!(close(&corners(&device, &queue, sent), &expected));
+        let different: HashSet<_> = expected.iter().map(bits).collect();
+        assert_eq!(made.vertex_count as usize, different.len());
+        assert_eq!(sent.vertex_count, made.vertex_count);
+        assert!(made.vertex_count < expected.len() as u32 / 2 + expected.len() as u32 / 4);
+        total += expected.len() / 3;
+    }
+    assert_eq!(total, live);
+}
+
+/// A square made of two triangles, with a tangent and texture position to keep.
+fn square() -> Vec<Vertex> {
+    [[0., 0.], [1., 0.], [1., 1.], [0., 1.]]
+        .map(|[x, y]| Vertex {
+            position: Vec3::new(x, y, 0.),
+            uv: [x, y].into(),
+            normal: Vec3::Z,
+            tangent: Vec4::new(1., 0., 0., 1.),
+        })
+        .to_vec()
+}
+
+struct Case {
+    vertices: Vec<Vertex>,
+    indices: Vec<u32>,
+    materials: Vec<u32>,
+    count: u32,
+    corners: bool,
+    bumpy: bool,
+}
+
+impl Default for Case {
+    fn default() -> Self {
+        Self {
+            vertices: square(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            materials: vec![0, 0],
+            count: 2,
+            corners: false,
+            bumpy: false,
+        }
+    }
+}
+
+fn import(device: &w::Device, importer: &Importer, case: Case) -> anyhow::Result<GpuSource> {
+    let texture = device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: Default::default(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba8Unorm,
+        usage: w::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let region = |bytes: &[u8]| Region::from(buffer(device, bytes));
+    importer
+        .start(GeneratedModel {
+            materials: vec![
+                Material {
+                    normal_texture: case.bumpy.then_some(0),
+                    ..Default::default()
+                },
+                Material::default(),
+            ],
+            textures: vec![texture.create_view(&Default::default())],
+            meshes: vec![GeneratedMesh {
+                name: Some("Kite".into()),
+                vertices: region(bytemuck::cast_slice(&case.vertices)),
+                vertex_count: case.vertices.len() as u32,
+                indices: Some(region(bytemuck::cast_slice(&case.indices))),
+                triangles: TriangleCount::OnGpu {
+                    count: region(bytemuck::bytes_of(&case.count)),
+                    corners: case.corners,
+                    capacity: case.indices.len() as u32 / 3,
+                },
+                material: TriangleMaterial::PerTriangle(region(bytemuck::cast_slice(
+                    &case.materials,
+                ))),
+            }],
+            placements: vec![GeneratedPlacement {
+                mesh: 0,
+                transform: Mat4::IDENTITY,
+                name: None,
+                tag: None,
+            }],
+        })?
+        .finish()
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn bad_geometry_is_reported() {
+    let (device, queue) = open();
+    let importer = Importer::new(&device, &queue).unwrap();
+    let broken = |edit: fn(&mut Vertex)| {
+        let mut vertices = square();
+        edit(&mut vertices[3]);
+        vertices
+    };
+    let cases = [
+        (
+            Case {
+                count: 3,
+                ..Default::default()
+            },
+            "more triangles",
+        ),
+        (
+            Case {
+                count: 5,
+                corners: true,
+                ..Default::default()
+            },
+            "partway",
+        ),
+        (
+            Case {
+                materials: vec![0, 2],
+                ..Default::default()
+            },
+            "material number that doesn't exist (first at triangle 1)",
+        ),
+        (
+            Case {
+                indices: vec![0, 1, 2, 0, 2, 4],
+                ..Default::default()
+            },
+            "vertex that doesn't exist (first at triangle 1)",
+        ),
+        (
+            Case {
+                vertices: broken(|v| v.position.y = f32::NAN),
+                ..Default::default()
+            },
+            "finite number (first at triangle 1)",
+        ),
+        (
+            Case {
+                vertices: broken(|v| v.normal.x = f32::INFINITY),
+                ..Default::default()
+            },
+            "finite number (first at triangle 1)",
+        ),
+        (
+            Case {
+                vertices: broken(|v| v.tangent.x = f32::NAN),
+                bumpy: true,
+                ..Default::default()
+            },
+            "finite number (first at triangle 1)",
+        ),
+        (
+            Case {
+                count: 0,
+                ..Default::default()
+            },
+            "no triangles",
+        ),
+    ];
+    for (case, expected) in cases {
+        let error = import(&device, &importer, case).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(expected), "{expected}: {error}");
+        assert!(
+            expected == "no triangles" || error.contains("Kite"),
+            "{error}"
+        );
+    }
+
+    // Bad values are harmless where nothing reads them.
+    for case in [
+        Case {
+            vertices: broken(|v| v.position.y = f32::NAN),
+            count: 1,
+            ..Default::default()
+        },
+        Case {
+            vertices: broken(|v| v.tangent.x = f32::NAN),
+            ..Default::default()
+        },
+    ] {
+        import(&device, &importer, case).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn only_matching_vertices_are_shared() {
+    let (device, queue) = open();
+    let importer = Importer::new(&device, &queue).unwrap();
+    // Two triangles with six separate corners, where two pairs touch.
+    let pair = |edit: fn(&mut Vertex)| {
+        let all = square();
+        let mut vertices: Vec<_> = [0, 1, 2, 0, 2, 3].map(|i| all[i]).to_vec();
+        edit(&mut vertices[3]);
+        vertices
+    };
+    // A change to one corner, whether a normal map is used, and the vertices left.
+    type Change = (fn(&mut Vertex), bool, u32);
+    let cases: [Change; 6] = [
+        (|_| (), false, 4),
+        (|v| v.position.x = -0., false, 4),
+        (|v| v.position.x = 1e-30, false, 5),
+        (|v| v.normal.x = 0.1, false, 5),
+        // Texture positions and tangents only matter when a normal map uses them.
+        (|v| v.uv.x = 0.5, false, 4),
+        (|v| v.tangent.w = -1., true, 5),
+    ];
+    for (i, (edit, bumpy, expected)) in cases.into_iter().enumerate() {
+        let case = Case {
+            vertices: pair(edit),
+            indices: vec![0, 1, 2, 3, 4, 5],
+            bumpy,
+            ..Default::default()
+        };
+        let source = import(&device, &importer, case).unwrap();
+        assert_eq!(source.surfaces[0].vertex_count, expected, "case {i}");
+    }
+
+    // Materials that take turns come apart in order.
+    let case = Case {
+        indices: vec![0, 1, 2, 0, 2, 3, 1, 2, 3],
+        materials: vec![1, 0, 1],
+        count: 3,
+        ..Default::default()
+    };
+    let source = import(&device, &importer, case).unwrap();
+    let materials: Vec<_> = source.scene.surfaces.iter().map(|s| s.material).collect();
+    assert_eq!(materials, [0, 1]);
+    let first: Vec<_> = corners(&device, &queue, &source.surfaces[1])
+        .iter()
+        .map(|v| v.position.truncate().to_array())
+        .collect();
+    let [a, b, c, d] = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+    assert_eq!(first, [a, b, c, b, c, d]);
+    assert_eq!(
+        source.scene.surfaces[0].bounds,
+        (Vec3::ZERO, Vec3::new(1., 1., 0.))
+    );
+}
+
+/// One triangle in a plain material, as if read from a file.
+fn plain(vertices: Vec<Vertex>, faces: Vec<[u32; 3]>) -> Model {
+    let mut model = Model::default();
+    model.scene.materials.push(Material::default());
+    model.scene.surfaces.push(Surface {
+        name: Some("Plain".into()),
+        tag: None,
+        mesh_tag: None,
+        material: 0,
+        triangles: 1,
+        bounds: (Vec3::ZERO, Vec3::new(1., 1., 0.)),
+    });
+    model.scene.placements.push(Placement {
+        surface: 0,
+        transform: Mat4::IDENTITY,
+        node: 0,
+        node_name: None,
+        node_tag: None,
+    });
+    model.meshes.push(voxlets_bake::Mesh {
+        vertices,
+        faces,
+        material: 0,
+    });
+    model
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn millions_of_vertices_are_joined_in_order() {
+    let (device, queue) = open();
+    let importer = Importer::new(&device, &queue).unwrap();
+    // A sheet of squares. Odd rows use a second copy of every vertex.
+    const SIDE: u32 = 1000;
+    let row = SIDE + 1;
+    let sheet = (0..row * row).map(|i| Vertex {
+        normal: Vec3::Z,
+        ..Vertex::at(Vec3::new((i % row) as f32, (i / row) as f32, 0.))
+    });
+    let vertices: Vec<_> = sheet.clone().chain(sheet).collect();
+    let faces: Vec<_> = (0..SIDE * SIDE)
+        .flat_map(|i| {
+            let (x, y) = (i % SIDE, i / SIDE);
+            let a = y % 2 * row * row + y * row + x;
+            [[a, a + 1, a + row + 1], [a, a + row + 1, a + row]]
+        })
+        .collect();
+    // This many corners need more than one row of workgroups.
+    let limit = device.limits().max_compute_workgroups_per_dimension;
+    assert!(faces.len() as u32 * 3 > limit * 64);
+
+    // Number each different position when it first appears.
+    let mut places = std::collections::HashMap::new();
+    let expected: Vec<u32> = faces
+        .as_flattened()
+        .iter()
+        .map(|&i| {
+            let next = places.len() as u32;
+            *places.entry(i % (row * row)).or_insert(next)
+        })
+        .collect();
+
+    let model = plain(vertices, faces);
+    let start = std::time::Instant::now();
+    let source = importer.upload(&model).unwrap().finish().unwrap();
+    eprintln!("{:.3}s", start.elapsed().as_secs_f32());
+    let surface = &source.surfaces[0];
+    assert_eq!(surface.vertex_count, row * row);
+    let indices: Vec<u32> = read(&device, &queue, &surface.indices);
+    assert!(indices == expected);
+    let joined: Vec<Vertex> = read(&device, &queue, &surface.vertices);
+    for (place, id) in places {
+        let position = joined[id as usize].position;
+        assert_eq!(position, model.meshes[0].vertices[place as usize].position);
+    }
+    // The description is measured, not copied from the out-of-date one.
+    let far = Vec3::new(SIDE as f32, SIDE as f32, 0.);
+    let described = &source.scene.surfaces[0];
+    assert_eq!(described.triangles, 2 * SIDE * SIDE);
+    assert_eq!(described.bounds, (Vec3::ZERO, far));
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn meshes_too_large_for_the_device_are_errors() {
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(w::util::initialize_adapter_from_env_or_default(
+        &instance, None,
+    ))
+    .unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let importer = Importer::new(&device, &queue).unwrap();
+    // The buffer is allowed, but a shader can't see all of it at once.
+    let vertex_count = 3_000_000;
+    let size = u64::from(vertex_count) * size_of::<Vertex>() as u64;
+    let limits = device.limits();
+    assert!(size > limits.max_storage_buffer_binding_size && size <= limits.max_buffer_size);
+    let vertices = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size,
+        usage: U::STORAGE,
+        mapped_at_creation: false,
+    });
+    let start = |vertex_count: u32, triangles: u32| {
+        let started = importer.start(GeneratedModel {
+            materials: vec![Material::default()],
+            meshes: vec![GeneratedMesh {
+                name: Some("Giant".into()),
+                vertices: vertices.clone().into(),
+                vertex_count,
+                indices: None,
+                triangles: TriangleCount::Known(triangles),
+                material: TriangleMaterial::One(0),
+            }],
+            placements: vec![GeneratedPlacement {
+                mesh: 0,
+                transform: Mat4::IDENTITY,
+                name: None,
+                tag: None,
+            }],
+            ..Default::default()
+        });
+        format!("{:#}", started.err().unwrap())
+    };
+    for (triangles, vertices, expected) in [
+        (vertex_count / 3, vertex_count, "this device allows"),
+        (2, 3, "only 3 vertices"),
+        (u32::MAX, 3, "too many triangles"),
+    ] {
+        let error = start(vertices, triangles);
+        assert!(
+            error.contains("Giant") && error.contains(expected),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn smaller_textures_match_the_baker() {
+    let (device, queue) = open();
+    let importer = Importer::new(&device, &queue).unwrap();
+    // An uneven picture with odd sides, holes and strong colours.
+    let (width, height) = (13, 6);
+    let pixels: Vec<[u8; 4]> = (0..width * height)
+        .map(|i: u32| {
+            [
+                i * 53,
+                i * 29 + 90,
+                i * 101,
+                if i.is_multiple_of(5) { 0 } else { i * 17 },
+            ]
+            .map(|v| v as u8)
+        })
+        .collect();
+    for srgb in [true, false] {
+        let mut model = plain(square(), vec![[0, 1, 2]]);
+        model.images.push(Image {
+            width,
+            height,
+            rgba: pixels.as_flattened().to_vec(),
+            srgb,
+        });
+        let texture = Some(0);
+        model.scene.materials[0] = Material {
+            color_texture: texture.filter(|_| srgb),
+            normal_texture: texture.filter(|_| !srgb),
+            cutoff: Some(0.5),
+            ..Default::default()
+        };
+        let source = importer.upload(&model).unwrap().finish().unwrap();
+        let texture = source.textures[0].texture();
+        assert_eq!(texture.mip_level_count(), 4);
+        for level in 0..4 {
+            let size = [width >> level, (height >> level).max(1)];
+            let expected = model.bake_material(0, size[0]).unwrap();
+            assert_eq!([expected.width, expected.height], size);
+
+            // Copy the picture out with padded rows.
+            let copy = device.create_buffer(&w::BufferDescriptor {
+                label: None,
+                size: 256 * u64::from(size[1]),
+                usage: U::COPY_DST | U::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                w::TexelCopyTextureInfo {
+                    mip_level: level,
+                    ..texture.as_image_copy()
+                },
+                w::TexelCopyBufferInfo {
+                    buffer: &copy,
+                    layout: w::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: None,
+                    },
+                },
+                w::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]).unwrap();
+            let bytes: Vec<[u8; 4]> = read(&device, &queue, &copy);
+            for (i, texel) in expected.texels.iter().enumerate() {
+                let at = i / size[0] as usize * 64 + i % size[0] as usize;
+                let encode = |v: f32| {
+                    if v <= 0.0031308 {
+                        v * 12.92
+                    } else {
+                        1.055 * v.powf(1. / 2.4) - 0.055
+                    }
+                };
+                // The baker keeps no opacity for normal maps, so there is none to compare.
+                let want = if srgb {
+                    let color = texel.rgba.truncate().map(encode);
+                    vec![color.x, color.y, color.z, texel.rgba.w]
+                } else {
+                    ((texel.normal + 1.) / 2.).to_array().to_vec()
+                };
+                // Each smaller copy rounds again.
+                for (a, b) in bytes[at].iter().zip(want.iter().map(|v| v * 255.)) {
+                    let slack = 1. + 1.5 * level as f32;
+                    assert!(
+                        (f32::from(*a) - b).abs() <= slack,
+                        "level {level}, pixel {i}: {:?} for {want:?}",
+                        bytes[at]
+                    );
+                }
+            }
+        }
+    }
+}

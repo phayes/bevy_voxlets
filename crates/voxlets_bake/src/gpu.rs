@@ -4,7 +4,9 @@ use std::sync::OnceLock;
 use wgpu::{self as w, BufferUsages as U};
 
 mod rays;
+mod readback;
 mod tree;
+pub use readback::Readback;
 
 // Per cell, store id, count, then (placement, face) pairs.
 const CAP: u64 = 32;

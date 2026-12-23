@@ -1,0 +1,54 @@
+use super::w;
+use anyhow::{Result, bail};
+use bytemuck::Pod;
+use std::sync::{
+    Mutex, PoisonError,
+    mpsc::{Receiver, TryRecvError, channel},
+};
+
+/// A small copy of GPU data on its way back to the CPU. Nothing here waits, so it is
+/// safe to use while an app is drawing.
+pub struct Readback {
+    staging: w::Buffer,
+    // The lock only makes this type `Sync`, which Bevy asks of resources and components.
+    done: Mutex<Receiver<Result<(), w::BufferAsyncError>>>,
+}
+
+impl Readback {
+    /// Records a copy of the whole of `source`, which needs `COPY_SRC`. Submit the
+    /// encoder afterwards, then call [`Readback::take`] on later frames.
+    pub fn record(device: &w::Device, encoder: &mut w::CommandEncoder, source: &w::Buffer) -> Self {
+        let staging = device.create_buffer(&w::BufferDescriptor {
+            label: Some("Voxlets report"),
+            size: source.size(),
+            usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(source, 0, &staging, 0, source.size());
+        let (tx, done) = channel();
+        encoder.map_buffer_on_submit(&staging, w::MapMode::Read, .., move |result| {
+            let _ = tx.send(result);
+        });
+        Self {
+            staging,
+            done: Mutex::new(done),
+        }
+    }
+
+    /// Returns the data once it arrives, or `None` before then. Something must poll the
+    /// device in the meantime, as Bevy does every frame.
+    ///
+    /// Returns an error if the commands were never submitted or the GPU lost the data.
+    /// After returning data, further calls also return an error.
+    pub fn take<T: Pod>(&mut self) -> Result<Option<Vec<T>>> {
+        let done = self.done.get_mut().unwrap_or_else(PoisonError::into_inner);
+        match done.try_recv() {
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => bail!("a GPU report was lost"),
+            Ok(result) => result?,
+        }
+        let data = bytemuck::pod_collect_to_vec(&self.staging.get_mapped_range(..)?);
+        self.staging.unmap();
+        Ok(Some(data))
+    }
+}
