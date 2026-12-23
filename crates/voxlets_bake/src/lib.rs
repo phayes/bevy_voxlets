@@ -13,7 +13,9 @@ use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 #[cfg(feature = "gpu")]
-pub use gpu::{GpuBaker, Readback};
+pub use gpu::{
+    GpuBake, GpuBaker, GpuInput, GpuLevel, GpuMaterial, GpuMesh, GpuScene, GpuVoxels, Readback,
+};
 use twox_hash::XxHash3_128;
 pub use voxlets_core::{Fit, Grid, Level, MAX_LEVELS, Voxels};
 
@@ -123,7 +125,7 @@ pub struct Mesh {
     pub faces: Vec<[u32; 3]>,
     pub material: usize,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Placement {
     pub mesh: usize,
     pub transform: Mat4,
@@ -198,17 +200,32 @@ fn validate_edges(edges: &[f32]) -> Result<()> {
     Ok(())
 }
 
+/// Returns a grid for each edge, finest first, that lines up with the one before it.
+fn aligned_grids(bounds: accel::Bounds, edges: &[f32]) -> Result<Vec<Grid>> {
+    validate_edges(edges)?;
+    let finest = Grid::covering(bounds.0, bounds.1, edges[0])?;
+    let grids = std::iter::successors(Some(finest), |g| Some(voxlets_core::cluster_grid(*g)));
+    Ok(grids.take(edges.len()).collect())
+}
+
 impl Prepared {
     pub fn grid(&self, edge: f32) -> Result<Grid> {
-        Ok(Grid::covering(self.bounds.0, self.bounds.1, edge)?)
+        let accel::Bounds(low, high) = self.placed.bounds;
+        Ok(Grid::covering(low, high, edge)?)
     }
     pub fn bake(&self, edges: &[f32], settings: Settings) -> Result<Voxels> {
-        self.levels(
-            edges,
-            settings,
-            |grid| self.cpu_level(grid, settings),
-            |f, c| Ok(options::calibration::calibrate(self, f, c)),
-        )
+        // Trace every resolution against the source. Only the grid
+        // layout comes from the preceding level.
+        let levels = aligned_grids(self.placed.bounds, edges)?
+            .into_iter()
+            .map(|grid| self.cpu_level(grid, settings))
+            .collect::<Result<Vec<_>>>()?;
+        let errors = levels
+            .windows(2)
+            .map(|pair| options::calibration::calibrate(self, &pair[0], &pair[1]))
+            .collect();
+        let key = self.source_key(edges, settings);
+        Ok(Voxels::from_calibrated(key, levels, errors)?)
     }
     fn source_key(&self, edges: &[f32], s: Settings) -> [u8; 16] {
         let mut key = XxHash3_128::new();
@@ -221,32 +238,6 @@ impl Prepared {
             key.write(&word.to_le_bytes());
         }
         key.finish_128().to_be_bytes()
-    }
-    fn levels(
-        &self,
-        edges: &[f32],
-        s: Settings,
-        mut bake: impl FnMut(Grid) -> Result<Level>,
-        mut calibrate: impl FnMut(&Level, &Level) -> Result<Vec<f32>>,
-    ) -> Result<Voxels> {
-        validate_edges(edges)?;
-        let mut grid = self.grid(edges[0])?;
-        let mut levels = Vec::with_capacity(edges.len());
-        for _ in edges {
-            // Trace every resolution against the source. Only the grid
-            // layout comes from the preceding level.
-            levels.push(bake(grid)?);
-            grid = voxlets_core::cluster_grid(grid);
-        }
-        let errors = levels
-            .windows(2)
-            .map(|pair| calibrate(&pair[0], &pair[1]))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Voxels::from_calibrated(
-            self.source_key(edges, s),
-            levels,
-            errors,
-        )?)
     }
     fn pack(grid: Grid, s: Settings, ids: &[u32], records: &[[u32; 6]]) -> Result<Level> {
         ensure!(ids.len() == records.len(), "incomplete bake result");

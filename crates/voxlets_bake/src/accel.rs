@@ -1,6 +1,7 @@
 use super::*;
+use anyhow::Context;
 use rayon::prelude::*;
-use std::sync::OnceLock;
+use std::{ops::Range, sync::OnceLock};
 
 /// Matches nibe_gpu::spatial::bvh::BvhNode. Internal links are relative to the tree root.
 #[derive(Copy, Clone, Default, Pod, Zeroable)]
@@ -33,6 +34,30 @@ pub(crate) struct Surface {
     pub flags: u32,
     pub cutoff: f32,
     pub pad: [u32; 3],
+}
+impl Surface {
+    /// Describes a material whose texture starts at `base` in the shared texels.
+    pub fn new(
+        base: u32,
+        [width, height]: [u32; 2],
+        cutoff: f32,
+        bilinear: bool,
+        double_sided: bool,
+        wrap: [Wrap; 2],
+    ) -> Self {
+        let flags = u32::from(double_sided)
+            | u32::from(bilinear) << 1
+            | (wrap[0] as u32) << 2
+            | (wrap[1] as u32) << 4;
+        Self {
+            base,
+            width,
+            height,
+            flags,
+            cutoff,
+            pad: [0; 3],
+        }
+    }
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Bounds(pub Vec3, pub Vec3);
@@ -233,61 +258,88 @@ pub(crate) fn tree(nodes: &mut [Node], items: &mut [(Bounds, u32)], sah: bool) {
     emit(nodes, 0, items, 0, if sah { MAX_DEPTH } else { 0 });
 }
 
-/// Immutable two-level BVH and packed inputs shared across all bake levels.
-pub struct Prepared {
-    pub(crate) vertices: Vec<Vertex>,
-    pub(crate) faces: Vec<[u32; 4]>,
-    pub(crate) instances: Vec<Instance>,
-    /// Each mesh's range of triangles in `faces`.
+/// One mesh's share of the buffers that hold every mesh.
+#[derive(Clone)]
+pub(crate) struct Shape {
     #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
-    pub(crate) meshes: Vec<std::ops::Range<u32>>,
-    /// Mesh index and original transform for each placement, in `instances` order.
-    /// Reconstructing the transform from its inverse can shift nearly flat meshes.
+    pub vertices: Range<u32>,
+    /// Its triangles. The mesh's search tree starts at the node with the first one's number.
+    pub faces: Range<u32>,
     #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
-    pub(crate) placed: Vec<(u32, Mat4)>,
-    /// Trees built during preparation, with zeroed space for deferred trees.
-    pub(crate) small_nodes: Vec<Node>,
-    /// Meshes whose trees can wait until the baker chooses a CPU or GPU build.
-    pub(crate) large: Vec<LargeMesh>,
-    /// Complete set of trees cached after the CPU fills the reserved space.
-    all_nodes: OnceLock<Vec<Node>>,
-    pub(crate) surfaces: Vec<Surface>,
-    pub(crate) texels: Vec<Texel>,
-    pub(crate) root: u32,
-    pub(crate) bounds: Bounds,
-    pub(crate) hash: [u8; 16],
-    candidates: Vec<Bounds>,
-}
-
-/// A mesh placed once with enough triangles to qualify for GPU tree building.
-pub(crate) struct LargeMesh {
-    /// Index of the first node in the shared node array.
-    pub root: u32,
-    /// Range of triangle indices in `Prepared::faces`.
-    pub faces: std::ops::Range<u32>,
+    pub surface: u32,
     /// Box enclosing all triangles in mesh coordinates.
-    #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
     pub bounds: Bounds,
 }
-impl LargeMesh {
-    /// Returns the slots reserved for this mesh in the shared node array.
-    pub fn nodes(&self) -> std::ops::Range<usize> {
-        let root = self.root as usize;
-        root..root + node_count(self.faces.len())
+
+/// Copies of meshes in the scene. The three lists have the same order.
+pub(crate) struct Placed {
+    pub instances: Vec<Instance>,
+    /// Which shape each placement copies, and where it goes. Working the transform out
+    /// from its inverse can shift nearly flat meshes.
+    pub copies: Vec<(u32, Mat4)>,
+    pub boxes: Vec<Bounds>,
+    /// Box enclosing every placement.
+    pub bounds: Bounds,
+}
+
+impl Placed {
+    /// Places shapes by number. The last value of each copy says whether to give its
+    /// voxels the same density in every direction.
+    ///
+    /// Returns an error if there are no copies or one can't be undone.
+    pub fn new(shapes: &[Shape], copies: impl Iterator<Item = (u32, Mat4, bool)>) -> Result<Self> {
+        let mut instances = vec![];
+        let mut boxes = vec![];
+        let mut kept = vec![];
+        for (id, transform, force_scalar) in copies {
+            ensure!(
+                transform.is_finite()
+                    && transform.row(3) == Vec4::W
+                    && transform.determinant() != 0.,
+                "expected invertible affine placement"
+            );
+            let inv = transform.inverse();
+            ensure!(inv.is_finite(), "invalid transform");
+            let shape = &shapes[id as usize];
+            instances.push(Instance {
+                inv,
+                base: shape.faces.start,
+                count: shape.faces.len() as u32,
+                pad: 0,
+                force_scalar: force_scalar.into(),
+            });
+            boxes.push(shape.bounds.transform(transform));
+            kept.push((id, transform));
+        }
+        let bounds = boxes.iter().copied().reduce(Bounds::combine);
+        Ok(Self {
+            instances,
+            copies: kept,
+            boxes,
+            bounds: bounds.context("no placements")?,
+        })
     }
 }
 
-// Minimum triangle count for building a mesh tree on the GPU.
-const LARGE_MESH: usize = 65_536;
+/// Checked triangles, textures and placements, shared across all bake levels.
+pub struct Prepared {
+    pub(crate) vertices: Vec<Vertex>,
+    pub(crate) faces: Vec<[u32; 4]>,
+    pub(crate) shapes: Vec<Shape>,
+    pub(crate) placed: Placed,
+    pub(crate) surfaces: Vec<Surface>,
+    pub(crate) texels: Vec<Texel>,
+    pub(crate) hash: [u8; 16],
+    /// Built when the CPU first bakes. The GPU builds its own.
+    trees: OnceLock<Trees>,
+}
 
-/// Instructions for building one search tree.
-struct Job {
-    /// Bounding boxes and indices of triangles or mesh placements.
-    items: Items,
-    /// Use surface area to choose splits that can reduce the work per ray.
-    sah: bool,
-    /// Reserve space now and build the tree at bake time.
-    later: bool,
+/// What the CPU baker uses to find triangles near a cell or ray.
+pub(crate) struct Trees {
+    /// A tree for each shape, then one for the placements.
+    pub nodes: Vec<Node>,
+    /// Boxes that together contain every triangle in the scene.
+    candidates: Vec<Bounds>,
 }
 
 /// Pairs each triangle's bounding box with its face index, starting at `first`.
@@ -315,7 +367,6 @@ impl Prepared {
         let mut remap = vec![0u32; used.len()];
         let mut vertices = Vec::new();
         let mut faces = Vec::new();
-        let mut instances = Vec::new();
         let mut surfaces = Vec::new();
         let mut texels = Vec::new();
         for (i, m) in src.materials.iter().enumerate() {
@@ -335,37 +386,21 @@ impl Prepared {
                         && t.rgba.max_element() <= 1.),
                 "invalid material"
             );
-            surfaces.push(Surface {
-                base: texels.len().try_into()?,
-                width: m.width,
-                height: m.height,
-                flags: u32::from(m.double_sided)
-                    | u32::from(m.bilinear) << 1
-                    | (m.wrap[0] as u32) << 2
-                    | (m.wrap[1] as u32) << 4,
-                cutoff: m.cutoff,
-                pad: [0; 3],
-            });
+            surfaces.push(Surface::new(
+                texels.len().try_into()?,
+                [m.width, m.height],
+                m.cutoff,
+                m.bilinear,
+                m.double_sided,
+                m.wrap,
+            ));
             texels.extend_from_slice(&m.texels);
         }
-        // Use the more expensive split for reused meshes and the top
-        // level. A single mesh placement keeps the cheap median build.
-        let mut uses = vec![0usize; src.meshes.len()];
-        for p in &src.placements {
-            ensure!(p.mesh < uses.len(), "missing mesh");
-            uses[p.mesh] += 1;
-        }
-        let mut meshes = vec![];
-        let mut placed = vec![];
-        let mut roots = vec![];
-        // Keep triangle trees in mesh order so each shape indexes its own triangles.
-        // The placement tree comes last.
-        let mut trees: Vec<Job> = vec![];
-        let mut large = vec![];
-        let mut node_total = 0;
+
+        let mut shapes = vec![];
+        let mut numbers = vec![None; src.meshes.len()];
         for (idx, mesh) in src.meshes.iter().enumerate() {
             if !included(idx) {
-                roots.push(None);
                 continue;
             }
             ensure!(!mesh.faces.is_empty(), "empty mesh");
@@ -380,154 +415,124 @@ impl Prepared {
             ensure!(all(&mesh.faces, valid), "invalid vertex index");
 
             // Adjust vertex indices as each mesh joins the shared arrays.
-            let base = vertices.len() as u32;
-            let first = faces.len() as u32;
-            let material = remap[mesh.material];
+            let base = u32::try_from(vertices.len())?;
+            let first = u32::try_from(faces.len())?;
+            let surface = remap[mesh.material];
             append(&mut vertices, &mesh.vertices, |_, v| *v);
             append(&mut faces, &mesh.faces, |_, &[a, b, c]| {
-                [base + a, base + b, base + c, material]
+                [base + a, base + b, base + c, surface]
             });
-            let items = triangle_items(&vertices, &faces[first as usize..], first);
-            let range = first..faces.len() as u32;
-            let shape = meshes.len() as u32;
-            meshes.push(range.clone());
-
-            // Reserve the same node range whichever device builds the tree.
-            // The CPU spends more time choosing splits for meshes used more than once.
-            let root = node_total as u32;
-            node_total += node_count(items.len());
-            let bounds = enclose(&items);
-            roots.push(Some((shape, root, bounds)));
-            let sah = uses[idx] > 1;
-            let later = cfg!(feature = "gpu") && !sah && items.len() >= LARGE_MESH;
-            if later {
-                large.push(LargeMesh {
-                    root,
-                    faces: range,
-                    bounds,
-                });
-            }
-            trees.push(Job { items, sah, later });
+            numbers[idx] = Some(shapes.len() as u32);
+            shapes.push(Shape {
+                vertices: base..vertices.len().try_into()?,
+                faces: first..faces.len().try_into()?,
+                surface,
+                bounds: enclose(&triangle_items(&vertices, &faces[first as usize..], first)),
+            });
         }
-        let mut top = vec![];
-        let mut candidates = vec![];
-        let count_kept: usize = uses
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| included(*i))
-            .map(|(_, n)| *n)
-            .sum();
+
+        // Keep the placements of included meshes, in their original order.
+        let mut copies = vec![];
         for p in &src.placements {
-            let Some((shape, base, bb)) = roots[p.mesh] else {
-                continue;
-            };
-            let triangles = &trees[shape as usize].items;
-            let count = triangles.len() as u32;
-            let m = p.transform;
-            placed.push((shape, m));
-            ensure!(
-                m.is_finite() && m.row(3) == Vec4::W && m.determinant() != 0.,
-                "expected invertible affine placement"
-            );
-            let inv = m.inverse();
-            ensure!(inv.is_finite(), "invalid transform");
-            let b = bb.transform(m);
-            top.push((b, instances.len() as u32));
-            instances.push(Instance {
-                inv,
-                base,
-                count,
-                pad: 0,
-                force_scalar: u32::from(selection.is_some_and(|(fits, layout)| {
-                    layout == Fit::Directional && fits[p.mesh] == Some(Fit::Scalar)
-                })),
+            let number = numbers.get(p.mesh).context("missing mesh")?;
+            let scalar = selection.is_some_and(|(fits, layout)| {
+                layout == Fit::Directional && fits[p.mesh] == Some(Fit::Scalar)
             });
-            // Large instanced shoots stay instanced through both traversal and culling.
-            if count_kept.saturating_mul(count as usize) < 1_000_000 {
-                append(&mut candidates, triangles, |_, (bb, _)| bb.transform(m));
-            } else {
-                candidates.push(b);
-            }
+            copies.extend(number.map(|shape| (shape, p.transform, scalar)));
         }
-        let bounds = enclose(&top);
-        let root = node_total as u32;
-        node_total += node_count(top.len());
-        trees.push(Job {
-            items: top,
-            sah: true,
-            later: false,
-        });
+        let placed = Placed::new(&shapes, copies.into_iter())?;
 
-        // Give each tree its own slice so workers can build them in parallel
-        // without changing the root positions recorded above.
-        let build_trees = || {
-            // Request zeroed storage so workers can fill their slices directly.
-            let mut nodes: Vec<Node> = bytemuck::zeroed_vec(node_total);
-            let mut rest = nodes.as_mut_slice();
-            let mut jobs = Vec::with_capacity(trees.len());
-            for job in &mut trees {
-                let (own, others) = rest.split_at_mut(node_count(job.items.len()));
-                rest = others;
-                if !job.later {
-                    jobs.push((own, job));
-                }
-            }
-            jobs.into_par_iter()
-                .for_each(|(nodes, job)| tree(nodes, &mut job.items, job.sah));
-            nodes
-        };
-        let hash_inputs = || {
-            let mut hash = XxHash3_128::new();
-            for bytes in [
-                bytemuck::cast_slice::<_, u8>(&vertices),
-                bytemuck::cast_slice(&faces),
-                bytemuck::cast_slice(&instances),
-                bytemuck::cast_slice(&surfaces),
-                bytemuck::cast_slice(&texels),
-            ] {
-                hash.write(&(bytes.len() as u64).to_le_bytes());
-                hash.write(bytes);
-            }
-            hash.finish_128().to_be_bytes()
-        };
-        let (small_nodes, hash) = rayon::join(build_trees, hash_inputs);
+        let mut hash = XxHash3_128::new();
+        for bytes in [
+            bytemuck::cast_slice::<_, u8>(&vertices),
+            bytemuck::cast_slice(&faces),
+            bytemuck::cast_slice(&placed.instances),
+            bytemuck::cast_slice(&surfaces),
+            bytemuck::cast_slice(&texels),
+        ] {
+            hash.write(&(bytes.len() as u64).to_le_bytes());
+            hash.write(bytes);
+        }
         Ok(Self {
             vertices,
             faces,
-            instances,
-            meshes,
+            shapes,
             placed,
-            small_nodes,
-            large,
-            all_nodes: OnceLock::new(),
             surfaces,
             texels,
-            root,
-            bounds,
-            hash,
-            candidates,
+            hash: hash.finish_128().to_be_bytes(),
+            trees: OnceLock::new(),
         })
     }
 
-    /// Returns all trees, building and caching any missing ones on the CPU.
-    /// Call once before parallel searches to avoid duplicate builds.
-    pub(crate) fn nodes(&self) -> &[Node] {
-        if self.large.is_empty() {
-            return &self.small_nodes;
-        }
-        if let Some(nodes) = self.all_nodes.get() {
-            return nodes;
-        }
-        let mut nodes = self.small_nodes.clone();
-        for mesh in &self.large {
-            let faces = &self.faces[mesh.faces.start as usize..mesh.faces.end as usize];
-            let mut items = triangle_items(&self.vertices, faces, mesh.faces.start);
-            tree(&mut nodes[mesh.nodes()], &mut items, false);
-        }
+    /// Returns the node where the tree of placements starts.
+    pub(crate) fn root(&self) -> u32 {
+        self.faces.len() as u32
+    }
+
+    /// Returns the search trees, building them on the first call. Call this once before
+    /// parallel searches to avoid duplicate builds.
+    pub(crate) fn trees(&self) -> &Trees {
         // Build before taking the lock. Otherwise Rayon could run a second task
         // on this thread that waits forever for the lock held by the first.
-        self.all_nodes.get_or_init(|| nodes)
+        match self.trees.get() {
+            Some(trees) => trees,
+            None => {
+                let trees = self.build_trees();
+                self.trees.get_or_init(|| trees)
+            }
+        }
     }
+
+    fn build_trees(&self) -> Trees {
+        let mut uses = vec![0usize; self.shapes.len()];
+        for &(shape, _) in &self.placed.copies {
+            uses[shape as usize] += 1;
+        }
+        let mut items: Vec<Items> = self
+            .shapes
+            .par_iter()
+            .map(|shape| {
+                let Range { start, end } = shape.faces;
+                let faces = &self.faces[start as usize..end as usize];
+                triangle_items(&self.vertices, faces, start)
+            })
+            .collect();
+
+        // Large instanced shoots stay instanced through both traversal and culling.
+        let mut candidates = vec![];
+        for (&(shape, transform), &whole) in self.placed.copies.iter().zip(&self.placed.boxes) {
+            let triangles = &items[shape as usize];
+            if self.placed.copies.len().saturating_mul(triangles.len()) < 1_000_000 {
+                append(&mut candidates, triangles, |_, (b, _)| {
+                    b.transform(transform)
+                });
+            } else {
+                candidates.push(whole);
+            }
+        }
+
+        // Spend more time choosing splits for the placements and for meshes used more than
+        // once. A mesh placed once keeps the cheap median build.
+        items.push(self.placed.boxes.iter().copied().zip(0..).collect());
+        uses.push(usize::MAX);
+
+        // Give each tree its own slice so workers can build them in parallel. A tree of
+        // several items leaves the last node of its slice unused.
+        let total = self.faces.len() + self.placed.boxes.len();
+        let mut nodes: Vec<Node> = bytemuck::zeroed_vec(total);
+        let mut rest = nodes.as_mut_slice();
+        let mut jobs = vec![];
+        for (items, uses) in items.iter_mut().zip(uses) {
+            let (own, others) = rest.split_at_mut(items.len());
+            rest = others;
+            jobs.push((&mut own[..node_count(items.len())], items, uses > 1));
+        }
+        jobs.into_par_iter()
+            .for_each(|(nodes, items, sah)| tree(nodes, items, sah));
+        Trees { nodes, candidates }
+    }
+
     pub(crate) fn active(&self, grid: Grid) -> Vec<u32> {
         let cell = |p: Vec3| {
             ((p - grid.lower) / grid.edge)
@@ -553,13 +558,12 @@ impl Prepared {
             bits
         };
         // Merge separate grids so workers never write to the same bits.
-        let share = self
-            .candidates
+        let candidates = &self.trees().candidates;
+        let share = candidates
             .len()
             .div_ceil(rayon::current_num_threads())
             .max(PARALLEL_ITEMS);
-        let bits = self
-            .candidates
+        let bits = candidates
             .par_chunks(share)
             .map(mark)
             .reduce_with(|mut a, b| {

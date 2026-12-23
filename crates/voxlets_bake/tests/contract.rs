@@ -311,6 +311,13 @@ fn round_trip_and_reject_corrupt_assets() {
 /// a GPU. The test fails if no GPU matches the name.
 #[cfg(feature = "gpu")]
 fn open_gpu() -> Vec<GpuBaker> {
+    let devices = open_devices(&wgpu::Limits::default());
+    devices.into_iter().map(|(_, _, gpu)| gpu).collect()
+}
+
+/// Like [`open_gpu`], but also returns the devices. They have no more than these limits.
+#[cfg(feature = "gpu")]
+fn open_devices(limits: &wgpu::Limits) -> Vec<(wgpu::Device, wgpu::Queue, GpuBaker)> {
     let options = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     let instance = wgpu::Instance::new(options);
     // An adapter is only meant to create one device, so look it up for each.
@@ -321,13 +328,13 @@ fn open_gpu() -> Vec<GpuBaker> {
         .unwrap()
     };
     let adapter = find();
-    let limits = adapter.limits();
+    let most = adapter.limits();
     eprintln!(
         "{:?}\nlargest buffer {}, largest storage binding {}, storage buffers per stage {}, features {:?}",
         adapter.get_info(),
-        limits.max_buffer_size,
-        limits.max_storage_buffer_binding_size,
-        limits.max_storage_buffers_per_shader_stage,
+        most.max_buffer_size,
+        most.max_storage_buffer_binding_size,
+        most.max_storage_buffers_per_shader_stage,
         adapter.features()
     );
     let open = |options: &wgpu::DeviceDescriptor| {
@@ -335,14 +342,17 @@ fn open_gpu() -> Vec<GpuBaker> {
         let gpu = GpuBaker::new(&d, &q).unwrap();
         let rays = !options.required_features.is_empty();
         assert_eq!(gpu.uses_ray_tracing(), rays);
-        gpu
+        (d, q, gpu)
     };
-    let mut bakers = vec![open(&Default::default())];
+    let mut opened = vec![open(&wgpu::DeviceDescriptor {
+        required_limits: limits.clone(),
+        ..Default::default()
+    })];
     let rays = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
     if adapter.features().contains(rays) {
-        bakers.push(open(&wgpu::DeviceDescriptor {
+        opened.push(open(&wgpu::DeviceDescriptor {
             required_features: rays,
-            required_limits: wgpu::Limits::default().using_acceleration_structure_values(limits),
+            required_limits: limits.clone().using_acceleration_structure_values(most),
             // SAFETY: the tests accept that experimental features may have bugs.
             experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
             ..Default::default()
@@ -350,7 +360,7 @@ fn open_gpu() -> Vec<GpuBaker> {
     } else {
         eprintln!("No ray tracing hardware support, so only the compute shader is tested");
     }
-    bakers
+    opened
 }
 
 #[cfg(feature = "gpu")]
@@ -669,23 +679,27 @@ fn dense_overflow_and_partial_blocks(gpu: &GpuBaker) {
 }
 
 /// Places a small card first so the sheet's tree starts at a nonzero index.
-/// The whole sheet has 80,000 triangles and qualifies for GPU tree building.
-/// Splitting it in half forces CPU trees without changing the geometry.
+/// The sheet has 80,000 triangles. Splitting it into several meshes gives it different trees
+/// without changing the geometry.
 fn sheet(pieces: usize) -> Source {
-    const SIDE: u32 = 200;
-    let vertices: Vec<_> = (0..=SIDE)
-        .flat_map(|y| (0..=SIDE).map(move |x| Vec2::new(x as f32, y as f32) / SIDE as f32))
+    waves(200, pieces)
+}
+
+/// Like [`sheet`], with this many squares along each side.
+fn waves(side: u32, pieces: usize) -> Source {
+    let vertices: Vec<_> = (0..=side)
+        .flat_map(|y| (0..=side).map(move |x| Vec2::new(x as f32, y as f32) / side as f32))
         .map(|p| Vertex::at(p.extend(0.3 + 0.1 * (9. * p.x).sin() * (7. * p.y).cos())))
         .collect();
-    let mut faces: Vec<_> = (0..SIDE * SIDE)
+    let mut faces: Vec<_> = (0..side * side)
         .flat_map(|i| {
-            let a = i / SIDE * (SIDE + 1) + i % SIDE;
-            let b = a + SIDE + 1;
+            let a = i / side * (side + 1) + i % side;
+            let b = a + side + 1;
             [[a, a + 1, b + 1], [a, b + 1, b]]
         })
         .collect();
     // Repeat a triangle across a sorting block boundary to test equal keys.
-    faces[1000..1300].fill([0, SIDE, SIDE * (SIDE + 1)]);
+    faces[1000..1300].fill([0, side, side * (side + 1)]);
     let mut meshes = vec![quad(0.75, 0)];
     meshes.extend(faces.chunks(faces.len() / pieces).map(|part| Mesh {
         vertices: vertices.clone(),
@@ -737,18 +751,384 @@ fn gpu_builds_trees_for_large_meshes() {
         // Allow small differences because ray tracing hardware can produce
         // slightly different voxel values even between identical bakes.
         for (a, b) in whole.levels().iter().zip(split.levels()) {
-            let g = a.grid();
-            for c in (0..g.cells()).map(|i| g.coords(i)) {
-                for dir in [Vec3::X, Vec3::Y, Vec3::Z] {
-                    let [a, b] = [a, b].map(|level| (-level.rate(c, dir) * g.edge).exp());
-                    assert!((a - b).abs() < 0.05, "{c}: {a} vs {b}");
-                }
-            }
+            assert!(most_different(a, b) < 0.05);
         }
         for i in 0..edges.len() - 1 {
             let (a, b) = (scores(&whole, i), scores(&split, i));
             assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 0.002));
         }
+    }
+}
+
+/// Returns the largest difference in the light that passes through any cell.
+#[cfg(feature = "gpu")]
+fn most_different(a: &Level, b: &Level) -> f32 {
+    assert_eq!(a.grid(), b.grid());
+    let grid = a.grid();
+    (0..grid.cells())
+        .flat_map(|i| [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| (grid.coords(i), axis)))
+        .map(|(cell, axis)| {
+            let [a, b] = [a, b].map(|level| (-level.rate(cell, axis) * grid.edge).exp());
+            (a - b).abs()
+        })
+        .fold(0., f32::max)
+}
+
+/// Checks the smallest search trees, and many trees built together. A tree over one item
+/// has no branches, so it's laid out differently.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_builds_trees_of_every_size() {
+    // Each mesh is a row of separate triangles, each at its own height.
+    let row = |count: u32| {
+        let vertices = (0..count).flat_map(|i| {
+            let low = Vec3::new(0.11 * i as f32, 0.02 * i as f32, 0.013 * i as f32);
+            [Vec3::ZERO, Vec3::new(0.1, 0., 0.03), Vec3::new(0., 0.4, 0.)]
+                .map(|p| Vertex::at(low + p))
+        });
+        Mesh {
+            vertices: vertices.collect(),
+            faces: (0..count).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
+            material: 0,
+        }
+    };
+    let bakers = open_gpu();
+    for (sizes, copies) in [
+        (vec![1], 1),
+        (vec![1], 2),
+        (vec![2], 1),
+        (vec![1, 1, 1], 1),
+        (vec![1, 2, 1, 3, 40, 1, 7], 1),
+        (vec![5, 1, 2], 20),
+    ] {
+        let placements = (0..sizes.len() * copies).map(|i| Placement {
+            mesh: i % sizes.len(),
+            transform: Mat4::from_translation(Vec3::new(
+                0.,
+                0.31 * i as f32,
+                0.17 * (i % 5) as f32,
+            )) * Mat4::from_rotation_z(0.2 * i as f32),
+        });
+        let source = Source {
+            placements: placements.collect(),
+            meshes: sizes.iter().map(|&n| row(n)).collect(),
+            materials: vec![Material::opaque(Vec3::Y)],
+        };
+        let source = source.prepare().unwrap();
+        let grid = source.grid(0.05).unwrap();
+        let cpu = source.cpu_level(grid, settings()).unwrap();
+        assert!(cpu.occupied() > sizes.len() * copies);
+        for gpu in &bakers {
+            let device = gpu.level(&source, grid, settings()).unwrap();
+            let different = most_different(&cpu, &device);
+            assert!(different < 0.05, "{sizes:?} × {copies}: {different}");
+        }
+    }
+}
+
+/// Checks each compact format against the one that the CPU writes from the same voxels.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_stores_the_same_formats_as_the_cpu() {
+    use voxlets_core::encoding::{Encoding, Profile};
+    let hidden = {
+        let mut source = cards(false, false);
+        source.materials[0].cutoff = 1.1;
+        source
+    };
+    // Tilted cards, so every shading value is large enough to fit in a byte. The low cutoff
+    // shows both colours of the texture.
+    let tilted = |scale: f32| {
+        let mut source = cards(false, false);
+        source.materials[0].cutoff = 0.4;
+        source.placements[0].transform = Mat4::from_scale(Vec3::splat(scale))
+            * Mat4::from_rotation_x(0.7)
+            * Mat4::from_rotation_y(0.6);
+        (source, vec![0.1 * scale, 0.2 * scale])
+    };
+    let models = [
+        (sheet(1), vec![0.01, 0.02, 0.04]),
+        (cards(true, false), vec![0.05, 0.1]),
+        (hidden, vec![0.1, 0.2]),
+        tilted(1.),
+        // Voxels this large have a density too low for half precision.
+        tilted(1e6),
+    ];
+
+    // How often each choice was made, so that none goes untested.
+    let mut seen = std::collections::HashSet::new();
+    for (device, queue, gpu) in open_devices(&wgpu::Limits::default()) {
+        for ((source, edges), fit) in models
+            .iter()
+            .flat_map(|model| [Fit::Scalar, Fit::Directional].map(|fit| (model, fit)))
+        {
+            let scene = gpu.upload(&source.prepare().unwrap()).unwrap();
+            let s = Settings { fit, ..settings() };
+            let field = gpu.start(&scene, edges, s).unwrap().finish().unwrap();
+            let voxels = field.read(&gpu, [0; 16]).unwrap();
+            let profile = Profile::new(&voxels);
+            for (encoding, sparse) in [
+                Encoding::Original,
+                Encoding::Lossless,
+                Encoding::HalfRate,
+                Encoding::Normals8,
+                Encoding::Compact,
+            ]
+            .into_iter()
+            .flat_map(|encoding| [false, true].map(|sparse| (encoding, sparse)))
+            {
+                let stored = field.encode(&gpu, encoding, sparse).unwrap();
+                assert_eq!(stored.len(), voxels.levels().len());
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let mut copies: Vec<_> = stored
+                    .iter()
+                    .map(|(buffer, _)| Readback::record(&device, &mut encoder, buffer))
+                    .collect();
+                queue.submit([encoder.finish()]).unwrap();
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                for (k, (level, copy)) in voxels.levels().iter().zip(&mut copies).enumerate() {
+                    let plan = profile.plan(level, k, encoding, sparse);
+                    let mut words = copy.take::<u32>().unwrap().unwrap();
+                    words.truncate(stored[k].1.byte_len() / 4);
+                    assert!(
+                        words[..] == plan.encode(level)[..],
+                        "{fit:?} level {k} as {encoding:?}, sparse {sparse}: {plan:?} and {:?}",
+                        stored[k].1
+                    );
+                    assert_eq!(field.profile.occupied_bounds(k), profile.occupied_bounds(k));
+                    let choices = [
+                        plan.grouped(),
+                        plan.variable_color(),
+                        plan.half_rate(),
+                        plan.normals8(),
+                    ];
+                    if encoding == Encoding::Compact && level.occupied() > 0 {
+                        seen.extend(choices.into_iter().enumerate().map(|c| (fit as u32, c)));
+                    }
+                }
+            }
+        }
+    }
+    for fit in [Fit::Scalar, Fit::Directional] {
+        for (choice, name) in ["grouped", "coloured", "half", "bytes"].iter().enumerate() {
+            for on in [false, true] {
+                // Only scalar voxels use half precision, and the baker never makes shading
+                // values that don't fit in a byte.
+                let possible = match *name {
+                    "half" => fit == Fit::Scalar || !on,
+                    "bytes" => on,
+                    _ => true,
+                };
+                let tested = seen.contains(&(fit as u32, (choice, on)));
+                assert_eq!(tested, possible, "{fit:?}, {name}: {on}");
+            }
+        }
+    }
+}
+
+/// Checks that a job can be dropped at any point, even while the GPU is working on it, without
+/// harming other bakes of the same model.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_bakes_can_be_cancelled() {
+    let source = cards(true, false).prepare().unwrap();
+    let edges = [0.05, 0.1];
+    let expected = source.bake(&edges, settings()).unwrap();
+    for (device, _, gpu) in open_devices(&wgpu::Limits::default()) {
+        // Cancel after every number of steps, up to a whole bake. Use a new model each time,
+        // so that the first steps prepare it.
+        let whole = (0..100).find(|&steps| {
+            let scene = gpu.upload(&source).unwrap();
+            let start = || gpu.start(&scene, &edges, settings()).unwrap();
+            let (mut job, other) = (start(), start());
+            let mut done = false;
+            for _ in 0..steps {
+                // Let the GPU catch up before each step, so that every step does something.
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                done = job.advance().unwrap().is_some();
+            }
+            drop(job);
+            let field = other.finish().unwrap().read(&gpu, [0; 16]).unwrap();
+            for (a, b) in expected.levels().iter().zip(field.levels()) {
+                assert!(most_different(a, b) < 0.05);
+            }
+            done
+        });
+        // It prepares the model, marks both levels, then counts, lists, traces both, keeps,
+        // packs and scores.
+        assert!(whole.unwrap() > 9, "{whole:?} steps");
+    }
+}
+
+/// Checks two bakes that share a model while it is still being prepared. This model has
+/// 720,000 triangles, so preparing it takes several submissions.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_bakes_can_share_an_unprepared_model() {
+    // Four meshes, so that ray tracing hardware can prepare them in several submissions too.
+    let source = waves(600, 4).prepare().unwrap();
+    let edges = [[0.04, 0.08], [0.06, 0.12]];
+    let expected = edges.map(|edges| source.bake(&edges, settings()).unwrap());
+    for (device, _, gpu) in open_devices(&wgpu::Limits::default()) {
+        let scene = gpu.upload(&source).unwrap();
+        let mut jobs = edges.map(|edges| gpu.start(&scene, &edges, settings()).unwrap());
+        let mut fields = [None, None];
+        for _ in 0..1000 {
+            // Take turns, so that each job submits part of the preparation.
+            for (job, field) in jobs.iter_mut().zip(&mut fields) {
+                if field.is_none() {
+                    *field = job.advance().unwrap();
+                }
+            }
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
+        for ((field, job), expected) in fields.into_iter().zip(&mut jobs).zip(&expected) {
+            let field = field.expect("the bake never finished");
+            let field = field.read(&gpu, [0; 16]).unwrap();
+            for (a, b) in expected.levels().iter().zip(field.levels()) {
+                assert!(a.occupied() > 100);
+                assert!(most_different(a, b) < 0.05);
+            }
+            assert!(job.advance().is_err(), "a finished job went on");
+        }
+    }
+}
+
+/// Checks that a bake can advance in a callback that runs while another bake of the same
+/// model submits work.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_bakes_can_advance_in_callbacks() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let source = sheet(1).prepare().unwrap();
+    let edges = [0.04, 0.08];
+    let expected = source.bake(&edges, settings()).unwrap();
+    for (device, queue, gpu) in open_devices(&wgpu::Limits::default()) {
+        let scene = gpu.upload(&source).unwrap();
+        let start = || gpu.start(&scene, &edges, settings()).unwrap();
+        let first = start();
+        let second = Arc::new(Mutex::new(start()));
+
+        // Once the GPU has nothing left to do, a new callback runs inside the next submission.
+        queue.submit([]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let (called, result) = mpsc::channel();
+        let job = second.clone();
+        queue.on_submitted_work_done(move || {
+            let result = job.lock().unwrap().advance();
+            drop(job);
+            called.send(result).unwrap();
+        });
+        assert!(result.try_recv().is_err(), "the callback ran too early");
+
+        // A deadlock would never end, so wait for another thread instead.
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || done.send(first.finish()));
+        let first = finished.recv_timeout(Duration::from_secs(20));
+        let first = first.expect("the bakes are waiting for each other");
+        assert!(result.recv().unwrap().unwrap().is_none());
+
+        let second = Arc::into_inner(second).unwrap().into_inner().unwrap();
+        for field in [first, second.finish()] {
+            let field = field.unwrap().read(&gpu, [0; 16]).unwrap();
+            for (a, b) in expected.levels().iter().zip(field.levels()) {
+                assert!(a.occupied() > 100);
+                assert!(most_different(a, b) < 0.05);
+            }
+        }
+    }
+}
+
+/// Checks grids with too many blocks for one dispatch of each shader.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_bakes_grids_with_many_blocks() {
+    // Spread the triangles out, so that every part of the grid has some.
+    let triangle = [
+        Vec3::ZERO,
+        Vec3::new(0.09, 0.02, 0.),
+        Vec3::new(0.01, 0.04, 0.08),
+    ];
+    let vertices = (0..125).flat_map(|i| {
+        let cell = Vec3::new((i % 5) as f32, (i / 5 % 5) as f32, (i / 25) as f32);
+        triangle.map(|p| Vertex::at(0.22 * cell + p))
+    });
+    let source = Source::single(
+        vertices.collect(),
+        (0..125).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
+        Material::opaque(Vec3::Y),
+    );
+    let source = source.prepare().unwrap();
+    let edges = [0.005, 0.01];
+    let expected = source.bake(&edges, settings()).unwrap();
+    // More than the most blocks in one dispatch, and more than the most to compare at once.
+    assert!(expected.levels()[0].grid().cells() / 64 > 65_535);
+    assert!(expected.levels()[1].grid().cells() / 64 > 8_192);
+    for gpu in open_gpu() {
+        let field = gpu.bake(&source, &edges, settings()).unwrap();
+        for (a, b) in expected.levels().iter().zip(field.levels()) {
+            assert!(a.occupied() > 1000);
+            assert!(a.occupied().abs_diff(b.occupied()) < 5);
+            assert!(most_different(a, b) < 0.05);
+        }
+        let [a, b] = [&expected, &field].map(|v| v.cluster(0).unwrap().1);
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.005));
+    }
+}
+
+/// Checks that a model or a grid too large for the device is an error rather than a crash
+/// or a slower bake.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_refuses_bakes_that_do_not_fit() {
+    let limits = wgpu::Limits {
+        max_storage_buffer_binding_size: 1 << 20,
+        ..Default::default()
+    };
+    let large = sheet(1).prepare().unwrap();
+    let small = cards(true, false).prepare().unwrap();
+    let other = &open_devices(&limits)[0].2;
+    for (_, _, gpu) in open_devices(&limits) {
+        let scene = other.upload(&small).unwrap();
+        let error = gpu.start(&scene, &[0.1], settings()).err().unwrap();
+        assert!(error.to_string().contains("another device"), "{error}");
+        let error = gpu.upload(&large).err().unwrap().to_string();
+        assert!(error.contains("for its vertices"), "{error}");
+        // A small bake fits.
+        gpu.bake(&small, &[0.1], settings()).unwrap();
+        // The settings allow this many cells, but their directory takes over 1 MB.
+        let error = gpu
+            .bake(&small, &[0.004], settings())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("for its voxels"), "{error}");
+    }
+
+    // Here the grid fits, but the voxels found in it don't.
+    let limits = wgpu::Limits {
+        max_storage_buffer_binding_size: 2 << 20,
+        ..Default::default()
+    };
+    for (device, _, gpu) in open_devices(&limits) {
+        let scene = gpu.upload(&small).unwrap();
+        let mut job = gpu.start(&scene, &[0.004], settings()).unwrap();
+        let error = (0..1000).find_map(|_| {
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            job.advance().err()
+        });
+        let error = error.expect("the bake went on").to_string();
+        assert!(error.contains("for its voxels"), "{error}");
+        assert!(job.advance().is_err(), "a failed job went on");
     }
 }
 

@@ -22,7 +22,8 @@ pub(crate) const NORMALS: u32 = 2;
 pub(crate) const HALF: u32 = 4;
 pub(crate) const GROUPS: u32 = 8;
 
-#[derive(Debug)]
+/// What a field's voxels have in common, which decides how compactly they can be stored.
+#[derive(Clone, Debug)]
 pub struct Profile {
     color: Option<u32>,
     half: bool,
@@ -97,6 +98,28 @@ impl Profile {
         }
     }
 
+    /// Describes a field that was measured somewhere else, such as on the GPU.
+    ///
+    /// `color` is the colour word that every voxel shares, if they do. `half` says whether
+    /// every density fits in half precision, and `normals` whether every shading value
+    /// fits in a byte. For each level, finest first, `levels` gives the number of blocks
+    /// that aren't empty and the box around the occupied cells.
+    pub fn from_parts(
+        color: Option<u32>,
+        half: bool,
+        normals: bool,
+        levels: impl IntoIterator<Item = (usize, Option<(Vec3, Vec3)>)>,
+    ) -> Self {
+        let (nonempty, occupied) = levels.into_iter().unzip();
+        Self {
+            color,
+            half,
+            normals,
+            nonempty,
+            occupied,
+        }
+    }
+
     /// Outermost occupied cell faces in bake coordinates, before encoding.
     /// Parent substitutions still need the full region's conservative bound.
     pub fn occupied_bounds(&self, level: usize) -> Option<(Vec3, Vec3)> {
@@ -111,28 +134,42 @@ impl Profile {
 
     /// The sparse directory is adaptive per level. Keep the flat one on a tie.
     pub fn plan(&self, l: &Level, k: usize, encoding: Encoding, sparse: bool) -> Plan {
+        self.plan_size(l.grid, l.fit, l.occupied(), k, encoding, sparse)
+    }
+
+    /// Plans storage for level `k` from its size alone, given the number of occupied cells.
+    pub fn plan_size(
+        &self,
+        grid: Grid,
+        fit: Fit,
+        occupied: usize,
+        k: usize,
+        encoding: Encoding,
+        sparse: bool,
+    ) -> Plan {
+        let header = grid.cells() as usize / 64 * 3;
         let constant = self.color.is_some() && encoding != Encoding::Original;
         let half = self.half
-            && l.fit == Fit::Scalar
+            && fit == Fit::Scalar
             && matches!(encoding, Encoding::HalfRate | Encoding::Compact);
         let normals = self.normals && matches!(encoding, Encoding::Normals8 | Encoding::Compact);
-        let groups = ((l.grid.dims + 15) / 16).element_product() as usize;
+        let groups = ((grid.dims + 15) / 16).element_product() as usize;
         let active = groups + self.nonempty[k];
-        let grouped = sparse && active * 3 < l.header();
+        let grouped = sparse && active * 3 < header;
         let prefix = if encoding == Encoding::Original && !sparse {
             0
         } else {
             4
         };
-        let end = prefix + if grouped { active * 3 } else { l.header() };
+        let end = prefix + if grouped { active * 3 } else { header };
         let rates = half && !normals;
-        let payload = end + if rates { l.occupied().div_ceil(2) } else { 0 };
+        let payload = end + if rates { occupied.div_ceil(2) } else { 0 };
         let stride = usize::from(!constant)
-            + match (normals, half, l.fit) {
+            + match (normals, half, fit) {
                 (true, true, _) => 2,
                 (true, false, _) => 3,
                 (false, true, _) => 3,
-                _ => l.fit.stride() - 1,
+                _ => fit.stride() - 1,
             };
         let flags = (u32::from(constant) * CONSTANT)
             | (u32::from(normals) * NORMALS)
@@ -144,7 +181,7 @@ impl Profile {
             payload,
             end,
             stride,
-            words: payload + stride * l.occupied(),
+            words: payload + stride * occupied,
             prefix,
         }
     }
@@ -172,6 +209,17 @@ impl Plan {
     pub fn byte_len(self) -> usize {
         self.words * 4
     }
+    /// The four words that come first, or `None` if the level is stored as it is:
+    /// the flags with the words per voxel in the second byte, the shared colour, where the
+    /// voxels start, and where the block directory ends.
+    pub fn prefix(self) -> Option<[u32; 4]> {
+        (self.prefix > 0).then_some([
+            self.flags | ((self.stride as u32) << 8),
+            self.color,
+            self.payload as u32,
+            self.end as u32,
+        ])
+    }
     pub fn grouped(self) -> bool {
         self.flags & GROUPS != 0
     }
@@ -185,18 +233,13 @@ impl Plan {
         self.flags & NORMALS != 0
     }
     pub fn encode(self, level: &Level) -> std::borrow::Cow<'_, [u32]> {
-        if self.prefix == 0 {
+        let Some(prefix) = self.prefix() else {
             return std::borrow::Cow::Borrowed(level.words());
-        }
+        };
         let (header, records) = level.words().split_at(level.header());
         let mut out = Vec::with_capacity(self.words);
         // Offsets are relative to this mip, including when bound through an index.
-        out.extend([
-            self.flags | ((self.stride as u32) << 8),
-            self.color,
-            self.payload as u32,
-            self.end as u32,
-        ]);
+        out.extend(prefix);
         if self.grouped() {
             let dims = level.grid.dims / 4;
             let groups = (dims + 3) / 4;

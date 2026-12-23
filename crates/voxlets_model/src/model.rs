@@ -61,6 +61,17 @@ impl Material {
     pub fn textured(&self) -> bool {
         self.color_texture.is_some() || self.normal_texture.is_some()
     }
+
+    /// Returns an error if the voxel baker can't use this colour or normal scale.
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
+        let color = Vec4::ZERO.cmple(self.color) & self.color.cmple(Vec4::ONE);
+        anyhow::ensure!(
+            color.all() && self.normal_scale.is_finite(),
+            "material {} has a colour outside 0 to 1 or an invalid normal map strength",
+            self.name.as_deref().unwrap_or("without a name")
+        );
+        Ok(())
+    }
 }
 
 /// Describes triangles that share one material. A mesh with several materials

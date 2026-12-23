@@ -126,8 +126,9 @@ impl Model {
     /// are halved until they fit. If the colour and normal maps have different sizes,
     /// the smaller one is stretched to match.
     pub fn bake_material(&self, material: usize, limit: u32) -> Result<voxlets_bake::Material> {
+        let materials = &self.scene.materials;
+        let material = materials.get(material).context("missing material")?;
         let Material {
-            name,
             color,
             color_texture,
             normal_texture,
@@ -137,17 +138,9 @@ impl Model {
             smooth,
             wrap,
             ..
-        } = self
-            .scene
-            .materials
-            .get(material)
-            .context("missing material")?;
+        } = material;
         ensure!(limit > 0, "the texture size limit must be positive");
-        ensure!(
-            (Vec4::ZERO.cmple(*color) & color.cmple(Vec4::ONE)).all(),
-            "material {} has a colour outside 0 to 1",
-            name.as_deref().unwrap_or("without a name")
-        );
+        material.check()?;
 
         // Decode both maps, keeping zero for a missing normal map.
         let image = |id: &Option<usize>| -> Result<Option<&Image>> {

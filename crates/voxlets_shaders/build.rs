@@ -1,5 +1,9 @@
 use std::{env, fs, path::PathBuf};
-use wesl::{Compiler, resolver::StandardResolver};
+use wesl::{Compiler, mangler::EscapeMangler, resolver::StandardResolver};
+use workgroup::config::WorkgroupConfig;
+
+/// Threads per workgroup in the sorting shader. Each group of 32 needs 16 words to share.
+const SORT_THREADS: u32 = 256;
 
 fn main() {
     println!("cargo:rerun-if-changed=src");
@@ -9,12 +13,25 @@ fn main() {
     let mut compiler = Compiler::new(Default::default()).with_resolver(resolver);
     compiler.options.features.set("voxlet_proxy", false);
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+
+    let constants = WorkgroupConfig::linear(SORT_THREADS)
+        .with_scratch_words(SORT_THREADS)
+        .with_atomic_scratch_words(16 * SORT_THREADS.div_ceil(32))
+        .pipeline_constants(&EscapeMangler)
+        .unwrap();
+    let constants = format!("({SORT_THREADS}, &{constants:?})");
+    fs::write(out.join("sort_constants.rs"), constants).unwrap();
+
     for name in [
         "bake",
         "bake_rays",
         "tree",
+        "sort",
+        "field",
+        "encode",
         "gather",
         "shrink",
+        "texels",
         "bin",
         "masks",
         "composite",

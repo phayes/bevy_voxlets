@@ -333,12 +333,29 @@ Create `GpuBaker::new(render_device.wgpu_device(), &render_queue)` once
 and reuse it. It uses ray tracing hardware if the device was created with
 `EXPERIMENTAL_RAY_QUERY` and its limits. `uses_ray_tracing` tells you whether it can. For CPU baking call `source.bake(edges, settings)`. Add the
 result to `Assets<VoxletAsset>` directly or use `Voxels::write` with a
-buffered writer. Baking waits for readback. Run it offline or on a worker,
-away from the render schedule. Inputs must still have their CPU data.
+buffered writer. `GpuBaker::bake` waits for the GPU and copies the voxels back.
+Run it offline or on a worker, away from the render schedule.
 Card maps are single-layer RGBA8, linear or sRGB for colour and linear for
 normals. Supply UV0, normals and tangents for mapped cards. This pass supports
-clamped nearest and bilinear sampling at an explicit mip. Continuous mip
-selection, wrapping and GPU-only source buffers remain open.
+nearest and bilinear sampling at an explicit mip, with wrapping. Continuous mip
+selection remains open. These Bevy adapters need the CPU data of their meshes
+and images.
+
+To bake while drawing, or to keep the voxels on the GPU, use a job instead.
+`GpuBaker::upload` takes a `Prepared` model from the CPU, and `GpuBaker::scene`
+takes triangles that are already in GPU buffers.
+
+```rust,ignore
+let scene = gpu.scene(&input)?;
+let mut job = gpu.start(&scene, &[0.025, 0.05, 0.1], settings)?;
+// Once per frame:
+if let Some(field) = job.advance()? {
+    // `field.levels` holds the voxels in GPU buffers.
+}
+```
+
+`GpuVoxels::encode` converts them to a smaller format on the GPU, and
+`GpuVoxels::read` copies them back to the CPU to save.
 
 ### Tagged bake options
 
@@ -394,14 +411,13 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
 
 ### Data flow
 
-1. Build a two-level BVH. The CPU builds it on several threads, except that
-   the GPU baker builds the tree of any mesh with at least 65,536 triangles
-   that is placed once. Each mesh has one triangle tree.
-   Placements reference that tree through their inverse transforms. A
-   conservative bounds pass selects candidate cells per grid. This keeps
-   repeated pine shoots instanced through the bake. The placement tree
-   and reused mesh trees use binned surface-area splits with a bounded
-   depth. Singly placed meshes retain the cheaper median splits.
+1. Build a search tree for each mesh and one for the placements, on the GPU
+   or the CPU depending on the baker. Placements reference their mesh's tree
+   through their inverse transforms, so the bake never duplicates repeated
+   pine shoots. A conservative bounds pass selects candidate cells per grid.
+   The GPU sorts triangles by position and joins neighbours. The CPU uses
+   binned surface-area splits for placements and reused meshes, and cheaper
+   median splits for meshes placed once.
 2. For every requested edge, trace the original geometry again. A WESL
    overlap pass lists up to 32 candidate faces per cell. An overflow
    uses the full BVH. A workgroup of 64 threads processes one candidate
@@ -410,16 +426,16 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
    Accepted hits supply projected-area-corrected colour and normal moments.
    Geometry determines visibility independently of shading normals.
 3. The GPU reduces the observations, fits scalar or three-axis extinction,
-   factors the regularised SGGX moment and packs the cell. The host reads
-   bounded batches, drops empty cells and builds the sparse block directory.
-   CPU baking uses Rayon and a separate intersection implementation. The
+   factors the regularised SGGX moment and packs the cell. It then drops
+   empty cells and builds the sparse block directory. Only totals and bounds
+   come back to the CPU, unless you save the voxels. CPU baking uses Rayon and a separate intersection implementation. The
    two estimators can differ on edge hits and floating-point rounding.
 4. Each level covers its predecessor with a shared lower corner and
    twice the cell edge. Round up to whole 4³ blocks on the upper faces.
    Both bakers compare adjacent levels against new oblique source rays,
-   including alpha tests. The GPU path reads back one score per parent
-   block and uses CPU scoring when a pair exceeds the device limits.
-   See [GPU baker performance](baker-performance.md) and the
+   including alpha tests, and store one score per parent block. A bake that
+   needs a larger GPU buffer than the device allows is an error. Use larger
+   voxels, split the model or bake on the CPU. See [GPU baker performance](baker-performance.md) and the
    [shared-mip experiment](mip-cuts.md).
    A `.voxlets` file starts with `VOXLETS`, version byte 1, a 16-byte
    fingerprint of the source and settings (128-bit XXH3) and a

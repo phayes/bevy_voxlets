@@ -1,145 +1,123 @@
-// Build a search tree for one mesh. Run boxes once, then count, scan and
-// scatter for each four-bit digit, starting with the least significant.
-// Run arrange and link once each, then fit for levels 0 through 63 in order.
+// Builds a search tree for every mesh and one more over their placements, all at once.
+// An item is a triangle or a placement. Each tree has a range of items, and its nodes use
+// the same range of node numbers.
+//
+// Run `number_faces` and `boxes` once, then sort the items by tree and by key. Run
+// `arrange` and `link` once each, then `fit` for levels 0 through 63 in order.
 import nibe_gpu::geom::box::Box_3d_f32;
-import nibe_gpu::spatial::bvh::BvhNode;
-import nibe_gpu::spatial::bvh_build::{BvhBranch, BvhItem, bvh_branch, bvh_item, bvh_node, bvh_subtree};
-import nibe_gpu::spatial::lbvh::{lbvh_common_prefix, lbvh_search_begin, lbvh_search_done, lbvh_search_probe, lbvh_search_result, lbvh_search_step};
+import nibe_gpu::spatial::bvh::{Bvh, BvhNode, bvh_view};
+import nibe_gpu::spatial::bvh_build::{BvhBranch, BvhItem, bvh_build_plan, bvh_item, bvh_refit};
 
-// During sorting, `step` selects a bit offset. During fit, it selects a tree level.
-struct Mesh { low: vec3f, count: u32, high: vec3f, first: u32, root: u32, step: u32 }
+struct Params {
+    items: u32,
+    // The first items are triangles and the rest are placements.
+    triangles: u32,
+    ranges: u32,
+    // The tree level for `fit`.
+    level: u32,
+    // Threads in one row of the dispatch.
+    width: u32,
+}
+// The box around all of a tree's items, and which items they are. A mesh also has the
+// position of its first vertex and its material.
+struct Range { low: vec3f, first: u32, high: vec3f, count: u32, vertex: u32, surface: u32 }
 struct Vertex { p: vec3f, u: f32, v_n: vec4f, t: vec4f }
 
-@group(0) @binding(0) var<uniform> mesh: Mesh;
+@group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> vertices: array<Vertex>;
 @group(0) @binding(2) var<storage, read> faces: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> output_items: array<BvhItem>;
+// The range of each item, then the key of each item.
 @group(0) @binding(4) var<storage, read_write> output_keys: array<u32>;
-@group(0) @binding(5) var<storage, read_write> output_order: array<u32>;
+@group(0) @binding(14) var<storage, read> ranges: array<Range>;
 
-// Use the centre of each bounding box to group nearby triangles when sorting.
+fn item(id: vec3u) -> u32 { return id.y * params.width + id.x; }
+
+// Finds the range that contains an item. Ranges are in order and none are empty.
+fn owner_of(at: u32) -> u32 {
+    var low = 0u;
+    var high = params.ranges;
+    while high - low > 1u {
+        let middle = (low + high) / 2u;
+        if ranges[middle].first <= at { low = middle; } else { high = middle; }
+    }
+    return low;
+}
+
+// Vertex numbers for each triangle, counted from its mesh's first vertex.
+@group(0) @binding(17) var<storage, read> indices: array<u32>;
+@group(0) @binding(18) var<storage, read_write> output_faces: array<vec4u>;
+
+// Writes each triangle's position in the shared vertex list, then its material.
+@compute @workgroup_size(64)
+fn number_faces(@builtin(global_invocation_id) id: vec3u) {
+    let at = item(id);
+    if at >= params.triangles { return; }
+    let range = ranges[owner_of(at)];
+    let corners = vec3u(indices[3u * at], indices[3u * at + 1u], indices[3u * at + 2u]);
+    output_faces[at] = vec4u(corners + range.vertex, range.surface);
+}
+
+// Finds each triangle's box and gives every item a key that is similar for neighbours.
+// The boxes of placements are already in `output_items`.
 @compute @workgroup_size(64)
 fn boxes(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= mesh.count { return; }
-    let face = faces[mesh.first + id.x];
-    let a = vertices[face.x].p;
-    let b = vertices[face.y].p;
-    let c = vertices[face.z].p;
-    let bounds = Box_3d_f32(min(min(a, b), c), max(max(a, b), c));
-    let item = bvh_item(bounds, mesh.first + id.x, Box_3d_f32(mesh.low, mesh.high));
-    output_items[id.x] = item;
-    output_keys[id.x] = item.key;
-    output_order[id.x] = id.x;
+    let at = item(id);
+    if at >= params.items { return; }
+    let owner = owner_of(at);
+    let range = ranges[owner];
+    var bounds: Box_3d_f32;
+    var name = at;
+    if at < params.triangles {
+        let face = faces[at];
+        let a = vertices[face.x].p;
+        let b = vertices[face.y].p;
+        let c = vertices[face.z].p;
+        bounds = Box_3d_f32(min(min(a, b), c), max(max(a, b), c));
+    } else {
+        bounds = Box_3d_f32(output_items[at].low, output_items[at].high);
+        name = at - params.triangles;
+    }
+    let result = bvh_item(bounds, name, Box_3d_f32(range.low, range.high));
+    output_items[at] = result;
+    output_keys[at] = owner;
+    output_keys[params.items + at] = result.key;
 }
 
-// Each block holds up to 256 triangles. Each digit has one bit per triangle.
-// Counting earlier matches preserves the order of triangles with equal digits.
-@group(0) @binding(6) var<storage, read> keys: array<u32>;
+// Puts the items in the order that the sort found.
 @group(0) @binding(7) var<storage, read> order: array<u32>;
-@group(0) @binding(8) var<storage, read_write> histogram: array<u32>;
-var<workgroup> masks: array<atomic<u32>, 128>;
-var<workgroup> sums: array<u32, 256>;
-
-fn block_count() -> u32 { return (mesh.count + 255u) / 256u; }
-fn digit(at: u32) -> u32 { return extractBits(keys[order[at]], mesh.step, 4u); }
-fn mark(at: u32, lane: u32) {
-    if at < mesh.count { atomicOr(&masks[digit(at) * 8u + lane / 32u], 1u << (lane % 32u)); }
-}
-
-@compute @workgroup_size(256)
-fn count(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
-    mark(256u * group.x + lane, lane);
-    workgroupBarrier();
-    if lane >= 16u { return; }
-    var total = 0u;
-    for (var k = 0u; k < 8u; k++) { total += countOneBits(atomicLoad(&masks[lane * 8u + k])); }
-    histogram[lane * block_count() + group.x] = total;
-}
-
-@compute @workgroup_size(256)
-fn scan(@builtin(local_invocation_index) lane: u32) {
-    let size = 16u * block_count();
-    let share = (size + 255u) / 256u;
-    let first = min(size, lane * share);
-    let end = min(size, first + share);
-    var total = 0u;
-    for (var i = first; i < end; i++) { total += histogram[i]; }
-    sums[lane] = total;
-    workgroupBarrier();
-    if lane == 0u {
-        var running = 0u;
-        for (var i = 0u; i < 256u; i++) {
-            let own = sums[i];
-            sums[i] = running;
-            running += own;
-        }
-    }
-    workgroupBarrier();
-    var running = sums[lane];
-    for (var i = first; i < end; i++) {
-        let own = histogram[i];
-        histogram[i] = running;
-        running += own;
-    }
-}
-
-@group(0) @binding(9) var<storage, read> starts: array<u32>;
-@compute @workgroup_size(256)
-fn scatter(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let at = 256u * group.x + lane;
-    mark(at, lane);
-    workgroupBarrier();
-    if at >= mesh.count { return; }
-    let d = digit(at);
-    let word = lane / 32u;
-    var rank = countOneBits(atomicLoad(&masks[d * 8u + word]) & ((1u << (lane % 32u)) - 1u));
-    for (var k = 0u; k < word; k++) { rank += countOneBits(atomicLoad(&masks[d * 8u + k])); }
-    output_order[starts[d * block_count() + group.x] + rank] = order[at];
-}
-
 @group(0) @binding(10) var<storage, read> items: array<BvhItem>;
 @compute @workgroup_size(64)
 fn arrange(@builtin(global_invocation_id) id: vec3u) {
-    if id.x < mesh.count { output_items[id.x] = items[order[id.x]]; }
+    let at = item(id);
+    if at < params.items { output_items[at] = items[order[at]]; }
 }
 
-// Split each range of sorted triangles into two child ranges.
+// The range of each item. Sorting keeps every item inside its range, so this is right for
+// sorted items too.
+@group(0) @binding(16) var<storage, read> owners: array<u32>;
+fn tree_of(at: u32) -> Bvh {
+    let range = ranges[owners[at]];
+    return bvh_view(range.first, range.count);
+}
+
+// Decides which nodes each node splits into.
 @group(0) @binding(11) var<storage, read_write> output_plan: array<BvhBranch>;
 @compute @workgroup_size(64)
 fn link(@builtin(global_invocation_id) id: vec3u) {
-    let node = id.x;
-    if node + 1u >= mesh.count { return; }
-    let code = items[node].key;
-    var search = lbvh_search_begin(node, mesh.count);
-    while !lbvh_search_done(search) {
-        let other = lbvh_search_probe(search);
-        search = lbvh_search_step(search, lbvh_common_prefix(code, node, items[other].key, other));
-    }
-    let range = lbvh_search_result(search);
-    let prefix = lbvh_common_prefix(items[range.first].key, range.first, items[range.last].key, range.last);
-    let branch = bvh_branch(range, prefix);
-    // Write fields separately so we don't overwrite the link set by the parent.
-    output_plan[node].split = branch.split;
-    output_plan[node].level = branch.level;
-    output_plan[node].flags = branch.flags;
-    if node == 0u { output_plan[0].parent = 0u; }
-    if (branch.flags & 1u) == 0u { output_plan[branch.split].parent = node; }
-    if (branch.flags & 2u) == 0u { output_plan[branch.split + 1u].parent = node; }
+    let at = item(id);
+    if at >= params.items { return; }
+    let tree = tree_of(at);
+    bvh_build_plan(tree, at - tree.offset, tree.offset, &items, &output_plan);
 }
 
-// Combine child boxes into larger boxes, working up to the root.
+// Combines child boxes into larger boxes, working up to the roots.
 @group(0) @binding(12) var<storage, read> plan: array<BvhBranch>;
-@group(0) @binding(13) var<storage, read_write> tree: array<BvhNode>;
-fn child(at: u32, leaf: bool) -> BvhItem {
-    if leaf { return items[at]; }
-    return bvh_subtree(at, tree[mesh.root + at]);
-}
+@group(0) @binding(13) var<storage, read_write> nodes: array<BvhNode>;
 @compute @workgroup_size(64)
 fn fit(@builtin(global_invocation_id) id: vec3u) {
-    if id.x + 1u >= mesh.count { return; }
-    let branch = plan[id.x];
-    if branch.level != mesh.step { return; }
-    let left = child(branch.split, (branch.flags & 1u) != 0u);
-    let right = child(branch.split + 1u, (branch.flags & 2u) != 0u);
-    tree[mesh.root + id.x] = bvh_node(branch, left, right);
+    let at = item(id);
+    if at >= params.items { return; }
+    let tree = tree_of(at);
+    bvh_refit(tree, at - tree.offset, params.level, tree.offset, &items, &plan, &nodes);
 }

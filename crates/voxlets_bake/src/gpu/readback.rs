@@ -1,5 +1,5 @@
 use super::w;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use bytemuck::Pod;
 use std::sync::{
     Mutex, PoisonError,
@@ -47,8 +47,21 @@ impl Readback {
             Err(TryRecvError::Disconnected) => bail!("a GPU report was lost"),
             Ok(result) => result?,
         }
+        self.data().map(Some)
+    }
+
+    /// Waits for the data. The submission must have finished, or another thread must be
+    /// polling the device.
+    pub(super) fn wait<T: Pod>(mut self) -> Result<Vec<T>> {
+        let done = self.done.get_mut().unwrap_or_else(PoisonError::into_inner);
+        // Another thread that polled first may still be about to send this.
+        done.recv().context("a GPU report was lost")??;
+        self.data()
+    }
+
+    fn data<T: Pod>(&self) -> Result<Vec<T>> {
         let data = bytemuck::pod_collect_to_vec(&self.staging.get_mapped_range(..)?);
         self.staging.unmap();
-        Ok(Some(data))
+        Ok(data)
     }
 }

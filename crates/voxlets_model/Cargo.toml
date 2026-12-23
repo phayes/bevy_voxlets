@@ -27,5 +27,6 @@ serde_json = "1"
 yaml_serde = "0.10.7"
 
 [dev-dependencies]
+half.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 pollster.workspace = true

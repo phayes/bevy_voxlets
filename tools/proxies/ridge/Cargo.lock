@@ -4591,6 +4591,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "half",
+ "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=c015cdd783b728859e7e312d8cb8f7d95479f639)",
  "rayon",
  "twox-hash",
  "voxlets_core",

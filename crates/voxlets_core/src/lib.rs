@@ -184,6 +184,15 @@ impl Level {
         }
         Ok(Self { grid, fit, words })
     }
+    /// Builds a level from the same words that [`Level::words`] returns.
+    ///
+    /// Returns an error if they don't form a valid level.
+    pub fn from_words(grid: Grid, fit: Fit, words: Vec<u32>) -> Result<Self> {
+        grid.validate()?;
+        let level = Self { grid, fit, words };
+        level.validate()?;
+        Ok(level)
+    }
     pub fn grid(&self) -> Grid {
         self.grid
     }
@@ -413,13 +422,7 @@ impl Voxels {
             if len > grid.cells() as usize * 7 {
                 return Err(Error::Invalid("payload length"));
             }
-            let level = Level {
-                grid,
-                fit,
-                words: words(len)?,
-            };
-            level.validate()?;
-            levels.push(level);
+            levels.push(Level::from_words(grid, fit, words(len)?)?);
         }
         for parent in levels.iter().skip(1) {
             errors.push(

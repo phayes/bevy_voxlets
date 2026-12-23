@@ -49,7 +49,7 @@ struct Hit {
 
 impl Prepared {
     fn query(&self, base: u32, count: u32, ray: Ray, mut leaf: impl FnMut(u32)) {
-        let nodes = self.nodes();
+        let nodes = &self.trees().nodes;
         // The builder reserves enough balanced splits to bound both trees.
         let mut stack = [0u32; accel::MAX_DEPTH as usize + 1];
         let mut n = 1;
@@ -106,14 +106,15 @@ impl Prepared {
             winner: (u32::MAX, u32::MAX),
             ..Default::default()
         };
-        self.query(self.root, self.instances.len() as u32, ray, |inst_id| {
+        let placed = &self.placed.instances;
+        self.query(self.root(), placed.len() as u32, ray, |inst_id| {
             let Instance {
                 inv,
                 base,
                 count,
                 force_scalar,
                 ..
-            } = self.instances[inst_id as usize];
+            } = placed[inst_id as usize];
             let local = Ray {
                 o: inv.transform_point3(ray.o),
                 d: inv.transform_vector3(ray.d),
@@ -192,8 +193,6 @@ impl Prepared {
     pub fn cpu_level(&self, grid: Grid, s: Settings) -> Result<Level> {
         s.validate(grid)?;
         let ids = self.active(grid);
-        // Build missing trees once so workers can share them while baking cells.
-        self.nodes();
         let cells: Vec<_> = ids.par_iter().map(|&id| self.cell(grid, s, id)).collect();
         Self::pack(grid, s, &ids, &cells)
     }

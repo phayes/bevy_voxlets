@@ -5,7 +5,7 @@ use bytemuck::Pod;
 use glam::{Mat4, Vec3, Vec4};
 use serde_json::json;
 use std::collections::HashSet;
-use voxlets_bake::{Vertex, Wrap};
+use voxlets_bake::{GpuBaker, Settings, Vertex, Voxels, Wrap};
 use voxlets_model::*;
 use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 
@@ -703,6 +703,189 @@ fn meshes_too_large_for_the_device_are_errors() {
             "{error}"
         );
     }
+}
+
+/// Checks that two bakes agree. Colours and shading may differ by their last step,
+/// because the GPU and the importer decode textures separately.
+fn same_voxels(a: &Voxels, b: &Voxels) {
+    assert_eq!(a.levels().len(), b.levels().len());
+    for (k, (a, b)) in a.levels().iter().zip(b.levels()).enumerate() {
+        assert_eq!((a.grid(), a.occupied()), (b.grid(), b.occupied()));
+        assert!(a.occupied() > 0);
+        for cell in a.occupied_cells() {
+            let [a, b] = [a, b].map(|level| level.record(cell).unwrap());
+            for (x, y) in a[0].to_le_bytes().into_iter().zip(b[0].to_le_bytes()) {
+                assert!(x.abs_diff(y) <= 1, "level {k}, {cell}: {a:x?} and {b:x?}");
+            }
+            let halves = |word: u32| [word as u16, (word >> 16) as u16];
+            for (x, y) in a[1..4].iter().zip(&b[1..4]) {
+                for (x, y) in halves(*x).into_iter().zip(halves(*y)) {
+                    let [x, y] = [x, y].map(|v| half::f16::from_bits(v).to_f32());
+                    assert!((x - y).abs() < 0.005, "level {k}, {cell}: {x} and {y}");
+                }
+            }
+            assert_eq!(a[4..], b[4..], "level {k}, {cell}");
+        }
+    }
+    for k in 1..a.levels().len() {
+        assert_eq!(a.cluster(k - 1).unwrap().1, b.cluster(k - 1).unwrap().1);
+    }
+}
+
+/// Bakes a part from the CPU's copy of the model, then from the GPU's.
+fn bake_both(
+    importer: &Importer,
+    baker: &GpuBaker,
+    config: &ModelConfig,
+    part: &Part,
+    model: &Model,
+    source: &GpuSource,
+) {
+    let edges = &config.voxlets.edges;
+    let settings = Settings {
+        fit: part.policy.fit,
+        ..Default::default()
+    };
+    let expected = part.source(model, config).unwrap().prepare().unwrap();
+    let expected = baker.bake(&expected, edges, settings).unwrap();
+
+    // Only call `advance`, as an app would.
+    let scene = importer.scene(baker, source, part, config).unwrap();
+    let mut job = baker.start(&scene, edges, settings).unwrap();
+    let mut frames = 0;
+    let field = loop {
+        if let Some(field) = job.advance().unwrap() {
+            break field;
+        }
+        frames += 1;
+        assert!(frames < 10_000, "the bake never finished");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let made = field.read(baker, [7; 16]).unwrap();
+    assert_eq!(made.source_hash(), [7; 16]);
+    same_voxels(&made, &expected);
+
+    // The measurements describe the voxels.
+    for (k, (level, own)) in field.levels.iter().zip(made.levels()).enumerate() {
+        assert_eq!(level.words as usize, own.words().len());
+        assert_eq!(level.cells as usize, own.occupied());
+        let grid = own.grid();
+        let cells = own.occupied_cells();
+        let low = cells.iter().copied().reduce(|a, b| a.min(b)).unwrap();
+        let high = cells.iter().copied().reduce(|a, b| a.max(b)).unwrap() + 1;
+        let corner = |cell: glam::UVec3| grid.lower + cell.as_vec3() * grid.edge;
+        let bounds = field.profile.occupied_bounds(k);
+        assert_eq!(bounds, Some((corner(low), corner(high))));
+    }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn a_grown_tree_bakes_like_the_same_tree_from_a_file() {
+    let (device, queue) = open();
+    let importer = Importer::new(&device, &queue).unwrap();
+    let baker = GpuBaker::new(&device, &queue).unwrap();
+    let grown = grow(&device, &queue);
+    let (file, _) = save(&device, &queue, &grown);
+    let source = importer.start(grown).unwrap().finish().unwrap();
+    let model = Model::from_gltf(&file, None).unwrap();
+    let config = ModelConfig::from_yaml(
+        "voxlets: { edges: [0.05, 0.1, 0.2] }
+tags: { Wood: { use: voxlets }, Leaf: { use: both, fit: directional, split: 1 } }",
+    )
+    .unwrap();
+    let plan = ModelPlan::new(&source.scene, &config).unwrap();
+    assert_eq!(plan.parts.len(), 3);
+    for part in &plan.parts {
+        bake_both(&importer, &baker, &config, part, &model, &source);
+    }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn converted_textures_bake_like_the_importers() {
+    let (device, queue) = open();
+    let importer = Importer::new(&device, &queue).unwrap();
+    let baker = GpuBaker::new(&device, &queue).unwrap();
+    // Two uneven maps, so the smaller one has to stretch.
+    let picture = |width: u32, height: u32, srgb| Image {
+        width,
+        height,
+        rgba: (0..width * height)
+            .flat_map(|i| [i * 53, i * 29 + 90, 128 + i * 31 % 128, 60 + i * 37 % 196])
+            .map(|v| v as u8)
+            .collect(),
+        srgb,
+    };
+    for (smooth, wrap) in [
+        (true, [Wrap::Mirror, Wrap::Repeat]),
+        (false, [Wrap::Repeat, Wrap::Clamp]),
+    ] {
+        // Show more than one copy of the picture.
+        let mut vertices = square();
+        for v in &mut vertices {
+            v.uv = 2.3 * v.uv - 0.4;
+        }
+        let mut model = plain(vertices, vec![[0, 1, 2], [0, 2, 3]]);
+        model.images = vec![picture(12, 5, true), picture(4, 9, false)];
+        model.scene.materials[0] = Material {
+            color: Vec4::new(0.9, 0.5, 1., 0.9),
+            color_texture: Some(0),
+            normal_texture: Some(1),
+            normal_scale: 0.7,
+            cutoff: Some(0.4),
+            double_sided: true,
+            smooth,
+            wrap,
+            ..Default::default()
+        };
+        let source = importer.upload(&model).unwrap().finish().unwrap();
+        for limit in [64, 9] {
+            let text = format!(
+                "voxlets: {{ edges: [0.02, 0.04], max_texture: {limit} }}
+defaults: {{ use: voxlets }}"
+            );
+            let config = ModelConfig::from_yaml(&text).unwrap();
+            let plan = ModelPlan::new(&source.scene, &config).unwrap();
+            bake_both(&importer, &baker, &config, &plan.parts[0], &model, &source);
+        }
+    }
+
+    // A texture without smaller copies can't meet the limit.
+    let source = import(
+        &device,
+        &importer,
+        Case {
+            bumpy: true,
+            ..Default::default()
+        },
+    );
+    let mut source = source.unwrap();
+    source.textures[0] = device
+        .create_texture(&w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d {
+                width: 32,
+                ..Default::default()
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+        .create_view(&Default::default());
+    let text = "voxlets: { edges: [0.1], max_texture: 16 }\ndefaults: { use: voxlets }";
+    let config = ModelConfig::from_yaml(text).unwrap();
+    let plan = ModelPlan::new(&source.scene, &config).unwrap();
+    let error = importer.scene(&baker, &source, &plan.parts[0], &config);
+    let error = error.err().unwrap().to_string();
+    assert!(
+        error.contains("32×1") && error.contains("max_texture"),
+        "{error}"
+    );
 }
 
 #[test]

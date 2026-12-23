@@ -8,11 +8,14 @@ import nibe_gpu::spatial::bvh::{BvhNode, bvh_view, bvh_overlap, bvh_overlap_step
 import nibe_gpu::geom::box::Box_3d_f32;
 @if(voxlet_ray) import nibe_gpu::geom::box::box_ray_interval_conservative_3d;
 import nibe_gpu::geom::triangle::triangle_ray_intersection;
+import package::half::pack_nearest;
 
 struct Params {
     lower: vec3f, edge: f32,
     dims: vec3u, root: u32,
     count: u32, samples: u32, seed: u32, directional: u32,
+    // The first cell or block for this dispatch, and how many it covers.
+    start: u32, batch: u32,
 }
 struct Instance { inv: mat4x4f, base: u32, count: u32, pad: u32, force_scalar: u32 }
 struct Vertex { p: vec3f, u: f32, v_n: vec4f, t: vec4f }
@@ -87,26 +90,79 @@ fn cell_lower(id:u32)->vec3f {
     return cfg.lower+vec3f(coords)*cfg.edge;
 }
 
-@compute @workgroup_size(64)
-fn prepare_cells(@builtin(global_invocation_id) tid:vec3u) {
-    if tid.x>=arrayLength(&active_cells) {return;}
-    let id=active_cells[tid.x];
-    let base=tid.x*bin_width();
-    bins[base]=id;
-    let low=cell_lower(id);
-    let high=low+cfg.edge;
-    // Include both faces. Account for the origin + edge evaluation and
-    // the affine transformation in the intersection path.
-    let pad=(abs(low)+cfg.edge+1.)*0.000002;
-    var count=0u;
-    var scene=bvh_overlap(bvh_view(cfg.root,cfg.count),Box_3d_f32(low-pad,high+pad));
+// Include both faces of a cube. Account for the origin + edge evaluation and
+// the affine transformation in the intersection path.
+fn cube_pad(low:vec3f,edge:f32)->vec3f {return (abs(low)+edge+1.)*0.000002;}
+fn cube(low:vec3f,edge:f32)->Box_3d_f32 {
+    let pad=cube_pad(low,edge);
+    return Box_3d_f32(low-pad,low+edge+pad);
+}
+// The box around a cube in a placement's own coordinates.
+fn local_cube(item:Instance,low:vec3f,edge:f32)->Box_3d_f32 {
+    let centre=(item.inv*vec4f(low+0.5*edge,1.)).xyz;
+    let axes=mat3x3f(abs(item.inv[0].xyz),abs(item.inv[1].xyz),abs(item.inv[2].xyz));
+    let extent=axes*(vec3f(edge*0.5)+cube_pad(low,edge)*4.)+(abs(item.inv[3].xyz)+1.)*0.000008;
+    return Box_3d_f32(centre-extent,centre+extent);
+}
+
+// Returns whether any triangle's box overlaps a cube.
+fn touches(low:vec3f,edge:f32)->bool {
+    var scene=bvh_overlap(bvh_view(cfg.root,cfg.count),cube(low,edge));
     while !scene.cursor.done {
         if !bvh_overlap_step(&scene,nodes[scene.cursor.index]) {continue;}
         let item=instances[scene.id];
-        let centre=(item.inv*vec4f(low+0.5*cfg.edge,1.)).xyz;
-        let axes=mat3x3f(abs(item.inv[0].xyz),abs(item.inv[1].xyz),abs(item.inv[2].xyz));
-        let extent=axes*(vec3f(cfg.edge*0.5)+pad*4.)+(abs(item.inv[3].xyz)+1.)*0.000008;
-        var mesh=bvh_overlap(bvh_view(item.base,item.count),Box_3d_f32(centre-extent,centre+extent));
+        var mesh=bvh_overlap(bvh_view(item.base,item.count),local_cube(item,low,edge));
+        while !mesh.cursor.done {
+            if bvh_overlap_step(&mesh,nodes[mesh.cursor.index]) {return true;}
+        }
+    }
+    return false;
+}
+
+// Three words for each block: a bit for each cell that may hold something, then
+// how many bits are set. Start with all zeros.
+@group(0) @binding(13) var<storage,read_write> marked:array<u32>;
+
+// Most blocks are empty, so test whole blocks first. Sets the third word of the
+// blocks that `mark` should look at.
+@compute @workgroup_size(64)
+fn mark_blocks(@builtin(global_invocation_id) id:vec3u) {
+    if id.x>=cfg.batch {return;}
+    let block=cfg.start+id.x;
+    if touches(cell_lower(64u*block),4.*cfg.edge) {marked[3u*block+2u]=1u;}
+}
+
+// Each workgroup takes one block.
+var<workgroup> mask:array<atomic<u32>,2>;
+var<workgroup> near:u32;
+@compute @workgroup_size(64)
+fn mark(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
+    let block=cfg.start+group.x;
+    if lane==0u {near=marked[3u*block+2u];}
+    if workgroupUniformLoad(&near)==0u {return;}
+    if touches(cell_lower(64u*block+lane),cfg.edge) {atomicOr(&mask[lane/32u],1u<<(lane%32u));}
+    workgroupBarrier();
+    if lane!=0u {return;}
+    let low=atomicLoad(&mask[0]);
+    let high=atomicLoad(&mask[1]);
+    marked[3u*block]=low;
+    marked[3u*block+1u]=high;
+    marked[3u*block+2u]=countOneBits(low)+countOneBits(high);
+}
+
+@compute @workgroup_size(64)
+fn prepare_cells(@builtin(global_invocation_id) tid:vec3u) {
+    if tid.x>=cfg.batch {return;}
+    let id=active_cells[cfg.start+tid.x];
+    let base=tid.x*bin_width();
+    bins[base]=id;
+    let low=cell_lower(id);
+    var count=0u;
+    var scene=bvh_overlap(bvh_view(cfg.root,cfg.count),cube(low,cfg.edge));
+    while !scene.cursor.done {
+        if !bvh_overlap_step(&scene,nodes[scene.cursor.index]) {continue;}
+        let item=instances[scene.id];
+        var mesh=bvh_overlap(bvh_view(item.base,item.count),local_cube(item,low,cfg.edge));
         while !mesh.cursor.done {
             if !bvh_overlap_step(&mesh,nodes[mesh.cursor.index]) {continue;}
             if count==CAP {
@@ -276,15 +332,6 @@ fn rate(n:u32,total:u32)->f32 {
     if n==0u {return 0.;}
     return -log(max(f32(total-n),0.5)/f32(total))/cfg.edge;
 }
-// For consistent results across GPUs, round each value to the nearest 16-bit
-// float before packing. Halfway cases go to the value whose last bit is 0.
-fn pack_nearest(v:vec2f)->u32 {
-    let bits=bitcast<vec2u>(v);
-    let normal=bitcast<vec2f>((bits+0xfffu+((bits>>vec2u(13u))&vec2u(1u)))&vec2u(0xffffe000u));
-    // Near zero, 16-bit floats are 2^-24 apart. Scale each step to 1 for rounding.
-    let small=round(v*16777216.)/16777216.;
-    return pack2x16float(select(normal,small,abs(v)<vec2f(0.00006103515625)));
-}
 fn encode(s:Accum,trials:u32)->Cell {
     var result:Cell;
     if s.weight<=0. {return result;}
@@ -359,7 +406,7 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
             sums[lane].off+=other.off;
         }
     }
-    if lane==0u { cells[group.x]=encode(sums[0],trials); }
+    if lane==0u { cells[cfg.start+group.x]=encode(sums[0],trials); }
 }
 
 // The two sparse fields use the same encoding as the runtime. Only the
@@ -423,7 +470,7 @@ const PROBES=array<vec3f,6>(
     vec3f(-1.,-0.74,0.41),vec3f(0.54,-1.,-0.68),vec3f(0.71,0.55,-1.));
 @compute @workgroup_size(64)
 fn calibrate(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
-    let id=group.x;
+    let id=cfg.start+group.x;
     let b=(cfg.dims+7u)/8u;
     let lo=8u*vec3u(id%b.x,id/b.x%b.y,id/(b.x*b.y));
     let offset=arrayLength(&parent_words)-b.x*b.y*b.z+id;

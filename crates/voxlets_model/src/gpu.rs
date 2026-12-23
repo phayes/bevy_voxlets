@@ -8,6 +8,7 @@ use std::{ops::Range, sync::Arc};
 use voxlets_bake::{Readback, Vertex};
 use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 
+mod bake;
 mod textures;
 
 /// Part of a buffer, from `offset` to the end. The offset must be a multiple of the
@@ -82,7 +83,12 @@ pub struct GeneratedPlacement {
 #[derive(Clone, Debug, Default)]
 pub struct GeneratedModel {
     pub materials: Vec<Material>,
-    /// The textures that materials refer to. Views of colour textures need an sRGB format.
+    /// The textures that materials refer to. Each must be a single-sampled 2D texture with
+    /// one layer, a filterable float format and `TEXTURE_BINDING` usage. Each view must be
+    /// an ordinary 2D view of the whole texture with `TEXTURE_BINDING` usage, and views of
+    /// colour textures need an sRGB format. Views aren't checked. Textures larger than
+    /// [`VoxletSettings::max_texture`](crate::VoxletSettings::max_texture) also need
+    /// smaller copies (mip levels) for baking.
     pub textures: Vec<w::TextureView>,
     pub meshes: Vec<GeneratedMesh>,
     pub placements: Vec<GeneratedPlacement>,
@@ -158,6 +164,7 @@ struct Pipelines {
     number: w::ComputePipeline,
     emit_indices: w::ComputePipeline,
     emit_vertices: w::ComputePipeline,
+    texels: w::ComputePipeline,
 }
 
 struct Shared {
@@ -168,6 +175,8 @@ struct Shared {
     shrink: textures::Shrink,
     /// Stands in for buffers a mesh doesn't have.
     empty: w::Buffer,
+    /// Stands in for textures a material doesn't have.
+    blank: w::TextureView,
 }
 
 /// Prepares models on the GPU. Create one and reuse it, because it compiles shaders.
@@ -189,20 +198,35 @@ impl Importer {
             "importing needs eight storage buffers per shader, 256 threads per workgroup \
              and 65535 workgroups per dimension"
         );
-        let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("Voxlets import"),
-            source: w::ShaderSource::Wgsl(voxlets_shaders::GATHER.into()),
-        });
-        let pipeline = |entry| {
+        let load = |shader: &'static str| {
+            device.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("Voxlets import"),
+                source: w::ShaderSource::Wgsl(shader.into()),
+            })
+        };
+        let compile = |module, entry| {
             device.create_compute_pipeline(&w::ComputePipelineDescriptor {
                 label: Some("Voxlets import"),
                 layout: None,
-                module: &module,
+                module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
             })
         };
+        let gather = load(voxlets_shaders::GATHER);
+        let pipeline = |entry| compile(&gather, entry);
+        let blank = device.create_texture(&w::TextureDescriptor {
+            label: Some("Voxlets import"),
+            size: Default::default(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
         Ok(Self(Arc::new(Shared {
             pipelines: Pipelines {
                 inspect: pipeline("inspect"),
@@ -213,9 +237,11 @@ impl Importer {
                 number: pipeline("number"),
                 emit_indices: pipeline("emit_indices"),
                 emit_vertices: pipeline("emit_vertices"),
+                texels: compile(&load(voxlets_shaders::TEXELS), "main"),
             },
             shrink: textures::Shrink::new(device),
             empty: storage(device, 16),
+            blank: blank.create_view(&Default::default()),
             runtime: Runtime::new(device),
             device: device.clone(),
             queue: queue.clone(),

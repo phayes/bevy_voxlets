@@ -149,46 +149,59 @@ impl Part {
     /// Copies only this part's geometry and materials, ready for the voxel baker.
     /// Placements keep their order.
     pub fn source(&self, model: &Model, config: &ModelConfig) -> Result<Source> {
+        let contents = self.contents(&model.scene);
+        let limit = config.voxlets.max_texture;
+        let materials = contents.materials.iter();
+        let meshes = contents.surfaces.iter();
+        Ok(Source {
+            materials: materials
+                .map(|&id| model.bake_material(id, limit))
+                .collect::<Result<_>>()?,
+            meshes: meshes
+                .map(|&(id, material)| voxlets_bake::Mesh {
+                    vertices: model.meshes[id].vertices.clone(),
+                    faces: model.meshes[id].faces.clone(),
+                    material,
+                })
+                .collect(),
+            placements: contents.placements,
+        })
+    }
+
+    /// Lists what this part uses, numbered in the order its placements use it.
+    pub(crate) fn contents(&self, scene: &Scene) -> Contents {
+        let mut contents = Contents::default();
         let mut surfaces = BTreeMap::new();
         let mut materials = BTreeMap::new();
-        let mut source = Source {
-            materials: vec![],
-            meshes: vec![],
-            placements: vec![],
-        };
         for &id in &self.placements {
-            let placement = &model.scene.placements[id];
-            let mesh = match surfaces.get(&placement.surface) {
-                Some(&mesh) => mesh,
-                None => {
-                    let from = &model.meshes[placement.surface];
-                    let material = match materials.get(&from.material) {
-                        Some(&material) => material,
-                        None => {
-                            let limit = config.voxlets.max_texture;
-                            source
-                                .materials
-                                .push(model.bake_material(from.material, limit)?);
-                            materials.insert(from.material, source.materials.len() - 1);
-                            source.materials.len() - 1
-                        }
-                    };
-                    source.meshes.push(voxlets_bake::Mesh {
-                        vertices: from.vertices.clone(),
-                        faces: from.faces.clone(),
-                        material,
-                    });
-                    surfaces.insert(placement.surface, source.meshes.len() - 1);
-                    source.meshes.len() - 1
-                }
-            };
-            source.placements.push(voxlets_bake::Placement {
+            let placement = &scene.placements[id];
+            let mesh = *surfaces.entry(placement.surface).or_insert_with(|| {
+                let from = scene.surfaces[placement.surface].material;
+                let material = *materials.entry(from).or_insert_with(|| {
+                    contents.materials.push(from);
+                    contents.materials.len() - 1
+                });
+                contents.surfaces.push((placement.surface, material));
+                contents.surfaces.len() - 1
+            });
+            contents.placements.push(voxlets_bake::Placement {
                 mesh,
                 transform: placement.transform,
             });
         }
-        Ok(source)
+        contents
     }
+}
+
+/// The share of a scene that one part uses.
+#[derive(Default)]
+pub(crate) struct Contents {
+    /// Positions in [`Scene::materials`].
+    pub materials: Vec<usize>,
+    /// Positions in [`Scene::surfaces`], each with a position in `materials`.
+    pub surfaces: Vec<(usize, usize)>,
+    /// Placements of `surfaces`.
+    pub placements: Vec<voxlets_bake::Placement>,
 }
 
 /// Returns the tag for one placement and where it was found.

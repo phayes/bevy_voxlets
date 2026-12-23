@@ -11,8 +11,8 @@ The runtime and traversal methods still consume the same asset.
 - Decode RAMI geometry directly into the baker. Building the reference
   viewer's separate BVH and importing excluded wood cost more than the
   entire linden bake. The reference renderer still uses its own CPU BVH.
-- Build the placement hierarchy and the triangle trees of reused meshes
-  with 12-bin surface area splits. Keep median splits on singly placed
+- For CPU bakes, build the placement hierarchy and the triangle trees of
+  reused meshes with 12-bin surface area splits. Keep median splits on singly placed
   meshes. Reserve enough levels for a balanced finish so both the CPU
   traversal stack and pathological input depth stay bounded.
 - On the GPU, query an expanded cell box once. Transform it into mesh
@@ -34,10 +34,8 @@ The runtime and traversal methods still consume the same asset.
   and 64 rays per direction as the CPU reference. Integrate both predicted
   transmittances at the midpoint and end of each chord. Check the original
   source for the first accepted hit. Preserve empty and forbidden
-  substitutions explicitly. Return one score per parent to the host.
-  The two fields are uploaded after sparse compaction. Reuse the end of
-  the parent binding for the scores to stay within eight storage buffers.
-  Pairs exceeding the binding or workgroup limit use CPU scoring.
+  substitutions explicitly. Store one score per parent after the parent's
+  voxels, which stays within eight storage buffers.
 
 ## End-to-end measurements
 
@@ -185,6 +183,34 @@ first bake was not counted. The times for single steps, and all M1 Max times, co
 from one or two processes each, so treat them as approximate. The linden's GPU bake
 before these changes is slower here than in the earlier table, for reasons not
 investigated.
+
+## Keeping the whole bake on the GPU
+
+**Since 23 December 2026, the GPU baker no longer sends triangles, textures or voxels
+back to the CPU until you save them.** It builds every search tree, finds the voxels to
+fill, packs them and compares levels by itself. In the timed runs the files were
+byte-identical to the ones from the version before.
+
+These are median times in milliseconds for the GPU bake on an RTX 3050 Laptop, with
+voxels of 5, 10 and 20 cm.
+
+| Tree | Ray tracing | Before | Now | Change |
+| --- | --- | ---: | ---: | ---: |
+| Linden | On | 127 | 107 | 16% faster |
+| Linden | Off | 144 | 128 | 11% faster |
+| Scots pine | On | 40 | 33 | 18% faster |
+| Scots pine | Off | 274 | 294 | 7% slower |
+
+Without ray tracing hardware, the pine is slower because its trees are now built on the
+GPU. They take less time to build but more time to search than the ones from the CPU.
+
+This replaces some of what the previous section describes. The CPU now builds search
+trees only for CPU bakes, and a model too large for the GPU is an error instead of
+moving some of the work to the CPU.
+
+**Conditions.** Vulkan with nothing else running, and four rounds of old and new builds
+in alternating order. Each process baked one tree five times, and the first bake was not
+counted.
 
 ## Why these choices
 

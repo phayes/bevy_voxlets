@@ -9,7 +9,7 @@ publish = false
 cut-study = []
 
 [build-dependencies]
-nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "c015cdd783b728859e7e312d8cb8f7d95479f639" }
+nibe_gpu.workspace = true
 workgroup = "0.1"
 wesl = { version = "=0.6.0", features = ["naga-ext"] }
 

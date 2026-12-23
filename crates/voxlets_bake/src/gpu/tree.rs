@@ -1,58 +1,60 @@
-//! Builds trees on the GPU so rays can skip groups of triangles in large meshes.
+//! Builds the trees that rays and cells search to skip groups of triangles.
 use super::*;
-use crate::accel::{LargeMesh, Node};
+use crate::accel::{Bounds, Node, Placed, Shape};
+use nibe_gpu::plan::{Limits, SortKey, SortOptions, SortPlan};
 
-/// Triangles per sorting block in `tree.wesl`.
-const SORT_GROUP: u32 = 256;
-/// Threads per workgroup outside the sort.
+/// The most triangles and placements that one submission visits, counting each again for
+/// every shader. An Apple M1 Max visits about four million in a millisecond.
+const MOST_VISITS: u32 = 32_000_000;
+/// Threads per workgroup in `tree.wesl`.
 const GROUP: u32 = 64;
-/// Eight passes of four bits cover each 30-bit position key.
-const DIGITS: u32 = 8;
+/// Bytes of settings for one step of the sort.
+const SORT_STEP: u64 = 48;
 /// The key and its index together give up to 64 levels, including ties.
 const LEVELS: u32 = 64;
 /// Byte spacing between aligned sets of shader parameters.
 const STRIDE: usize = 256;
 
-/// CPU layout of the shader's `Mesh` parameters.
+/// Matches `Params` in `tree.wesl`.
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct Params {
+    items: u32,
+    triangles: u32,
+    ranges: u32,
+    level: u32,
+    width: u32,
+    pad: [u32; 3],
+}
+
+/// Matches `Range` in `tree.wesl`.
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct Items {
     low: Vec3,
-    count: u32,
-    high: Vec3,
     first: u32,
-    root: u32,
-    /// Bit offset during sorting or tree level when computing bounds.
-    step: u32,
+    high: Vec3,
+    count: u32,
+    vertex: u32,
+    surface: u32,
     pad: [u32; 2],
 }
 
-/// Highest binding number in `tree.wesl`.
-const LAST_BINDING: u32 = 13;
-
-/// Checks for deferred trees and whether their buffers and workgroups fit the device.
-pub(super) fn supported(device: &w::Device, source: &Prepared) -> bool {
-    let limits = device.limits();
-    let Some(count) = source.large.iter().map(|m| m.faces.len() as u64).max() else {
-        return false;
-    };
-    let binding = limits
-        .max_buffer_size
-        .min(limits.max_storage_buffer_binding_size);
-    limits.max_compute_invocations_per_workgroup >= SORT_GROUP
-        && limits.max_compute_workgroup_size_x >= SORT_GROUP
-        && limits.max_bindings_per_bind_group > LAST_BINDING
-        && count.div_ceil(GROUP.into()) <= limits.max_compute_workgroups_per_dimension.into()
-        && count * 32 <= binding
-        && size_of_val(source.small_nodes.as_slice()) as u64 <= binding
+/// Matches `BvhItem` in Nibe.
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct Item {
+    low: Vec3,
+    id: u32,
+    high: Vec3,
+    key: u32,
 }
 
 /// Reusable GPU pipelines for sorting triangles and building trees.
 pub(super) struct Builder {
+    number_faces: w::ComputePipeline,
     boxes: w::ComputePipeline,
-    count: w::ComputePipeline,
-    scan: w::ComputePipeline,
-    scatter: w::ComputePipeline,
+    sort: w::ComputePipeline,
     arrange: w::ComputePipeline,
     link: w::ComputePipeline,
     fit: w::ComputePipeline,
@@ -60,168 +62,207 @@ pub(super) struct Builder {
 
 impl Builder {
     pub fn new(device: &w::Device) -> Self {
-        let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("Voxlets tree"),
-            source: w::ShaderSource::Wgsl(voxlets_shaders::TREE.into()),
-        });
-        let pipeline = |entry| {
-            device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-                label: Some("Voxlets tree"),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let compile = compile(device, "Voxlets tree", voxlets_shaders::TREE);
+        let pipeline = |entry| compile(entry, &[]);
+        let (_, constants) = voxlets_shaders::SORT_CONSTANTS;
+        let sort = super::compile(device, "Voxlets sort", voxlets_shaders::SORT);
         Self {
+            number_faces: pipeline("number_faces"),
             boxes: pipeline("boxes"),
-            count: pipeline("count"),
-            scan: pipeline("scan"),
-            scatter: pipeline("scatter"),
+            sort: sort("main", constants),
             arrange: pipeline("arrange"),
             link: pipeline("link"),
             fit: pipeline("fit"),
         }
     }
 
-    /// Combines the CPU and GPU trees in one buffer. Check [`supported`] first
-    /// and supply the vertex and face buffers for `source`.
-    pub fn build(
+    /// Plans building a tree for each shape and one for the placements. Every shape
+    /// needs a triangle, and there must be a placement.
+    ///
+    /// Returns the triangles as the bake shader reads them, then the nodes. The tree of
+    /// each shape starts at the node with the number of its first triangle, and the tree
+    /// of placements follows the last shape. The parts to submit in order come last.
+    pub fn plan(
         &self,
-        device: &w::Device,
-        queue: &w::Queue,
-        source: &Prepared,
-        vertices: &w::Buffer,
-        faces: &w::Buffer,
-    ) -> Result<w::Buffer> {
-        // Copy only completed trees. The GPU fills the reserved ranges.
-        let all = source.small_nodes.as_slice();
-        let nodes = storage(device, size_of_val(all) as u64);
-        let upload = |range: std::ops::Range<usize>| {
-            let offset = range.start * size_of::<Node>();
-            let bytes = bytemuck::cast_slice(&all[range]);
-            queue.write_buffer(&nodes, offset as u64, bytes);
+        shared: &Shared,
+        shapes: &[Shape],
+        placed: &Placed,
+        [vertices, indices]: [&w::Buffer; 2],
+    ) -> Result<([w::Buffer; 2], Vec<scene::Part>)> {
+        let device = &shared.device;
+        let triangles = shapes.last().map_or(0, |s| s.faces.end);
+        let copies = u32::try_from(placed.boxes.len())?;
+        let items = triangles
+            .checked_add(copies)
+            .context("the model has too many triangles. Split it into parts")?;
+
+        // Describe each tree's share of the items.
+        let mut ranges: Vec<_> = shapes
+            .iter()
+            .map(|s| Items {
+                low: s.bounds.0,
+                first: s.faces.start,
+                high: s.bounds.1,
+                count: s.faces.len() as u32,
+                vertex: s.vertices.start,
+                surface: s.surface,
+                pad: [0; 2],
+            })
+            .collect();
+        ranges.push(Items {
+            low: placed.bounds.0,
+            first: triangles,
+            high: placed.bounds.1,
+            count: copies,
+            vertex: 0,
+            surface: 0,
+            pad: [0; 2],
+        });
+        let last_owner = shapes.len() as u32;
+        let ranges = shared.filled("meshes", &ranges, U::STORAGE)?;
+
+        let words = |per_item: u64, usage| {
+            shared.empty(
+                "search trees",
+                u64::from(items) * 4 * per_item,
+                U::STORAGE | usage,
+            )
         };
-        let mut start = 0;
-        for gap in source.large.iter().map(LargeMesh::nodes) {
-            upload(start..gap.start);
-            start = gap.end;
-        }
-        upload(start..all.len());
+        let nodes = words(size_of::<Node>() as u64 / 4, U::empty())?;
+        let unsorted = words(8, U::COPY_DST)?;
+        let sorted = words(8, U::empty())?;
+        let keys = words(2, U::empty())?;
+        let plan = words(4, U::empty())?;
 
-        let mut encoder = device.create_command_encoder(&Default::default());
-        for mesh in &source.large {
-            self.encode(device, queue, &mut encoder, mesh, [vertices, faces, &nodes]);
-        }
-        ensure!(
-            queue.submit([encoder.finish()]).is_some(),
-            "the GPU rejected the search tree commands"
-        );
-        Ok(nodes)
-    }
+        // Sort by tree first, then by position within the tree.
+        let limits = device.limits();
+        let by = |offset, bits| SortKey { offset, bits };
+        let options = SortOptions {
+            keys: &[
+                by(0, u32::BITS - last_owner.leading_zeros()),
+                by(items, u32::BITS),
+            ],
+            limits: Limits {
+                max_storage_binding_bytes: limits.max_storage_buffer_binding_size,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sort = SortPlan::new(items, voxlets_shaders::SORT_CONSTANTS.0, options)
+            .context("the model has too many triangles. Split it into parts")?;
+        let order = shared.empty("search trees", sort.index_binding_bytes(), U::STORAGE)?;
+        let space = shared.empty("search trees", sort.workspace_bytes(), U::STORAGE)?;
+        let steps = shared.filled("search trees", sort.parameters(), U::UNIFORM)?;
+        let faces = shared.empty("triangles", u64::from(triangles) * 16, U::STORAGE)?;
 
-    /// Records one mesh's tree build for later submission.
-    fn encode(
-        &self,
-        device: &w::Device,
-        queue: &w::Queue,
-        encoder: &mut w::CommandEncoder,
-        mesh: &LargeMesh,
-        [vertices, faces, nodes]: [&w::Buffer; 3],
-    ) {
-        let triangles = mesh.faces.len() as u32;
-        let words = |per_triangle: u64| storage(device, u64::from(triangles) * 4 * per_triangle);
-        let unsorted = words(8);
-        let items = words(8);
-        let keys = words(1);
-        let orders = [words(1), words(1)];
-        let plan = words(4);
-        let blocks = triangles.div_ceil(SORT_GROUP);
-        let histogram = storage(device, u64::from(blocks) * 64);
+        // The CPU measures the placements, because it also uses their boxes for the grid.
+        let boxes: Vec<_> = placed
+            .boxes
+            .iter()
+            .map(|&Bounds(low, high)| Item {
+                low,
+                id: 0,
+                high,
+                key: 0,
+            })
+            .collect();
+        let start = u64::from(triangles) * size_of::<Item>() as u64;
+        shared
+            .queue
+            .write_buffer(&unsorted, start, bytemuck::cast_slice(&boxes));
 
         // Each step selects its own parameters by buffer offset.
+        let groups = items.div_ceil(GROUP);
+        let across = groups.min(MOST_GROUPS);
         let mut records = vec![0u8; STRIDE * LEVELS as usize];
-        for (step, record) in records.chunks_mut(STRIDE).enumerate() {
+        for (level, record) in records.chunks_mut(STRIDE).enumerate() {
             let params = Params {
-                low: mesh.bounds.0,
-                count: triangles,
-                high: mesh.bounds.1,
-                first: mesh.faces.start,
-                root: mesh.root,
-                step: step as u32,
-                pad: [0; 2],
+                items,
+                triangles,
+                ranges: last_owner + 1,
+                level: level as u32,
+                width: across * GROUP,
+                pad: [0; 3],
             };
             record[..size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&params));
         }
-        let records = filled(device, queue, &records, U::UNIFORM);
+        let records = shared.filled("search trees", &records, U::UNIFORM)?;
+        let settings = |level: u32| w::BufferBinding {
+            buffer: &records,
+            offset: STRIDE as u64 * u64::from(level),
+            size: w::BufferSize::new(size_of::<Params>() as u64),
+        };
 
-        let mut pass = encoder.begin_compute_pass(&Default::default());
+        let mut runs = vec![];
         let mut run = |pipeline: &w::ComputePipeline,
-                       step: u32,
+                       settings: w::BufferBinding,
                        buffers: &[(u32, &w::Buffer)],
-                       groups: u32| {
+                       groups: [u32; 3]| {
             let mut entries = vec![w::BindGroupEntry {
                 binding: 0,
-                resource: w::BindingResource::Buffer(w::BufferBinding {
-                    buffer: &records,
-                    offset: STRIDE as u64 * u64::from(step),
-                    size: w::BufferSize::new(size_of::<Params>() as u64),
-                }),
+                resource: w::BindingResource::Buffer(settings),
             }];
             entries.extend(buffers.iter().map(|&(binding, buffer)| w::BindGroupEntry {
                 binding,
                 resource: buffer.as_entire_binding(),
             }));
-            let group = device.create_bind_group(&w::BindGroupDescriptor {
+            let bindings = device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("Voxlets tree"),
                 layout: &pipeline.get_bind_group_layout(0),
                 entries: &entries,
             });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
+            runs.push((pipeline.clone(), bindings, groups));
         };
-        let groups = triangles.div_ceil(GROUP);
+        let all = [across, groups.div_ceil(across), 1];
 
-        // Compute a bounding box and position key for each triangle.
-        let [mut from, mut to] = [&orders[0], &orders[1]];
-        let outputs = [
+        // Compute a bounding box and position key for each item.
+        let buffers = [(14, &ranges), (17, indices), (18, &faces)];
+        run(&self.number_faces, settings(0), &buffers, all);
+        let buffers = [
             (1, vertices),
-            (2, faces),
+            (2, &faces),
             (3, &unsorted),
             (4, &keys),
-            (5, from),
+            (14, &ranges),
         ];
-        run(&self.boxes, 0, &outputs, groups);
+        run(&self.boxes, settings(0), &buffers, all);
 
-        // Sort from the lowest bits up, swapping input and output after each pass.
-        for shift in (0..DIGITS).map(|digit| 4 * digit) {
-            let counts = [(6, &keys), (7, from), (8, &histogram)];
-            run(&self.count, shift, &counts, blocks);
-            run(&self.scan, shift, &[(8, &histogram)], 1);
-            let moves = [(5, to), (6, &keys), (7, from), (9, &histogram)];
-            run(&self.scatter, shift, &moves, blocks);
-            (from, to) = (to, from);
+        // Put the items of each tree together, with neighbours close to each other.
+        for step in sort.dispatches() {
+            let settings = w::BufferBinding {
+                buffer: &steps,
+                offset: step.parameter_offset.into(),
+                size: w::BufferSize::new(SORT_STEP),
+            };
+            let buffers = [(1, &keys), (2, &order), (3, &space)];
+            run(&self.sort, settings, &buffers, step.workgroups);
         }
-        let sorted = [(3, &items), (7, from), (10, &unsorted)];
-        run(&self.arrange, 0, &sorted, groups);
+        let buffers = [(3, &sorted), (7, &order), (10, &unsorted)];
+        run(&self.arrange, settings(0), &buffers, all);
 
-        // Link the tree first so each parent can combine its children's bounds.
-        run(&self.link, 0, &[(10, &items), (11, &plan)], groups);
+        // Link the trees first so each parent can combine its children's bounds. The keys
+        // start with the number of each item's tree.
+        let [leaves, ranges, owners] = [(10, &sorted), (14, &ranges), (16, &keys)];
+        let buffers = [leaves, (11, &plan), ranges, owners];
+        run(&self.link, settings(0), &buffers, all);
         for level in 0..LEVELS {
-            let fit = [(10, &items), (12, &plan), (13, nodes)];
-            run(&self.fit, level, &fit, groups);
+            let buffers = [leaves, (12, &plan), (13, &nodes), ranges, owners];
+            run(&self.fit, settings(level), &buffers, all);
         }
-    }
-}
 
-/// Allocates storage that either the CPU or GPU can fill.
-fn storage(device: &w::Device, size: u64) -> w::Buffer {
-    device.create_buffer(&w::BufferDescriptor {
-        label: Some("Voxlets tree"),
-        size,
-        usage: U::STORAGE | U::COPY_DST,
-        mapped_at_creation: false,
-    })
+        // Each shader visits every item once.
+        let most = (MOST_VISITS / items).max(1) as usize;
+        let parts = runs.chunks(most).map(|runs| -> scene::Part {
+            let runs = runs.to_vec();
+            Box::new(move |_, encoder| {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                for (pipeline, bindings, [x, y, z]) in &runs {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, bindings, &[]);
+                    pass.dispatch_workgroups(*x, *y, *z);
+                }
+            })
+        });
+        Ok(([faces, nodes], parts.collect()))
+    }
 }

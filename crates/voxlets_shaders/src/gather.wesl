@@ -3,6 +3,8 @@
 // sort the triangles by key. For each surface, run `claim`, `find`, `keep` and `number`
 // to join equal vertices. Read the vertex count from the report, then run `emit_indices`
 // and `emit_vertices`.
+import package::sum::running_sum;
+
 struct Params {
     vertices: u32,
     // The most triangles the buffers can hold.
@@ -247,34 +249,11 @@ fn keep(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     }
 }
 
-var<workgroup> sums: array<u32, 256>;
-
 // Turns block counts into starting positions, in one workgroup. `count` is of blocks.
 @compute @workgroup_size(256)
 fn number(@builtin(local_invocation_index) lane: u32) {
-    let share = (params.count + 255u) / 256u;
-    let first = min(params.count, lane * share);
-    let end = min(params.count, first + share);
-    var total = 0u;
-    for (var i = first; i < end; i++) { total += blocks[i]; }
-    sums[lane] = total;
-    workgroupBarrier();
-    if lane == 0u {
-        var running = 0u;
-        for (var i = 0u; i < 256u; i++) {
-            let own = sums[i];
-            sums[i] = running;
-            running += own;
-        }
-        atomicStore(&report[1], running);
-    }
-    workgroupBarrier();
-    var running = sums[lane];
-    for (var i = first; i < end; i++) {
-        let own = blocks[i];
-        blocks[i] = running;
-        running += own;
-    }
+    let total = running_sum(&blocks, params.count, 1u, 0u, lane);
+    if lane == 0u { atomicStore(&report[1], total); }
 }
 
 // The joined vertex that a first corner became. They keep the order of their corners.

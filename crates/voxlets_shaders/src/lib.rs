@@ -1,10 +1,23 @@
 //! WESL modules linked with a pinned Nibe revision at compile time.
 /// Compute shader that groups triangles into a tree for faster ray searches.
 pub const TREE: &str = include_str!(concat!(env!("OUT_DIR"), "/tree.wgsl"));
+/// Compute shader that sorts items by their keys. Plan its steps with
+/// `nibe_gpu::plan::SortPlan`.
+pub const SORT: &str = include_str!(concat!(env!("OUT_DIR"), "/sort.wgsl"));
+/// The number of threads per workgroup to plan for, and the pipeline constants that
+/// [`SORT`] needs.
+pub const SORT_CONSTANTS: (u32, &[(&str, f64)]) =
+    include!(concat!(env!("OUT_DIR"), "/sort_constants.rs"));
+/// Compute shader that packs baked voxels into the layout the renderer reads.
+pub const FIELD: &str = include_str!(concat!(env!("OUT_DIR"), "/field.wgsl"));
+/// Compute shader that stores packed voxels in one of the smaller formats.
+pub const ENCODE: &str = include_str!(concat!(env!("OUT_DIR"), "/encode.wgsl"));
 /// Compute shader that checks generated triangles and divides them by material.
 pub const GATHER: &str = include_str!(concat!(env!("OUT_DIR"), "/gather.wgsl"));
 /// Draws a texture at half its size.
 pub const SHRINK: &str = include_str!(concat!(env!("OUT_DIR"), "/shrink.wgsl"));
+/// Compute shader that converts colour and normal maps for the baker.
+pub const TEXELS: &str = include_str!(concat!(env!("OUT_DIR"), "/texels.wgsl"));
 pub const BAKE: &str = include_str!(concat!(env!("OUT_DIR"), "/bake.wgsl"));
 /// Baking shader that uses hardware ray queries to find triangle hits.
 pub const BAKE_RAYS: &str = include_str!(concat!(env!("OUT_DIR"), "/bake_rays.wgsl"));
@@ -13,8 +26,12 @@ pub const BAKE_RAYS: &str = include_str!(concat!(env!("OUT_DIR"), "/bake_rays.wg
 fn shaders_validate() {
     for source in [
         TREE,
+        SORT,
+        FIELD,
+        ENCODE,
         GATHER,
         SHRINK,
+        TEXELS,
         BAKE,
         BAKE_RAYS,
         BIN,
