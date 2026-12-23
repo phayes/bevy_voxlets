@@ -1,9 +1,13 @@
 // Chooses which meshlets to draw. Run `places`, `groups_in_view` and `meshlets_in_view` for
-// every batch, in that order, with `plan` after each of them.
+// every batch, in that order, with `plan` after each of them. Meshlets that were hidden in the
+// last frame are left out. Once everything else is drawn, `hidden_in_view` finds those that
+// show now.
 import pecania::meshlets::bounds::MeshletBounds;
-import pecania::meshlets::cull::{in_view, meshlet_view, picks_meshlet, sees_meshlet, visits_node};
+import pecania::meshlets::cull::{
+    hides_meshlet_reversed, in_view, meshlet_view, picks_meshlet, sees_meshlet, visits_node,
+};
 import pecania::meshlets::layout::{Meshlet, MeshletGroup, MeshletNode};
-import package::drawing::{Batch, Item, Pair, Placed, TWO_SIDED};
+import package::drawing::{Batch, Item, NEW_DEPTH, Pair, Placed, SKIP_HIDDEN, TWO_SIDED};
 import package::scene::part_seed;
 import nibe_gpu::geom::plane::Plane;
 
@@ -18,9 +22,19 @@ struct Counts {
     visible: atomic<u32>,
     // Things that didn't fit in their lists. This stays zero unless the CPU's limits are wrong.
     missed: atomic<u32>,
+    // The arguments of a second draw call, for meshlets that turned out to show after all.
+    late_corners: u32,
+    late: atomic<u32>,
+    first_late_corner: u32,
+    first_late: u32,
+    // Meshlets left out at first.
+    hidden: atomic<u32>,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
-// Workgroups for `groups`, then for `meshlets`.
-struct Steps { groups: vec4u, meshlets: vec4u }
+// Workgroups for `groups_in_view`, `meshlets_in_view` and `hidden_in_view`.
+struct Steps { groups: vec4u, meshlets: vec4u, hidden: vec4u }
 
 @group(0) @binding(0) var<uniform> batch: Batch;
 @group(0) @binding(1) var<storage, read_write> counts: array<Counts>;
@@ -36,6 +50,11 @@ struct Steps { groups: vec4u, meshlets: vec4u }
 @group(0) @binding(8) var<storage, read> items: array<Item>;
 // The voxels' share of every part, from `share.wesl`.
 @group(0) @binding(9) var<storage, read> shares: array<u32>;
+// A placement and a meshlet, at the same places as in `visible`.
+@group(0) @binding(10) var<storage, read_write> hidden: array<vec2u>;
+// The farthest depth in each part of the image, from `pyramid.wesl`. It shows this
+// frame for batches with NEW_DEPTH and in `hidden_in_view`, and the last frame otherwise.
+@group(0) @binding(11) var pyramid: texture_2d<f32>;
 
 @group(1) @binding(2) var<storage, read> placements: array<mat4x4f>;
 @group(1) @binding(3) var<storage, read> groups: array<MeshletGroup>;
@@ -63,6 +82,9 @@ fn plan(@builtin(workgroup_id) id: vec3u) {
     steps[own.row].meshlets = rows(min(atomicLoad(&counts[own.row].found), own.most_found));
     counts[own.row].corners = own.corners;
     counts[own.row].instances = min(atomicLoad(&counts[own.row].visible), own.most_visible);
+    let hidden = min(atomicLoad(&counts[own.row].hidden), own.most_visible);
+    steps[own.row].hidden = rows((hidden + THREADS - 1u) / THREADS);
+    counts[own.row].late_corners = own.corners;
 }
 
 // Tests whether each placement is in view. One workgroup per item.
@@ -78,8 +100,9 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     let tag = (share << 16u) | (((seed ^ (seed >> 16u)) << 1u) & 65534u);
     let placement = item.first + thread;
     let view_from_mesh = pair.view_from_object * placements[placement];
-    var view = meshlet_view(view_from_mesh, pair.clip_from_view, pair.image, pair.near, pair.threshold);
-    if pair.shadow != 0u { view.frustum.planes[5] = Plane(vec3f(0.), 1.); }
+    let flat = batch.clip_from_view;
+    var view = meshlet_view(view_from_mesh, flat, batch.image, batch.near, pair.threshold);
+    if batch.shadow != 0u { view.frustum.planes[5] = Plane(vec3f(0.), 1.); }
 
     // The cone lets triangles face any way.
     let whole = MeshletBounds(batch.sphere, vec4f(0., 0., 0., 1.), batch.low, 0., batch.high);
@@ -90,10 +113,10 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
         return;
     }
     let turned = determinant(mat3x3f(view_from_mesh[0].xyz, view_from_mesh[1].xyz, view_from_mesh[2].xyz)) < 0.;
-    let flat = pair.clip_from_view;
     let flipped = flat[0].x * flat[1].y - flat[0].y * flat[1].x < 0.;
     placed[batch.first_placed + n] = Placed(
-        view, pair.clip_from_view * view_from_mesh, pair.object, placement, u32(turned != flipped), tag,
+        view, flat * view_from_mesh, pair.last_clip_from_object * placements[placement],
+        pair.object, placement, u32(turned != flipped), tag,
     );
 }
 
@@ -121,6 +144,9 @@ fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_
     if i >= min(atomicLoad(&counts[batch.row].found), batch.most_found) { return; }
     let own = found[batch.first_found + i];
     let view = placed[own.x].view;
+    // Look where the meshlets were when the pyramid was made.
+    var seen = placed[own.x].last_clip_from_mesh;
+    if (batch.flags & NEW_DEPTH) != 0u { seen = placed[own.x].clip_from_mesh; }
     let first = groups[own.y].first_meshlet;
     for (var k = thread; k < groups[own.y].meshlet_count; k += THREADS) {
         let m = first + k;
@@ -128,6 +154,16 @@ fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_
         if (batch.flags & TWO_SIDED) != 0u {
             if !in_view(view, bounds[m]) { continue; }
         } else if !sees_meshlet(view, bounds[m]) { continue; }
+        if (batch.flags & SKIP_HIDDEN) != 0u
+            && hides_meshlet_reversed(pyramid, seen, bounds[m], 0.) {
+            let n = atomicAdd(&counts[batch.row].hidden, 1u);
+            if n >= batch.most_visible {
+                atomicAdd(&counts[batch.row].missed, 1u);
+                continue;
+            }
+            hidden[batch.first_visible + n] = vec2u(own.x, m);
+            continue;
+        }
         let n = atomicAdd(&counts[batch.row].visible, 1u);
         if n >= batch.most_visible {
             atomicAdd(&counts[batch.row].missed, 1u);
@@ -135,4 +171,16 @@ fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_
         }
         visible[batch.first_visible + n] = vec2u(own.x, m);
     }
+}
+
+// Tests the meshlets that were left out, one per thread. Those that show replace the ones in
+// `visible`, which must have been drawn already.
+@compute @workgroup_size(THREADS)
+fn hidden_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
+    let i = (id.y * ROW + id.x) * THREADS + thread;
+    if i >= min(atomicLoad(&counts[batch.row].hidden), batch.most_visible) { return; }
+    let own = hidden[batch.first_visible + i];
+    if hides_meshlet_reversed(pyramid, placed[own.x].clip_from_mesh, bounds[own.y], 0.) { return; }
+    let n = atomicAdd(&counts[batch.row].late, 1u);
+    visible[batch.first_visible + n] = own;
 }

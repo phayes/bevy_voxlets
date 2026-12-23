@@ -5,7 +5,7 @@ use super::{
     voxels::{ModelVoxels, Reserved, binding_limit},
 };
 use anyhow::{Context, Result, ensure};
-use bevy::math::{Mat4, Vec3, Vec4};
+use bevy::math::{Mat4, Vec2, Vec3, Vec4};
 use bytemuck::{Pod, Zeroable};
 use std::sync::{
     Arc,
@@ -18,6 +18,10 @@ use wgpu::{self as w, util::DeviceExt};
 const TWO_SIDED: u32 = 1;
 const COLOR_MAP: u32 = 2;
 const NORMAL_MAP: u32 = 4;
+/// Leaves meshlets that other things hide for later.
+pub(super) const SKIP_HIDDEN: u32 = 8;
+/// The camera's depth already shows this frame when the batch starts.
+pub(super) const NEW_DEPTH: u32 = 16;
 /// Two words of Bevy's G-buffer that are the same for every surface: no glow, then
 /// reflectance, metal, occlusion and coat.
 pub(super) const SURFACE: [u32; 2] = [0, 0x00ff004d];
@@ -48,7 +52,11 @@ pub(super) struct Batch {
     pub surface: [u32; 2],
     pub sharpness: f32,
     pub phase: u32,
-    pub pad: [u32; 32],
+    pub clip_from_view: Mat4,
+    pub image: Vec2,
+    pub near: f32,
+    pub shadow: u32,
+    pub pad: [u32; 12],
 }
 const _: () = assert!(size_of::<Batch>() == 256);
 
@@ -57,8 +65,8 @@ pub(super) struct DrawMesh {
     /// The values that are the same in every frame.
     pub batch: Batch,
     pub kind: Kind,
-    /// Bindings for the three stages of choosing meshlets.
-    pub pick: [w::BindGroup; 3],
+    /// Bindings for the stages of choosing meshlets.
+    pub pick: [w::BindGroup; 4],
     pub draw: w::BindGroup,
 }
 
@@ -217,6 +225,7 @@ impl DrawMesh {
                 &pipelines.pick[2].mesh,
                 &[groups, (5, &buffers.meshlets), (6, &buffers.bounds)],
             ),
+            bind(&pipelines.pick[3].mesh, &[(6, &buffers.bounds)]),
         ];
 
         let texture = |id: Option<usize>| match id {

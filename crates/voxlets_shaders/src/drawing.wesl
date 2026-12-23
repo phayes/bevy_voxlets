@@ -4,6 +4,10 @@ import pecania::meshlets::cull::MeshletView;
 const TWO_SIDED: u32 = 1u;
 const COLOR_MAP: u32 = 2u;
 const NORMAL_MAP: u32 = 4u;
+// Leave meshlets that other things hide for later.
+const SKIP_HIDDEN: u32 = 8u;
+// The camera's depth already shows this frame when the batch starts.
+const NEW_DEPTH: u32 = 16u;
 
 // One mesh in one view, drawn with one call. The CPU gives it a range in each list that is
 // long enough for everything it could pick.
@@ -39,20 +43,23 @@ struct Batch {
     sharpness: f32,
     // The frame's pattern of samples in the camera. Shadows use zero.
     phase: u32,
-    pad: array<vec4u, 8>,
-}
-// An object in a view.
-struct Pair {
-    view_from_object: mat4x4f,
+    // The view.
     clip_from_view: mat4x4f,
     // The image's size in pixels.
     image: vec2f,
     near: f32,
+    // Keep what is between a light and its near plane, because it still casts a shadow.
+    shadow: u32,
+    pad: array<vec4u, 3>,
+}
+// An object in a view.
+struct Pair {
+    view_from_object: mat4x4f,
+    // From the object to the image in the last frame.
+    last_clip_from_object: mat4x4f,
     // The largest error to accept, in pixels.
     threshold: f32,
     object: u32,
-    // Keep what is between a light and its near plane, because it still casts a shadow.
-    shadow: u32,
     seed: u32,
     // The object's first row among the shares.
     first_share: u32,
@@ -65,6 +72,7 @@ struct Item { pair: u32, first: u32, count: u32, share: u32 }
 struct Placed {
     view: MeshletView,
     clip_from_mesh: mat4x4f,
+    last_clip_from_mesh: mat4x4f,
     object: u32,
     placement: u32,
     // Triangles appear to turn the other way.

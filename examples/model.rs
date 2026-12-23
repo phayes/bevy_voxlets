@@ -25,8 +25,8 @@ use bevy::{
     winit::WinitPlugin,
 };
 use bevy_voxlets::{
-    VoxletHandoffMode, VoxletModel, VoxletModelAsset, VoxletModelStats, VoxletsPlugin,
-    models::ModelFile,
+    SkipHiddenMeshlets, VoxletHandoffMode, VoxletModel, VoxletModelAsset, VoxletModelStats,
+    VoxletsPlugin, models::ModelFile,
 };
 use clap::Parser;
 use std::{
@@ -50,6 +50,9 @@ struct Args {
     /// How to draw parts that have both meshlets and voxels: auto, meshlets or voxels.
     #[arg(long, default_value = "auto", value_parser = ["auto", "meshlets", "voxels"])]
     mode: String,
+    /// Skip meshlets that other things hide.
+    #[arg(long)]
+    skip_hidden: bool,
     /// Save images to this directory and print GPU times, without opening a window.
     #[arg(long)]
     capture: Option<PathBuf>,
@@ -141,7 +144,11 @@ fn spawn(world: &mut World, file: ModelFile, args: &Args) {
         },
         Transform::from_xyz(-1., 1.5, 1.).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    world.spawn((
+    let mut camera = world.spawn_empty();
+    if args.skip_hidden {
+        camera.insert(SkipHiddenMeshlets);
+    }
+    camera.insert((
         Camera3d::default(),
         Hdr,
         Msaa::Off,

@@ -105,6 +105,9 @@ pub(super) fn chunks(placements: &[Mat4], first: u32, sphere: Vec4) -> Vec<Chunk
 pub(super) struct View {
     pub view_from_world: DMat4,
     pub clip_from_view: Mat4,
+    /// Both matrices for the last frame, if the view has one. They help to guess what is
+    /// hidden, and nothing goes missing if they are wrong.
+    pub last: Option<(DMat4, Mat4)>,
     /// In pixels.
     pub image: Vec2,
     pub shadow: bool,
@@ -124,6 +127,8 @@ pub(super) struct Object<'a> {
     pub center: Vec3,
     pub radius: f32,
     pub world: DMat4,
+    /// Where it was in the last frame.
+    pub previous: DMat4,
     pub shadows: bool,
     /// The largest error to accept, in pixels.
     pub error: f32,
@@ -140,12 +145,9 @@ pub(super) struct Object<'a> {
 #[repr(C)]
 pub(super) struct Pair {
     view_from_object: Mat4,
-    clip_from_view: Mat4,
-    image: Vec2,
-    near: f32,
+    last_clip_from_object: Mat4,
     threshold: f32,
     object: u32,
-    shadow: u32,
     seed: u32,
     first_share: u32,
 }
@@ -180,9 +182,22 @@ pub(super) struct Batch {
     pub most: Lengths,
 }
 
+/// How a view makes its image.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Projection {
+    pub clip_from_view: Mat4,
+    /// In pixels.
+    pub image: Vec2,
+    /// Distance to the near plane.
+    pub near: f32,
+    pub shadow: bool,
+}
+
 /// Everything to upload and draw for one frame.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Plan {
+    /// For each view, by its number in the frame.
+    pub views: BTreeMap<usize, Projection>,
     pub pairs: Vec<Pair>,
     pub items: Vec<Item>,
     /// Ordered by round, then by view.
@@ -333,6 +348,14 @@ impl Plan {
         let mut batches = vec![];
         for (v, view) in views {
             let lens = Lens::new(view);
+            let projection = Projection {
+                clip_from_view: view.clip_from_view,
+                image: view.image,
+                near: lens.near,
+                shadow: view.shadow,
+            };
+            plan.views.insert(v, projection);
+
             // What each mesh needs, with the pair and chunk it comes from.
             let mut meshes = BTreeMap::<_, Vec<Need>>::new();
             for (o, object) in objects.iter().enumerate() {
@@ -349,14 +372,14 @@ impl Plan {
                     need.split(pair, most, own);
                 });
                 if count > 0 {
+                    let last = view.last.map_or(Mat4::ZERO, |(view_from_world, clip)| {
+                        clip * (view_from_world * object.previous).as_mat4()
+                    });
                     plan.pairs.push(Pair {
                         view_from_object: view_from_object.as_mat4(),
-                        clip_from_view: view.clip_from_view,
-                        image: view.image,
-                        near: lens.near,
+                        last_clip_from_object: last,
                         threshold,
                         object: o as u32,
-                        shadow: view.shadow.into(),
                         seed: object.seed,
                         first_share: object.first_share,
                     });
@@ -585,6 +608,7 @@ mod tests {
         View {
             view_from_world: DMat4::IDENTITY,
             clip_from_view: clip,
+            last: None,
             image: Vec2::splat(1000.),
             shadow,
             error_scale: 1.,
@@ -606,6 +630,7 @@ mod tests {
             center: Vec3::ZERO,
             radius: 1e6,
             world: DMat4::IDENTITY,
+            previous: DMat4::IDENTITY,
             shadows: true,
             error: 1.,
             shares: &[0; 2],

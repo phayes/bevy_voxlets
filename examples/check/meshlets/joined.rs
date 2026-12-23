@@ -1,5 +1,6 @@
 //! Checks how combined models share pixels between meshlets and voxels.
 use super::*;
+use bevy::camera::Viewport;
 use std::ops::Range;
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
@@ -653,7 +654,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     fn bias(world: &mut World, bias: f32) {
         world.resource_mut::<VoxletSettings>().shadow_lod_bias = bias;
     }
-    let changes: [Change; 13] = [
+    let changes: [Change; 16] = [
         ("moved", true, |world, [a, ..]| {
             world.get_mut::<Transform>(a).unwrap().translation.x += 0.05;
         }),
@@ -662,6 +663,10 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         }),
         ("pattern", true, |world, [_, b, ..]| {
             model(world, b).seed = Some(77);
+        }),
+        ("only meshlets", true, |world, [a, b, ..]| {
+            model(world, a).mode = VoxletHandoffMode::Mesh;
+            model(world, b).mode = VoxletHandoffMode::Mesh;
         }),
         ("only voxels", true, |world, [a, b, ..]| {
             model(world, a).mode = VoxletHandoffMode::Voxels;
@@ -678,6 +683,17 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         ("back to automatic", true, |world, [a, b, ..]| {
             model(world, a).mode = VoxletHandoffMode::Auto;
             model(world, b).mode = VoxletHandoffMode::Auto;
+        }),
+        // The light's view stays the same, but the rocks turn into voxels a little sooner.
+        ("smaller image", true, |world, [.., camera]| {
+            let size = UVec2::splat(120);
+            world.get_mut::<Camera>(camera).unwrap().viewport = Some(Viewport {
+                physical_size: size,
+                ..default()
+            });
+        }),
+        ("whole image", true, |world, [.., camera]| {
+            world.get_mut::<Camera>(camera).unwrap().viewport = None;
         }),
         ("nearer camera", true, |world, [.., camera]| {
             world.get_mut::<Transform>(camera).unwrap().translation *= 0.97;

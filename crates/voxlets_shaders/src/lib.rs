@@ -38,6 +38,10 @@ pub const PICK: &str = include_str!(concat!(env!("OUT_DIR"), "/pick.wgsl"));
 /// Draws the meshlets that [`PICK`] chose.
 #[cfg(feature = "meshlets")]
 pub const MESHLETS: &str = include_str!(concat!(env!("OUT_DIR"), "/meshlets.wgsl"));
+/// Compute shader that makes the smaller copies of a depth buffer with which [`PICK`] finds
+/// hidden meshlets.
+#[cfg(feature = "meshlets")]
+pub const PYRAMID: &str = include_str!(concat!(env!("OUT_DIR"), "/pyramid.wgsl"));
 
 #[test]
 fn shaders_validate() {
@@ -46,6 +50,8 @@ fn shaders_validate() {
         PICK,
         #[cfg(feature = "meshlets")]
         MESHLETS,
+        #[cfg(feature = "meshlets")]
+        PYRAMID,
         TREE,
         SORT,
         FIELD,

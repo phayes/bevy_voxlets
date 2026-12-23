@@ -18,6 +18,7 @@ use bevy::{
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         camera::{MipBias, TemporalJitter},
+        extract_component::{ExtractComponent, ExtractComponentPlugin},
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         texture::ColorAttachment,
         view::{ExtractedView, ViewDepthStencilTexture, ViewUniformOffset, ViewUniforms},
@@ -32,12 +33,14 @@ use voxlets_model::{GpuModel, ModelBaker, ModelFile, ModelUpload};
 use wgpu as w;
 
 mod draw;
+mod hidden;
 mod model;
 mod plan;
 mod shadow;
 mod voxels;
 
 use draw::{ENTRIES, Frame, Lists, Pipelines, Pose, Report, Uploads};
+use hidden::Pyramid;
 use model::DrawModel;
 use plan::{Object, Plan, View};
 use shadow::Layer;
@@ -127,6 +130,20 @@ impl VoxletModel {
     }
 }
 
+/// Add this to a camera to skip meshlets that are hidden behind other things. The image stays
+/// the same.
+///
+/// This helps where solid things such as hills, buildings or rocks hide many models. Finding
+/// what is hidden takes a little time in every frame, about 0.3 ms at 1920×1080 on an Apple M1
+/// Max. Trees hide very little of each other, because of the gaps between their leaves, so a
+/// view of only trees is often faster without this.
+///
+/// Bevy's opaque meshes in the prepass and other [`VoxletModel`]s can hide meshlets. A plain
+/// [`Voxlet`](crate::Voxlet) can't.
+#[derive(Component, ExtractComponent, Clone, Copy, Debug, Default)]
+#[extract_app(RenderApp)]
+pub struct SkipHiddenMeshlets;
+
 /// Settings for every [`VoxletModel`].
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct VoxletModelSettings {
@@ -190,6 +207,14 @@ pub struct VoxletModelStats {
     /// don't count. With several cameras, these are for the one that reported last.
     pub camera_meshlets: u64,
     pub shadow_meshlets: u64,
+    /// Meshlets that the same camera skipped because something hides them.
+    /// Always zero without [`SkipHiddenMeshlets`].
+    pub hidden_meshlets: u64,
+    /// Those of `camera_meshlets` that seemed hidden at first and were drawn last. Many of
+    /// these mean that the view changes too fast for [`SkipHiddenMeshlets`] to save much.
+    pub late_meshlets: u64,
+    /// Memory used for finding hidden meshlets.
+    pub hidden_bytes: u64,
     /// Parts drawn as voxels by the same camera and by its shadows. A part that is changing
     /// counts as well.
     pub camera_voxels: u64,
@@ -261,7 +286,8 @@ struct Models {
 pub(crate) fn install(app: &mut App) {
     app.init_asset::<VoxletModelAsset>()
         .init_asset_loader::<Loader>()
-        .init_resource::<VoxletModelSettings>();
+        .init_resource::<VoxletModelSettings>()
+        .add_plugins(ExtractComponentPlugin::<SkipHiddenMeshlets>::default());
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         install_render(render);
     }
@@ -471,6 +497,8 @@ fn load(
     let mut next = VoxletModelStats {
         camera_meshlets: stats.camera_meshlets,
         shadow_meshlets: stats.shadow_meshlets,
+        hidden_meshlets: stats.hidden_meshlets,
+        late_meshlets: stats.late_meshlets,
         camera_voxels: stats.camera_voxels,
         shadow_voxels: stats.shadow_voxels,
         missed: stats.missed,
@@ -499,6 +527,8 @@ fn load(
         Ok(Some(totals)) => {
             [next.camera_meshlets, next.shadow_meshlets] = totals.meshlets;
             [next.camera_voxels, next.shadow_voxels] = totals.voxels;
+            next.hidden_meshlets = totals.hidden;
+            next.late_meshlets = totals.late;
             next.missed += totals.missed;
             false
         }
@@ -511,12 +541,18 @@ fn load(
     models.uploads.retain(|&view, _| views.contains(view));
     models.too_large.retain(|&view| views.contains(view));
     for uploads in models.uploads.values_mut() {
-        // Only cameras that draw models keep stored shadows.
+        // Only cameras that draw models keep stored shadows and depth.
         if !std::mem::take(&mut uploads.drawn) {
             uploads.shadows = default();
+            uploads.last = default();
         }
     }
     next.shadow_cache_bytes = models.shadow_bytes();
+    let pyramids = models
+        .uploads
+        .values()
+        .filter_map(|u| u.last.pyramid.as_ref());
+    next.hidden_bytes = pyramids.map(Pyramid::bytes).sum();
     let voxel_lists = models.uploads.values().map(|u| u.voxels.list_bytes());
     next.list_bytes = models.lists.bytes() + voxel_lists.sum::<u64>();
     *stats = next;
@@ -533,6 +569,7 @@ type CameraData = (
     &'static Msaa,
     Option<&'static MainPassResolutionOverride>,
     Option<&'static MipBias>,
+    Has<SkipHiddenMeshlets>,
 );
 
 /// Describes a view for choosing meshlets and voxels. `viewport` is the part of the image to
@@ -555,6 +592,7 @@ fn describe(
     let own = View {
         view_from_world: world_from_view.inverse(),
         clip_from_view,
+        last: None,
         image,
         shadow,
         error_scale: 1. / bias,
@@ -617,7 +655,7 @@ fn draw_models(
     mut ctx: RenderContext,
 ) {
     let id = camera.entity();
-    let (view, jitter, offset, depth, textures, last_offset, lights, msaa, resolution, bias) =
+    let (view, jitter, offset, depth, textures, last_offset, lights, msaa, resolution, bias, skip) =
         camera.into_inner();
     if *msaa != Msaa::Off || scene.objects.is_empty() {
         return;
@@ -679,7 +717,7 @@ fn draw_models(
     let mut all = vec![describe(view, viewport, jitter, false)];
     let shadow_maps = lights.iter();
     all.extend(shadow_maps.map(|(_, v, _)| describe(v, v.viewport, None, true)));
-    let (all, eyes): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+    let (mut all, eyes): (Vec<_>, Vec<_>) = all.into_iter().unzip();
     let shadow_maps = lights.iter().map(|(_, view, _)| *view);
     let ids = std::iter::once(view).chain(shadow_maps);
     let ids: Vec<_> = ids.map(|view| view.retained_view_entity).collect();
@@ -690,6 +728,17 @@ fn draw_models(
     let stored = others.map(|(_, uploads)| uploads.shadows.bytes()).sum();
     let uploads = models.uploads.entry(id).or_default();
     let lists = &mut models.lists;
+
+    // Find out what the camera saw in the last frame.
+    let last = &mut uploads.last;
+    let skip = skip && viewport.z > 0 && viewport.w > 0;
+    if last.pyramid.as_ref().map(Pyramid::viewport) != skip.then_some(viewport) {
+        *last = default();
+        last.pyramid = skip.then(|| Pyramid::new(device, &pipelines.hidden, viewport));
+    }
+    all[0].last = last.view;
+    let now_seen = (all[0].view_from_world, all[0].clip_from_view);
+
     let prepared = (|| {
         // Share the pixels first, because meshlets that are all voxels can be left out.
         let objects = placed.iter().map(|&(model, object)| voxels::Object {
@@ -727,6 +776,7 @@ fn draw_models(
                 center: ready[model].center,
                 radius: ready[model].radius,
                 world: object.world.as_dmat4(),
+                previous: object.previous.as_dmat4(),
                 shadows: object.shadows,
                 error: object.error,
                 shares,
@@ -767,7 +817,9 @@ fn draw_models(
         let drawn = |view: usize| !layers[view].as_ref().is_some_and(|l| l.ready);
 
         let most = ENTRIES.map(|bytes| (most / bytes).max(1));
-        let views = all.iter().enumerate().filter(|(v, _)| drawn(*v));
+        let mut views: Vec<_> = all.iter().enumerate().filter(|(v, _)| drawn(*v)).collect();
+        // The camera goes last, so that its lists stay until the voxels are drawn.
+        views.rotate_left(1);
         let plan = Plan::new(views, &objects, most);
         let meshlets = Frame::new(
             (device, &queue),
@@ -796,7 +848,11 @@ fn draw_models(
     };
     models.too_large.remove(&id);
     let voxel_draws = (0..all.len()).map(|v| voxels.draws(v)).sum::<usize>();
-    stats.draws += plan.batches.len() + voxel_draws;
+    let late_draws = match &meshlets {
+        Some(meshlets) if meshlets.skips() => plan.batches.iter().filter(|b| b.view == 0).count(),
+        _ => 0,
+    };
+    stats.draws += plan.batches.len() + late_draws + voxel_draws;
     stats.rounds += plan.rounds.len();
 
     let canvas = Canvas {
@@ -821,21 +877,30 @@ fn draw_models(
     for layer in layers.iter().flatten().filter(|l| !l.ready) {
         drop(layer.begin(encoder, w::LoadOp::Clear(0.)));
     }
+    // Remember what hides things, for this frame and the next. This reads the copy.
+    let see = |encoder: &mut w::CommandEncoder| {
+        if let Some(pyramid) = &uploads.last.pyramid {
+            pyramid.update(device, &pipelines.hidden, encoder, textures_depth);
+        }
+    };
+    let bindings = draw::bind_views(device, pipelines, now, before);
     if let Some(meshlets) = &meshlets {
-        let bindings = draw::bind_views(device, pipelines, now, before);
         meshlets.record(
-            device,
-            pipelines,
+            (device, pipelines),
             encoder,
             (&bindings, offsets),
             |e, view| canvas.begin(e, view),
+            |e| {
+                copy_depth(e);
+                see(e);
+            },
         );
         if plan.batches.iter().any(|b| b.view == 0) {
             copy_depth(encoder);
         }
     }
 
-    // Voxels go last, so that they can stop at the meshlets.
+    // Voxels go after meshlets, so that they can stop at them.
     let clip = scene.voxlets.opaque_depth_clipping;
     for view in 0..all.len() {
         if voxels.draws(view) == 0 {
@@ -851,6 +916,22 @@ fn draw_models(
         if view == 0 {
             copy_depth(encoder);
         }
+    }
+
+    // Now that everything else is there, draw the meshlets that turn out to show.
+    if let Some(meshlets) = meshlets.as_ref().filter(|m| m.skips()) {
+        see(encoder);
+        meshlets.record_hidden(
+            (device, pipelines),
+            encoder,
+            (&bindings, offsets),
+            |e, view| canvas.begin(e, view),
+        );
+        copy_depth(encoder);
+        uploads.last.view = Some(now_seen);
+    } else {
+        // Without a new copy of the depth, there is nothing to compare with.
+        uploads.last.view = None;
     }
 
     // Add the stored shadows to Bevy's.

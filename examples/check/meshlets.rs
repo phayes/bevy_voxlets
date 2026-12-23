@@ -11,11 +11,15 @@ use bevy::{
         renderer::RenderQueue,
     },
 };
-use bevy_voxlets::models::{
-    self, GpuModel, ModelBaker, ModelConfig, ModelFile, ModelPlan, Placement, Scene, Surface,
+use bevy_voxlets::{
+    SkipHiddenMeshlets,
+    models::{
+        self, GpuModel, ModelBaker, ModelConfig, ModelFile, ModelPlan, Placement, Scene, Surface,
+    },
 };
 use std::time::{Duration, Instant};
 
+mod hidden;
 mod joined;
 
 type Pixels = Vec<[u32; 16]>;
@@ -574,8 +578,10 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
         let projection = camera.get::<Projection>().unwrap().clone();
         (projection, *camera.get::<Transform>().unwrap())
     };
-    // Fit the shadow map closely around what the camera sees.
+    // Skipping hidden meshlets must not change anything below.
     let world = app.world_mut();
+    world.entity_mut(camera).insert(SkipHiddenMeshlets);
+    // Fit the shadow map closely around what the camera sees.
     let mut lights = world.query::<&mut CascadeShadowConfig>();
     let mut light = lights.single_mut(world)?;
     let cascades = CascadeShadowConfigBuilder {
@@ -637,13 +643,14 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     crowd(&mut check, &baker)?;
     casters(&mut check, &baker)?;
     joined::verify(&mut check, &baker)?;
+    hidden::verify(&mut check, &baker)?;
     lifecycle(&mut check, &baker)?;
 
     let stats = check.stats();
     ensure!(stats.missed == 0, "meshlets went missing {stats:?}");
     app.world_mut()
         .entity_mut(camera)
-        .remove::<(TemporalJitter, MipBias)>()
+        .remove::<(TemporalJitter, MipBias, SkipHiddenMeshlets)>()
         .insert(saved);
     let mut lights = app.world_mut().query::<&mut CascadeShadowConfig>();
     *lights.single_mut(app.world_mut())? = old_cascades;
@@ -657,38 +664,69 @@ fn counts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let model = rock(24, true).bake(baker)?;
     let hierarchy = model.lods[0].meshlets.hierarchy.clone();
     let asset = check.add(model);
-    check.look(&shots()[0]);
     let entity = check.app.world_mut().spawn(VoxletModel::new(asset)).id();
-    check.wait()?;
-    let mut seen = vec![];
-    for pixels in [0., 0.03, 0.1, 0.4, 1.5, 6., 1000., f32::INFINITY] {
-        let world = check.app.world_mut();
-        world.get_mut::<VoxletModel>(entity).unwrap().pixel_error = pixels;
-        for _ in 0..3 {
-            check.app.update();
-            check.read()?;
+
+    // Close enough for some groups' spheres to reach past the near plane.
+    let (fov, near) = (1.2, 0.3);
+    let close = Shot {
+        name: "close",
+        projection: Projection::Perspective(PerspectiveProjection {
+            fov,
+            near,
+            ..default()
+        }),
+        camera: Transform::from_xyz(0., 0., 1.).looking_at(Vec3::ZERO, Vec3::Y),
+        ..shots().remove(1)
+    };
+    let eye = close.camera.translation;
+    for (shot, perspective) in [(shots().remove(0), false), (close, true)] {
+        check.look(&shot);
+        check.wait()?;
+        let mut seen = vec![];
+        for pixels in [0., 0.03, 0.1, 0.4, 1.5, 6., 1000., f32::INFINITY] {
+            let world = check.app.world_mut();
+            world.get_mut::<VoxletModel>(entity).unwrap().pixel_error = pixels;
+            for _ in 0..3 {
+                check.app.update();
+                check.read()?;
+            }
+            let fine = |g: u32| {
+                let Some(group) = hierarchy.groups.get(g as usize) else {
+                    return true;
+                };
+                // Pixels per unit at the nearest point of the group.
+                let mut scale = SIDE as f32;
+                if perspective {
+                    let [x, y, z, radius] = group.sphere;
+                    let apart = eye.distance(Vec3::new(x, y, z)) - radius;
+                    scale *= 0.5 / (0.5 * fov).tan() / apart.max(near);
+                }
+                group.error < 1e30 && group.error * scale <= pixels
+            };
+            let meshlets = hierarchy.meshlets.iter();
+            let expected = meshlets
+                .filter(|m| fine(m.source) && !fine(m.group))
+                .count() as u64;
+            let stats = check.stats();
+            // The near side hides some of the far side.
+            ensure!(
+                stats.camera_meshlets + stats.hidden_meshlets == expected && stats.missed == 0,
+                "{}: picked the wrong meshlets at {pixels} pixels, expected {expected} {stats:?}",
+                shot.name
+            );
+            seen.push(expected);
         }
-        let fine = |g: u32| {
-            let error = hierarchy.groups.get(g as usize).map_or(0., |g| g.error);
-            error < 1e30 && error * SIDE as f32 <= pixels
-        };
-        let meshlets = hierarchy.meshlets.iter();
-        let expected = meshlets
-            .filter(|m| fine(m.source) && !fine(m.group))
-            .count() as u64;
-        let stats = check.stats();
         ensure!(
-            stats.camera_meshlets == expected && stats.missed == 0,
-            "picked the wrong meshlets at {pixels} pixels, expected {expected} {stats:?}"
+            seen.is_sorted_by(|a, b| a >= b) && seen[0] > 20 * seen[6],
+            "{}: detail hardly changed {seen:?}",
+            shot.name
         );
-        seen.push(expected);
+        println!(
+            "The GPU picks the same meshlets as testing every one, {}: {seen:?}.",
+            shot.name
+        );
     }
-    ensure!(
-        seen.is_sorted_by(|a, b| a >= b) && seen[0] > 20 * seen[6],
-        "detail hardly changed {seen:?}"
-    );
     check.app.world_mut().despawn(entity);
-    println!("The GPU picks the same meshlets as testing every one: {seen:?}.");
     Ok(())
 }
 
