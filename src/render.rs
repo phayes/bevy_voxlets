@@ -2,6 +2,7 @@
 use crate::prepare::{Batch, Cache, Layout};
 use bevy::{
     app::SubApp,
+    camera::MainPassResolutionOverride,
     core_pipeline::{
         Core3d, Core3dSystems as S,
         core_3d::CORE_3D_DEPTH_FORMAT,
@@ -14,6 +15,7 @@ use bevy::{
             PreviousViewUniforms, ViewPrepassTextures,
         },
     },
+    math::{UVec2, UVec4, Vec4Swizzles},
     pbr::{LATE_SHADOW_PASS, ShadowView, ViewLightEntities, per_view_shadow_pass},
     prelude::{
         Commands, Entity, IntoScheduleConfigs, Msaa, Query, Res, Resource, SystemSet, default,
@@ -26,6 +28,9 @@ use bevy::{
 };
 use std::sync::OnceLock;
 use wgpu::{self as w, TextureFormat as F};
+
+/// Bytes to bind of Bevy's view, which covers everything that the shaders read.
+pub(crate) const VIEW: u64 = 512;
 
 /// Draws voxels. Meshlets go first, so that voxels can stop at them.
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
@@ -59,7 +64,7 @@ struct Pipelines {
     indexed: [OnceLock<w::ShaderModule>; 2],
     counted: bool,
     bin: OnceLock<[w::ComputePipeline; 2]>,
-    composite: OnceLock<w::RenderPipeline>,
+    composite: Composite,
 }
 fn init(mut commands: Commands, d: Res<RenderDevice>) {
     let dev = d.wgpu_device();
@@ -294,10 +299,14 @@ struct Draw<'a> {
     pipelines: &'a Pipelines,
     counters: Option<&'a VoxletWorkProbe>,
 }
-impl Draw<'_> {
-    fn composite(&self, pass: &mut w::RenderPass, layer: &w::TextureView, view: &ExtractedView) {
-        let dev = self.device;
-        let pipeline = self.pipelines.composite.get_or_init(|| {
+/// Adds a stored shadow layer to a shadow map.
+#[derive(Default)]
+pub(crate) struct Composite(OnceLock<w::RenderPipeline>);
+
+impl Composite {
+    /// Compiles the pipeline if it isn't ready. Otherwise the first `draw` compiles it.
+    pub fn warm(&self, dev: &w::Device) -> &w::RenderPipeline {
+        self.0.get_or_init(|| {
             let shader = dev.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("Voxlets shadow composition"),
                 source: w::ShaderSource::Wgsl(voxlets_shaders::COMPOSITE.into()),
@@ -329,7 +338,19 @@ impl Draw<'_> {
                 multiview_mask: None,
                 cache: None,
             })
-        });
+        })
+    }
+
+    /// `layer` is as large as the shadow map, whose `size` is in pixels. Texels that hold
+    /// nothing leave the map as it was.
+    pub fn draw(
+        &self,
+        dev: &w::Device,
+        pass: &mut w::RenderPass,
+        layer: &w::TextureView,
+        size: UVec2,
+    ) {
+        let pipeline = self.warm(dev);
         let group = dev.create_bind_group(&w::BindGroupDescriptor {
             label: Some("Voxlets shadow composition"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -338,19 +359,14 @@ impl Draw<'_> {
                 resource: w::BindingResource::TextureView(layer),
             }],
         });
-        pass.set_viewport(
-            0.,
-            0.,
-            view.viewport.z as f32,
-            view.viewport.w as f32,
-            0.,
-            1.,
-        );
+        pass.set_viewport(0., 0., size.x as f32, size.y as f32, 0., 1.);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
     }
+}
 
+impl Draw<'_> {
     fn bin_instances(
         &self,
         e: &mut w::CommandEncoder,
@@ -383,7 +399,7 @@ impl Draw<'_> {
                 entries: &[
                     w::BindGroupEntry {
                         binding: 0,
-                        resource: uniform(self.views, offset, 496),
+                        resource: uniform(self.views, offset, VIEW),
                     },
                     w::BindGroupEntry {
                         binding: 2,
@@ -442,7 +458,7 @@ impl Draw<'_> {
             entries: &[
                 w::BindGroupEntry {
                     binding: 0,
-                    resource: uniform(self.views, offset, 496),
+                    resource: uniform(self.views, offset, VIEW),
                 },
                 w::BindGroupEntry {
                     binding: 2,
@@ -492,11 +508,11 @@ impl Draw<'_> {
         &self,
         pass: &mut w::RenderPass,
         items: &[Batch],
-        view: &ExtractedView,
+        viewport: UVec4,
         offset: u32,
         camera: Option<CameraBindings>,
     ) {
-        let [x, y, width, height] = view.viewport.to_array().map(|v| v as f32);
+        let [x, y, width, height] = viewport.to_array().map(|v| v as f32);
         pass.set_viewport(x, y, width, height, 0., 1.);
         for item in items {
             let depth = camera.as_ref().and_then(|c| c.depth);
@@ -520,7 +536,7 @@ impl Draw<'_> {
             let mut entries = vec![
                 w::BindGroupEntry {
                     binding: 0,
-                    resource: uniform(self.views, offset, 496),
+                    resource: uniform(self.views, offset, VIEW),
                 },
                 w::BindGroupEntry {
                     binding: 2,
@@ -633,6 +649,7 @@ type CameraData = (
     Option<&'static PreviousViewUniformOffset>,
     Option<&'static ViewLightEntities>,
     &'static Msaa,
+    Option<&'static MainPassResolutionOverride>,
 );
 fn draw(
     camera: ViewQuery<CameraData>,
@@ -641,10 +658,11 @@ fn draw(
     mut ctx: RenderContext,
 ) {
     let id: Entity = camera.entity();
-    let (view, off, depth, pre, prev, lights, msaa) = camera.into_inner();
+    let (view, off, depth, pre, prev, lights, msaa, resolution) = camera.into_inner();
     if *msaa != Msaa::Off {
         return;
     }
+    let viewport = view.main_pass_viewport(resolution);
     let (Some(pre), Some(prev)) = (pre, prev) else {
         return;
     };
@@ -724,7 +742,7 @@ fn draw(
                     }),
                     ..default()
                 });
-                state.batches(&mut pass, items, light_view, offset.offset, None);
+                state.batches(&mut pass, items, light_view.viewport, offset.offset, None);
                 drop(pass);
                 layer.recorded();
             }
@@ -739,7 +757,9 @@ fn draw(
             });
             let [x, y, width, height] = layer.scissor;
             pass.set_scissor_rect(x, y, width, height);
-            state.composite(&mut pass, &layer.depth, light_view);
+            let size = light_view.viewport.zw();
+            let composite = &state.pipelines.composite;
+            composite.draw(state.device, &mut pass, &layer.depth, size);
         } else if let Some(items) = items {
             state.prepare_view(e, offset.offset, items, mask);
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
@@ -751,7 +771,7 @@ fn draw(
                 ),
                 ..default()
             });
-            state.batches(&mut pass, items, light_view, offset.offset, None);
+            state.batches(&mut pass, items, light_view.viewport, offset.offset, None);
         }
     }
     let Some(items) = cache.draws.get(&id) else {
@@ -795,7 +815,7 @@ fn draw(
             ..default()
         });
         bindings.pass = CameraPass::Visibility;
-        state.batches(&mut pass, items, view, off.offset, Some(bindings));
+        state.batches(&mut pass, items, viewport, off.offset, Some(bindings));
         bindings.pass = CameraPass::Resolve(target);
         bindings.depth = None;
     }
@@ -814,7 +834,7 @@ fn draw(
             depth_stencil_attachment: (!resolve).then(|| depth.get_attachment(w::StoreOp::Store)),
             ..default()
         });
-        state.batches(&mut pass, items, view, off.offset, Some(bindings));
+        state.batches(&mut pass, items, viewport, off.offset, Some(bindings));
     }
     if let Some(p) = probe {
         p.boundary(state.device, e, pre, 6);

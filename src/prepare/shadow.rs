@@ -103,7 +103,7 @@ impl Shadows {
             return;
         }
         let mut available = LIMIT;
-        for (id, v, shadow, jitter) in views {
+        for (id, v, shadow, jitter, _) in views {
             if !shadow || jitter || v.viewport.xy() != UVec2::ZERO {
                 continue;
             }

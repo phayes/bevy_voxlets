@@ -2,7 +2,9 @@
 use super::{
     model::{Batch, DrawModel},
     plan::{Item, Lengths, Pair, Plan},
+    voxels::{self, binding_limit},
 };
+use crate::render::VIEW;
 use anyhow::{Result, ensure};
 use bevy::{
     core_pipeline::{
@@ -26,22 +28,24 @@ use wgpu::{self as w, BufferUsages as U};
 const ROW: u64 = 32;
 /// Bytes in each entry of the lists: placements in view, groups and meshlets.
 pub(super) const ENTRIES: Lengths = [256, 8, 8];
-/// Bytes that the shaders read of Bevy's view and previous view.
-const VIEW: u64 = 496;
-const PREVIOUS: u64 = 192;
+/// Bytes to bind of Bevy's last view.
+pub(super) const PREVIOUS: u64 = 192;
 
 /// What a mesh needs from its pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Kind {
-    pub holes: bool,
-    pub two_sided: bool,
+    holes: bool,
+    two_sided: bool,
+    /// Whether some copies can share pixels with voxels.
+    fades: bool,
 }
 
-impl From<&Material> for Kind {
-    fn from(material: &Material) -> Self {
+impl Kind {
+    pub fn new(material: &Material, fades: bool) -> Self {
         Self {
             holes: material.cutoff.is_some(),
             two_sided: material.double_sided,
+            fades,
         }
     }
 }
@@ -58,7 +62,7 @@ pub(super) struct Pipelines {
     plan: Stage,
     shader: w::ShaderModule,
     /// For a camera and for shadows, in the order of [`Kind`]'s fields.
-    draw: [[OnceLock<w::RenderPipeline>; 4]; 2],
+    draw: [[OnceLock<w::RenderPipeline>; 8]; 2],
     frame: w::BindGroupLayout,
     pub mesh: w::BindGroupLayout,
     views: w::BindGroupLayout,
@@ -66,9 +70,10 @@ pub(super) struct Pipelines {
     unclipped: bool,
     /// Stands in for textures that a material doesn't have.
     pub blank: w::TextureView,
+    pub voxels: voxels::Pipelines,
 }
 
-fn buffer_entry(
+pub(super) fn buffer_entry(
     binding: u32,
     visibility: w::ShaderStages,
     ty: w::BufferBindingType,
@@ -86,8 +91,8 @@ fn buffer_entry(
     }
 }
 
-const READ: w::BufferBindingType = w::BufferBindingType::Storage { read_only: true };
-const WRITE: w::BufferBindingType = w::BufferBindingType::Storage { read_only: false };
+pub(super) const READ: w::BufferBindingType = w::BufferBindingType::Storage { read_only: true };
+pub(super) const WRITE: w::BufferBindingType = w::BufferBindingType::Storage { read_only: false };
 
 impl Pipelines {
     pub fn new(device: &w::Device) -> Self {
@@ -138,7 +143,7 @@ impl Pipelines {
         let stages = [
             stage(
                 "places",
-                &[(1, WRITE), (2, WRITE), (7, READ), (8, READ)],
+                &[(1, WRITE), (2, WRITE), (7, READ), (8, READ), (9, READ)],
                 &[2],
             ),
             stage(
@@ -209,21 +214,25 @@ impl Pipelines {
             views: layout(&[uniform(0, VIEW), uniform(1, PREVIOUS)]),
             unclipped: device.features().contains(w::Features::DEPTH_CLIP_CONTROL),
             blank: blank.create_view(&Default::default()),
+            voxels: voxels::Pipelines::new(device),
         }
     }
 
-    /// Compiles everything that a model's materials need, so that drawing doesn't have to.
-    pub fn warm(&self, device: &w::Device, materials: &[Material]) {
-        for material in materials {
+    /// Compiles everything that a model's meshes need, so that drawing doesn't have to.
+    pub fn warm(&self, device: &w::Device, model: &DrawModel) {
+        for mesh in &model.meshes {
             for shadow in [false, true] {
-                self.draw(device, shadow, material.into());
+                for fades in [false, mesh.kind.fades] {
+                    self.draw(device, shadow, Kind { fades, ..mesh.kind });
+                }
             }
         }
     }
 
     /// Returns the pipeline that draws a kind of mesh, compiling it the first time.
     fn draw(&self, device: &w::Device, shadow: bool, kind: Kind) -> &w::RenderPipeline {
-        let slot = 2 * usize::from(kind.holes) + usize::from(kind.two_sided);
+        let bits = [kind.two_sided, kind.holes, kind.fades].map(usize::from);
+        let slot = bits[0] + 2 * bits[1] + 4 * bits[2];
         self.draw[usize::from(shadow)][slot].get_or_init(|| {
             let camera = [Some(&self.frame), Some(&self.mesh), Some(&self.views)];
             let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
@@ -239,13 +248,14 @@ impl Pipelines {
             ];
             let targets = formats.map(|format| Some(w::ColorTargetState::from(format)));
             let clamped = shadow && !self.unclipped;
-            let fragment = match (shadow, clamped, kind.holes) {
+            let fragment = match (shadow, clamped, kind.holes || kind.fades) {
                 (false, _, true) => Some("camera_holes"),
                 (false, _, false) => Some("camera"),
                 (true, true, _) => Some("shadow_depth"),
                 (true, false, true) => Some("shadow_holes"),
                 (true, false, false) => None,
             };
+            let constants = [("1", f64::from(u8::from(kind.fades)))];
             let vertex = match (shadow, clamped) {
                 (false, _) => "camera_corner",
                 (true, false) => "shadow_corner",
@@ -264,7 +274,10 @@ impl Pipelines {
                 fragment: fragment.map(|entry| w::FragmentState {
                     module: &self.shader,
                     entry_point: Some(entry),
-                    compilation_options: Default::default(),
+                    compilation_options: w::PipelineCompilationOptions {
+                        constants: &constants,
+                        ..Default::default()
+                    },
                     targets: if shadow { &[] } else { &targets },
                 }),
                 primitive: w::PrimitiveState {
@@ -288,11 +301,8 @@ impl Pipelines {
 }
 
 /// Returns the largest buffer that a shader can use, or an error if `bytes` is more.
-fn check(device: &w::Device, bytes: u64) -> Result<u64> {
-    let limits = device.limits();
-    let most = limits
-        .max_storage_buffer_binding_size
-        .min(limits.max_buffer_size);
+pub(super) fn check(device: &w::Device, bytes: u64) -> Result<u64> {
+    let most = binding_limit(device);
     ensure!(
         bytes <= most,
         "a list of what to draw needs {bytes} bytes, but this device allows {most}"
@@ -302,11 +312,16 @@ fn check(device: &w::Device, bytes: u64) -> Result<u64> {
 
 /// A buffer that is replaced by a larger one when it's too small.
 #[derive(Default)]
-struct Growing(Option<w::Buffer>);
+pub(super) struct Growing(Option<w::Buffer>);
 
 impl Growing {
+    /// Bytes on the GPU.
+    pub fn size(&self) -> u64 {
+        self.0.as_ref().map_or(0, w::Buffer::size)
+    }
+
     /// Returns an error if the device can't use a buffer this large.
-    fn fit(&mut self, device: &w::Device, bytes: u64, usage: U) -> Result<w::Buffer> {
+    pub fn fit(&mut self, device: &w::Device, bytes: u64, usage: U) -> Result<w::Buffer> {
         if let Some(buffer) = self.0.as_ref().filter(|b| b.size() >= bytes) {
             return Ok(buffer.clone());
         }
@@ -330,8 +345,7 @@ pub(super) struct Lists([Growing; 3]);
 impl Lists {
     /// Bytes on the GPU.
     pub fn bytes(&self) -> u64 {
-        let buffers = self.0.iter().filter_map(|b| b.0.as_ref());
-        buffers.map(w::Buffer::size).sum()
+        self.0.iter().map(Growing::size).sum()
     }
 }
 
@@ -352,6 +366,10 @@ pub(super) struct Uploads {
     poses: Growing,
     counts: Growing,
     steps: Growing,
+    pub voxels: voxels::Uploads,
+    pub shadows: super::shadow::Shadows,
+    /// Whether the camera drew models since the last check.
+    pub drawn: bool,
 }
 
 /// One draw call.
@@ -359,6 +377,7 @@ struct Draw {
     model: Arc<DrawModel>,
     mesh: usize,
     view: usize,
+    fades: bool,
     /// Rows of `items` to test.
     items: u32,
 }
@@ -379,7 +398,8 @@ pub(super) struct Frame {
 impl Frame {
     /// Uploads a plan. Returns `None` if there is nothing to draw, and an error if there is
     /// more than the device can hold. `models` are the ones that the plan's numbers refer
-    /// to. `sharpness` is added to the texture levels that the camera chooses.
+    /// to. `shares` holds the voxels' share of every part. `sharpness` is added to the
+    /// texture levels that the camera chooses, and `phase` is its pattern of samples.
     pub fn new(
         (device, queue): (&w::Device, &w::Queue),
         pipelines: &Pipelines,
@@ -387,7 +407,7 @@ impl Frame {
         plan: &Plan,
         models: &[Arc<DrawModel>],
         poses: &[Pose],
-        sharpness: f32,
+        (shares, sharpness, phase): (&w::Buffer, f32, u32),
     ) -> Result<Option<Self>> {
         if plan.batches.is_empty() {
             return Ok(None);
@@ -412,6 +432,7 @@ impl Frame {
                     row: i as u32,
                     together: round.len() as u32,
                     sharpness,
+                    phase,
                     ..models[own.model].meshes[own.mesh].batch
                 });
             }
@@ -457,7 +478,10 @@ impl Frame {
         let [first, second, third] = &pipelines.pick;
         Ok(Some(Self {
             pick: [
-                bind(&first.frame, &[own[0], own[1], (7, &pairs), (8, &items)]),
+                bind(
+                    &first.frame,
+                    &[own[0], own[1], (7, &pairs), (8, &items), (9, shares)],
+                ),
                 bind(&second.frame, &own[..3]),
                 bind(&third.frame, &own),
             ],
@@ -478,6 +502,7 @@ impl Frame {
                     model: models[b.model].clone(),
                     mesh: b.mesh,
                     view: b.view,
+                    fades: b.fades,
                     items: b.items.len() as u32,
                 })
                 .collect(),
@@ -487,16 +512,15 @@ impl Frame {
         }))
     }
 
-    /// Records everything. `target` starts a render pass for a view and returns it with the
-    /// part of the image to draw to. A view gets one in every round that draws to it.
-    /// `views` binds the camera's own view.
+    /// Records everything. `target` starts a render pass for a view. A view gets one in every
+    /// round that draws to it. `views` binds the camera's own view.
     pub fn record(
         &self,
         device: &w::Device,
         pipelines: &Pipelines,
         encoder: &mut w::CommandEncoder,
         views: (&w::BindGroup, [u32; 2]),
-        mut target: impl for<'e> FnMut(&'e mut w::CommandEncoder, usize) -> (w::RenderPass<'e>, UVec4),
+        target: impl for<'e> Fn(&'e mut w::CommandEncoder, usize) -> w::RenderPass<'e>,
     ) {
         encoder.clear_buffer(&self.counts, 0, None);
         for round in &self.rounds {
@@ -506,16 +530,16 @@ impl Frame {
                 let first = start;
                 start += own.len();
                 let view = own[0].view;
-                let (mut pass, viewport) = target(encoder, view);
-                let [x, y, width, height] = viewport.to_array().map(|v| v as f32);
-                pass.set_viewport(x, y, width, height, 0., 1.);
+                let mut pass = target(encoder, view);
                 let shadow = view > 0;
                 if !shadow {
                     pass.set_bind_group(2, views.0, &views.1);
                 }
                 for (i, draw) in (first..).zip(own) {
                     let mesh = &draw.model.meshes[draw.mesh];
-                    pass.set_pipeline(pipelines.draw(device, shadow, mesh.kind));
+                    let fades = draw.fades;
+                    let kind = Kind { fades, ..mesh.kind };
+                    pass.set_pipeline(pipelines.draw(device, shadow, kind));
                     pass.set_bind_group(0, &self.draw, &[offset(i)]);
                     pass.set_bind_group(1, &mesh.draw, &[]);
                     pass.draw_indirect(&self.counts, ROW * i as u64);
@@ -550,18 +574,18 @@ impl Frame {
             pass.dispatch_workgroups(round.len() as u32, 1, 1);
         }
     }
+}
 
-    /// Records copying the results back to the CPU.
-    pub fn report(&self, device: &w::Device, encoder: &mut w::CommandEncoder) -> Report {
-        let bytes = ROW * self.draws.len() as u64;
-        let read = Readback::record_with(device, encoder, bytes, |encoder, staging| {
-            encoder.copy_buffer_to_buffer(&self.counts, 0, staging, 0, bytes);
-        });
-        Report {
-            read,
-            shadows: self.draws.iter().map(|d| d.view > 0).collect(),
-        }
-    }
+/// Starts a render pass that draws to part of an image.
+pub(super) fn begin<'e>(
+    encoder: &'e mut w::CommandEncoder,
+    pass: &w::RenderPassDescriptor,
+    viewport: UVec4,
+) -> w::RenderPass<'e> {
+    let mut pass = encoder.begin_render_pass(pass);
+    let [x, y, width, height] = viewport.to_array().map(|v| v as f32);
+    pass.set_viewport(x, y, width, height, 0., 1.);
+    pass
 }
 
 fn offset(batch: usize) -> u32 {
@@ -577,7 +601,7 @@ pub(super) fn whole<'a>(&(binding, buffer): &(u32, &'a w::Buffer)) -> w::BindGro
 }
 
 /// Binds the first `size` bytes of a buffer, for use with a dynamic offset.
-fn range(buffer: &w::Buffer, size: u64) -> w::BindingResource<'_> {
+pub(super) fn range(buffer: &w::Buffer, size: u64) -> w::BindingResource<'_> {
     w::BindingResource::Buffer(w::BufferBinding {
         buffer,
         offset: 0,
@@ -608,37 +632,70 @@ pub(super) fn bind_views(
     })
 }
 
-/// How many meshlets a frame drew, on its way back to the CPU.
+/// What a frame drew, on its way back to the CPU.
 pub(super) struct Report {
     read: Readback,
-    shadows: Vec<bool>,
+    /// Whether each batch of meshlets is for a shadow.
+    meshlets: Vec<bool>,
+    /// The row of each draw call for voxels, and whether it is for a shadow.
+    voxels: Vec<(usize, bool)>,
 }
 
-/// Totals over a frame.
+/// Totals over a frame, for the camera and for shadows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Totals {
-    pub camera: u64,
-    pub shadows: u64,
+    pub meshlets: [u64; 2],
+    pub voxels: [u64; 2],
     /// Things that didn't fit in the lists.
     pub missed: u64,
 }
 
 impl Report {
+    /// Records copying the results back to the CPU. Returns `None` if the device can't make a
+    /// buffer that holds them all.
+    pub fn record(
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        meshlets: Option<&Frame>,
+        voxels: &voxels::Frame,
+    ) -> Option<Self> {
+        let draws = meshlets.map_or(&[][..], |f| &f.draws);
+        let first = ROW * draws.len() as u64;
+        let (counts, rest) = voxels.counts();
+        // A buffer can't be empty.
+        let bytes = (first + rest).max(4);
+        if bytes > device.limits().max_buffer_size {
+            return None;
+        }
+        let read = Readback::record_with(device, encoder, bytes, |encoder, staging| {
+            if let Some(meshlets) = meshlets {
+                encoder.copy_buffer_to_buffer(&meshlets.counts, 0, staging, 0, first);
+            }
+            if rest > 0 {
+                encoder.copy_buffer_to_buffer(counts, 0, staging, first, rest);
+            }
+        });
+        Some(Self {
+            read,
+            meshlets: draws.iter().map(|d| d.view > 0).collect(),
+            voxels: voxels.rows(),
+        })
+    }
+
     /// Returns `None` until the numbers arrive.
     pub fn take(&mut self) -> anyhow::Result<Option<Totals>> {
-        let Some(rows) = self.read.take::<[u32; 8]>()? else {
+        let Some(words) = self.read.take::<u32>()? else {
             return Ok(None);
         };
+        let (rows, rest) = words.split_at(ROW as usize / 4 * self.meshlets.len());
         let mut totals = Totals::default();
-        for (row, &shadow) in rows.iter().zip(&self.shadows) {
-            let [_, instances, .., missed] = row;
-            let own = if shadow {
-                &mut totals.shadows
-            } else {
-                &mut totals.camera
-            };
-            *own += u64::from(*instances);
-            totals.missed += u64::from(*missed);
+        for (row, &shadow) in rows.as_chunks::<8>().0.iter().zip(&self.meshlets) {
+            let [_, instances, .., missed] = *row;
+            totals.meshlets[usize::from(shadow)] += u64::from(instances);
+            totals.missed += u64::from(missed);
+        }
+        for &(row, shadow) in &self.voxels {
+            totals.voxels[usize::from(shadow)] += u64::from(rest[4 * row + 1]);
         }
         Ok(Some(totals))
     }

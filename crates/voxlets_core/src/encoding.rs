@@ -120,6 +120,14 @@ impl Profile {
         }
     }
 
+    /// Forgets the finest levels, for a field stored without them. Pass how many to leave out.
+    /// Level 0 is then the finest one that is left.
+    pub fn without_finest(mut self, levels: usize) -> Self {
+        self.nonempty.drain(..levels);
+        self.occupied.drain(..levels);
+        self
+    }
+
     /// Outermost occupied cell faces in bake coordinates, before encoding.
     /// Parent substitutions still need the full region's conservative bound.
     pub fn occupied_bounds(&self, level: usize) -> Option<(Vec3, Vec3)> {

@@ -2,10 +2,15 @@
 use super::{
     draw::{ENTRIES, Kind, Pipelines, whole},
     plan::{Section, chunks},
+    voxels::{ModelVoxels, Reserved, binding_limit},
 };
 use anyhow::{Context, Result, ensure};
 use bevy::math::{Mat4, Vec3, Vec4};
 use bytemuck::{Pod, Zeroable};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use voxlets_bake::Wrap;
 use voxlets_model::{GpuModel, Material, MeshletLimits};
 use wgpu::{self as w, util::DeviceExt};
@@ -13,6 +18,9 @@ use wgpu::{self as w, util::DeviceExt};
 const TWO_SIDED: u32 = 1;
 const COLOR_MAP: u32 = 2;
 const NORMAL_MAP: u32 = 4;
+/// Two words of Bevy's G-buffer that are the same for every surface: no glow, then
+/// reflectance, metal, occlusion and coat.
+pub(super) const SURFACE: [u32; 2] = [0, 0x00ff004d];
 
 /// Matches `Batch` in `drawing.wesl`. The space at the end makes it as large as the
 /// alignment that devices ask of a uniform.
@@ -39,7 +47,8 @@ pub(super) struct Batch {
     pub corners: u32,
     pub surface: [u32; 2],
     pub sharpness: f32,
-    pub pad: [u32; 33],
+    pub phase: u32,
+    pub pad: [u32; 32],
 }
 const _: () = assert!(size_of::<Batch>() == 256);
 
@@ -55,24 +64,37 @@ pub(super) struct DrawMesh {
 
 /// A model that is ready to draw.
 pub(super) struct DrawModel {
+    /// No other model gets the same number, even after this one is gone.
+    pub id: u64,
     pub sections: Vec<Section>,
     pub meshes: Vec<DrawMesh>,
     /// For each mesh, how many meshlets a view could pick.
-    pub limits: Vec<std::sync::Arc<MeshletLimits>>,
-    /// Encloses everything.
+    pub limits: Vec<Arc<MeshletLimits>>,
+    /// Encloses every meshlet.
     pub center: Vec3,
     pub radius: f32,
+    pub voxels: ModelVoxels,
+    /// Memory for the voxels, which becomes free along with them.
+    _memory: Reserved,
 }
 
 impl DrawModel {
     /// Returns an error if the model has more placements than the device can bind.
-    pub fn new(device: &w::Device, pipelines: &Pipelines, model: &GpuModel) -> Result<Self> {
+    /// `memory` is what its voxels use.
+    pub fn new(
+        device: &w::Device,
+        pipelines: &Pipelines,
+        model: &GpuModel,
+        memory: Reserved,
+    ) -> Result<Self> {
         let layout = &model.layout;
+        let voxels = ModelVoxels::new(device, &pipelines.voxels, model);
 
         // List the placements of each mesh in each part together, with neighbours close.
         let mut rows = vec![];
         let mut sections = vec![];
-        for (part, meshes) in layout.parts.iter().zip(&layout.part_meshes) {
+        let mut fades = vec![false; layout.meshes.len()];
+        for (p, (part, meshes)) in layout.parts.iter().zip(&layout.part_meshes).enumerate() {
             let mut uses: Vec<_> = meshes.iter().zip(&part.placements).collect();
             uses.sort_unstable();
             for own in uses.chunk_by(|a, b| a.0 == b.0) {
@@ -83,16 +105,17 @@ impl DrawModel {
                 sort(&mut rows[first..]);
                 let first = u32::try_from(first)?;
                 let chunks = chunks(&rows[first as usize..], first, sphere);
-                sections.push(Section { mesh, chunks });
+                fades[mesh] |= voxels.fades(p);
+                sections.push(Section {
+                    mesh,
+                    part: p,
+                    chunks,
+                });
             }
         }
         let bytes: &[u8] = bytemuck::cast_slice(&rows);
-        let limits = device.limits();
-        let most = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
         ensure!(
-            bytes.len() as u64 <= most,
+            bytes.len() as u64 <= binding_limit(device),
             "the model has {} placements, which is more than this device can use",
             rows.len()
         );
@@ -106,8 +129,11 @@ impl DrawModel {
             usage: w::BufferUsages::STORAGE,
         });
 
-        let meshes = (0..layout.meshes.len())
-            .map(|mesh| DrawMesh::new(device, pipelines, model, mesh, &placements))
+        let meshes = fades.into_iter().enumerate();
+        let meshes = meshes
+            .map(|(mesh, fades)| {
+                DrawMesh::new(device, pipelines, model, (mesh, fades), &placements)
+            })
             .collect::<Result<_>>()?;
         let all = || sections.iter().flat_map(|s: &Section| &s.chunks);
         let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
@@ -121,12 +147,16 @@ impl DrawModel {
         };
         let reach = all().map(|c| c.center.distance(center) + c.radius);
         let radius = 1.0001 * reach.fold(0., f32::max);
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             sections,
             meshes,
             limits: model.tables.iter().map(|t| t.limits.clone()).collect(),
             center,
             radius,
+            voxels,
+            _memory: memory,
         })
     }
 }
@@ -136,7 +166,7 @@ impl DrawMesh {
         device: &w::Device,
         pipelines: &Pipelines,
         model: &GpuModel,
-        mesh: usize,
+        (mesh, fades): (usize, bool),
         placements: &w::Buffer,
     ) -> Result<Self> {
         let layout = &model.layout;
@@ -166,8 +196,7 @@ impl DrawMesh {
                 | set(material.color_texture.is_some(), COLOR_MAP)
                 | set(material.normal_texture.is_some(), NORMAL_MAP),
             corners: 3 * triangles.context("a mesh has no meshlets")?,
-            // The same as for voxels: no glow, then reflectance, metal, occlusion and coat.
-            surface: [0, 0x00ff004d],
+            surface: SURFACE,
             ..Zeroable::zeroed()
         };
 
@@ -221,7 +250,7 @@ impl DrawMesh {
         });
         Ok(Self {
             batch,
-            kind: material.into(),
+            kind: Kind::new(material, fades),
             pick,
             draw,
         })

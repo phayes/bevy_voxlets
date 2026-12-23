@@ -13,7 +13,12 @@ import package::surface::{gbuffer, screen};
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(1) var<uniform> previous:Previous;
 @group(0) @binding(2) var<storage,read> items:array<Instance>;
-@group(0) @binding(3) var<storage,read> blocks:array<u32>;
+@if(!voxlet_model) @group(0) @binding(3) var<storage,read> blocks:array<u32>;
+// The fields of a combined model stay bound from frame to frame, so they have their own group.
+@if(voxlet_model) @group(1) @binding(0) var<storage,read> blocks:array<u32>;
+// The GPU lists which of `items` each draw call uses. The first word is where its list starts.
+@if(voxlet_model) @group(0) @binding(18) var<storage,read> lists:array<u32>;
+@if(voxlet_model) @group(0) @binding(19) var<uniform> list_start:vec4u;
 
 @group(0) @binding(4) var previous_depth:texture_depth_2d;
 
@@ -41,6 +46,11 @@ fn quad(r:vec4f,i:u32)->vec4f {
     return vec4f(mix(r.xy,r.zw,corner[i]),0.,1.);
 }
 @vertex fn bounds(@builtin(vertex_index) i:u32,@builtin(instance_index) id:u32)->Vertex {
+    return Vertex(quad(items[id].rect,i),id,0u);
+}
+@if(voxlet_model) @vertex
+fn model_bounds(@builtin(vertex_index) i:u32,@builtin(instance_index) n:u32)->Vertex {
+    let id=lists[list_start.x+n];
     return Vertex(quad(items[id].rect,i),id,0u);
 }
 const EMPTY=0xffffffffu;
@@ -410,6 +420,22 @@ fn light_depth(item:Instance,hit:Hit)->f32 {
     let clip=view.clip*item.model*vec4f(hit.pos,1.);
     if clip.z<0. || clip.z>clip.w {discard;}
     return clip.z/clip.w;
+}
+// Voxels between a light and its near plane still cast a shadow, just as meshlets do.
+@if(voxlet_model) @fragment
+fn model_shadow(v:Vertex)->@builtin(frag_depth) f32 {
+    let item=items[v.id];
+    if !owns(item,v.p.xy,0u) {discard;}
+    let start=world(v.p.xy,max(1.,item.nearest));
+    let along=world(v.p.xy,0.25)-start;
+    let ray=Ray((item.inv*vec4f(start,1.)).xyz,normalize((item.inv*vec4f(along,0.)).xyz));
+    var unused:Events;
+    let bounds=full_bounds(item,v.p.xy,ray,0.);
+    let hit=walk(v.id,item,ray,bounds,sample_key(item,v.p.xy,true),0u,false,&unused);
+    if hit.offset==EMPTY {discard;}
+    let clip=view.clip*item.model*vec4f(hit.pos,1.);
+    if clip.z<0. {discard;}
+    return min(clip.z/clip.w,1.);
 }
 
 // The ray path uses compact active tiles. GPU lists keep one bucket

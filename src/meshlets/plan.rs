@@ -17,6 +17,8 @@ const MOST_WASTED: u64 = 1 << 18;
 /// The largest error to accept. From 1e30 on, an error means that there is nothing simpler
 /// to draw.
 const MOST_ERROR: f32 = 1e30f32.next_down();
+/// The voxels' share of a part that is all voxels.
+pub(super) const ALL: u32 = 65535;
 
 /// Placements near each other, which are ruled out or passed on together.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +40,8 @@ pub(super) struct Chunk {
 pub(super) struct Section {
     /// Position in the model's list of meshes.
     pub mesh: usize,
+    /// Position in the model's list of parts.
+    pub part: usize,
     pub chunks: Vec<Chunk>,
 }
 
@@ -97,7 +101,7 @@ pub(super) fn chunks(placements: &[Mat4], first: u32, sphere: Vec4) -> Vec<Chunk
 }
 
 /// A camera or shadow map.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct View {
     pub view_from_world: DMat4,
     pub clip_from_view: Mat4,
@@ -123,6 +127,12 @@ pub(super) struct Object<'a> {
     pub shadows: bool,
     /// The largest error to accept, in pixels.
     pub error: f32,
+    /// The voxels' share of each part, if it is already known. The meshlets of a part that
+    /// is all voxels are left out.
+    pub shares: &'a [u32],
+    /// Where the GPU keeps the first of those shares.
+    pub first_share: u32,
+    pub seed: u32,
 }
 
 /// Matches `Pair` in `drawing.wesl`.
@@ -136,7 +146,8 @@ pub(super) struct Pair {
     threshold: f32,
     object: u32,
     shadow: u32,
-    pad: [u32; 2],
+    seed: u32,
+    first_share: u32,
 }
 
 /// Matches `Item` in `drawing.wesl`.
@@ -146,7 +157,8 @@ pub(super) struct Item {
     pub pair: u32,
     pub first: u32,
     pub count: u32,
-    pub pad: u32,
+    /// Where the GPU keeps the voxels' share of the part.
+    pub share: u32,
 }
 
 /// Lengths of the three lists: placements in view, groups to look into and meshlets to draw.
@@ -158,6 +170,8 @@ pub(super) struct Batch {
     pub view: usize,
     pub model: usize,
     pub mesh: usize,
+    /// Whether voxels may own some of its pixels.
+    pub fades: bool,
     pub items: Range<u32>,
     /// Groups to test for each placement.
     pub tests: u32,
@@ -179,20 +193,65 @@ pub(super) struct Plan {
     pub lengths: Lengths,
 }
 
+/// How an object's transform changes lengths inside it.
+struct Stretch {
+    /// The least and most it stretches a vector.
+    least: f32,
+    most: f32,
+    /// The ratio between them, or more.
+    ratio: f32,
+    /// Whether it only changes the size.
+    even: bool,
+    /// How far the view is from the object's origin, which limits how exact places are.
+    offset: f32,
+}
+
+impl Stretch {
+    /// A plain change of size gives exact limits, and other transforms wider ones.
+    fn new(lens: &Lens, view_from_object: DMat4) -> Self {
+        let linear = Mat3A::from_mat4(view_from_object.as_mat4());
+        let own = stretch(linear);
+        let ratio = uneven(linear);
+        let even = ratio < 1.0001;
+        let wide = 3f32.sqrt();
+        let [least, most] = if even {
+            [0.999 * own, 1.001 * own]
+        } else {
+            [own / ratio / wide, own * wide]
+        };
+        Self {
+            least,
+            most,
+            ratio,
+            even,
+            offset: view_from_object.w_axis.truncate().length() as f32 + lens.eye.length(),
+        }
+    }
+
+    /// Returns how far a sphere in the object can reach from its centre in the view.
+    ///
+    /// The shader finds each copy's place with less precision. The difference matters when
+    /// an object is far away and its copies are far from its own origin, back near the view.
+    fn reach(&self, center: Vec3, radius: f32) -> f32 {
+        let inside = self.most * (center.length() + radius);
+        self.most * radius + 1e-6 * (inside + self.offset)
+    }
+}
+
 /// What a view can see, in its own space.
-struct Lens {
+pub(super) struct Lens {
     /// Planes facing inwards, with their distances.
     planes: Vec<(Vec3, f32)>,
-    perspective: bool,
+    pub perspective: bool,
     near: f32,
     /// Pixels per unit, at a distance of one for a perspective view.
     scale: f32,
     /// Where the rays of a perspective view meet. Usually the origin of the view's space.
-    eye: Vec3,
+    pub eye: Vec3,
 }
 
 impl Lens {
-    fn new(view: &View) -> Self {
+    pub fn new(view: &View) -> Self {
         let clip = view.clip_from_view;
         let rows = [0, 1, 2, 3].map(|i| clip.row(i));
         let near = rows[3] - rows[2];
@@ -253,15 +312,26 @@ impl Lens {
         };
         self.planes.iter().all(inside)
     }
+
+    /// Returns whether a sphere in an object's space may be in view.
+    pub fn sees_inside(&self, view_from_object: DMat4, center: Vec3, radius: f32) -> bool {
+        let reach = Stretch::new(self, view_from_object).reach(center, radius);
+        let center = view_from_object.transform_point3(DVec3::from(center));
+        self.sees(center.as_vec3(), reach)
+    }
 }
 
 impl Plan {
-    /// Lists the work for every view. `most` limits how long the lists can be. A single
-    /// placement that needs more still gets it.
-    pub fn new(views: &[View], objects: &[Object], most: Lengths) -> Self {
+    /// Lists the work for every view, which comes with its number in the frame. `most` limits
+    /// how long the lists can be. A single placement that needs more still gets it.
+    pub fn new<'v>(
+        views: impl IntoIterator<Item = (usize, &'v View)>,
+        objects: &[Object],
+        most: Lengths,
+    ) -> Self {
         let mut plan = Self::default();
         let mut batches = vec![];
-        for (v, view) in views.iter().enumerate() {
+        for (v, view) in views {
             let lens = Lens::new(view);
             // What each mesh needs, with the pair and chunk it comes from.
             let mut meshes = BTreeMap::<_, Vec<Need>>::new();
@@ -273,7 +343,9 @@ impl Plan {
                 let threshold = (object.error * view.error_scale).min(MOST_ERROR);
                 let pair = plan.pairs.len() as u32;
                 let count = needs(&lens, view_from_object, threshold, object, |mesh, need| {
-                    let own = meshes.entry((object.model, mesh)).or_default();
+                    // Meshes that don't fade draw faster, so keep them apart.
+                    let own = meshes.entry((object.model, mesh, need.fades));
+                    let own = own.or_default();
                     need.split(pair, most, own);
                 });
                 if count > 0 {
@@ -285,11 +357,12 @@ impl Plan {
                         threshold,
                         object: o as u32,
                         shadow: view.shadow.into(),
-                        pad: [0; 2],
+                        seed: object.seed,
+                        first_share: object.first_share,
                     });
                 }
             }
-            for ((model, mesh), mut needs) in meshes {
+            for ((model, mesh, _), mut needs) in meshes {
                 needs.sort_by_key(|need| std::cmp::Reverse(need.tests));
                 plan.batch(v, model, mesh, &needs, most, &mut batches);
             }
@@ -298,7 +371,8 @@ impl Plan {
         plan
     }
 
-    /// Joins as many needs as fit into each batch. Those with the most tests come first.
+    /// Joins as many needs as fit into each batch. Those with the most tests come first, and
+    /// either all of them fade or none.
     fn batch(
         &mut self,
         view: usize,
@@ -334,6 +408,7 @@ impl Plan {
                         view,
                         model,
                         mesh,
+                        fades: need.fades,
                         items: at..at + 1,
                         tests: need.tests,
                         first: [0; 3],
@@ -380,6 +455,7 @@ fn fits(need: Lengths, most: Lengths) -> bool {
 #[derive(Clone, Copy)]
 struct Need {
     item: Item,
+    fades: bool,
     /// Groups to test for each placement.
     tests: u32,
     /// The most meshlets each placement can pick.
@@ -418,38 +494,21 @@ fn needs(
     object: &Object,
     mut found: impl FnMut(usize, Need),
 ) -> usize {
-    // How much the object is stretched. A plain change of size gives exact limits, and other
-    // transforms wider ones.
-    let linear = Mat3A::from_mat4(view_from_object.as_mat4());
-    let own = stretch(linear);
-    let ratio = uneven(linear);
-    let even = ratio < 1.0001;
-    let wide = 3f32.sqrt();
-    let [least, most] = if even {
-        [0.999 * own, 1.001 * own]
-    } else {
-        [own / ratio / wide, own * wide]
-    };
-
-    // The shader finds each copy's place with less precision. The difference matters when
-    // an object is far away and its copies are far from its own origin, back near the view.
-    let offset = view_from_object.w_axis.truncate().length() as f32 + lens.eye.length();
-    let reach = |center: Vec3, radius: f32| {
-        let inside = most * (center.length() + radius);
-        most * radius + 1e-6 * (inside + offset)
-    };
-
-    let whole = view_from_object.transform_point3(DVec3::from(object.center));
-    if !lens.sees(whole.as_vec3(), reach(object.center, object.radius)) {
+    if !lens.sees_inside(view_from_object, object.center, object.radius) {
         return 0;
     }
+    let own = Stretch::new(lens, view_from_object);
     let mut count = 0;
     for section in object.sections {
+        let share = object.shares[section.part];
+        if share == ALL {
+            continue;
+        }
         let limits = &object.limits[section.mesh];
         for chunk in &section.chunks {
             let center = view_from_object.transform_point3(DVec3::from(chunk.center));
             let center = center.as_vec3();
-            let radius = reach(chunk.center, chunk.radius);
+            let radius = own.reach(chunk.center, chunk.radius);
             if !lens.sees(center, radius) {
                 continue;
             }
@@ -462,7 +521,7 @@ fn needs(
                 // Past a ratio of 8, Pecania can measure much shorter distances. Its estimate
                 // of the ratio depends on the angle to the view. It is at most the square root
                 // of 3 times the real one, and 3^(1/4) times this one.
-                let unequal = chunk.uneven * if even { 1.33 } else { 3. * ratio };
+                let unequal = chunk.uneven * if own.even { 1.33 } else { 3. * own.ratio };
                 if unequal > 7.9 {
                     distances = [0., f32::INFINITY];
                 }
@@ -474,8 +533,8 @@ fn needs(
                 let error = threshold * distance / (lens.scale * stretch);
                 if error.is_nan() { 0. } else { error }
             };
-            let near = 0.99 * error(distances[0], most * chunk.stretch[1]);
-            let far = 1.01 * error(distances[1], least * chunk.stretch[0]);
+            let near = 0.99 * error(distances[0], own.most * chunk.stretch[1]);
+            let far = 1.01 * error(distances[1], own.least * chunk.stretch[0]);
             let [near, far] = [near, far.max(near)].map(|e| e.min(MOST_ERROR));
             count += 1;
             found(
@@ -485,8 +544,9 @@ fn needs(
                         pair: 0,
                         first: chunk.first,
                         count: chunk.count,
-                        pad: 0,
+                        share: object.first_share + section.part as u32,
                     },
+                    fades: share != 0,
                     tests: limits.groups(near),
                     meshlets: limits.meshlets(near, far),
                 },
@@ -505,6 +565,7 @@ mod tests {
         let sphere = Vec4::new(0., 0., 0., 1.);
         Section {
             mesh,
+            part: mesh,
             chunks: chunks(placements, 0, sphere),
         }
     }
@@ -512,6 +573,10 @@ mod tests {
     fn row(count: usize, z: f32) -> Vec<Mat4> {
         let at = |i| Mat4::from_translation(Vec3::new(i as f32 * 0.001, 0., z));
         (0..count).map(at).collect()
+    }
+
+    fn plan(views: &[View], objects: &[Object], most: Lengths) -> Plan {
+        Plan::new(views.iter().enumerate(), objects, most)
     }
 
     fn view(shadow: bool) -> View {
@@ -543,7 +608,44 @@ mod tests {
             world: DMat4::IDENTITY,
             shadows: true,
             error: 1.,
+            shares: &[0; 2],
+            first_share: 0,
+            seed: 0,
         }
+    }
+
+    #[test]
+    fn parts_that_are_all_voxels_need_no_meshlets() {
+        let limits = [Arc::default(), Arc::default()];
+        let sections = [section(0, &row(1, -5.)), section(1, &row(2, -5.))];
+        let shares = |shares: &[u32]| {
+            let object = Object {
+                shares,
+                first_share: 40,
+                ..object(&sections, &limits)
+            };
+            let plan = plan(&[view(false), view(true)], &[object], [1000; 3]);
+            let items = plan.items.iter().map(|i| (i.pair, i.count, i.share));
+            (items.collect::<Vec<_>>(), plan.pairs.len())
+        };
+        let both = [(0, 1, 40), (0, 2, 41), (1, 1, 40), (1, 2, 41)];
+        assert_eq!(shares(&[0, ALL - 1]), (both.to_vec(), 2));
+        assert_eq!(shares(&[ALL, u32::MAX]), (vec![both[1], both[3]], 2));
+        assert_eq!(shares(&[ALL, ALL]), (vec![], 0));
+    }
+
+    #[test]
+    fn copies_that_fade_are_drawn_apart() {
+        let limits = [Arc::default()];
+        let sections = [section(0, &row(1, -5.))];
+        let objects = [[0], [u32::MAX], [0]];
+        let objects = objects.each_ref().map(|shares| Object {
+            shares,
+            ..object(&sections, &limits)
+        });
+        let plan = plan(&[view(false)], &objects, [1000; 3]);
+        let batches = plan.batches.iter().map(|b| (b.fades, b.items.len()));
+        assert_eq!(batches.collect::<Vec<_>>(), [(false, 2), (true, 1)]);
     }
 
     #[test]
@@ -593,7 +695,7 @@ mod tests {
                     clip_from_view: clip,
                     ..view(shadow)
                 };
-                let plan = Plan::new(&[view], &[object(&sections, &limits)], [1000; 3]);
+                let plan = plan(&[view], &[object(&sections, &limits)], [1000; 3]);
                 plan.items.len()
             });
             assert_eq!(counts, seen.map(usize::from), "{z}");
@@ -606,7 +708,7 @@ mod tests {
             clip_from_view: clip,
             ..view(true)
         };
-        let plan = Plan::new(&[view], &[object(&sections, &limits)], [1000; 3]);
+        let plan = plan(&[view], &[object(&sections, &limits)], [1000; 3]);
         assert!(plan.items.is_empty() && plan.pairs.is_empty() && plan.rounds.is_empty());
     }
 
@@ -619,7 +721,7 @@ mod tests {
         let objects = [object(&sections, &limits), object(&sections, &limits)];
         let views = [view(false), view(true)];
         for most in [[u64::MAX; 3], [64, 5000, 5000], [10, 60, 60], [1, 1, 1]] {
-            let plan = Plan::new(&views, &objects, most);
+            let plan = plan(&views, &objects, most);
             assert_eq!(plan.pairs.len(), 4);
 
             // Every placement of every mesh is there once for each object and view.
@@ -654,7 +756,7 @@ mod tests {
                 assert!(fits(next, plan.lengths));
             }
         }
-        let whole = Plan::new(&views, &objects, [u64::MAX; 3]);
+        let whole = plan(&views, &objects, [u64::MAX; 3]);
         assert_eq!((whole.batches.len(), whole.rounds.len()), (4, 1));
     }
 
@@ -675,7 +777,7 @@ mod tests {
                 .for_each(|m| m.w_axis = Vec4::new(0., 0., -2., 1.));
         }
         let sections = [section(0, &placements)];
-        let plan = Plan::new(&[view(false)], &[object(&sections, &limits)], [1 << 40; 3]);
+        let plan = plan(&[view(false)], &[object(&sections, &limits)], [1 << 40; 3]);
         let placed: u64 = plan.batches.iter().map(|b| b.most[0]).sum();
         let tests: u64 = plan
             .batches
@@ -693,6 +795,7 @@ mod tests {
             view: 0,
             model: 0,
             mesh: 0,
+            fades: false,
             items: 0..1,
             tests: 1,
             first: [0; 3],
@@ -783,6 +886,7 @@ mod tests {
 
             let sections = [Section {
                 mesh: 0,
+                part: 0,
                 chunks: chunks(&[own.as_mat4()], 0, mesh),
             }];
             let view = View {
@@ -840,6 +944,7 @@ mod tests {
             let own = Mat4::from_translation(Vec3::new(0., 0., 99_999.875));
             let sections = [Section {
                 mesh: 0,
+                part: 0,
                 chunks: chunks(&[own], 0, mesh),
             }];
             let view_from_object = DMat4::from_translation(DVec3::new(0., 0., -1e5 - camera));
@@ -871,6 +976,7 @@ mod tests {
             let own = Mat4::from_translation(Vec3::new(0., 0., -1e5));
             let sections = [Section {
                 mesh: 0,
+                part: 0,
                 chunks: chunks(&[own], 0, mesh),
             }];
             let view_from_object = DMat4::from_translation(DVec3::new(0., 0., camera));

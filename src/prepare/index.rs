@@ -340,7 +340,7 @@ pub(super) fn prepare(
                 VoxletTraversal::TileLists | VoxletTraversal::RayQuery
             )
     };
-    if !views.iter().any(|(v, _, s, _)| indexed(v, s)) {
+    if !views.iter().any(|(v, _, s, ..)| indexed(v, s)) {
         cache.index = default();
         return;
     }
@@ -354,12 +354,13 @@ pub(super) fn prepare(
     let Some(arena) = cache.arena.as_ref() else {
         stats.index_fallback_views = views
             .iter()
-            .filter(|(v, _, s, _)| indexed(*v, *s) && batches.keys().any(|(id, _)| id == v))
+            .filter(|(v, _, s, ..)| indexed(*v, *s) && batches.keys().any(|(id, _)| id == v))
             .count();
         cache.index = default();
         return;
     };
-    for (view_id, view, shadow, _) in views {
+    for (view_id, view, shadow, _, resolution) in views {
+        let size = view.main_pass_viewport(resolution).zw();
         if !indexed(view_id, shadow) {
             continue;
         }
@@ -397,7 +398,7 @@ pub(super) fn prepare(
             continue;
         }
         let (mut words, tiles, bins, order_grid) = if ray {
-            let Some((words, tiles)) = ray_mask(&data, view.viewport.zw(), limit) else {
+            let Some((words, tiles)) = ray_mask(&data, size, limit) else {
                 continue;
             };
             (words, tiles, None, None)
@@ -405,7 +406,7 @@ pub(super) fn prepare(
             let Some((bins, tiles, grid)) = gpu_bins(
                 dev,
                 cache.index.bins.remove(&view_id),
-                view.viewport.zw(),
+                size,
                 count as u32,
                 shadow,
             ) else {
@@ -432,17 +433,9 @@ pub(super) fn prepare(
                 .get(view_id)
                 .ok()
                 .and_then(|c| c.physical_target_size)
-                .filter(|&size| {
-                    split_camera(
-                        passes,
-                        order_grid.is_some(),
-                        count,
-                        view.viewport.zw(),
-                        size,
-                    )
-                })
-                .and_then(|size| {
-                    visibility_target(dev, cache.index.visibility.remove(&view_id), size)
+                .filter(|&target| split_camera(passes, order_grid.is_some(), count, size, target))
+                .and_then(|target| {
+                    visibility_target(dev, cache.index.visibility.remove(&view_id), target)
                 })
         } else {
             None
@@ -453,7 +446,7 @@ pub(super) fn prepare(
         }
         let masked = !ray
             && passes.map_or_else(
-                || visibility.is_some() && mask_work.worthwhile(count, view.viewport.zw()),
+                || visibility.is_some() && mask_work.worthwhile(count, size),
                 |p| {
                     if shadow {
                         p.shadow_masks

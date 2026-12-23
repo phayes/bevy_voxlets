@@ -220,6 +220,21 @@ impl ModelBaker {
     /// This doesn't wait for the GPU, but copying a large model can take several
     /// milliseconds. Call it from a background thread to avoid a pause while drawing.
     pub fn upload(&self, file: &ModelFile) -> Result<ModelUpload> {
+        self.upload_without(file, &vec![0; file.voxels().len()])
+    }
+
+    /// Like [`ModelBaker::upload`], but leaves out some of the finest voxels to save memory.
+    /// `skip` has the number of levels to leave out for each part, finest first. A part that
+    /// loses every level has no voxels in the result.
+    ///
+    /// Returns an error if `skip` doesn't have one number for each part.
+    pub fn upload_without(&self, file: &ModelFile, skip: &[usize]) -> Result<ModelUpload> {
+        ensure!(
+            skip.len() == file.voxels().len(),
+            "there are {} parts, but {} numbers of levels to leave out",
+            file.voxels().len(),
+            skip.len()
+        );
         let shared = &self.importer.0;
         let device = &shared.device;
         let layout = file.layout();
@@ -248,9 +263,11 @@ impl ModelBaker {
         let mut views = shared.shrink.upload(shared, images)?.into_iter();
         let textures = file.images().iter();
         let textures = textures.map(|i| i.as_ref().and_then(|_| views.next()));
-        let voxels = file.voxels().iter().map(|v| {
-            let v = v.as_ref();
-            v.map(|v| GpuVoxels::upload(&self.voxels, v)).transpose()
+        let voxels = file.voxels().iter().zip(skip).map(|(voxels, &skip)| {
+            let voxels = voxels.as_ref().filter(|v| skip < v.levels().len());
+            voxels
+                .map(|v| GpuVoxels::upload(&self.voxels, v, skip))
+                .transpose()
         });
         Ok(ModelUpload {
             device: device.clone(),

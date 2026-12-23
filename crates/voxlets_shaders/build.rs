@@ -34,6 +34,8 @@ fn main() {
         "texels",
         "split",
         "unpacked",
+        "share",
+        "model",
         "bin",
         "masks",
         "composite",
@@ -63,7 +65,9 @@ fn main() {
         compiler.options.features.set("voxlet_ray", ray);
         compiler.options.features.set("voxlet_index", index);
         compiler.options.features.set("voxlet_counts", counted);
-        let root = if counted || index || cuts || hierarchy {
+        let model = name == "model";
+        compiler.options.features.set("voxlet_model", model);
+        let root = if counted || index || cuts || hierarchy || model {
             "render"
         } else if name == "bake_rays" {
             "bake"

@@ -269,8 +269,9 @@ impl Fixed {
             return;
         }
         let l = &self.asset.data().levels()[self.base];
-        for (id, view, shadow, jitter) in views {
-            let size = view.viewport.zw().as_vec2();
+        for (id, view, shadow, jitter, resolution) in views {
+            let viewport = view.main_pass_viewport(resolution);
+            let size = viewport.zw().as_vec2();
             if size.min_element() <= 0. {
                 continue;
             }
@@ -285,7 +286,7 @@ impl Fixed {
                 .filter_map(|i| {
                     let clip = vp * i.model;
                     let shift = if anchored {
-                        pixel_shift(clip, l.grid(), view.viewport)
+                        pixel_shift(clip, l.grid(), viewport)
                     } else {
                         0
                     };

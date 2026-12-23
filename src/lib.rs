@@ -148,8 +148,7 @@ pub struct Voxlet {
 }
 impl Voxlet {
     fn instance_seed(&self, entity: Entity) -> u32 {
-        let bits = entity.to_bits();
-        self.seed.unwrap_or((bits ^ (bits >> 32)) as u32)
+        self.seed.unwrap_or_else(|| entity_seed(entity))
     }
     pub fn new(asset: Handle<VoxletAsset>) -> Self {
         Self {
@@ -162,16 +161,22 @@ impl Voxlet {
     }
 }
 
-/// Override a single-camera handoff for side-by-side comparisons.
+/// Returns a pattern of samples for an entity that didn't ask for one.
+fn entity_seed(entity: Entity) -> u32 {
+    let bits = entity.to_bits();
+    (bits ^ (bits >> 32)) as u32
+}
+
+/// How a [`VoxletHandoff`] or `VoxletModel` chooses between triangles and voxels.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoxletHandoffMode {
-    /// Use the projected size, with a hard switch or complementary fade.
+    /// Change from triangles to voxels as the object gets smaller on screen.
     #[default]
     Auto,
-    /// Keep the source geometry visible.
+    /// Always draw triangles.
     Mesh,
-    /// Prefer voxels. Keep the mesh if the camera is incompatible, the asset
-    /// is missing or the pinned coarsest mip exceeds device limits.
+    /// Draw voxels at every distance. Triangles stay if the voxels can't be drawn: the
+    /// camera isn't set up for them, they haven't loaded, or they don't fit in memory.
     Voxels,
 }
 
@@ -231,7 +236,9 @@ pub struct VoxletHandoff {
     pub near: Entity,
     /// Select the projected size used for the switch and fade.
     pub metric: HandoffMetric,
-    /// Transition midpoint in the selected metric, in physical pixels.
+    /// Transition midpoint in the selected metric, in physical pixels of the final image.
+    /// With an upscaler, those are smaller than the pixels that Bevy draws, so the switch
+    /// happens farther away than for a `VoxletModel`.
     pub switch_pixels: f32,
     /// Fractional margin on either side of a hard switch. Defaults to 0.1.
     pub hysteresis: f32,
@@ -353,13 +360,14 @@ pub enum VoxletSampling {
     Screen,
 }
 
-/// Reuse of voxel-only depth for unchanged light views.
+/// Whether to store the shadows of voxlets and models that stay the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShadowCache {
-    /// Admit a layer after two consecutive identical projections and caster sets.
+    /// Stores a shadow map once it looks the same for two frames in a row, and uses it until
+    /// something in it changes. Voxlets and models each use up to 64 MiB of GPU memory.
     #[default]
     Auto,
-    /// Draw directly into Bevy's shadow attachment every frame.
+    /// Draws all shadows every frame.
     Off,
 }
 

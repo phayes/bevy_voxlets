@@ -4,6 +4,7 @@ import pecania::meshlets::bounds::MeshletBounds;
 import pecania::meshlets::cull::{in_view, meshlet_view, picks_meshlet, sees_meshlet, visits_node};
 import pecania::meshlets::layout::{Meshlet, MeshletGroup, MeshletNode};
 import package::drawing::{Batch, Item, Pair, Placed, TWO_SIDED};
+import package::scene::part_seed;
 import nibe_gpu::geom::plane::Plane;
 
 // How far each batch has come. The first four words are the arguments of its draw call.
@@ -33,6 +34,8 @@ struct Steps { groups: vec4u, meshlets: vec4u }
 
 @group(0) @binding(7) var<storage, read> pairs: array<Pair>;
 @group(0) @binding(8) var<storage, read> items: array<Item>;
+// The voxels' share of every part, from `share.wesl`.
+@group(0) @binding(9) var<storage, read> shares: array<u32>;
 
 @group(1) @binding(2) var<storage, read> placements: array<mat4x4f>;
 @group(1) @binding(3) var<storage, read> groups: array<MeshletGroup>;
@@ -68,6 +71,11 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     let item = items[batch.first_item + id.x];
     if thread >= item.count { return; }
     let pair = pairs[item.pair];
+    // Voxels may own some or all of the part's pixels.
+    let share = shares[item.share];
+    if share == 65535u { return; }
+    let seed = part_seed(pair.seed, item.share - pair.first_share);
+    let tag = (share << 16u) | (((seed ^ (seed >> 16u)) << 1u) & 65534u);
     let placement = item.first + thread;
     let view_from_mesh = pair.view_from_object * placements[placement];
     var view = meshlet_view(view_from_mesh, pair.clip_from_view, pair.image, pair.near, pair.threshold);
@@ -85,7 +93,7 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     let flat = pair.clip_from_view;
     let flipped = flat[0].x * flat[1].y - flat[0].y * flat[1].x < 0.;
     placed[batch.first_placed + n] = Placed(
-        view, pair.clip_from_view * view_from_mesh, pair.object, placement, u32(turned != flipped), 0u,
+        view, pair.clip_from_view * view_from_mesh, pair.object, placement, u32(turned != flipped), tag,
     );
 }
 

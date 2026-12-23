@@ -52,8 +52,9 @@ impl<'a> Demand<'a> {
         let scene = frame.scene;
         let old = std::mem::take(&mut cache.choices);
         let mut demand = Self::default();
-        for (view_id, view, shadow, jitter) in frame.views {
-            let size = Vec2::new(view.viewport.z as f32, view.viewport.w as f32);
+        for (view_id, view, shadow, jitter, resolution) in frame.views {
+            let viewport = view.main_pass_viewport(resolution);
+            let size = viewport.zw().as_vec2();
             if size.min_element() <= 0. {
                 continue;
             }
@@ -104,7 +105,7 @@ impl<'a> Demand<'a> {
                     requested,
                     phase,
                     shift: if anchored {
-                        pixel_shift(clip, grid, view.viewport)
+                        pixel_shift(clip, grid, viewport)
                     } else {
                         0
                     },
@@ -246,7 +247,7 @@ pub(super) fn project_bounds(clip: Mat4, lo: Vec3, hi: Vec3, size: Vec2) -> Opti
     })
 }
 
-pub(super) fn sample_mode(
+pub(crate) fn sample_mode(
     settings: VoxletSettings,
     shadow: bool,
     jitter: bool,

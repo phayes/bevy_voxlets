@@ -76,8 +76,16 @@ impl Probe {
             .map(|p| std::array::from_fn(|i| f32::from_bits(p[i])))
             .collect())
     }
+    /// Returns the exact bits of every pixel, but turns a motion of negative zero into zero.
+    /// NVIDIA's Vulkan driver may give either one for the same shader and input.
     fn raw(&self, d: &w::Device) -> Result<Vec<[u32; 16]>> {
-        read_words(d, &self.read)
+        let mut pixels = read_words(d, &self.read)?;
+        for motion in pixels.iter_mut().flat_map(|p| &mut p[1..3]) {
+            if *motion == (-0f32).to_bits() {
+                *motion = 0;
+            }
+        }
+        Ok(pixels)
     }
 }
 

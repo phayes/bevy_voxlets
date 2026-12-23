@@ -190,7 +190,7 @@ fn draw(
             let entries = [
                 w::BindGroupEntry {
                     binding: 0,
-                    resource: uniform(views, off.offset, 496),
+                    resource: uniform(views, off.offset, 512),
                 },
                 w::BindGroupEntry {
                     binding: 1,

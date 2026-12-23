@@ -2,6 +2,7 @@
 use super::*;
 use crate::stream::Backing;
 use bevy::{
+    camera::MainPassResolutionOverride,
     pbr::ShadowView,
     render::{
         Extract,
@@ -25,6 +26,8 @@ mod shadow;
 mod storage;
 use draws::Groups;
 pub use fields::{GatheredFields, ResidentField, VoxletFields};
+#[cfg(feature = "models")]
+pub(crate) use levels::sample_mode;
 use levels::{Demand, Proxy, Request, bounds, project_bounds};
 pub use loading::VoxletStreamStats;
 use residency::Residency;
@@ -371,6 +374,7 @@ type Views<'w, 's> = Query<
         &'static ExtractedView,
         Has<ShadowView>,
         Has<TemporalJitter>,
+        Option<&'static MainPassResolutionOverride>,
     ),
     Or<(With<Camera3d>, With<ShadowView>)>,
 >;

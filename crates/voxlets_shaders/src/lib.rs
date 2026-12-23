@@ -26,6 +26,12 @@ pub const BAKE: &str = include_str!(concat!(env!("OUT_DIR"), "/bake.wgsl"));
 /// Baking shader that uses hardware ray queries to find triangle hits.
 pub const BAKE_RAYS: &str = include_str!(concat!(env!("OUT_DIR"), "/bake_rays.wgsl"));
 
+/// Compute shader that shares pixels between the meshlets and voxels of combined models, and
+/// lists the voxels to draw.
+pub const SHARE: &str = include_str!(concat!(env!("OUT_DIR"), "/share.wgsl"));
+/// Draws the voxels that [`SHARE`] listed.
+pub const MODEL: &str = include_str!(concat!(env!("OUT_DIR"), "/model.wgsl"));
+
 /// Compute shader that chooses which meshlets to draw.
 #[cfg(feature = "meshlets")]
 pub const PICK: &str = include_str!(concat!(env!("OUT_DIR"), "/pick.wgsl"));
@@ -49,6 +55,8 @@ fn shaders_validate() {
         TEXELS,
         SPLIT,
         UNPACKED,
+        SHARE,
+        MODEL,
         BAKE,
         BAKE_RAYS,
         BIN,

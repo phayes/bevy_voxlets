@@ -37,9 +37,10 @@ struct Batch {
     surface: vec2u,
     // Added to the texture level that a camera would choose. Negative is sharper.
     sharpness: f32,
+    // The frame's pattern of samples in the camera. Shadows use zero.
+    phase: u32,
     pad: array<vec4u, 8>,
 }
-
 // An object in a view.
 struct Pair {
     view_from_object: mat4x4f,
@@ -52,10 +53,13 @@ struct Pair {
     object: u32,
     // Keep what is between a light and its near plane, because it still casts a shadow.
     shadow: u32,
+    seed: u32,
+    // The object's first row among the shares.
+    first_share: u32,
 }
 
-// Placements next to each other in the list, all in one object and view.
-struct Item { pair: u32, first: u32, count: u32, pad: u32 }
+// Placements next to each other in the list, all in one part of an object and one view.
+struct Item { pair: u32, first: u32, count: u32, share: u32 }
 
 // A placement that is in view.
 struct Placed {
@@ -65,7 +69,8 @@ struct Placed {
     placement: u32,
     // Triangles appear to turn the other way.
     mirrored: u32,
-    pad: u32,
+    // The voxels' share of its pixels and the pattern they use, for `volume_pixel`.
+    tag: u32,
 }
 
 struct Object { world: mat4x4f, previous: mat4x4f }

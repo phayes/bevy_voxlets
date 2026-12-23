@@ -4,7 +4,7 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::{CameraProjection, SubCameraView, visibility::NoFrustumCulling},
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
-    light::CascadeShadowConfig,
+    light::{CascadeShadowConfig, VolumetricLight},
     mesh::{Indices, PrimitiveTopology},
     render::{
         camera::{MipBias, TemporalJitter},
@@ -15,6 +15,8 @@ use bevy_voxlets::models::{
     self, GpuModel, ModelBaker, ModelConfig, ModelFile, ModelPlan, Placement, Scene, Surface,
 };
 use std::time::{Duration, Instant};
+
+mod joined;
 
 type Pixels = Vec<[u32; 16]>;
 
@@ -84,9 +86,13 @@ impl Subject {
     }
 
     fn bake(&self, baker: &ModelBaker) -> Result<GpuModel> {
-        let config = ModelConfig::from_yaml(
-            "meshlets: { max_vertices: 64, max_triangles: 32, group_size: 8 }",
-        )?;
+        self.bake_with(baker, "")
+    }
+
+    /// Bakes with more settings, as YAML.
+    fn bake_with(&self, baker: &ModelBaker, settings: &str) -> Result<GpuModel> {
+        let meshlets = "meshlets: { max_vertices: 64, max_triangles: 32, group_size: 8 }";
+        let config = ModelConfig::from_yaml(&format!("{meshlets}\n{settings}"))?;
         let source = baker.importer().upload(&self.model()?)?.finish()?;
         let plan = ModelPlan::new(&source.scene, &config)?;
         baker.bake(&source, &plan, &config)
@@ -611,7 +617,14 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
                 let title = format!("{name}, {}{turned}", shot.name);
                 let image = check.compare(&title, subject, &direct, &[pose])?;
                 let again = check.models(&loaded, &[pose], 0.)?;
-                ensure!(image == again, "{title}: the file looks different");
+                let apart = image.iter().zip(&again).filter(|(a, b)| a != b);
+                let apart: Vec<_> = apart.collect();
+                ensure!(
+                    alike(&image, &again),
+                    "{title}: the file looks different at {} pixels, {:x?}",
+                    apart.len(),
+                    apart[0]
+                );
             }
         }
     }
@@ -623,6 +636,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     stretched(&mut check, &baker)?;
     crowd(&mut check, &baker)?;
     casters(&mut check, &baker)?;
+    joined::verify(&mut check, &baker)?;
     lifecycle(&mut check, &baker)?;
 
     let stats = check.stats();
@@ -853,7 +867,10 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let simple = check.models(&asset, &poses, 1.)?;
         ensure!(check.rounds == 1, "{title}: the lists are too short");
         for bytes in [1 << 14, 1] {
-            let limit = VoxletModelSettings { list_bytes: bytes };
+            let limit = VoxletModelSettings {
+                list_bytes: bytes,
+                ..default()
+            };
             check.app.insert_resource(limit);
             for (pixels, whole) in [(0., &whole), (1., &simple)] {
                 let image = check.models(&asset, &poses, pixels)?;

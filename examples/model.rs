@@ -25,7 +25,8 @@ use bevy::{
     winit::WinitPlugin,
 };
 use bevy_voxlets::{
-    VoxletModel, VoxletModelAsset, VoxletModelStats, VoxletsPlugin, models::ModelFile,
+    VoxletHandoffMode, VoxletModel, VoxletModelAsset, VoxletModelStats, VoxletsPlugin,
+    models::ModelFile,
 };
 use clap::Parser;
 use std::{
@@ -46,6 +47,9 @@ struct Args {
     /// How far simpler triangles may be from the original, in pixels.
     #[arg(long, default_value_t = 1.)]
     pixel_error: f32,
+    /// How to draw parts that have both meshlets and voxels: auto, meshlets or voxels.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "meshlets", "voxels"])]
+    mode: String,
     /// Save images to this directory and print GPU times, without opening a window.
     #[arg(long)]
     capture: Option<PathBuf>,
@@ -100,6 +104,11 @@ fn spawn(world: &mut World, file: ModelFile, args: &Args) {
         .add(VoxletModelAsset::from(file));
     let size = bounds.1 - bounds.0;
     let step = size.xz().max_element();
+    let mode = match args.mode.as_str() {
+        "meshlets" => VoxletHandoffMode::Mesh,
+        "voxels" => VoxletHandoffMode::Voxels,
+        _ => VoxletHandoffMode::Auto,
+    };
     for i in 0..args.copies * args.copies {
         let (x, z) = (i % args.copies, i / args.copies);
         let middle = (args.copies / 2) as f32;
@@ -107,6 +116,7 @@ fn spawn(world: &mut World, file: ModelFile, args: &Args) {
         world.spawn((
             VoxletModel {
                 pixel_error: args.pixel_error,
+                mode,
                 ..VoxletModel::new(asset.clone())
             },
             Transform::from_xyz((x as f32 - middle) * step, 0., -(z as f32) * step)

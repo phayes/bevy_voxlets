@@ -291,6 +291,12 @@ offset viewports, cut-based lights and layers beyond
 a total 64 MiB of depth storage. Inspect `VoxletStats::cached_shadow_views`
 and `shadow_cache_bytes` or select `ShadowCache::Off` for a fresh draw.
 
+Whole models (`VoxletModel`) store their meshlet and voxel shadows
+together in the same way, with a separate 64 MiB limit shared by all
+cameras. Where a part is changing between meshlets and voxels, its
+shadow follows the camera, so the layer is drawn again whenever the
+camera moves.
+
 Set `Voxlet::blend_levels` to `true` for a second, independent choice
 between two adjacent voxel levels. The blend spans up to ±20% around
 the projected cell limit. Closely spaced transitions meet at the
