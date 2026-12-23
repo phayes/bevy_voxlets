@@ -49,11 +49,12 @@ pub(super) struct Index {
     count: u32,
 }
 impl Index {
-    pub fn new(items: Vec<(Bounds, u32)>) -> Self {
+    pub fn new(mut items: Vec<(Bounds, u32)>) -> Self {
         let mut nodes = Vec::new();
         let count = items.len() as u32;
         if count > 0 {
-            accel::tree(&mut nodes, items, false);
+            nodes.resize(accel::node_count(items.len()), Node::default());
+            accel::tree(&mut nodes, &mut items, false);
         }
         Self { nodes, count }
     }

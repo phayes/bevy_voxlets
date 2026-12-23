@@ -133,6 +133,39 @@ using about a third of the GPU before each round, so treat the linden's 9% as
 approximate. The M1 Max has no ray tracing hardware, so its results show Metal's own
 search. The first bake in a process can take up to half a second longer there.
 
+## Preparing and uploading the model
+
+**Later on 22 December 2026, building the search tree on several threads and uploading
+the model faster cut the whole linden bake from 354 to 231 ms on the RTX 3050 Laptop.**
+The files are byte-identical to the ones from before the change.
+
+These are median times in milliseconds with ray tracing on. Preparation includes
+reading the source file.
+
+| Tree | Preparation, before | Preparation, now | GPU bake, before | GPU bake, now |
+| --- | ---: | ---: | ---: | ---: |
+| Linden | 108 | 55 | 246 | 176 |
+| Scots pine | 38 | 14 | 54 | 43 |
+
+The tables above cover the GPU bake only, and were measured before this change.
+
+- **Search tree.** The baker builds this tree on the CPU. It needs the tree even with
+  ray tracing hardware, to list the triangles near each voxel. Building separate
+  branches at once cut the linden's tree from about 58 to 13 ms.
+- **Fingerprint.** The baker hashes its inputs so that a file records what it was
+  baked from. This now runs alongside the tree build. On the M1 Max it takes 55 ms for
+  the linden and now limits preparation, which went from 114 to 79 ms. The pine went
+  from 32 to 20 ms there. The GPU bake times did not change noticeably on that machine.
+- **Upload.** Creating a buffer together with its contents clears it first, so every
+  byte was written twice. Writing to an empty buffer cut the linden's upload from
+  about 115 to 59 ms. Sharing the copy between threads did not help further.
+
+**Conditions.** The RTX 3050 table used Vulkan with nothing else running, and four rounds
+of old and new builds in alternating order. Each process baked one tree six times, and
+the first bake was not counted. The times for single steps, and all M1 Max times, come
+from one process each, so treat them as approximate. The linden's GPU bake before this
+change is slower here than in the earlier table, for reasons not investigated.
+
 ## Why these choices
 
 Temporary pass timestamps and host timers separated the bottlenecks.

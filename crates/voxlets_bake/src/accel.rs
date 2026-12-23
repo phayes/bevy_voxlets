@@ -1,4 +1,5 @@
 use super::*;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 /// Matches nibe_gpu::spatial::bvh::BvhNode. Internal links are relative to the tree root.
@@ -118,19 +119,35 @@ fn split_sah(items: &mut [(Bounds, u32)]) -> Option<usize> {
     Some(n)
 }
 
-pub(crate) fn tree(nodes: &mut Vec<Node>, mut items: Items, sah: bool) -> (u32, u32, Bounds) {
+// Build smaller branches on one thread to avoid scheduling overhead.
+const PARALLEL_ITEMS: usize = 1024;
+
+/// Returns how many nodes to allocate for a nonempty [`tree`].
+/// Even a single item needs a root node.
+pub(crate) fn node_count(items: usize) -> usize {
+    items.saturating_sub(1).max(1)
+}
+
+/// Returns the smallest box that contains all the items. Panics on empty input.
+fn enclose(items: &[(Bounds, u32)]) -> Bounds {
+    items.iter().map(|x| x.0).reduce(Bounds::combine).unwrap()
+}
+
+/// Groups nearby items so a ray can skip whole groups it misses.
+/// Pass at least one item and exactly `node_count(items.len())` nodes.
+/// Building the tree reorders `items` and puts the root at `nodes[0]`.
+pub(crate) fn tree(nodes: &mut [Node], items: &mut [(Bounds, u32)], sah: bool) {
+    // Links count from the tree root. This slice starts at `index`.
     fn emit(
-        nodes: &mut Vec<Node>,
-        base: u32,
+        nodes: &mut [Node],
+        index: u32,
         items: &mut [(Bounds, u32)],
         parent: u32,
         levels_left: u32,
-    ) -> (u32, Bounds) {
-        let index = nodes.len() as u32 - base;
-        nodes.push(Node::default());
-        let bounds = items.iter().map(|x| x.0).reduce(Bounds::combine).unwrap();
-        // Reserve ceil(log2(n)) levels for a balanced finish. A single
-        // uneven split can cost at most one extra level.
+    ) -> Bounds {
+        let bounds = enclose(items);
+        // Allow an uneven split only if there's room to finish the tree
+        // by splitting the remaining groups in half.
         let split = if items.len() >= 4 && (items.len() - 1).ilog2() + 1 < levels_left {
             split_sah(items)
         } else {
@@ -147,16 +164,32 @@ pub(crate) fn tree(nodes: &mut Vec<Node>, mut items: Items, sah: bool) -> (u32, 
             }
             mid
         });
+        let parallel = items.len() >= PARALLEL_ITEMS;
         let (l, r) = items.split_at_mut(mid);
-        let mut child = |chunk: &mut [(Bounds, u32)]| match chunk {
+        let flags = u32::from(l.len() == 1) | (u32::from(r.len() == 1) << 1);
+
+        // Store the left branch before the right, regardless of which finishes first.
+        // A lone item goes directly in its parent, so it needs no extra node.
+        let (node, rest) = nodes.split_first_mut().unwrap();
+        let (left_nodes, right_nodes) = rest.split_at_mut(l.len().saturating_sub(1));
+        let left_index = index + 1;
+        let right_index = left_index + left_nodes.len() as u32;
+        let child = |nodes: &mut [Node], at: u32, chunk: &mut [(Bounds, u32)]| match chunk {
             [] => (0, Bounds(Vec3::ZERO, Vec3::ZERO)),
             [(box_, id)] => (*id, *box_),
-            _ => emit(nodes, base, chunk, index, levels_left.saturating_sub(1)),
+            _ => (
+                at,
+                emit(nodes, at, chunk, index, levels_left.saturating_sub(1)),
+            ),
         };
-        let (left, Bounds(lo, hi)) = child(l);
-        let (right, Bounds(rlo, rhi)) = child(r);
-        let flags = u32::from(l.len() == 1) | (u32::from(r.len() == 1) << 1);
-        nodes[(base + index) as usize] = Node {
+        let mut build_left = || child(left_nodes, left_index, l);
+        let mut build_right = || child(right_nodes, right_index, r);
+        let ((left, Bounds(lo, hi)), (right, Bounds(rlo, rhi))) = if parallel {
+            rayon::join(build_left, build_right)
+        } else {
+            (build_left(), build_right())
+        };
+        *node = Node {
             lo,
             hi,
             left,
@@ -166,11 +199,10 @@ pub(crate) fn tree(nodes: &mut Vec<Node>, mut items: Items, sah: bool) -> (u32, 
             parent,
             flags,
         };
-        (index, bounds)
+        bounds
     }
-    let base = nodes.len() as u32;
-    let (_, bounds) = emit(nodes, base, &mut items, 0, if sah { MAX_DEPTH } else { 0 });
-    (base, items.len() as u32, bounds)
+    assert_eq!(nodes.len(), node_count(items.len()));
+    emit(nodes, 0, items, 0, if sah { MAX_DEPTH } else { 0 });
 }
 
 /// Immutable two-level BVH and packed inputs shared across all bake levels.
@@ -209,7 +241,6 @@ impl Prepared {
         let mut vertices = Vec::new();
         let mut faces = Vec::new();
         let mut instances = Vec::new();
-        let mut nodes = Vec::new();
         let mut surfaces = Vec::new();
         let mut texels = Vec::new();
         for (i, m) in src.materials.iter().enumerate() {
@@ -248,11 +279,13 @@ impl Prepared {
         let mut meshes = vec![];
         let mut placed = vec![];
         let mut roots = vec![];
-        let mut boxes = vec![];
+        // Keep triangle trees in mesh order so each shape indexes its own triangles.
+        // The placement tree comes last.
+        let mut trees: Vec<(Items, bool)> = vec![];
+        let mut node_total = 0;
         for (idx, mesh) in src.meshes.iter().enumerate() {
             if !included(idx) {
                 roots.push(None);
-                boxes.push(Vec::new());
                 continue;
             }
             ensure!(!mesh.faces.is_empty(), "empty mesh");
@@ -281,11 +314,13 @@ impl Prepared {
                     remap[mesh.material],
                 ]);
             }
-            boxes.push(entries.iter().map(|x| x.0).collect::<Vec<_>>());
             let end = faces.len() as u32;
             let shape = meshes.len() as u32;
             meshes.push(end - mesh.faces.len() as u32..end);
-            roots.push(Some((shape, tree(&mut nodes, entries, uses[idx] > 1))));
+            let root = node_total as u32;
+            node_total += node_count(entries.len());
+            roots.push(Some((shape, root, enclose(&entries))));
+            trees.push((entries, uses[idx] > 1));
         }
         let mut top = vec![];
         let mut candidates = vec![];
@@ -296,9 +331,11 @@ impl Prepared {
             .map(|(_, n)| *n)
             .sum();
         for p in &src.placements {
-            let Some((shape, (base, count, bb))) = roots[p.mesh] else {
+            let Some((shape, base, bb)) = roots[p.mesh] else {
                 continue;
             };
+            let triangles = &trees[shape as usize].0;
+            let count = triangles.len() as u32;
             let m = p.transform;
             placed.push((shape, m));
             ensure!(
@@ -320,23 +357,46 @@ impl Prepared {
             });
             // Large instanced shoots stay instanced through both traversal and culling.
             if count_kept.saturating_mul(count as usize) < 1_000_000 {
-                candidates.extend(boxes[p.mesh].iter().map(|bb| bb.transform(m)));
+                candidates.extend(triangles.iter().map(|(bb, _)| bb.transform(m)));
             } else {
                 candidates.push(b);
             }
         }
-        let (root, _, bounds) = tree(&mut nodes, top, true);
-        let mut hash = Sha256::new();
-        for bytes in [
-            bytemuck::cast_slice::<_, u8>(&vertices),
-            bytemuck::cast_slice(&faces),
-            bytemuck::cast_slice(&instances),
-            bytemuck::cast_slice(&surfaces),
-            bytemuck::cast_slice(&texels),
-        ] {
-            hash.update((bytes.len() as u64).to_le_bytes());
-            hash.update(bytes);
-        }
+        let bounds = enclose(&top);
+        let root = node_total as u32;
+        node_total += node_count(top.len());
+        trees.push((top, true));
+
+        // Give each tree its own slice so workers can build them in parallel
+        // without changing the root positions recorded above.
+        let build_trees = || {
+            let mut nodes = vec![Node::default(); node_total];
+            let mut rest = nodes.as_mut_slice();
+            let mut jobs = Vec::with_capacity(trees.len());
+            for (items, sah) in &mut trees {
+                let (own, others) = rest.split_at_mut(node_count(items.len()));
+                rest = others;
+                jobs.push((own, items, *sah));
+            }
+            jobs.into_par_iter()
+                .for_each(|(nodes, items, sah)| tree(nodes, items, sah));
+            nodes
+        };
+        let hash_inputs = || {
+            let mut hash = Sha256::new();
+            for bytes in [
+                bytemuck::cast_slice::<_, u8>(&vertices),
+                bytemuck::cast_slice(&faces),
+                bytemuck::cast_slice(&instances),
+                bytemuck::cast_slice(&surfaces),
+                bytemuck::cast_slice(&texels),
+            ] {
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            }
+            hash.finalize().into()
+        };
+        let (nodes, hash) = rayon::join(build_trees, hash_inputs);
         Ok(Self {
             vertices,
             faces,
@@ -348,7 +408,7 @@ impl Prepared {
             texels,
             root,
             bounds,
-            hash: hash.finalize().into(),
+            hash,
             candidates,
         })
     }
@@ -386,7 +446,7 @@ impl Prepared {
 #[test]
 fn bvh_depth_and_coverage() {
     for coincident in [false, true] {
-        let items: Items = (0..4096)
+        let mut items: Items = (0..4096)
             .map(|i| {
                 let x = if coincident {
                     0.
@@ -397,9 +457,9 @@ fn bvh_depth_and_coverage() {
                 (Bounds(p, p + Vec3::ONE), i)
             })
             .collect();
-        let mut nodes = Vec::new();
-        let (_, count, _) = tree(&mut nodes, items, true);
-        let mut ids = vec![false; count as usize];
+        let mut nodes = vec![Node::default(); node_count(items.len())];
+        tree(&mut nodes, &mut items, true);
+        let mut ids = vec![false; items.len()];
         let mut todo = vec![(0, 0)];
         while let Some((idx, depth)) = todo.pop() {
             assert!(depth < MAX_DEPTH);

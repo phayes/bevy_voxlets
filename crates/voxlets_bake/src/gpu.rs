@@ -1,7 +1,7 @@
 //! Blocking offline bake. Use on a worker thread with a native wgpu device.
 use super::*;
 use std::sync::OnceLock;
-use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
+use wgpu::{self as w, BufferUsages as U};
 
 mod rays;
 
@@ -83,6 +83,20 @@ impl Inputs<'_> {
     }
 }
 
+/// Queues an upload to a new buffer. The GPU copies the data before running
+/// the next commands submitted to this queue, so callers don't need to wait.
+fn filled(device: &w::Device, queue: &w::Queue, bytes: &[u8], usage: U) -> w::Buffer {
+    let buffer = device.create_buffer(&w::BufferDescriptor {
+        label: Some("Voxlets bake input"),
+        size: bytes.len() as u64,
+        usage: usage | U::COPY_DST,
+        mapped_at_creation: false,
+    });
+    // `create_buffer_init` would clear the memory before copying, writing it twice.
+    queue.write_buffer(&buffer, 0, bytes);
+    buffer
+}
+
 impl GpuBaker {
     /// Creates a baker from a native wgpu device and its queue.
     /// The baker uses hardware ray tracing when you enable `EXPERIMENTAL_RAY_QUERY`
@@ -121,13 +135,7 @@ impl GpuBaker {
             "bake input exceeds device binding limit ({} bytes)",
             bytes.len()
         );
-        Ok(self
-            .device
-            .create_buffer_init(&w::util::BufferInitDescriptor {
-                label: Some("Voxlets bake input"),
-                contents: bytes,
-                usage,
-            }))
+        Ok(filled(&self.device, &self.queue, bytes, usage))
     }
     fn upload(&self, p: &Prepared) -> Result<Inputs<'_>> {
         // Let the shader and the ray tracing scene share one vertex buffer.

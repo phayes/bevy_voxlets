@@ -62,11 +62,7 @@ pub(super) fn build(
         };
         sizes.push((first, size));
     }
-    let indices = device.create_buffer_init(&w::util::BufferInitDescriptor {
-        label: Some("Voxlets bake triangles"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: U::BLAS_INPUT,
-    });
+    let indices = filled(device, queue, bytemuck::cast_slice(&indices), U::BLAS_INPUT);
 
     let shapes: Vec<_> = sizes
         .iter()
