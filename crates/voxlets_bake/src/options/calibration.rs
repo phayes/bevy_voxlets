@@ -5,6 +5,8 @@ use glam::UVec3;
 use rayon::prelude::*;
 
 pub(crate) fn calibrate(source: &Prepared, fine: &Level, coarse: &Level) -> Vec<f32> {
+    // Build missing trees once so workers can share them while scoring clusters.
+    source.nodes();
     (0..coarse.grid().cells() / 64)
         .into_par_iter()
         .map(|i| score::<2>(source, fine, coarse, i))

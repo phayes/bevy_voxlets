@@ -18,7 +18,7 @@ voxlets_shaders = { workspace = true, optional = true }
 anyhow.workspace = true
 glam.workspace = true
 half.workspace = true
-bytemuck.workspace = true
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 rayon = "1"
 sha2 = "0.10"
 serde = { version = "1", optional = true, features = ["derive"] }

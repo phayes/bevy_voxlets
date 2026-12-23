@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use wgpu::{self as w, BufferUsages as U};
 
 mod rays;
+mod tree;
 
 // Per cell, store id, count, then (placement, face) pairs.
 const CAP: u64 = 32;
@@ -30,6 +31,8 @@ pub struct GpuBaker {
     rays: Option<Pipelines>,
     /// With ray tracing enabled, compile the fallback shader only when needed.
     compute: OnceLock<Pipelines>,
+    /// Tree shaders compiled on first use and reused across models.
+    trees: OnceLock<tree::Builder>,
 }
 
 struct Pipelines {
@@ -119,6 +122,7 @@ impl GpuBaker {
             queue: queue.clone(),
             rays,
             compute,
+            trees: OnceLock::new(),
         })
     }
     /// Returns whether hardware ray tracing is enabled. A model too large
@@ -138,25 +142,34 @@ impl GpuBaker {
         Ok(filled(&self.device, &self.queue, bytes, usage))
     }
     fn upload(&self, p: &Prepared) -> Result<Inputs<'_>> {
-        // Let the shader and the ray tracing scene share one vertex buffer.
+        // Upload vertices once for both baking and hardware ray tracing.
         let vertices = if self.rays.is_some() {
             U::STORAGE | U::BLAS_INPUT
         } else {
             U::STORAGE
         };
-        let buffers = [
-            (bytemuck::cast_slice::<_, u8>(&p.nodes), U::STORAGE),
-            (bytemuck::cast_slice(&p.instances), U::STORAGE),
-            (bytemuck::cast_slice(&p.vertices), vertices),
-            (bytemuck::cast_slice(&p.faces), U::STORAGE),
-            (bytemuck::cast_slice(&p.surfaces), U::STORAGE),
-            (bytemuck::cast_slice(&p.texels), U::STORAGE),
-        ]
-        .map(|(bytes, usage)| self.buffer(bytes, usage))
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+        let vertices = self.buffer(bytemuck::cast_slice(&p.vertices), vertices)?;
+        let storage = |bytes| self.buffer(bytes, U::STORAGE);
+        let faces = storage(bytemuck::cast_slice(&p.faces))?;
+        // If the GPU cannot build all deferred trees, upload the complete CPU trees.
+        let nodes = if tree::supported(&self.device, p) {
+            self.trees
+                .get_or_init(|| tree::Builder::new(&self.device))
+                .build(&self.device, &self.queue, p, &vertices, &faces)
+        } else {
+            storage(bytemuck::cast_slice(p.nodes()))?
+        };
+        // These buffers correspond to shader bindings 1 through 6.
+        let buffers = vec![
+            nodes,
+            storage(bytemuck::cast_slice(&p.instances))?,
+            vertices,
+            faces,
+            storage(bytemuck::cast_slice(&p.surfaces))?,
+            storage(bytemuck::cast_slice(&p.texels))?,
+        ];
 
-        // If this model exceeds ray tracing limits, use the compute shader for it.
+        // Fall back to compute for models that exceed hardware ray tracing limits.
         let scene = self
             .rays
             .as_ref()

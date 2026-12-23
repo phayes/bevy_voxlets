@@ -12,6 +12,7 @@ fn main() {
     for name in [
         "bake",
         "bake_rays",
+        "tree",
         "bin",
         "masks",
         "composite",

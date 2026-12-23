@@ -480,6 +480,90 @@ fn dense_overflow_and_partial_blocks(gpu: &GpuBaker) {
     }
 }
 
+/// Places a small card first so the sheet's tree starts at a nonzero index.
+/// The whole sheet has 80,000 triangles and qualifies for GPU tree building.
+/// Splitting it in half forces CPU trees without changing the geometry.
+fn sheet(pieces: usize) -> Source {
+    const SIDE: u32 = 200;
+    let vertices: Vec<_> = (0..=SIDE)
+        .flat_map(|y| (0..=SIDE).map(move |x| Vec2::new(x as f32, y as f32) / SIDE as f32))
+        .map(|p| Vertex::at(p.extend(0.3 + 0.1 * (9. * p.x).sin() * (7. * p.y).cos())))
+        .collect();
+    let mut faces: Vec<_> = (0..SIDE * SIDE)
+        .flat_map(|i| {
+            let a = i / SIDE * (SIDE + 1) + i % SIDE;
+            let b = a + SIDE + 1;
+            [[a, a + 1, b + 1], [a, b + 1, b]]
+        })
+        .collect();
+    // Repeat a triangle across a sorting block boundary to test equal keys.
+    faces[1000..1300].fill([0, SIDE, SIDE * (SIDE + 1)]);
+    let mut meshes = vec![quad(0.75, 0)];
+    meshes.extend(faces.chunks(faces.len() / pieces).map(|part| Mesh {
+        vertices: vertices.clone(),
+        faces: part.to_vec(),
+        material: 0,
+    }));
+    Source {
+        placements: (0..meshes.len())
+            .map(|mesh| Placement {
+                mesh,
+                transform: Mat4::IDENTITY,
+            })
+            .collect(),
+        meshes,
+        materials: vec![Material::opaque(Vec3::Y)],
+    }
+}
+
+#[test]
+fn cpu_bakes_large_meshes() {
+    let [whole, split] = [1, 2].map(|pieces| {
+        let p = sheet(pieces).prepare().unwrap();
+        p.bake(&[0.04, 0.08], settings()).unwrap()
+    });
+    assert!(whole.levels()[0].occupied() > 625);
+    assert_eq!(whole.levels(), split.levels());
+    assert_eq!(whole.cluster(0).unwrap().1, split.cluster(0).unwrap().1);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn gpu_builds_trees_for_large_meshes() {
+    for gpu in open_gpu() {
+        let edges = [0.01, 0.02, 0.04];
+        let [whole, split] = [1, 2].map(|pieces| {
+            let p = sheet(pieces).prepare().unwrap();
+            gpu.bake(&p, &edges, settings()).unwrap()
+        });
+        assert!(whole.levels()[0].occupied() > 10_000);
+        let scores = |v: &Voxels, i| v.cluster(i).unwrap().1.to_vec();
+        if !gpu.uses_ray_tracing() {
+            assert_eq!(whole.levels(), split.levels());
+            for i in 0..edges.len() - 1 {
+                assert_eq!(scores(&whole, i), scores(&split, i));
+            }
+            continue;
+        }
+        // Allow small differences because ray tracing hardware can produce
+        // slightly different voxel values even between identical bakes.
+        for (a, b) in whole.levels().iter().zip(split.levels()) {
+            let g = a.grid();
+            for c in (0..g.cells()).map(|i| g.coords(i)) {
+                for dir in [Vec3::X, Vec3::Y, Vec3::Z] {
+                    let [a, b] = [a, b].map(|level| (-level.rate(c, dir) * g.edge).exp());
+                    assert!((a - b).abs() < 0.05, "{c}: {a} vs {b}");
+                }
+            }
+        }
+        for i in 0..edges.len() - 1 {
+            let (a, b) = (scores(&whole, i), scores(&split, i));
+            assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 0.002));
+        }
+    }
+}
+
 /// Checks that rounding errors don't make rays miss nearly flat meshes
 /// placed far from the origin.
 #[cfg(feature = "gpu")]

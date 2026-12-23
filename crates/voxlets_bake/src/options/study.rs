@@ -169,6 +169,8 @@ impl BakePlan {
         );
         let levels = asset.levels();
         ensure!((3..=4).contains(&levels.len()), "supply three or four mips");
+        // Build missing trees once so workers can share them while comparing levels.
+        self.prepared.nodes();
         let mut scores = vec![asset.cluster(0).unwrap().1.to_vec()];
         for (k, level) in levels.iter().enumerate().skip(2) {
             let costs: Vec<_> = (0..level.grid().cells() / 64)

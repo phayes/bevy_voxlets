@@ -1,6 +1,7 @@
 use super::*;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 /// Matches nibe_gpu::spatial::bvh::BvhNode. Internal links are relative to the tree root.
 #[derive(Copy, Clone, Default, Pod, Zeroable)]
@@ -122,6 +123,34 @@ fn split_sah(items: &mut [(Bounds, u32)]) -> Option<usize> {
 // Build smaller branches on one thread to avoid scheduling overhead.
 const PARALLEL_ITEMS: usize = 1024;
 
+/// Returns whether every item passes the check. Large batches run in parallel.
+fn all<T: Sync>(items: &[T], check: impl Fn(&T) -> bool + Send + Sync) -> bool {
+    if items.len() < PARALLEL_ITEMS {
+        items.iter().all(check)
+    } else {
+        items.par_iter().all(check)
+    }
+}
+
+/// Converts each index and item in parallel for large batches.
+/// Appends results in input order regardless of batch size.
+fn append<T: Sync, U: Send>(
+    out: &mut Vec<U>,
+    items: &[T],
+    convert: impl Fn(usize, &T) -> U + Sync,
+) {
+    if items.len() < PARALLEL_ITEMS {
+        out.extend(items.iter().enumerate().map(|(i, item)| convert(i, item)));
+    } else {
+        out.par_extend(
+            items
+                .par_iter()
+                .enumerate()
+                .map(|(i, item)| convert(i, item)),
+        );
+    }
+}
+
 /// Returns how many nodes to allocate for a nonempty [`tree`].
 /// Even a single item needs a root node.
 pub(crate) fn node_count(items: usize) -> usize {
@@ -217,13 +246,60 @@ pub struct Prepared {
     /// Reconstructing the transform from its inverse can shift nearly flat meshes.
     #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
     pub(crate) placed: Vec<(u32, Mat4)>,
-    pub(crate) nodes: Vec<Node>,
+    /// Trees built during preparation, with zeroed space for deferred trees.
+    pub(crate) small_nodes: Vec<Node>,
+    /// Meshes whose trees can wait until the baker chooses a CPU or GPU build.
+    pub(crate) large: Vec<LargeMesh>,
+    /// Complete set of trees cached after the CPU fills the reserved space.
+    all_nodes: OnceLock<Vec<Node>>,
     pub(crate) surfaces: Vec<Surface>,
     pub(crate) texels: Vec<Texel>,
     pub(crate) root: u32,
     pub(crate) bounds: Bounds,
     pub(crate) hash: [u8; 32],
     candidates: Vec<Bounds>,
+}
+
+/// A mesh placed once with enough triangles to qualify for GPU tree building.
+pub(crate) struct LargeMesh {
+    /// Index of the first node in the shared node array.
+    pub root: u32,
+    /// Range of triangle indices in `Prepared::faces`.
+    pub faces: std::ops::Range<u32>,
+    /// Box enclosing all triangles in mesh coordinates.
+    #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
+    pub bounds: Bounds,
+}
+impl LargeMesh {
+    /// Returns the slots reserved for this mesh in the shared node array.
+    pub fn nodes(&self) -> std::ops::Range<usize> {
+        let root = self.root as usize;
+        root..root + node_count(self.faces.len())
+    }
+}
+
+// Minimum triangle count for building a mesh tree on the GPU.
+const LARGE_MESH: usize = 65_536;
+
+/// Instructions for building one search tree.
+struct Job {
+    /// Bounding boxes and indices of triangles or mesh placements.
+    items: Items,
+    /// Use surface area to choose splits that can reduce the work per ray.
+    sah: bool,
+    /// Reserve space now and build the tree at bake time.
+    later: bool,
+}
+
+/// Pairs each triangle's bounding box with its face index, starting at `first`.
+fn triangle_items(vertices: &[Vertex], faces: &[[u32; 4]], first: u32) -> Items {
+    let mut items = vec![];
+    append(&mut items, faces, |i, face| {
+        let [a, b, c] = [face[0], face[1], face[2]].map(|v| vertices[v as usize].position);
+        let bb = Bounds(a.min(b).min(c), a.max(b).max(c));
+        (bb, first + i as u32)
+    });
+    items
 }
 
 impl Prepared {
@@ -281,7 +357,8 @@ impl Prepared {
         let mut roots = vec![];
         // Keep triangle trees in mesh order so each shape indexes its own triangles.
         // The placement tree comes last.
-        let mut trees: Vec<(Items, bool)> = vec![];
+        let mut trees: Vec<Job> = vec![];
+        let mut large = vec![];
         let mut node_total = 0;
         for (idx, mesh) in src.meshes.iter().enumerate() {
             if !included(idx) {
@@ -289,38 +366,45 @@ impl Prepared {
                 continue;
             }
             ensure!(!mesh.faces.is_empty(), "empty mesh");
-            ensure!(
-                mesh.vertices.iter().all(|v| v.position.is_finite()
+            let finite = |v: &Vertex| {
+                v.position.is_finite()
                     && v.normal.is_finite()
                     && v.uv.is_finite()
-                    && v.tangent.is_finite()),
-                "non-finite vertex"
-            );
+                    && v.tangent.is_finite()
+            };
+            ensure!(all(&mesh.vertices, finite), "non-finite vertex");
+            let valid = |f: &[u32; 3]| f.iter().all(|&i| (i as usize) < mesh.vertices.len());
+            ensure!(all(&mesh.faces, valid), "invalid vertex index");
+
+            // Adjust vertex indices as each mesh joins the shared arrays.
             let base = vertices.len() as u32;
-            vertices.extend_from_slice(&mesh.vertices);
-            let mut entries = vec![];
-            for &face in &mesh.faces {
-                ensure!(
-                    face.iter().all(|&i| (i as usize) < mesh.vertices.len()),
-                    "invalid vertex index"
-                );
-                let [a, b, c] = face.map(|i| mesh.vertices[i as usize].position);
-                let bb = Bounds(a.min(b).min(c), a.max(b).max(c));
-                entries.push((bb, faces.len() as u32));
-                faces.push([
-                    base + face[0],
-                    base + face[1],
-                    base + face[2],
-                    remap[mesh.material],
-                ]);
-            }
-            let end = faces.len() as u32;
+            let first = faces.len() as u32;
+            let material = remap[mesh.material];
+            append(&mut vertices, &mesh.vertices, |_, v| *v);
+            append(&mut faces, &mesh.faces, |_, &[a, b, c]| {
+                [base + a, base + b, base + c, material]
+            });
+            let items = triangle_items(&vertices, &faces[first as usize..], first);
+            let range = first..faces.len() as u32;
             let shape = meshes.len() as u32;
-            meshes.push(end - mesh.faces.len() as u32..end);
+            meshes.push(range.clone());
+
+            // Reserve the same node range whichever device builds the tree.
+            // The CPU spends more time choosing splits for meshes used more than once.
             let root = node_total as u32;
-            node_total += node_count(entries.len());
-            roots.push(Some((shape, root, enclose(&entries))));
-            trees.push((entries, uses[idx] > 1));
+            node_total += node_count(items.len());
+            let bounds = enclose(&items);
+            roots.push(Some((shape, root, bounds)));
+            let sah = uses[idx] > 1;
+            let later = cfg!(feature = "gpu") && !sah && items.len() >= LARGE_MESH;
+            if later {
+                large.push(LargeMesh {
+                    root,
+                    faces: range,
+                    bounds,
+                });
+            }
+            trees.push(Job { items, sah, later });
         }
         let mut top = vec![];
         let mut candidates = vec![];
@@ -334,7 +418,7 @@ impl Prepared {
             let Some((shape, base, bb)) = roots[p.mesh] else {
                 continue;
             };
-            let triangles = &trees[shape as usize].0;
+            let triangles = &trees[shape as usize].items;
             let count = triangles.len() as u32;
             let m = p.transform;
             placed.push((shape, m));
@@ -357,7 +441,7 @@ impl Prepared {
             });
             // Large instanced shoots stay instanced through both traversal and culling.
             if count_kept.saturating_mul(count as usize) < 1_000_000 {
-                candidates.extend(triangles.iter().map(|(bb, _)| bb.transform(m)));
+                append(&mut candidates, triangles, |_, (bb, _)| bb.transform(m));
             } else {
                 candidates.push(b);
             }
@@ -365,21 +449,28 @@ impl Prepared {
         let bounds = enclose(&top);
         let root = node_total as u32;
         node_total += node_count(top.len());
-        trees.push((top, true));
+        trees.push(Job {
+            items: top,
+            sah: true,
+            later: false,
+        });
 
         // Give each tree its own slice so workers can build them in parallel
         // without changing the root positions recorded above.
         let build_trees = || {
-            let mut nodes = vec![Node::default(); node_total];
+            // Request zeroed storage so workers can fill their slices directly.
+            let mut nodes: Vec<Node> = bytemuck::zeroed_vec(node_total);
             let mut rest = nodes.as_mut_slice();
             let mut jobs = Vec::with_capacity(trees.len());
-            for (items, sah) in &mut trees {
-                let (own, others) = rest.split_at_mut(node_count(items.len()));
+            for job in &mut trees {
+                let (own, others) = rest.split_at_mut(node_count(job.items.len()));
                 rest = others;
-                jobs.push((own, items, *sah));
+                if !job.later {
+                    jobs.push((own, job));
+                }
             }
             jobs.into_par_iter()
-                .for_each(|(nodes, items, sah)| tree(nodes, items, sah));
+                .for_each(|(nodes, job)| tree(nodes, &mut job.items, job.sah));
             nodes
         };
         let hash_inputs = || {
@@ -396,14 +487,16 @@ impl Prepared {
             }
             hash.finalize().into()
         };
-        let (nodes, hash) = rayon::join(build_trees, hash_inputs);
+        let (small_nodes, hash) = rayon::join(build_trees, hash_inputs);
         Ok(Self {
             vertices,
             faces,
             instances,
             meshes,
             placed,
-            nodes,
+            small_nodes,
+            large,
+            all_nodes: OnceLock::new(),
             surfaces,
             texels,
             root,
@@ -412,26 +505,65 @@ impl Prepared {
             candidates,
         })
     }
+
+    /// Returns all trees, building and caching any missing ones on the CPU.
+    /// Call once before parallel searches to avoid duplicate builds.
+    pub(crate) fn nodes(&self) -> &[Node] {
+        if self.large.is_empty() {
+            return &self.small_nodes;
+        }
+        if let Some(nodes) = self.all_nodes.get() {
+            return nodes;
+        }
+        let mut nodes = self.small_nodes.clone();
+        for mesh in &self.large {
+            let faces = &self.faces[mesh.faces.start as usize..mesh.faces.end as usize];
+            let mut items = triangle_items(&self.vertices, faces, mesh.faces.start);
+            tree(&mut nodes[mesh.nodes()], &mut items, false);
+        }
+        // Build before taking the lock. Otherwise Rayon could run a second task
+        // on this thread that waits forever for the lock held by the first.
+        self.all_nodes.get_or_init(|| nodes)
+    }
     pub(crate) fn active(&self, grid: Grid) -> Vec<u32> {
-        let mut bits = vec![0u64; grid.cells() as usize / 64];
-        for &Bounds(lo, hi) in &self.candidates {
-            let cell = |p: Vec3| {
-                ((p - grid.lower) / grid.edge)
-                    .floor()
-                    .as_uvec3()
-                    .min(grid.dims - 1)
-            };
-            let a = cell(lo);
-            let b = cell(hi);
-            for z in a.z..=b.z {
-                for y in a.y..=b.y {
-                    for x in a.x..=b.x {
-                        let i = grid.index(glam::UVec3::new(x, y, z));
-                        bits[i as usize / 64] |= 1u64 << (i % 64);
+        let cell = |p: Vec3| {
+            ((p - grid.lower) / grid.edge)
+                .floor()
+                .as_uvec3()
+                .min(grid.dims - 1)
+        };
+        // Set one bit for each cell that might contain geometry.
+        let mark = |boxes: &[Bounds]| {
+            let mut bits = vec![0u64; grid.cells() as usize / 64];
+            for &Bounds(lo, hi) in boxes {
+                let a = cell(lo);
+                let b = cell(hi);
+                for z in a.z..=b.z {
+                    for y in a.y..=b.y {
+                        for x in a.x..=b.x {
+                            let i = grid.index(glam::UVec3::new(x, y, z));
+                            bits[i as usize / 64] |= 1u64 << (i % 64);
+                        }
                     }
                 }
             }
-        }
+            bits
+        };
+        // Merge separate grids so workers never write to the same bits.
+        let share = self
+            .candidates
+            .len()
+            .div_ceil(rayon::current_num_threads())
+            .max(PARALLEL_ITEMS);
+        let bits = self
+            .candidates
+            .par_chunks(share)
+            .map(mark)
+            .reduce_with(|mut a, b| {
+                a.iter_mut().zip(b).for_each(|(a, b)| *a |= b);
+                a
+            })
+            .unwrap_or_default();
         let mut ids = Vec::new();
         for (block, mut word) in bits.into_iter().enumerate() {
             while word != 0 {

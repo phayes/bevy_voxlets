@@ -384,7 +384,9 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
 
 ### Data flow
 
-1. Build a two-level BVH on the CPU. Each mesh has one triangle tree.
+1. Build a two-level BVH. The CPU builds it on several threads, except that
+   the GPU baker builds the tree of any mesh with at least 65,536 triangles
+   that is placed once. Each mesh has one triangle tree.
    Placements reference that tree through their inverse transforms. A
    conservative bounds pass selects candidate cells per grid. This keeps
    repeated pine shoots instanced through the bake. The placement tree

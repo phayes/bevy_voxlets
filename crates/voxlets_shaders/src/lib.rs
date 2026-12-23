@@ -1,4 +1,6 @@
 //! WESL modules linked with a pinned Nibe revision at compile time.
+/// Compute shader that groups triangles into a tree for faster ray searches.
+pub const TREE: &str = include_str!(concat!(env!("OUT_DIR"), "/tree.wgsl"));
 pub const BAKE: &str = include_str!(concat!(env!("OUT_DIR"), "/bake.wgsl"));
 /// Baking shader that uses hardware ray queries to find triangle hits.
 pub const BAKE_RAYS: &str = include_str!(concat!(env!("OUT_DIR"), "/bake_rays.wgsl"));

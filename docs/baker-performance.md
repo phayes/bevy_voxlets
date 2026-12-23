@@ -135,36 +135,52 @@ search. The first bake in a process can take up to half a second longer there.
 
 ## Preparing and uploading the model
 
-**Later on 22 December 2026, building the search tree on several threads and uploading
-the model faster cut the whole linden bake from 354 to 231 ms on the RTX 3050 Laptop.**
-The files are byte-identical to the ones from before the change.
+**Later on 22 December 2026, changes to preparation and upload cut the whole linden
+bake from 353 to 176 ms on the RTX 3050 Laptop, and the Scots pine from 91 to 57 ms.**
+In the timed runs the files were byte-identical to the ones from before.
 
 These are median times in milliseconds with ray tracing on. Preparation includes
 reading the source file.
 
 | Tree | Preparation, before | Preparation, now | GPU bake, before | GPU bake, now |
 | --- | ---: | ---: | ---: | ---: |
-| Linden | 108 | 55 | 246 | 176 |
-| Scots pine | 38 | 14 | 54 | 43 |
+| Linden | 108 | 43 | 245 | 134 |
+| Scots pine | 37 | 14 | 54 | 43 |
 
-The tables above cover the GPU bake only, and were measured before this change.
+The tables above cover the GPU bake only, and were measured before these changes.
 
-- **Search tree.** The baker builds this tree on the CPU. It needs the tree even with
-  ray tracing hardware, to list the triangles near each voxel. Building separate
-  branches at once cut the linden's tree from about 58 to 13 ms.
-- **Fingerprint.** The baker hashes its inputs so that a file records what it was
-  baked from. This now runs alongside the tree build. On the M1 Max it takes 55 ms for
-  the linden and now limits preparation, which went from 114 to 79 ms. The pine went
-  from 32 to 20 ms there. The GPU bake times did not change noticeably on that machine.
+- **Search tree on the GPU.** The baker needs its own search tree even with ray tracing
+  hardware, to list the triangles near each voxel. The GPU now builds it for any mesh
+  with at least 65,536 triangles that is placed once, such as the linden. That takes
+  about 5 ms and avoids uploading 17 MB, which saved 29 ms. It sorts triangles by
+  position and uses Nibe's tree functions. Searching this tree took as long as
+  searching the CPU's. The first bake after a shader change took about 95 ms longer,
+  until the driver had cached the compiled shaders. The 65,536 limit was not tuned.
+- **Search tree on the CPU.** Smaller and reused meshes, including all of the pine's,
+  still get their trees from the CPU, which now uses several threads. The CPU also
+  builds any tree the GPU can't, and every tree for CPU bakes.
 - **Upload.** Creating a buffer together with its contents clears it first, so every
   byte was written twice. Writing to an empty buffer cut the linden's upload from
   about 115 to 59 ms. Sharing the copy between threads did not help further.
+- **Other preparation.** Several threads now copy and check triangles and find the
+  voxels they might touch. The input's fingerprint is computed at the same time as
+  the trees. On the M1 Max the fingerprint takes about 54 of the linden's 72 ms of
+  preparation, so it is the next thing to improve there.
 
-**Conditions.** The RTX 3050 table used Vulkan with nothing else running, and four rounds
-of old and new builds in alternating order. Each process baked one tree six times, and
-the first bake was not counted. The times for single steps, and all M1 Max times, come
-from one process each, so treat them as approximate. The linden's GPU bake before this
-change is slower here than in the earlier table, for reasons not investigated.
+On the M1 Max, preparation went from 114 to 72 ms for the linden and from 32 to 13 ms
+for the pine. Its GPU bake times improved by about 10% for the linden and did not
+change for the pine.
+
+**Ray tracing results are not always repeatable on Metal.** Two bakes of the same
+80,000-triangle test sheet differed very slightly in 1 of 7,717 voxels at one level.
+The compute shader search gave identical results every time.
+
+**Conditions.** The table used Vulkan with nothing else running, and four rounds of old
+and new builds in alternating order. Each process baked one tree six times, and the
+first bake was not counted. The times for single steps, and all M1 Max times, come
+from one or two processes each, so treat them as approximate. The linden's GPU bake
+before these changes is slower here than in the earlier table, for reasons not
+investigated.
 
 ## Why these choices
 
