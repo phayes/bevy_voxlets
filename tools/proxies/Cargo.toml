@@ -14,18 +14,25 @@ half = "2"
 voxlets_core = { path = "../../crates/voxlets_core" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
-glam = { version = "0.33", features = ["bytemuck"] }
-wgpu = { version = "30", default-features = false, features = ["std", "metal", "dx12", "vulkan", "wgsl"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+wgpu = { version = "=31.0.0", default-features = false, features = ["std", "metal", "dx12", "vulkan", "wgsl"] }
 
 [build-dependencies]
-pecania = { path = "../../../pecania" }
-nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "7f15e0dc098c0e19a126f5e4e6bc375d1d24fccc" }
+pecania = { git = "ssh://git@github.com/phayes/pecania.git", rev = "4fda23b5bd8bac73e0fd02779dd3c901b7688303" }
+nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "ee8b009a3aef71d2daeff83cfe504c0b38adf30f" }
 workgroup = "0.1"
 wesl = { version = "=0.6.0", features = ["naga-ext"] }
 
 [dev-dependencies]
-naga = { version = "30", features = ["wgsl-in"] }
+naga = { version = "=31.0.0", features = ["wgsl-in"] }
 voxlets_bake = { path = "../../crates/voxlets_bake", default-features = false, features = ["aggregate-study"] }
 
 [profile.dev]
 debug = 0
+
+# Bevy, Pecania and Voxlets must share one copy of this wgpu fork. Cargo ignores
+# this section in dependencies, so applications need the same lines.
+[patch.crates-io]
+naga = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
+wgpu = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
+wgpu-types = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }

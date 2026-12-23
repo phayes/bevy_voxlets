@@ -8,6 +8,6 @@ publish = false
 [workspace]
 [dependencies]
 voxlets_core = { path = "../../../crates/voxlets_core" }
-glam = "0.33"
+glam = "0.34"
 [profile.release]
 debug = 0

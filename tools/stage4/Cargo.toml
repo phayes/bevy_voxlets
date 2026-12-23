@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-bevy = { version = "0.20.1", default-features = false, features = [
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "640b444543059a94fe39fc14692c9cdb5bff29ff", default-features = false, features = [
     "default_app", "std", "multi_threaded", "bevy_winit", "x11", "bevy_render",
     "bevy_core_pipeline", "bevy_anti_alias", "bevy_pbr", "bevy_post_process",
     "bevy_light", "png", "tonemapping_luts", "zstd_rust", "meshlet"
@@ -23,7 +23,7 @@ serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 serde_json = "1"
 voxlets_reference = { path = "../reference" }
-wgpu = { version = "30", default-features = false, features = ["wgsl"] }
+wgpu = { version = "=31.0.0", default-features = false, features = ["wgsl"] }
 
 [profile.dev]
 debug = 0
@@ -33,3 +33,10 @@ opt-level = 3
 
 [profile.dev.package.voxlets_stage4]
 opt-level = 2
+
+# Bevy, Pecania and Voxlets must share one copy of this wgpu fork. Cargo ignores
+# this section in dependencies, so applications need the same lines.
+[patch.crates-io]
+naga = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
+wgpu = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
+wgpu-types = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }

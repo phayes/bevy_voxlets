@@ -11,16 +11,16 @@ description = "Headless Bevy GPU comparisons for bevy_voxlets"
 
 [dependencies]
 anyhow = "1"
-bevy_app = "0.20.1"
-bevy_ecs = "0.20.1"
-bevy_render = "0.20.1"
+bevy_app = { git = "https://github.com/bevyengine/bevy", rev = "640b444543059a94fe39fc14692c9cdb5bff29ff" }
+bevy_ecs = { git = "https://github.com/bevyengine/bevy", rev = "640b444543059a94fe39fc14692c9cdb5bff29ff" }
+bevy_render = { git = "https://github.com/bevyengine/bevy", rev = "640b444543059a94fe39fc14692c9cdb5bff29ff" }
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 glam = "0.34"
 pollster = "1"
 serde_json = "1"
 voxlets_reference = { path = "../reference" }
-wgpu = { version = "30", default-features = false, features = ["wgsl"] }
+wgpu = { version = "=31.0.0", default-features = false, features = ["wgsl"] }
 
 [profile.dev]
 debug = 0
@@ -30,3 +30,10 @@ opt-level = 3
 
 [profile.dev.package.voxlets_bevy_lab]
 opt-level = 2
+
+# Bevy, Pecania and Voxlets must share one copy of this wgpu fork. Cargo ignores
+# this section in dependencies, so applications need the same lines.
+[patch.crates-io]
+naga = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
+wgpu = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
+wgpu-types = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
