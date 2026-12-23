@@ -4778,6 +4778,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "voxlets_far"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "half",
+ "naga",
+ "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=c015cdd783b728859e7e312d8cb8f7d95479f639)",
+ "pecania",
+ "pollster",
+ "voxlets_bake",
+ "voxlets_core",
+ "wesl",
+ "wgpu",
+ "workgroup",
+]
+
+[[package]]
 name = "voxlets_model"
 version = "0.1.0"
 dependencies = [

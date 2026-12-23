@@ -24,7 +24,7 @@ use bevy::{
 };
 use bevy_voxlets::ProxyHandoff;
 use std::sync::Arc;
-use voxlets_proxies::{DEFERRED_DRAW, Mesh};
+use voxlets_far::{DEFERRED_DRAW, Mesh};
 use wgpu::{self as w, util::DeviceExt};
 
 #[derive(Resource, Default)]

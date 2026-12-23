@@ -2,10 +2,9 @@ use std::{env, fs, path::PathBuf};
 use wesl::{Compiler, resolver::StandardResolver};
 
 fn main() {
-    // Share the real packed-field walk and lighting. This experiment is
-    // intentionally outside the plugin workspace and dependency graph.
+    // These shaders share the voxel walk and lighting with the renderer.
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for dir in ["../../crates/voxlets_shaders/src", "shaders"] {
+    for dir in ["../voxlets_shaders/src", "shaders"] {
         println!("cargo:rerun-if-changed={dir}");
         for file in fs::read_dir(dir).unwrap() {
             let file = file.unwrap();

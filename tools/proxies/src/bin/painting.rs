@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use glam::{Mat3, Mat4, UVec3, Vec3, Vec4};
 use std::fs;
 use voxlets_core::Voxels;
-use voxlets_proxies::{Mesh, Quality, Renderer, Resident, Stage, Target, Tile, View};
+use voxlets_far::{Mesh, Quality, Renderer, Resident, Stage, Target, Tile, View};
 use wgpu::{self as w, util::DeviceExt};
 fn control() -> bool {
     std::env::args().any(|a| a == "control")
@@ -216,7 +216,7 @@ fn view(angle: f32, phase: u32, far: bool, pan: f32) -> View {
         pixel_shift: 0,
     }
 }
-use voxlets_proxies::capture::{Capture, Frame, Reference};
+use voxlets_far::capture::{Capture, Frame, Reference};
 fn render(
     scene: &Capture<'_>,
     mesh: &Mesh,
@@ -302,7 +302,7 @@ fn main() -> Result<()> {
         seed: 779,
         fade: 0xffff0000,
     };
-    use voxlets_proxies::paint::{Fit, Painter, Settings, Source};
+    use voxlets_far::paint::{Fit, Painter, Settings, Source};
     let painter = Painter::new(&d, false);
     let args = |arg: &str| std::env::args().any(|a| a == arg);
     let scene = format!("{}{}", if args("fine") { "fine-" } else { "" }, scene);

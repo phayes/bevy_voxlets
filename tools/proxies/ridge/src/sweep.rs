@@ -11,7 +11,7 @@ use bevy::{
     render::renderer::{RenderDevice, RenderQueue},
 };
 use std::{fs, io::Write, path::Path};
-use voxlets_proxies::{Mesh, View, capture::Capture};
+use voxlets_far::{Mesh, View, capture::Capture};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 256;

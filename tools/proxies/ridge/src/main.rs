@@ -19,7 +19,7 @@ use bevy_voxlets::{VoxletEncoding, VoxletSettings, VoxletStreamStats, VoxletStre
 use clap::{Parser, ValueEnum};
 use ridge::{FarStatus, Walk};
 use std::sync::{Arc, OnceLock};
-use voxlets_proxies::{
+use voxlets_far::{
     Mesh, Tile,
     paint::{Fit, Painting, Source},
 };

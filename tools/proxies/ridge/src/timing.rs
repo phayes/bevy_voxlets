@@ -22,7 +22,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use voxlets_proxies::{BakeProbe, Mesh};
+use voxlets_far::{BakeProbe, Mesh};
 use wgpu::{self as w, BufferUsages as U};
 
 const WIDTH: u32 = 1600;

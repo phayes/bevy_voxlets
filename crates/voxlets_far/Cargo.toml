@@ -1,0 +1,26 @@
+[package]
+name = "voxlets_far"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Turns the voxels of many objects into one mesh for drawing far away"
+
+[dependencies]
+voxlets_core.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+half.workspace = true
+wgpu.workspace = true
+
+[build-dependencies]
+pecania.workspace = true
+nibe_gpu.workspace = true
+workgroup = "0.1"
+wesl = { version = "=0.6.0", features = ["naga-ext"] }
+
+[dev-dependencies]
+naga = { version = "=31.0.0", features = ["wgsl-in"] }
+pollster.workspace = true
+voxlets_bake = { workspace = true, features = ["aggregate-study"] }

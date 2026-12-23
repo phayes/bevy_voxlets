@@ -12,7 +12,7 @@ use bevy::{
 use bevy_voxlets::{GatheredFields, Voxlet, VoxletAsset, VoxletFields};
 use std::collections::{HashMap, hash_map::Entry};
 use voxlets_core::encoding::Profile;
-use voxlets_proxies::{
+use voxlets_far::{
     Mesh, Quality, Renderer, Resident, Target, Tile, View,
     bounds::{self, Shape},
     paint::{Fit, Painter, Painting, Reservation, Settings},
@@ -487,8 +487,8 @@ impl Baker {
     pub fn trim(&self) {
         self.painter.trim();
     }
-    pub fn reference(&self, d: &w::Device) -> voxlets_proxies::capture::Reference {
-        voxlets_proxies::capture::Reference::new(
+    pub fn reference(&self, d: &w::Device) -> voxlets_far::capture::Reference {
+        voxlets_far::capture::Reference::new(
             d,
             &self.instances,
             &self.blocks,

@@ -6,7 +6,7 @@ use bevy_voxlets::{Voxlet, VoxletAsset};
 use clap::ValueEnum;
 use std::collections::BTreeMap;
 use voxlets_core::{Fit, Grid, Level, Voxels};
-use voxlets_proxies::paint;
+use voxlets_far::paint;
 
 /// Choose whether to check the results or measure GPU time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -153,7 +153,7 @@ fn build_cost(w: &mut World, dir: &Path) -> Result<()> {
                 let start = Instant::now();
                 bytes = levels
                     .iter()
-                    .filter_map(|level| voxlets_proxies::bounds::record(level, shape))
+                    .filter_map(|level| voxlets_far::bounds::record(level, shape))
                     .map(|record| 8 * record.len())
                     .sum();
                 start.elapsed().as_secs_f64() * 1e3

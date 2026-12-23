@@ -1,5 +1,5 @@
 [package]
-name = "voxlets_proxies"
+name = "proxy_study"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -10,22 +10,12 @@ publish = false
 [dependencies]
 pollster = "0.4"
 png = "0.18"
-half = "2"
 voxlets_core = { path = "../../crates/voxlets_core" }
+voxlets_far = { path = "../../crates/voxlets_far" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.34", features = ["bytemuck"] }
 wgpu = { version = "=31.0.0", default-features = false, features = ["std", "metal", "dx12", "vulkan", "wgsl"] }
-
-[build-dependencies]
-pecania = { git = "https://github.com/phayes/pecania", rev = "4fda23b5bd8bac73e0fd02779dd3c901b7688303" }
-nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "c015cdd783b728859e7e312d8cb8f7d95479f639" }
-workgroup = "0.1"
-wesl = { version = "=0.6.0", features = ["naga-ext"] }
-
-[dev-dependencies]
-naga = { version = "=31.0.0", features = ["wgsl-in"] }
-voxlets_bake = { path = "../../crates/voxlets_bake", default-features = false, features = ["aggregate-study"] }
 
 [profile.dev]
 debug = 0
