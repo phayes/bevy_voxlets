@@ -2,8 +2,11 @@ import nibe_gpu::bits::rank::mask_rank_u64;
 import nibe_gpu::math::integer::wide::U64;
 // A workgroup traces stratified rays through one candidate cell. BVH links
 // are relative to each mesh root, so placements share their triangle data.
-import nibe_gpu::spatial::bvh::{BvhNode, bvh_view, bvh_ray, bvh_ray_step, bvh_ray_accept, bvh_overlap, bvh_overlap_step};
+import nibe_gpu::spatial::bvh::{BvhNode, bvh_view, bvh_overlap, bvh_overlap_step};
+@if(voxlet_ray) import nibe_gpu::spatial::bvh::{BvhCursor, bvh_cursor, bvh_step};
+@if(!voxlet_ray) import nibe_gpu::spatial::bvh::{bvh_ray, bvh_ray_step, bvh_ray_accept};
 import nibe_gpu::geom::box::Box_3d_f32;
+@if(voxlet_ray) import nibe_gpu::geom::box::box_ray_interval_conservative_3d;
 import nibe_gpu::geom::triangle::triangle_ray_intersection;
 
 struct Params {
@@ -182,12 +185,40 @@ fn consider_at(best:ptr<function,Closest>,o:vec3f,d:vec3f,reversed:bool,len:f32,
     let dir=(item.inv*vec4f(d,0.)).xyz;
     return consider(best,origin,dir,reversed,len,item,id.x,id.y);
 }
-@if(!voxlet_ray)
-fn closest(o:vec3f,d:vec3f,reversed:bool,len:f32)->Closest {
-    return walk(o,d,reversed,len);
+// Finds the closest hit if the shader rejects the GPU's result. Reserving
+// space for `bvh_ray` slowed the whole shader, even on rays that skipped
+// this fallback. Each cursor needs only 32 bytes.
+@if(voxlet_ray)
+fn walk(o:vec3f,d:vec3f,reversed:bool,len:f32)->Closest {
+    var best:Closest;
+    best.depth=len;
+    best.winner=vec2u(0xffffffffu);
+    var scene=bvh_cursor(bvh_view(cfg.root,cfg.count));
+    while !scene.done {
+        if !walk_step(&scene,o,d,len,best.depth) {continue;}
+        let item=instances[scene.id];
+        let origin=(item.inv*vec4f(o,1.)).xyz;
+        let dir=(item.inv*vec4f(d,0.)).xyz;
+        var mesh=bvh_cursor(bvh_view(item.base,item.count));
+        while !mesh.done {
+            if !walk_step(&mesh,origin,dir,len,best.depth) {continue;}
+            _ = consider(&best,origin,dir,reversed,len,item,scene.id,mesh.id);
+        }
+    }
+    return best;
+}
+// Returns true when `at` holds a candidate ID. Keep `len` fixed so the
+// nearer child stays first as `depth` narrows the search.
+@if(voxlet_ray)
+fn walk_step(at:ptr<function,BvhCursor>,origin:vec3f,dir:vec3f,len:f32,depth:f32)->bool {
+    let node=nodes[(*at).index];
+    let a=box_ray_interval_conservative_3d(Box_3d_f32(node.left_low,node.left_high),origin,dir,0.,len);
+    let b=box_ray_interval_conservative_3d(Box_3d_f32(node.right_low,node.right_high),origin,dir,0.,len);
+    return bvh_step(at,node,a.x<=min(a.y,depth),b.x<=min(b.y,depth),b.x<a.x);
 }
 
-fn walk(o:vec3f,d:vec3f,reversed:bool,len:f32)->Closest {
+@if(!voxlet_ray)
+fn closest(o:vec3f,d:vec3f,reversed:bool,len:f32)->Closest {
     var best:Closest;
     best.depth=len;
     best.winner=vec2u(0xffffffffu);

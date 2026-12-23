@@ -3141,7 +3141,7 @@ dependencies = [
 [[package]]
 name = "nibe_gpu"
 version = "0.2.0"
-source = "git+https://github.com/phayes/nibe?rev=7f15e0dc098c0e19a126f5e4e6bc375d1d24fccc#7f15e0dc098c0e19a126f5e4e6bc375d1d24fccc"
+source = "git+https://github.com/phayes/nibe?rev=c015cdd783b728859e7e312d8cb8f7d95479f639#c015cdd783b728859e7e312d8cb8f7d95479f639"
 dependencies = [
  "wesl",
  "wesl-core",
@@ -4621,7 +4621,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "half",
- "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=7f15e0dc098c0e19a126f5e4e6bc375d1d24fccc)",
+ "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=c015cdd783b728859e7e312d8cb8f7d95479f639)",
  "pecania",
  "png",
  "pollster",
@@ -4635,7 +4635,7 @@ dependencies = [
 name = "voxlets_shaders"
 version = "0.1.0"
 dependencies = [
- "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=7f15e0dc098c0e19a126f5e4e6bc375d1d24fccc)",
+ "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=c015cdd783b728859e7e312d8cb8f7d95479f639)",
  "wesl",
  "workgroup",
 ]
