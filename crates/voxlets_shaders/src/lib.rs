@@ -31,8 +31,7 @@ fn shaders_validate() {
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
-                | naga::valid::Capabilities::RAY_QUERY,
+            naga::valid::Capabilities::RAY_QUERY,
         )
         .validate(&shader)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));

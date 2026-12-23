@@ -11,9 +11,9 @@ description = "Headless Bevy GPU comparisons for bevy_voxlets"
 
 [dependencies]
 anyhow = "1"
-bevy_app = { git = "https://github.com/bevyengine/bevy", rev = "640b444543059a94fe39fc14692c9cdb5bff29ff" }
-bevy_ecs = { git = "https://github.com/bevyengine/bevy", rev = "640b444543059a94fe39fc14692c9cdb5bff29ff" }
-bevy_render = { git = "https://github.com/bevyengine/bevy", rev = "640b444543059a94fe39fc14692c9cdb5bff29ff" }
+bevy_app = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27" }
+bevy_ecs = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27" }
+bevy_render = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27" }
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 glam = "0.34"

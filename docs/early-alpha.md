@@ -26,7 +26,7 @@ Track release evidence and the versioned Git tag in [#16](https://github.com/pha
    [results so far](implementation.md#graphics-backends) list what still
    needs checking.
 3. **[Test live asset and handoff changes](https://github.com/phayes/bevy_voxlets/issues/13).**
-   Target Bevy 0.20.1 with one deferred camera, MSAA off, directional
+   Target the [pinned Bevy version](implementation.md#add-to-a-bevy-app) with one deferred camera, MSAA off, directional
    cascades and matte opaque or masked materials. We recommend TAA.
    Exercise asset removal, hot reload,
    delayed uploads and replacement of an active near subtree. A missing CPU
@@ -127,10 +127,9 @@ for approximate substitutions. The default tolerance is zero.
   The separate [height and thickness experiment](wooded-ridge.md#mesh-only-verification)
   has already been removed.
 - **[Far mesh preview](https://github.com/phayes/bevy_voxlets/issues/12).**
-  The GPU baker and draw pass live in `tools/proxies` and
-  currently need a private Pecania checkout. The `far-mesh` feature provides
-  camera ownership only. Before including this path, make its dependencies
-  obtainable, separate client group management from the demo and test
+  The GPU baker and draw pass live in `tools/proxies`. The `far-mesh` feature
+  provides camera ownership only. Before including this path, separate client
+  group management from the demo and test
   invalidation, cancellation, eviction and fallback during progressive
   baking. Resolve shadow ownership and guard against simultaneous
   near and far fades. Recheck moving views, peak memory and time to first

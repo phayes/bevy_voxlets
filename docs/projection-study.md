@@ -159,7 +159,7 @@ earlier support scratch. There are 69,299 projection samples at 0.5 m and
 
 ## Reproduce
 
-Run from the repository root with a sibling Pecania checkout. The control
+Run from the repository root. The control
 works without external assets. The tree cases read the two local files
 listed in the capture binary under `bakes/ridge`. The full test suite also
 uses the local `bakes/forest` fixtures. The analysis requires NumPy.

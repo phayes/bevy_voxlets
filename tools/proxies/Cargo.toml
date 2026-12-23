@@ -18,7 +18,7 @@ glam = { version = "0.34", features = ["bytemuck"] }
 wgpu = { version = "=31.0.0", default-features = false, features = ["std", "metal", "dx12", "vulkan", "wgsl"] }
 
 [build-dependencies]
-pecania = { git = "ssh://git@github.com/phayes/pecania.git", rev = "4fda23b5bd8bac73e0fd02779dd3c901b7688303" }
+pecania = { git = "https://github.com/phayes/pecania", rev = "4fda23b5bd8bac73e0fd02779dd3c901b7688303" }
 nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "c015cdd783b728859e7e312d8cb8f7d95479f639" }
 workgroup = "0.1"
 wesl = { version = "=0.6.0", features = ["naga-ext"] }

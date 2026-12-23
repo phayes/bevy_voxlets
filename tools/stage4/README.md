@@ -1,6 +1,6 @@
 # Lit Bevy comparison
 
-This standalone experiment uses Bevy 0.20.1. It is separate from both the
+The recorded results used Bevy 0.20.1. This standalone experiment is separate from both the
 CPU workspace and the earlier compute probe. Read the
 [Stage 4 review](../../docs/stage4.md) for the results and limitations.
 Run the commands below from the repository root.

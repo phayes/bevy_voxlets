@@ -1,6 +1,8 @@
 # Voxlets for Bevy
 
-`bevy_voxlets` is a volumetric level of detail (LOD) plugin for **Bevy 0.20.1**.
+`bevy_voxlets` is a volumetric level of detail (LOD) plugin for **Bevy**.
+It currently needs [forks of Bevy and wgpu](docs/implementation.md#add-to-a-bevy-app),
+based on Bevy's development version after 0.20.
 Bake a mesh once, then share the result across many instances. Nearby objects
 use the original mesh. At a distance, the plugin can fade each one into
 a sparse voxel field that writes depth, material, normals and motion vectors.
@@ -64,8 +66,8 @@ angle or **T** for a view straight down. Use the wheel to zoom.
 ### Far mesh preview
 
 The separate [far LOD viewer](docs/wooded-ridge.md) bakes projection-painted Surface
-Nets directly from each group's coarsest voxlets. It requires access to the private Pecania
-repository as a sibling checkout. Try the 2 m grid with 2×2 charts and all seven projections.
+Nets directly from each group's coarsest voxlets. Try the 2 m grid with 2×2 charts
+and all seven projections.
 
 ```sh
 cargo run --release --locked --manifest-path tools/proxies/ridge/Cargo.toml -- --far --pitch 2 --chart-side 2

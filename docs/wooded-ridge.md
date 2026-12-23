@@ -16,9 +16,7 @@ cover under `bakes/ridge`.
 cargo run --release --locked --features gpu-bake --example wooded_ridge -- --far
 ```
 
-For far meshes, put the private Pecania checkout next to Voxlets. Use a
-revision with `shaders/field/binary_nets.wesl`. The normal demo has no
-Pecania dependency. On Direct3D 12, far meshes need the
+To see far meshes, run the separate viewer below. On Direct3D 12, it needs the
 [DXC shader compiler](implementation.md#graphics-backends), which Bevy does not
 use unless it finds `dxcompiler.dll`.
 

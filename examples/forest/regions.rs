@@ -115,6 +115,8 @@ pub fn check(world: &World, folder: &Path) -> Result<()> {
             [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
             0,
             255,
+            0,
+            w::AccelerationStructureInstanceFlags::empty(),
         ));
         let mut encoder = d.create_command_encoder(&Default::default());
         encoder.build_acceleration_structures(

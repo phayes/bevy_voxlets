@@ -1,6 +1,6 @@
 # Using Voxlets in Bevy
 
-The Bevy 0.20.1 plugin draws independently transformed objects into a
+The plugin for Bevy's development version draws independently transformed objects into a
 deferred camera and directional shadow cascades. The CPU and WESL GPU
 bakers produce the same versioned asset type. See [early alpha](early-alpha.md)
 for the supported scope and [scene traversal](scene-traversal.md) for
@@ -145,9 +145,19 @@ your app's manifest. Leave out `features` if you already have baked assets.
 
 ```toml
 [dependencies]
-bevy = "0.20.1"
+bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27" }
 bevy_voxlets = { path = "../bevy_voxlets", features = ["gpu-bake"] }
+
+[patch.crates-io]
+naga = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
+wgpu = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
+wgpu-types = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
 ```
+
+Voxlets needs a fork of wgpu, and a fork of Bevy's development version that
+works with it. Copy the whole `[patch.crates-io]` section. Cargo ignores the one in the Voxlets
+manifest when Voxlets is a dependency, and Bevy and Voxlets must share
+the same copy of wgpu.
 
 Install `VoxletsPlugin` after `DefaultPlugins`. Enable the normal Bevy PBR
 and anti-aliasing features in the host. Put a baked asset under the host's
@@ -582,7 +592,7 @@ are outside the GPU interval.
   pressure and GPU-only procedural sources. The examples apply a shared
   transform per tree. The CPU loader reads all levels before GPU residency management.
 - Qualify other graphics backends. The current compatibility code targets
-  the Bevy 0.20.1 deferred layout. Forward rendering, MSAA and direct meshlet
+  the deferred layout of the Bevy revision in `Cargo.toml`. Forward rendering, MSAA and direct meshlet
   visibility writes are outside this implementation.
 
 ## Asset replacement and streaming checks
@@ -645,7 +655,9 @@ On a machine with more than one GPU, set `WGPU_BACKEND` (`vulkan`, `dx12` or
 
 Metal on the M1 Max is the reference. These are the results so far on Vulkan and
 Direct3D 12, tracked in [issue 15](https://github.com/phayes/bevy_voxlets/issues/15).
-They cover one GPU and one driver.
+They cover one GPU and one driver. The Vulkan and Direct3D 12 results were measured
+with Bevy 0.20.1 and wgpu 30.0.2, before the move to wgpu 31, and haven't been
+repeated since.
 
 | | Metal | Vulkan | Direct3D 12, DXC | Direct3D 12, FXC |
 | --- | --- | --- | --- | --- |
@@ -691,12 +703,12 @@ in the log. Its controls were not tested there.
 **Direct3D shader compilers.** Bevy uses the older FXC compiler unless it finds
 `dxcompiler.dll`. FXC has no ray queries, so `RayQuery` falls back to direct
 draws. The two baker tests took 77 seconds with FXC and 4 with DXC. To choose DXC,
-put `dxcompiler.dll` beside the program or on the `PATH`, and set
-`WGPU_DX12_COMPILER=dxc`. That variable takes a name, not a path.
+set `WGPU_DX12_COMPILER` to the full path of `dxcompiler.dll`. Or put that file
+beside the program or on the `PATH`, and set `WGPU_DX12_COMPILER=dxc`.
 
 **Far mesh baking.** Direct3D 12 needs DXC. FXC cannot compile the painting
-shaders. With DXC, one test fails because wgpu 30.0.2 mistranslates shaders that
-receive subgroup values inside a struct. This affects only the optional
+shaders. With DXC, one test failed because wgpu mistranslates shaders that
+receive subgroup values inside a struct. wgpu 31 still has this bug. It affects only the optional
 `Subgroups` and `ReduceSubgroups` ways of queueing rays, which the baker does not
 use by default. The Ridge captures from Vulkan and Direct3D 12 differed by more
 than 5 of 255 in 0.0001% of pixels, and those from Metal and Vulkan in 0.04%.
@@ -705,5 +717,5 @@ than 5 of 255 in 0.0001% of pixels, and those from Metal and Vulkan in 0.04%.
 nearer than one already found ([gfx-rs/wgpu#10698](https://github.com/gfx-rs/wgpu/pull/10698)).
 It is the likely cause of the failed query probe, where one ray stopped at 77.0
 cells instead of 60.3. The `RayQuery` renderer keeps its own nearest hit, and its
-images were correct. Any new shader that relies on the query's committed hit
-needs the wgpu fix on Vulkan.
+images were correct. The wgpu 31 fork used now includes the fix, but the probe
+hasn't been run again on Vulkan.

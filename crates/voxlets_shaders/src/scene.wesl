@@ -1,4 +1,4 @@
-// Prefixes of Bevy 0.20.1 ViewUniform and PreviousViewData.
+// The first fields of Bevy's ViewUniform and PreviousViewData.
 struct View {
     clip:mat4x4f, stable:mat4x4f, world:mat4x4f, pose:mat4x4f,
     eye:mat4x4f, projection:mat4x4f, unproject:mat4x4f,

@@ -13,7 +13,7 @@ import bevy_pbr::{
 @if(!DEFERRED_PREPASS)
 import bevy_pbr::render::pbr_prepass_functions::prepass_sample_color_and_alpha_discard;
 
-// Bevy 0.20 binds the globals at slot 1 in the prepass.
+// Bevy binds the globals at slot 1 in the prepass.
 @if(DEFERRED_PREPASS)
 @group(0) @binding(1) var<uniform> globals: bevy_render::globals::Globals;
 

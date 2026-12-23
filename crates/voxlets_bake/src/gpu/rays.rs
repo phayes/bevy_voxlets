@@ -16,22 +16,25 @@ pub(super) fn supported(device: &w::Device) -> bool {
 }
 
 /// Builds a scene for ray queries. Pass a buffer containing `source.vertices`
-/// with `BLAS_INPUT` enabled. Returns `None` if the scene exceeds ray tracing limits.
+/// with `BLAS_INPUT` enabled. Returns `None` if the scene exceeds ray tracing limits,
+/// and an error if the GPU rejects the build.
 pub(super) fn build(
     device: &w::Device,
     queue: &w::Queue,
     source: &Prepared,
     vertices: &w::Buffer,
-) -> Option<w::Tlas> {
+) -> Result<Option<w::Tlas>> {
     let limits = device.limits();
     let index_bytes = source.faces.len() as u64 * 12;
-    let largest = source.meshes.iter().map(|m| m.len()).max()?;
-    if source.instances.len() > MAX_ID.min(limits.max_tlas_instance_count as usize)
+    let largest = source.meshes.iter().map(|m| m.len()).max().unwrap_or(0);
+    if source.meshes.iter().any(|m| m.is_empty())
+        || largest == 0
+        || source.instances.len() > MAX_ID.min(limits.max_tlas_instance_count as usize)
         || source.faces.len() > MAX_ID
         || largest > limits.max_blas_primitive_count as usize
         || index_bytes > limits.max_buffer_size
     {
-        return None;
+        return Ok(None);
     }
 
     // Each mesh counts from its first vertex in the shared buffer.
@@ -40,8 +43,8 @@ pub(super) fn build(
     for mesh in &source.meshes {
         let faces = &source.faces[mesh.start as usize..mesh.end as usize];
         let corners = || faces.iter().flat_map(|f| &f[..3]);
-        let first = *corners().min()?;
-        let last = *corners().max()?;
+        let first = *corners().min().unwrap();
+        let last = *corners().max().unwrap();
         indices.extend(
             faces
                 .iter()
@@ -113,13 +116,18 @@ pub(super) fn build(
             transform[..12].try_into().unwrap(),
             source.meshes[mesh as usize].start,
             255,
+            0,
+            w::AccelerationStructureInstanceFlags::empty(),
         ));
     }
 
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.build_acceleration_structures(&builds, [&scene]);
-    queue.submit([encoder.finish()]);
-    Some(scene)
+    ensure!(
+        queue.submit([encoder.finish()]).is_some(),
+        "the GPU rejected the ray tracing build"
+    );
+    Ok(Some(scene))
 }
 
 /// Returns whether every hit counts, from either side and anywhere on the texture.

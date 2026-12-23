@@ -1,4 +1,4 @@
-//! Attachment formats, schedule and view layouts are specific to Bevy 0.20.
+//! Attachment formats, schedule and view layouts match the Bevy revision in `Cargo.toml`.
 use crate::prepare::{Batch, Cache, Layout};
 use bevy::{
     app::SubApp,

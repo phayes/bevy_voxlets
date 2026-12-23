@@ -193,6 +193,7 @@ fn texture(d: &Device, format: F, w: u32, h: u32, usage: TextureUsages) -> Textu
         format,
         usage: usage | TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 impl Gpu {

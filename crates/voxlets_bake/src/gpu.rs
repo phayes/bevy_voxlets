@@ -155,7 +155,7 @@ impl GpuBaker {
         let nodes = if tree::supported(&self.device, p) {
             self.trees
                 .get_or_init(|| tree::Builder::new(&self.device))
-                .build(&self.device, &self.queue, p, &vertices, &faces)
+                .build(&self.device, &self.queue, p, &vertices, &faces)?
         } else {
             storage(bytemuck::cast_slice(p.nodes()))?
         };
@@ -170,10 +170,10 @@ impl GpuBaker {
         ];
 
         // Fall back to compute for models that exceed hardware ray tracing limits.
-        let scene = self
-            .rays
-            .as_ref()
-            .and_then(|_| rays::build(&self.device, &self.queue, p, &buffers[2]));
+        let scene = match &self.rays {
+            Some(_) => rays::build(&self.device, &self.queue, p, &buffers[2])?,
+            None => None,
+        };
         let pipelines = match &self.rays {
             Some(rays) if scene.is_some() => rays,
             _ => self
@@ -204,12 +204,13 @@ impl GpuBaker {
         into: &mut Vec<T>,
     ) -> Result<()> {
         let submission = self.queue.submit([encoder.finish()]);
+        ensure!(submission.is_some(), "the GPU rejected the bake commands");
         let (tx, rx) = std::sync::mpsc::channel();
         buffer.slice(..).map_async(w::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
         self.device.poll(w::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: None,
         })?;
         rx.recv()??;

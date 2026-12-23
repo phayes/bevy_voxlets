@@ -35,7 +35,7 @@ The lab creates a headless Bevy `App`, initializes the renderer and installs
 `RenderDevice`. The driver submits compute passes through `RenderQueue`,
 reads back sky fraction, foreground contribution, rear contribution and
 conditional depth, then checks every ray against the CPU implementation.
-The Rust lab uses Bevy 0.20.1 and wgpu 30. The WGSL shader runs without
+The measurements below used Bevy 0.20.1 and wgpu 30. The WGSL shader runs without
 a local Nibe dependency. No window or meshlet support is required.
 
 ### What was timed

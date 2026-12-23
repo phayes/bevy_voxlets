@@ -128,7 +128,7 @@ impl RangeSource for AssetRanges {
                 }
             };
             let mut reader = reader
-                .read(self.path.path())
+                .read(self.path.path_cow())
                 .await
                 .map_err(io::Error::other)?;
             let reader = reader.seekable().map_err(io::Error::other)?;

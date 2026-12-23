@@ -94,7 +94,7 @@ impl Builder {
         source: &Prepared,
         vertices: &w::Buffer,
         faces: &w::Buffer,
-    ) -> w::Buffer {
+    ) -> Result<w::Buffer> {
         // Copy only completed trees. The GPU fills the reserved ranges.
         let all = source.small_nodes.as_slice();
         let nodes = storage(device, size_of_val(all) as u64);
@@ -114,8 +114,11 @@ impl Builder {
         for mesh in &source.large {
             self.encode(device, queue, &mut encoder, mesh, [vertices, faces, &nodes]);
         }
-        queue.submit([encoder.finish()]);
-        nodes
+        ensure!(
+            queue.submit([encoder.finish()]).is_some(),
+            "the GPU rejected the search tree commands"
+        );
+        Ok(nodes)
     }
 
     /// Records one mesh's tree build for later submission.

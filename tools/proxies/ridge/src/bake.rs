@@ -548,12 +548,13 @@ pub fn check(d: &w::Device, q: &w::Queue, mesh: &Mesh) -> Result<u32> {
     });
     e.copy_buffer_to_buffer(mesh.commands(), 0, &read, 0, 64);
     let submission = q.submit([e.finish()]);
+    ensure!(submission.is_some(), "the GPU rejected the bake commands");
     let (tx, rx) = std::sync::mpsc::channel();
     read.slice(..).map_async(w::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
     d.poll(w::PollType::Wait {
-        submission_index: Some(submission),
+        submission_index: submission,
         timeout: None,
     })?;
     rx.recv()??;

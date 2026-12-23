@@ -112,7 +112,7 @@ fn tlas(dev: &w::Device, cube: &w::Blas, old: Option<w::Tlas>, items: &[GpuInsta
                     .next_power_of_two()
                     .min(dev.limits().max_tlas_instance_count),
                 flags: w::AccelerationStructureFlags::PREFER_FAST_BUILD,
-                // wgpu-core 30 rebuilds even in PreferUpdate mode. Reuse the
+                // wgpu-core 31 rebuilds even in PreferUpdate mode. Reuse the
                 // allocation, but charge the full build to every moving view.
                 update_mode: w::AccelerationStructureUpdateMode::Build,
             })
@@ -124,6 +124,8 @@ fn tlas(dev: &w::Device, cube: &w::Blas, old: Option<w::Tlas>, items: &[GpuInsta
             transform[..12].try_into().unwrap(),
             id as u32,
             255,
+            0,
+            w::AccelerationStructureInstanceFlags::empty(),
         ));
     }
     for id in items.len()..t.get().len() {
@@ -308,6 +310,7 @@ fn visibility_target(
                     format: w::TextureFormat::Rg32Uint,
                     usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&default())
             }),

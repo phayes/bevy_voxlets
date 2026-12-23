@@ -201,8 +201,8 @@ fn view(angle: f32, phase: u32, far: bool, pan: f32) -> View {
         27.0
     };
     let h = half * H as f32 / W as f32;
-    let clip = Mat4::orthographic_rh(-half, half, -h, h, 0.1, 200.)
-        * Mat4::look_at_rh(
+    let clip = glam::camera::rh::proj::directx::orthographic(-half, half, -h, h, 0.1, 200.)
+        * glam::camera::rh::view::look_at_mat4(
             at + to_eye * 100.,
             at,
             if angle > 89. { -Vec3::Z } else { Vec3::Y },

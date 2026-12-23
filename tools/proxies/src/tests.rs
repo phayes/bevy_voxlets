@@ -15,7 +15,7 @@ fn proxy_shaders_validate() {
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::MULTISAMPLED_SHADING
-                | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+                | naga::valid::Capabilities::LINEAR_INTERPOLATION
                 | naga::valid::Capabilities::SUBGROUP,
         )
         .validate(&m)
@@ -70,6 +70,7 @@ fn snapshot(
             format,
             usage: w::TextureUsages::RENDER_ATTACHMENT | usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let output = texture(w::TextureFormat::Rgba8Unorm, w::TextureUsages::COPY_SRC, 1);

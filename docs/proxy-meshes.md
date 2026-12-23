@@ -10,12 +10,11 @@ is no intermediate 3D bake or meshlet requirement.
 [Wooded Ridge](wooded-ridge.md) exercises this chain in Bevy. The
 [projection study](projection-study.md) covers the image comparisons.
 The far path is opt-in. The ordinary plugin keeps its rendering defaults.
-The standalone GPU baker requires a sibling checkout of the private
-Pecania repository. The main workspace builds independently.
+The GPU baker is a separate workspace. Cargo downloads its dependencies.
 
 ## From resident fields to a draw
 
-`tools/proxies` exposes the wgpu 30 renderer and baker. It links the
+`tools/proxies` exposes the wgpu renderer and baker. It links the
 existing WESL field walker with the `voxlet_proxy` specialization. Create
 a `Renderer` once per target, input encoding and simultaneous view. Supply
 a world-space camera and light with `set_view` once per submission in the

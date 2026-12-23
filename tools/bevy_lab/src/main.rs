@@ -295,6 +295,7 @@ fn main() -> Result<()> {
     let renderer = pollster::block_on(initialize_renderer(
         opts.backends.context("no GPU backend")?,
         None,
+        None,
         &opts,
     ));
     let mut report = capture::manifest();

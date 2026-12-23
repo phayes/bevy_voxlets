@@ -56,7 +56,7 @@ waiting for its read at once, so a stalled source cannot hold up other mips.
 Damaged data is not requested again until the asset is replaced. Failed reads
 are retried with increasing delays.
 
-wgpu 30 exposes mapped upload memory as write-only. A decompressor has to
+wgpu exposes mapped upload memory as write-only. A decompressor has to
 read its own history, so each worker decodes through a 64 KiB buffer with a
 history window of at most 4 MiB. That adds one small copy and avoids
 reading memory that may be uncached.

@@ -61,6 +61,7 @@ impl Layer {
             format: w::TextureFormat::Depth32Float,
             usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         // Limit composition to the union of projected casters. This matters
         // for a small asset in a large directional cascade.

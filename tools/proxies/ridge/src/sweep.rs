@@ -25,7 +25,6 @@ pub const CASES: [(&str, f32, u32); 5] = [
     ("coarse", 3., 3),
 ];
 
-#[allow(deprecated)]
 fn view(angle: f32, azimuth: f32, pan: f32, relit: bool) -> View {
     let pose = Survey::new(SCALE, angle, azimuth).unwrap().pose(900.);
     let centre = CENTRE + *pose.right() * (pan / SCALE);
@@ -33,7 +32,8 @@ fn view(angle: f32, azimuth: f32, pan: f32, relit: bool) -> View {
         .with_rotation(pose.rotation);
     let w = WIDTH as f32 * 0.5 / SCALE;
     let h = HEIGHT as f32 * 0.5 / SCALE;
-    let clip = Mat4::orthographic_rh(-w, w, -h, h, 1., 1. + SPAN) * eye.to_matrix().inverse();
+    let clip =
+        bevy::math::proj::orthographic(-w, w, -h, h, 1., 1. + SPAN) * eye.to_matrix().inverse();
     let sun = if relit {
         Vec3::new(-0.89, 0.26, -0.44)
     } else {

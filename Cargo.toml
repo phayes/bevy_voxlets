@@ -39,7 +39,7 @@ gpu-bake = ["bake", "voxlets_bake/gpu"]
 [dependencies]
 voxlets_bake = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
-bevy = { git = "https://github.com/bevyengine/bevy", rev = "640b444543059a94fe39fc14692c9cdb5bff29ff", default-features = false, features = [
+bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
     "std", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light"
 ] }
 voxlets_core.workspace = true
@@ -49,7 +49,7 @@ bytemuck.workspace = true
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-bevy = { git = "https://github.com/bevyengine/bevy", rev = "640b444543059a94fe39fc14692c9cdb5bff29ff", default-features = false, features = [
+bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
     "default_app", "multi_threaded", "bevy_winit", "x11", "bevy_anti_alias", "bevy_post_process",
     "png", "tonemapping_luts", "zstd_rust", "bevy_ui_render", "default_font", "bevy_log"
 ] }
