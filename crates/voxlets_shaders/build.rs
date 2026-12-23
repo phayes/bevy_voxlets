@@ -77,4 +77,21 @@ fn main() {
         let enable = if ray { "enable wgpu_ray_query;\n" } else { "" };
         fs::write(out.join(format!("{name}.wgsl")), format!("{enable}{wgsl}")).unwrap();
     }
+
+    // Pecania comes with its own version of Nibe, so its shaders are linked separately.
+    #[cfg(feature = "meshlets")]
+    {
+        let mut resolver = StandardResolver::new("src");
+        for package in pecania::shader_packages() {
+            resolver.add_package(package);
+        }
+        let compiler = Compiler::new(Default::default()).with_resolver(resolver);
+        for name in ["pick", "meshlets"] {
+            let module = format!("package::{name}").parse().unwrap();
+            let wgsl = compiler
+                .compile_module(&module)
+                .unwrap_or_else(|e| panic!("{e}"));
+            fs::write(out.join(format!("{name}.wgsl")), wgsl.to_string()).unwrap();
+        }
+    }
 }

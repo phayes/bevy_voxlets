@@ -16,7 +16,7 @@ gpu = [
 [dependencies]
 voxlets_bake = { workspace = true, features = ["serde"] }
 voxlets_shaders = { workspace = true, optional = true }
-pecania = { workspace = true, optional = true }
+pecania = { workspace = true, features = ["workgroup-gpu"], optional = true }
 anyhow.workspace = true
 bytemuck = { workspace = true, optional = true }
 glam = { workspace = true, features = ["serde"] }

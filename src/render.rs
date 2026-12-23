@@ -15,7 +15,9 @@ use bevy::{
         },
     },
     pbr::{LATE_SHADOW_PASS, ShadowView, ViewLightEntities, per_view_shadow_pass},
-    prelude::{Commands, Entity, IntoScheduleConfigs, Msaa, Query, Res, Resource, default},
+    prelude::{
+        Commands, Entity, IntoScheduleConfigs, Msaa, Query, Res, Resource, SystemSet, default,
+    },
     render::{
         RenderStartup,
         renderer::{RenderContext, RenderDevice, ViewQuery},
@@ -25,10 +27,15 @@ use bevy::{
 use std::sync::OnceLock;
 use wgpu::{self as w, TextureFormat as F};
 
+/// Draws voxels. Meshlets go first, so that voxels can stop at them.
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DrawVoxels;
+
 pub(crate) fn install(app: &mut SubApp) {
     app.add_systems(RenderStartup, init).add_systems(
         Core3d,
-        draw.after(S::Prepass)
+        draw.in_set(DrawVoxels)
+            .after(S::Prepass)
             .after(per_view_shadow_pass::<LATE_SHADOW_PASS>)
             .before(copy_deferred_lighting_id),
     );

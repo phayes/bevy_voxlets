@@ -2,7 +2,7 @@
 use super::*;
 use crate::{MeshletSettings, ModelLayout, ModelLod};
 use pecania::workgroup::{
-    MeshletGroup, MeshletHierarchy, MeshletLodOptions, MeshletNode, MeshletOptions,
+    MeshletGroup, MeshletHierarchy, MeshletLodOptions, MeshletOptions,
     gpu::{MeshletInput, MeshletLod, MeshletLodInput, VertexAttributes},
 };
 
@@ -242,17 +242,14 @@ pub(super) fn validate(hierarchy: &MeshletHierarchy) -> Result<()> {
     Ok(())
 }
 
-/// Returns the groups and nodes to draw with, so that simpler triangles never keep less
-/// than `keep_area` of the surface. The tables must have passed [`validate`].
+/// Returns the groups to draw with, so that simpler triangles never keep less than
+/// `keep_area` of the surface. The tables must have passed [`validate`].
 ///
 /// Pecania draws a meshlet if its source's error is acceptable and its own group's isn't.
 /// A group that may not be replaced gets the error of a group without a replacement. So
 /// does every coarser group that would have used its replacement, or those would be drawn
 /// over it.
-pub(super) fn limited(
-    hierarchy: &MeshletHierarchy,
-    keep_area: f32,
-) -> (Vec<MeshletGroup>, Vec<MeshletNode>) {
+pub(super) fn limited(hierarchy: &MeshletHierarchy, keep_area: f32) -> Vec<MeshletGroup> {
     let mut groups = hierarchy.groups.clone();
     for i in 0..groups.len() {
         let group = groups[i];
@@ -265,21 +262,78 @@ pub(super) fn limited(
             groups[i].error = f32::MAX;
         }
     }
+    groups
+}
 
-    // Raise the tree to match, from the leaves up. Children come after their parents.
-    let mut nodes = hierarchy.nodes.clone();
-    for i in (0..nodes.len()).rev() {
-        let node = nodes[i];
-        nodes[i].error = if node.child_count == 0 {
-            groups[node.group as usize].error
-        } else {
-            let first = node.first_child as usize;
-            let children = &nodes[first..first + node.child_count as usize];
-            let blocked = children.iter().any(|c| c.error == f32::MAX);
-            if blocked { f32::MAX } else { node.error }
-        };
+/// Tells how many meshlets a view could pick, so that lists can be made long enough before
+/// the GPU picks any.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeshletLimits {
+    /// The error of each group, largest first.
+    groups: Vec<f32>,
+    /// For each meshlet, the error of simplifying it, smallest first.
+    own: Vec<f32>,
+    /// For each meshlet, the error it already has, smallest first.
+    source: Vec<f32>,
+    /// Encloses every group, as a center and a radius.
+    pub sphere: glam::Vec4,
+}
+
+impl MeshletLimits {
+    /// Returns the limits for groups from [`limited`], and the order to test groups in.
+    pub(super) fn new(hierarchy: &MeshletHierarchy, groups: &[MeshletGroup]) -> (Self, Vec<u32>) {
+        let mut order: Vec<_> = (0..groups.len() as u32).collect();
+        order.sort_by(|&a, &b| {
+            let [a, b] = [a, b].map(|g| groups[g as usize].error);
+            b.total_cmp(&a)
+        });
+        let error = |g: u32| groups.get(g as usize).map_or(0., |g| g.error);
+        let meshlets = hierarchy.meshlets.iter();
+        let limits = Self::from_errors(
+            groups.iter().map(|g| g.error).collect(),
+            meshlets.map(|m| [error(m.group), error(m.source)]),
+            hierarchy.nodes.first().map_or([0.; 4], |n| n.sphere).into(),
+        );
+        (limits, order)
     }
-    (groups, nodes)
+
+    /// Makes limits from the error of each group, and for each meshlet the errors of the
+    /// group that simplifies it and the group it came from. Use zero for an original
+    /// meshlet's source, and `f32::MAX` for a group that nothing simplifies. `sphere`
+    /// encloses the mesh, with its center first and its radius last.
+    pub fn from_errors(
+        mut groups: Vec<f32>,
+        meshlets: impl IntoIterator<Item = [f32; 2]>,
+        sphere: glam::Vec4,
+    ) -> Self {
+        let (mut own, mut source): (Vec<_>, Vec<_>) =
+            meshlets.into_iter().map(|[a, b]| (a, b)).unzip();
+        groups.sort_by(|a, b| b.total_cmp(a));
+        own.sort_by(f32::total_cmp);
+        source.sort_by(f32::total_cmp);
+        Self {
+            groups,
+            own,
+            source,
+            sphere,
+        }
+    }
+
+    /// Returns how many groups have a larger error than `error`. They come first in
+    /// [`GpuTables::order`](super::GpuTables::order).
+    pub fn groups(&self, error: f32) -> u32 {
+        self.groups.partition_point(|&e| e > error) as u32
+    }
+
+    /// Returns the most meshlets that one placement can pick. `near` and `far` are the
+    /// largest errors that are acceptable at the nearest and farthest points of the mesh.
+    pub fn meshlets(&self, near: f32, far: f32) -> u32 {
+        // Leave out meshlets that are too detailed everywhere or too simple everywhere.
+        // None are both, because a meshlet's own error is less than its group's.
+        let detailed = self.own.partition_point(|&e| e <= near);
+        let simple = self.source.len() - self.source.partition_point(|&e| e <= far);
+        self.own.len().saturating_sub(detailed + simple) as u32
+    }
 }
 
 #[cfg(test)]
@@ -328,7 +382,7 @@ mod tests {
             (3., 0.9, &[0, 1]),
             (f32::MAX, 0.9, &[2]),
         ]);
-        let (free, _) = limited(&tables, 0.);
+        let free = limited(&tables, 0.);
         assert_eq!(free, tables.groups);
         assert_eq!(drawn(&tables, &free, 0.5), [0, 1, 2]);
         assert_eq!(drawn(&tables, &free, 1.5), [2, 3]);
@@ -336,9 +390,34 @@ mod tests {
         assert_eq!(drawn(&tables, &free, 9.), [5]);
 
         // Group 0 stays detailed. Group 1 may still change, but nothing coarser may.
-        let (held, _) = limited(&tables, 0.8);
+        let held = limited(&tables, 0.8);
         assert_eq!(drawn(&tables, &held, 1.5), [0, 1, 2]);
         assert_eq!(drawn(&tables, &held, 2.5), [0, 1, 4]);
         assert_eq!(drawn(&tables, &held, 9.), [0, 1, 4]);
+
+        // At one distance the limits are exact. Over a range they cover everything that any
+        // distance in it could pick.
+        for groups in [free, held] {
+            let (limits, order) = MeshletLimits::new(&tables, &groups);
+            let errors = [0., 0.5, 1., 1.5, 2., 2.5, 3., 9.];
+            for (i, &near) in errors.iter().enumerate() {
+                let mut all = std::collections::BTreeSet::new();
+                for &far in &errors[i..] {
+                    all.extend(drawn(&tables, &groups, far));
+                    assert!(limits.meshlets(near, far) as usize >= all.len());
+                }
+                let own = drawn(&tables, &groups, near);
+                assert_eq!(limits.meshlets(near, near) as usize, own.len());
+
+                // Every group with something to draw is among the first in the list.
+                let tested = &order[..limits.groups(near) as usize];
+                let used = own.iter().map(|&m| tables.meshlets[m].group);
+                assert!(used.into_iter().all(|g| tested.contains(&g)));
+                assert_eq!(
+                    tested.len(),
+                    groups.iter().filter(|g| g.error > near).count()
+                );
+            }
+        }
     }
 }

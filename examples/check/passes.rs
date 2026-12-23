@@ -17,7 +17,15 @@ pub(super) fn check_passes(
     select(app, VoxletTraversal::TileLists, clip);
     app.update();
     app.update();
-    let expected = probe.raw(d.wgpu_device())?;
+    // Some drivers give a still pixel's motion as -0 in one pass and 0 in another.
+    let read = || -> Result<Vec<[u32; 16]>> {
+        let mut pixels = probe.raw(d.wgpu_device())?;
+        for motion in pixels.iter_mut().flat_map(|p| &mut p[1..3]) {
+            *motion = (f32::from_bits(*motion) + 0.).to_bits();
+        }
+        Ok(pixels)
+    };
+    let expected = read()?;
     ensure!(expected.iter().any(|p| p[0] != 0), "empty reference");
     for &bits in variants {
         let trial = VoxletPassExperiment {
@@ -38,7 +46,7 @@ pub(super) fn check_passes(
                 && (s.shadow_mask_bytes > 0) == trial.shadow_masks,
             "inactive trial {trial:?}: {s:?}"
         );
-        let actual = probe.raw(d.wgpu_device())?;
+        let actual = read()?;
         if let Some((i, (a, b))) = actual
             .iter()
             .zip(&expected)

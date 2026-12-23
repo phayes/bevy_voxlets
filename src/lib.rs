@@ -42,12 +42,23 @@
 //! Ordinary materials use a hard switch with hysteresis. The optional
 //! `bake` feature adds Bevy mesh and image adapters, and `gpu-bake`
 //! enables the WESL baker.
+//!
+//! The `models` feature adds `VoxletModel`, which draws a whole tagged model from
+//! one `.voxmodel` file, or from a bake that never leaves the GPU. For now it draws
+//! only the model's triangles, in as much detail as the screen can show.
 #[cfg(feature = "bake")]
 pub mod bake;
 #[cfg(feature = "far-mesh")]
 mod far;
 #[cfg(feature = "far-mesh")]
 pub use far::ProxyHandoff;
+#[cfg(feature = "models")]
+mod meshlets;
+#[cfg(feature = "models")]
+pub use meshlets::{VoxletModel, VoxletModelAsset, VoxletModelSettings, VoxletModelStats};
+/// Bakes, saves and loads the models that [`VoxletModel`] draws.
+#[cfg(feature = "models")]
+pub use voxlets_model as models;
 mod near;
 mod ownership;
 pub use near::{VoxletFade, VoxletFadeMaterial};
@@ -446,6 +457,8 @@ impl Plugin for VoxletsPlugin {
                     .after(TransformSystems::Propagate)
                     .before(VisibilitySystems::VisibilityPropagate),
             );
+        #[cfg(feature = "models")]
+        meshlets::install(app);
         if app.get_sub_app(RenderApp).is_none() {
             return;
         }

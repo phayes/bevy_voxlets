@@ -2,6 +2,8 @@
 mod lifecycle;
 #[cfg(feature = "bake")]
 mod materials;
+#[cfg(all(feature = "bake", feature = "models"))]
+mod meshlets;
 #[cfg(feature = "bake")]
 #[path = "../common/objects.rs"]
 mod objects;
@@ -319,6 +321,8 @@ fn main() -> Result<()> {
     ));
     #[cfg(feature = "bake")]
     materials::verify(&mut app, camera, &probe)?;
+    #[cfg(all(feature = "bake", feature = "models"))]
+    meshlets::verify(&mut app, camera, &probe)?;
     lifecycle::verify(&mut app, &probe)?;
     streaming::verify(&mut app, &probe)?;
     let world = app.world_mut();

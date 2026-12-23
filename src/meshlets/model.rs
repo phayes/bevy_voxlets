@@ -1,0 +1,266 @@
+//! Prepares a loaded model for drawing.
+use super::{
+    draw::{ENTRIES, Kind, Pipelines, whole},
+    plan::{Section, chunks},
+};
+use anyhow::{Context, Result, ensure};
+use bevy::math::{Mat4, Vec3, Vec4};
+use bytemuck::{Pod, Zeroable};
+use voxlets_bake::Wrap;
+use voxlets_model::{GpuModel, Material, MeshletLimits};
+use wgpu::{self as w, util::DeviceExt};
+
+const TWO_SIDED: u32 = 1;
+const COLOR_MAP: u32 = 2;
+const NORMAL_MAP: u32 = 4;
+
+/// Matches `Batch` in `drawing.wesl`. The space at the end makes it as large as the
+/// alignment that devices ask of a uniform.
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub(super) struct Batch {
+    pub color: Vec4,
+    pub sphere: Vec4,
+    pub low: Vec3,
+    pub first_item: u32,
+    pub high: Vec3,
+    pub first_placed: u32,
+    pub most_placed: u32,
+    pub tests: u32,
+    pub first_found: u32,
+    pub most_found: u32,
+    pub first_visible: u32,
+    pub most_visible: u32,
+    pub row: u32,
+    pub together: u32,
+    pub cutoff: f32,
+    pub normal_scale: f32,
+    pub flags: u32,
+    pub corners: u32,
+    pub surface: [u32; 2],
+    pub sharpness: f32,
+    pub pad: [u32; 33],
+}
+const _: () = assert!(size_of::<Batch>() == 256);
+
+/// One mesh of a model.
+pub(super) struct DrawMesh {
+    /// The values that are the same in every frame.
+    pub batch: Batch,
+    pub kind: Kind,
+    /// Bindings for the three stages of choosing meshlets.
+    pub pick: [w::BindGroup; 3],
+    pub draw: w::BindGroup,
+}
+
+/// A model that is ready to draw.
+pub(super) struct DrawModel {
+    pub sections: Vec<Section>,
+    pub meshes: Vec<DrawMesh>,
+    /// For each mesh, how many meshlets a view could pick.
+    pub limits: Vec<std::sync::Arc<MeshletLimits>>,
+    /// Encloses everything.
+    pub center: Vec3,
+    pub radius: f32,
+}
+
+impl DrawModel {
+    /// Returns an error if the model has more placements than the device can bind.
+    pub fn new(device: &w::Device, pipelines: &Pipelines, model: &GpuModel) -> Result<Self> {
+        let layout = &model.layout;
+
+        // List the placements of each mesh in each part together, with neighbours close.
+        let mut rows = vec![];
+        let mut sections = vec![];
+        for (part, meshes) in layout.parts.iter().zip(&layout.part_meshes) {
+            let mut uses: Vec<_> = meshes.iter().zip(&part.placements).collect();
+            uses.sort_unstable();
+            for own in uses.chunk_by(|a, b| a.0 == b.0) {
+                let mesh = *own[0].0;
+                let first = rows.len();
+                rows.extend(own.iter().map(|u| layout.scene.placements[*u.1].transform));
+                let sphere = model.tables[mesh].limits.sphere;
+                sort(&mut rows[first..]);
+                let first = u32::try_from(first)?;
+                let chunks = chunks(&rows[first as usize..], first, sphere);
+                sections.push(Section { mesh, chunks });
+            }
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&rows);
+        let limits = device.limits();
+        let most = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        ensure!(
+            bytes.len() as u64 <= most,
+            "the model has {} placements, which is more than this device can use",
+            rows.len()
+        );
+        let placements = device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("Voxlets placements"),
+            contents: if rows.is_empty() {
+                bytemuck::bytes_of(&Mat4::ZERO)
+            } else {
+                bytes
+            },
+            usage: w::BufferUsages::STORAGE,
+        });
+
+        let meshes = (0..layout.meshes.len())
+            .map(|mesh| DrawMesh::new(device, pipelines, model, mesh, &placements))
+            .collect::<Result<_>>()?;
+        let all = || sections.iter().flat_map(|s: &Section| &s.chunks);
+        let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let (low, high) = all().fold(start, |(low, high), c| {
+            (low.min(c.center - c.radius), high.max(c.center + c.radius))
+        });
+        let center = if rows.is_empty() {
+            Vec3::ZERO
+        } else {
+            0.5 * (low + high)
+        };
+        let reach = all().map(|c| c.center.distance(center) + c.radius);
+        let radius = 1.0001 * reach.fold(0., f32::max);
+        Ok(Self {
+            sections,
+            meshes,
+            limits: model.tables.iter().map(|t| t.limits.clone()).collect(),
+            center,
+            radius,
+        })
+    }
+}
+
+impl DrawMesh {
+    fn new(
+        device: &w::Device,
+        pipelines: &Pipelines,
+        model: &GpuModel,
+        mesh: usize,
+        placements: &w::Buffer,
+    ) -> Result<Self> {
+        let layout = &model.layout;
+        let tables = &model.tables[mesh];
+        let lod = &model.lods[layout.meshes[mesh].lod];
+        let surface = &layout.scene.surfaces[layout.lods[layout.meshes[mesh].lod].surface];
+        let material = &layout.scene.materials[surface.material];
+        let hierarchy = &lod.meshlets.hierarchy;
+        let triangles = hierarchy.meshlets.iter().map(|m| m.triangle_count).max();
+
+        // One placement must fit in the lists that the GPU fills.
+        let longest = hierarchy.meshlets.len().max(hierarchy.groups.len()) as u64;
+        ensure!(
+            longest * ENTRIES[2] <= device.limits().max_storage_buffer_binding_size,
+            "a mesh has {longest} meshlets, which is more than this device can use"
+        );
+
+        let set = |on: bool, flag: u32| if on { flag } else { 0 };
+        let batch = Batch {
+            color: material.color,
+            sphere: tables.limits.sphere,
+            low: surface.bounds.0,
+            high: surface.bounds.1,
+            cutoff: material.cutoff.unwrap_or(0.),
+            normal_scale: material.normal_scale,
+            flags: set(material.double_sided, TWO_SIDED)
+                | set(material.color_texture.is_some(), COLOR_MAP)
+                | set(material.normal_texture.is_some(), NORMAL_MAP),
+            corners: 3 * triangles.context("a mesh has no meshlets")?,
+            // The same as for voxels: no glow, then reflectance, metal, occlusion and coat.
+            surface: [0, 0x00ff004d],
+            ..Zeroable::zeroed()
+        };
+
+        let buffers = &lod.meshlets;
+        let bind = |layout: &w::BindGroupLayout, buffers: &[(u32, &w::Buffer)]| {
+            let entries: Vec<_> = buffers.iter().map(whole).collect();
+            device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("Voxlets mesh"),
+                layout,
+                entries: &entries,
+            })
+        };
+        let groups = (3, &tables.groups);
+        let pick = [
+            bind(&pipelines.pick[0].mesh, &[(2, placements)]),
+            bind(&pipelines.pick[1].mesh, &[groups, (4, &tables.order)]),
+            bind(
+                &pipelines.pick[2].mesh,
+                &[groups, (5, &buffers.meshlets), (6, &buffers.bounds)],
+            ),
+        ];
+
+        let texture = |id: Option<usize>| match id {
+            Some(id) => model.textures[id].as_ref().context("a texture is missing"),
+            None => Ok(&pipelines.blank),
+        };
+        let sampler = sampler(device, material);
+        let textures = [
+            (5, texture(material.color_texture)?),
+            (6, texture(material.normal_texture)?),
+        ];
+        let buffers = [
+            (0, placements),
+            (1, &buffers.meshlets),
+            (2, &buffers.vertices),
+            (3, &buffers.triangles),
+            (4, &lod.vertices),
+        ];
+        let buffers = buffers.map(|(k, buffer)| (k, buffer.as_entire_binding()));
+        let textures = textures.map(|(k, view)| (k, w::BindingResource::TextureView(view)));
+        let entries: Vec<_> = buffers
+            .into_iter()
+            .chain(textures)
+            .chain([(7, w::BindingResource::Sampler(&sampler))])
+            .map(|(binding, resource)| w::BindGroupEntry { binding, resource })
+            .collect();
+        let draw = device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("Voxlets mesh"),
+            layout: &pipelines.mesh,
+            entries: &entries,
+        });
+        Ok(Self {
+            batch,
+            kind: material.into(),
+            pick,
+            draw,
+        })
+    }
+}
+
+/// Orders placements along a curve that visits nearby places one after another.
+fn sort(placements: &mut [Mat4]) {
+    let points = placements.iter().map(|m| m.w_axis.truncate());
+    let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    let (low, high) = points.fold(start, |(low, high), p| (low.min(p), high.max(p)));
+    let scale = 1023. / (high - low).max_element().max(1e-30);
+    placements.sort_by_cached_key(|m| {
+        // Weave the bits of the three coordinates together.
+        let cell = ((m.w_axis.truncate() - low) * scale).as_uvec3();
+        (0..10).fold(0u32, |key, bit| {
+            let [x, y, z] = cell.to_array().map(|c| (c >> bit) & 1);
+            key | (x | y << 1 | z << 2) << (3 * bit)
+        })
+    });
+}
+
+fn sampler(device: &w::Device, material: &Material) -> w::Sampler {
+    let [across, down] = material.wrap.map(|wrap| match wrap {
+        Wrap::Repeat => w::AddressMode::Repeat,
+        Wrap::Mirror => w::AddressMode::MirrorRepeat,
+        Wrap::Clamp => w::AddressMode::ClampToEdge,
+    });
+    device.create_sampler(&w::SamplerDescriptor {
+        label: Some("Voxlets mesh"),
+        address_mode_u: across,
+        address_mode_v: down,
+        mag_filter: if material.smooth {
+            w::FilterMode::Linear
+        } else {
+            w::FilterMode::Nearest
+        },
+        min_filter: w::FilterMode::Linear,
+        mipmap_filter: w::MipmapFilterMode::Linear,
+        ..Default::default()
+    })
+}

@@ -26,9 +26,20 @@ pub const BAKE: &str = include_str!(concat!(env!("OUT_DIR"), "/bake.wgsl"));
 /// Baking shader that uses hardware ray queries to find triangle hits.
 pub const BAKE_RAYS: &str = include_str!(concat!(env!("OUT_DIR"), "/bake_rays.wgsl"));
 
+/// Compute shader that chooses which meshlets to draw.
+#[cfg(feature = "meshlets")]
+pub const PICK: &str = include_str!(concat!(env!("OUT_DIR"), "/pick.wgsl"));
+/// Draws the meshlets that [`PICK`] chose.
+#[cfg(feature = "meshlets")]
+pub const MESHLETS: &str = include_str!(concat!(env!("OUT_DIR"), "/meshlets.wgsl"));
+
 #[test]
 fn shaders_validate() {
     for source in [
+        #[cfg(feature = "meshlets")]
+        PICK,
+        #[cfg(feature = "meshlets")]
+        MESHLETS,
         TREE,
         SORT,
         FIELD,

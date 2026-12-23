@@ -1,7 +1,8 @@
 // Independently sized, unmerged projection charts in Bevy's deferred prepass.
 // The net shares a tile mask and opaque depth with individual Voxlets.
 import package::proxy_common::{Grid,axis,index_of,tangents,lattice,chart_coord,fitted_alpha};
-import package::render::{view,previous,screen,oct,key,draw};
+import package::render::{view,previous,key,draw};
+import package::surface::{screen,oct};
 import package::proxy_sampling::visible_normal;
 import package::fade::volume_pixel;
 

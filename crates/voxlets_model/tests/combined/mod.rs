@@ -1,7 +1,7 @@
 //! Checks baking meshlets and voxels together, and the files that hold them.
 use super::*;
 use glam::Vec2;
-use pecania::workgroup::{Meshlet, MeshletGroup, MeshletNode};
+use pecania::workgroup::{Meshlet, MeshletGroup};
 use std::slice;
 use twox_hash::XxHash3_128;
 
@@ -26,28 +26,15 @@ fn picked(meshlets: &[Meshlet], groups: &[MeshletGroup], limit: f32) -> Vec<usiz
     picked
 }
 
-/// Picks the same meshlets by walking the tree, as a renderer would.
-fn walked(
-    meshlets: &[Meshlet],
-    groups: &[MeshletGroup],
-    nodes: &[MeshletNode],
-    limit: f32,
-) -> Vec<usize> {
+/// Picks the same meshlets by testing only the groups that a renderer would.
+fn listed(meshlets: &[Meshlet], groups: &[MeshletGroup], listed: &[u32], limit: f32) -> Vec<usize> {
     let mut found = vec![];
-    let mut waiting = vec![0];
-    while let Some(n) = waiting.pop() {
-        let node: MeshletNode = nodes[n as usize];
-        if node.error <= limit {
-            continue;
-        }
-        waiting.extend(node.first_child..node.first_child + node.child_count);
-        if node.child_count == 0 {
-            let group = &groups[node.group as usize];
-            let start = group.first_meshlet as usize;
-            let all = start..start + group.meshlet_count as usize;
-            let coarse = |g: u32| g == u32::MAX || groups[g as usize].error <= limit;
-            found.extend(all.filter(|&i| coarse(meshlets[i].source)));
-        }
+    for &g in listed {
+        let group = &groups[g as usize];
+        let start = group.first_meshlet as usize;
+        let all = start..start + group.meshlet_count as usize;
+        let coarse = |g: u32| g == u32::MAX || groups[g as usize].error <= limit;
+        found.extend(all.filter(|&i| coarse(meshlets[i].source)));
     }
     found.sort_unstable();
     found
@@ -58,7 +45,8 @@ struct Drawn {
     vertices: Vec<Vertex>,
     meshlets: Vec<Meshlet>,
     groups: Vec<MeshletGroup>,
-    nodes: Vec<MeshletNode>,
+    order: Vec<u32>,
+    limits: std::sync::Arc<MeshletLimits>,
     lists: Vec<u32>,
     triangles: Vec<u32>,
 }
@@ -70,7 +58,8 @@ impl Drawn {
             vertices: read(device, queue, &lod.vertices),
             meshlets: read(device, queue, &lod.meshlets.meshlets),
             groups: read(device, queue, &model.tables[mesh].groups),
-            nodes: read(device, queue, &model.tables[mesh].nodes),
+            order: read(device, queue, &model.tables[mesh].order),
+            limits: model.tables[mesh].limits.clone(),
             lists: read(device, queue, &lod.meshlets.vertices),
             triangles: read(device, queue, &lod.meshlets.triangles),
         }
@@ -93,13 +82,12 @@ impl Drawn {
     }
 
     /// Returns the flattened triangles to draw at an error limit, after checking that the
-    /// tree finds the same ones.
+    /// list of groups leads to the same ones.
     fn flat(&self, limit: f32) -> Vec<[Vec2; 3]> {
         let meshlets = picked(&self.meshlets, &self.groups, limit);
-        assert_eq!(
-            meshlets,
-            walked(&self.meshlets, &self.groups, &self.nodes, limit)
-        );
+        let order = &self.order[..self.limits.groups(limit) as usize];
+        assert_eq!(meshlets, listed(&self.meshlets, &self.groups, order, limit));
+        assert_eq!(meshlets.len() as u32, self.limits.meshlets(limit, limit));
         let triangles = meshlets.into_iter().flat_map(|m| self.corners(m));
         let position = |v: u32| self.vertices[v as usize].position.truncate();
         triangles.map(|t| t.map(position)).collect()
@@ -313,7 +301,8 @@ fn both_workflows_give_the_same_model() {
     for mesh in 0..restored.layout.meshes.len() {
         let [x, y] = [&models[0], &restored].map(|m| Drawn::new(&device, &queue, m, mesh));
         assert_eq!(x.vertices, y.vertices);
-        assert_eq!((&x.groups, &x.nodes), (&y.groups, &y.nodes));
+        assert_eq!((&x.groups, &x.order), (&y.groups, &y.order));
+        assert_eq!(x.limits, y.limits);
         assert_eq!(x.meshlets, y.meshlets);
         assert!(!x.meshlets.is_empty());
         for m in 0..x.meshlets.len() {

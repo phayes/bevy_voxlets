@@ -16,7 +16,7 @@ half = "2"
 nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "c015cdd783b728859e7e312d8cb8f7d95479f639" }
 twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_128"] }
 wgpu = { version = "=31.0.0", default-features = false, features = ["std", "metal", "dx12", "vulkan", "wgsl"] }
-pecania = { git = "https://github.com/phayes/pecania", rev = "4fda23b5bd8bac73e0fd02779dd3c901b7688303", features = ["workgroup-gpu"] }
+pecania = { git = "https://github.com/phayes/pecania", rev = "4fda23b5bd8bac73e0fd02779dd3c901b7688303" }
 pollster = "0.4"
 
 [package]
@@ -37,8 +37,15 @@ zstd = ["voxlets_core/zstd"]
 cut-study = ["dep:anyhow", "voxlets_shaders/cut-study"]
 bake = ["dep:voxlets_bake", "dep:anyhow"]
 gpu-bake = ["bake", "voxlets_bake/gpu"]
+# Draw combined models from .voxmodel files.
+models = [
+    "bevy/multi_threaded", "dep:anyhow","dep:pecania", "dep:voxlets_bake", "dep:voxlets_model",
+    "voxlets_bake/gpu", "voxlets_shaders/meshlets"
+]
 
 [dependencies]
+voxlets_model = { path = "crates/voxlets_model", optional = true }
+pecania = { workspace = true, optional = true }
 voxlets_bake = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
@@ -103,6 +110,10 @@ required-features = ["aggregate-study"]
 [[example]]
 name = "handoff"
 required-features = ["bake"]
+
+[[example]]
+name = "model"
+required-features = ["models"]
 
 # Bevy, Pecania and Voxlets must share one copy of this wgpu fork. Cargo ignores
 # this section in dependencies, so applications need the same lines.

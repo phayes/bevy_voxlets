@@ -1504,6 +1504,7 @@ dependencies = [
  "gltf",
  "half",
  "image",
+ "pecania",
  "png",
  "serde",
  "serde_json",
@@ -1511,6 +1512,7 @@ dependencies = [
  "twox-hash",
  "voxlets_bake",
  "voxlets_core",
+ "voxlets_model",
  "voxlets_shaders",
  "wgpu",
 ]
@@ -4830,6 +4832,7 @@ version = "0.1.0"
 dependencies = [
  "naga",
  "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=c015cdd783b728859e7e312d8cb8f7d95479f639)",
+ "pecania",
  "wesl",
  "workgroup",
 ]

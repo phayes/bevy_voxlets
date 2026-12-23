@@ -6,6 +6,7 @@ import nibe_gpu::rand::sample::cosine_hemisphere_direction;
 import nibe_gpu::transforms::frame::orthonormal_basis;
 
 import package::scene::{View, Previous, Instance};
+import package::surface::{gbuffer, screen};
 
 @id(2) override PACKED:bool=false;
 @id(3) override GROUPED:bool=false;
@@ -304,13 +305,6 @@ fn packet(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)-
     let ray=local_ray(item,pixel);
     return packet_ray(instance,item,ray,full_bounds(item,pixel,ray,stop_z),seed,field);
 }
-fn screen(p:vec4f)->vec2f{return p.xy/p.w*vec2f(0.5,-0.5)+0.5;}
-fn oct(n:vec3f)->u32{
-    let a=n.xy/dot(abs(n),vec3f(1.));
-    let b=(1.-abs(a.yx))*select(vec2f(-1.),vec2f(1.),a>=vec2f(0.));
-    let v=vec2u(round((select(a,b,n.z<0.)*0.5+0.5)*4095.));
-    return v.x|(v.y<<12u);
-}
 fn factor(i:u32,flags:u32)->mat3x3f {
     if PACKED && (flags&2u)!=0u {
         let first=word(i+1u);
@@ -389,9 +383,7 @@ fn material(item:Instance,hit:Hit,seed:u32,field:u32)->Surface {
     let n=sample_normal(hit,item,seed,flags,0u);
     let color=select(hit.offset,field+1u,PACKED&&(flags&1u)!=0u);
     let base=unpack4x8unorm(word(color)).xyz;
-    let g=vec4u(pack4x8unorm(vec4f(pow(base,vec3f(1./2.2)),0.82)),item.material.x,
-        item.material.y,oct(n)|(6u<<24u));
-    return Surface(g,1u,vec4f(n*0.5+0.5,1.));
+    return Surface(gbuffer(base,n,item.material),1u,vec4f(n*0.5+0.5,1.));
 }
 @fragment fn camera(v:Vertex)->Output {
     let item=items[v.id];

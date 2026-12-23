@@ -1,0 +1,71 @@
+// Tables shared by the shaders that choose and draw meshlets.
+import pecania::meshlets::cull::MeshletView;
+
+const TWO_SIDED: u32 = 1u;
+const COLOR_MAP: u32 = 2u;
+const NORMAL_MAP: u32 = 4u;
+
+// One mesh in one view, drawn with one call. The CPU gives it a range in each list that is
+// long enough for everything it could pick.
+struct Batch {
+    // The material's linear colour and opacity.
+    color: vec4f,
+    // The mesh's bounds.
+    sphere: vec4f,
+    low: vec3f,
+    first_item: u32,
+    high: vec3f,
+    first_placed: u32,
+    most_placed: u32,
+    // Groups to test for each placement, starting with the largest errors.
+    tests: u32,
+    first_found: u32,
+    most_found: u32,
+    first_visible: u32,
+    most_visible: u32,
+    // This batch's row in `counts` and `steps`.
+    row: u32,
+    // Batches that run together. Only the first one's value is used.
+    together: u32,
+    cutoff: f32,
+    normal_scale: f32,
+    flags: u32,
+    // Corners to draw for every meshlet.
+    corners: u32,
+    // The two words of the G-buffer that are the same for every surface. Metal can write
+    // wrong values when these are constants in the shader.
+    surface: vec2u,
+    // Added to the texture level that a camera would choose. Negative is sharper.
+    sharpness: f32,
+    pad: array<vec4u, 8>,
+}
+
+// An object in a view.
+struct Pair {
+    view_from_object: mat4x4f,
+    clip_from_view: mat4x4f,
+    // The image's size in pixels.
+    image: vec2f,
+    near: f32,
+    // The largest error to accept, in pixels.
+    threshold: f32,
+    object: u32,
+    // Keep what is between a light and its near plane, because it still casts a shadow.
+    shadow: u32,
+}
+
+// Placements next to each other in the list, all in one object and view.
+struct Item { pair: u32, first: u32, count: u32, pad: u32 }
+
+// A placement that is in view.
+struct Placed {
+    view: MeshletView,
+    clip_from_mesh: mat4x4f,
+    object: u32,
+    placement: u32,
+    // Triangles appear to turn the other way.
+    mirrored: u32,
+    pad: u32,
+}
+
+struct Object { world: mat4x4f, previous: mat4x4f }

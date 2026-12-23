@@ -10,8 +10,8 @@ pub struct GpuLod {
     /// Tightly packed [`Vertex`] values. Meshlets refer to these.
     pub vertices: w::Buffer,
     pub vertex_count: u32,
-    /// To draw these, use the groups and nodes in [`GpuTables`] instead of the ones here.
-    /// They match apart from the errors, which don't allow for lost surface area here.
+    /// To draw these, use the groups in [`GpuTables`] instead of the groups and nodes here.
+    /// The errors here don't allow for lost surface area.
     pub meshlets: Arc<MeshletLod>,
 }
 
@@ -21,8 +21,10 @@ pub struct GpuLod {
 pub struct GpuTables {
     /// One [`MeshletGroup`](pecania::workgroup::MeshletGroup) per group.
     pub groups: w::Buffer,
-    /// One [`MeshletNode`](pecania::workgroup::MeshletNode) per node.
-    pub nodes: w::Buffer,
+    /// The number of each group, starting with the one with the largest error. A view needs
+    /// to test only the first [`MeshletLimits::groups`].
+    pub order: w::Buffer,
+    pub limits: Arc<MeshletLimits>,
 }
 
 /// A combined model in GPU buffers, ready to draw.
@@ -75,6 +77,9 @@ impl ModelBaker {
     /// [`ModelBaker::importer`].
     ///
     /// This waits for the GPU many times. Inside an app, call it on a background thread.
+    ///
+    /// Don't bake with DirectX 12 on an NVIDIA GPU yet, because the meshlets can be damaged
+    /// without an error. Use Vulkan there.
     pub fn bake(
         &self,
         source: &GpuSource,
@@ -270,6 +275,13 @@ pub struct ModelUpload {
 }
 
 impl ModelUpload {
+    /// Returns the model before it is ready, for work such as creating bind groups. Don't
+    /// draw it until [`ModelUpload::advance`] has returned it, because its meshlets may
+    /// still be missing or damaged. `None` once it has been returned.
+    pub fn model(&self) -> Option<&GpuModel> {
+        self.model.as_ref()
+    }
+
     /// Continues without waiting for the GPU. Returns `None` until the model is ready, then
     /// the model once.
     ///
@@ -313,10 +325,12 @@ impl Shared {
     fn tables(&self, layout: &ModelLayout, lods: &[GpuLod]) -> Result<Vec<GpuTables>> {
         let meshes = layout.meshes.iter().map(|mesh| {
             let hierarchy = &lods[mesh.lod].meshlets.hierarchy;
-            let (groups, nodes) = meshlets::limited(hierarchy, mesh.keep_area);
+            let groups = meshlets::limited(hierarchy, mesh.keep_area);
+            let (limits, order) = MeshletLimits::new(hierarchy, &groups);
             Ok(GpuTables {
                 groups: self.table(&groups)?,
-                nodes: self.table(&nodes)?,
+                order: self.table(&order)?,
+                limits: Arc::new(limits),
             })
         });
         meshes.collect()
