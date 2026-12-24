@@ -3,7 +3,7 @@ use glam::{Mat4, Vec2};
 
 /// Chooses between triangles and voxels for something that has both.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VoxletHandoffMode {
+pub enum HandoffMode {
     /// Change from triangles to voxels as the object gets smaller on screen.
     #[default]
     Auto,

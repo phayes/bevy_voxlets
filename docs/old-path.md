@@ -1,6 +1,6 @@
 # What only the old `Voxlet` path can do
 
-This list covers the features of the original `Voxlet` renderer that `VoxletModel` lacks, checked at
+This list covers the features of the original `Voxlet` renderer that `LodModel` lacks, checked at
 `1cf1ab8`. It decides what [step 7 of the plan](lodlets-plan.md) moves over before step 8 deletes the
 old path. Any mark can still change until step 7 starts. Timings are quoted from earlier documents and
 come from an Apple M1 Max unless they name another GPU.
@@ -74,9 +74,9 @@ come from an Apple M1 Max unless they name another GPU.
 | `VoxletHandoff`, `VoxletFadeMaterial` | Replace | Parts baked with both representations, and Bevy materials |
 | `switch_pixels`, `for_camera` | Replace | `voxel_switch`. It measures to the nearest point, so distances differ slightly |
 | `Diameter`, adjustable fade width, hard switches, reading the switch on the CPU | Remove | Only examples use them |
-| `VoxletHandoffMode` | Keep | Both paths use it |
+| `HandoffMode` | Keep | Both paths use it |
 | Keeping the near mesh while voxels load | Replace | Something usable is always drawn |
-| `ProxyHandoff`, `far-mesh`, the Ridge far mesh tool | Replace | `VoxletFarGroup`, and Ridge as a `lodlets` example |
+| `ProxyHandoff`, `far-mesh`, the Ridge far mesh tool | Replace | `LodGroup`, and Ridge as a `lodlets` example |
 
 ## Shadows and sampling
 

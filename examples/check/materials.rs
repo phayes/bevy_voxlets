@@ -10,7 +10,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
         let (parent, far) = objects::spawn(app.world_mut(), object, camera, Transform::IDENTITY)?;
         let near = app.world().get::<VoxletHandoff>(far).unwrap().near;
         app.world_mut().get_mut::<Voxlet>(far).unwrap().seed = Some(73);
-        app.world_mut().get_mut::<VoxletHandoff>(far).unwrap().mode = VoxletHandoffMode::Mesh;
+        app.world_mut().get_mut::<VoxletHandoff>(far).unwrap().mode = HandoffMode::Mesh;
         for _ in 0..8 {
             app.update();
         }
@@ -21,7 +21,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
             "{object:?} missing or filled silhouette ({covered})"
         );
         ensure!(mesh.iter().any(|p| p[4] != 0), "{object:?} no mesh shadow");
-        app.world_mut().get_mut::<VoxletHandoff>(far).unwrap().mode = VoxletHandoffMode::Voxels;
+        app.world_mut().get_mut::<VoxletHandoff>(far).unwrap().mode = HandoffMode::Voxels;
         app.update();
         let voxels = read()?;
         ensure!(
@@ -37,7 +37,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
         for offset in [-0.125, 0., 0.125, 0.] {
             {
                 let mut pair = app.world_mut().get_mut::<VoxletHandoff>(far).unwrap();
-                pair.mode = VoxletHandoffMode::Auto;
+                pair.mode = HandoffMode::Auto;
                 pair.switch_pixels = midpoint + offset;
             }
             app.update();
@@ -129,7 +129,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
         }
         // Restoring the extension at the all-mesh endpoint must not revive
         // the old partial fade tag, even before the next transition.
-        app.world_mut().get_mut::<VoxletHandoff>(far).unwrap().mode = VoxletHandoffMode::Mesh;
+        app.world_mut().get_mut::<VoxletHandoff>(far).unwrap().mode = HandoffMode::Mesh;
         app.world_mut()
             .entity_mut(near)
             .remove::<MeshMaterial3d<StandardMaterial>>()

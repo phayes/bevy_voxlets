@@ -4,7 +4,7 @@ use bevy::{
     prelude::*,
     render::{RenderApp, renderer::RenderDevice},
 };
-use bevy_voxlets::*;
+use bevy_lodlets::*;
 use std::{fs, path::Path};
 
 pub struct Candidate {

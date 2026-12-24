@@ -23,7 +23,7 @@ def check(revision):
         location = f'git = "https://github.com/phayes/bevy_voxlets", rev = {json.dumps(revision)}'
     deps = deps.replace(path, location)
     header = """[package]
-name = "voxlets_consumer"
+name = "lodlets_consumer"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -32,13 +32,13 @@ publish = false
 
 """
     # No parent workspace, repository lockfile, test fixtures or dev-dependencies.
-    with tempfile.TemporaryDirectory(prefix="voxlets-consumer-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="lodlets-consumer-") as tmp:
         app = Path(tmp)
         (app / "src").mkdir()
         for gpu in (False, True):
             print("Checking", "gpu-bake" if gpu else "default plugin", flush=True)
             manifest = header + (deps if gpu else deps.replace(features, ""))
-            extra = "\nconst _: usize = size_of::<bevy_voxlets::bake::GpuBaker>();\n" if gpu else ""
+            extra = "\nconst _: usize = size_of::<bevy_lodlets::bake::GpuBaker>();\n" if gpu else ""
             (app / "Cargo.toml").write_text(manifest, encoding="utf-8")
             (app / "src/main.rs").write_text(source + extra, encoding="utf-8")
             subprocess.run(["cargo", "check"], cwd=app, check=True)

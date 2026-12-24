@@ -1,7 +1,7 @@
 //! Store each RAMI mesh once. The GLB's two transforms per pine shoot
 //! stay separate in Bevy and compose to the same affine map in the bake.
 use super::*;
-use bevy_voxlets::bake;
+use bevy_lodlets::bake;
 use std::{fs, path::Path};
 
 struct Branch {
@@ -189,7 +189,7 @@ pub fn spawn(
         ));
         if point.pine {
             w.entity_mut(id).insert(Pine { resident: false });
-            w.get_mut::<VoxletHandoff>(id).unwrap().mode = VoxletHandoffMode::Voxels;
+            w.get_mut::<VoxletHandoff>(id).unwrap().mode = HandoffMode::Voxels;
         } else {
             model.root.attach(w, near, model);
         }
@@ -216,14 +216,14 @@ pub fn distant(w: &mut World, pose: Transform) {
             // transition finish before releasing the heavy shoot hierarchy.
             let distance = offset.xz().length();
             if !pine.resident || distance >= 8. || (depth < -1. && distance > 4.) {
-                pair.mode = VoxletHandoffMode::Voxels;
+                pair.mode = HandoffMode::Voxels;
             } else if distance > 5. {
                 let t = (distance - 5.) / 3.;
                 pair.switch_pixels /= 1. - t * t;
                 pair.fade_pixels = pair.switch_pixels * 0.42;
             }
         } else if depth < -4. && offset.length() > 10. {
-            pair.mode = VoxletHandoffMode::Voxels;
+            pair.mode = HandoffMode::Voxels;
         }
     }
 }

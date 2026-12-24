@@ -34,7 +34,7 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
-use bevy_voxlets::*;
+use bevy_lodlets::*;
 use clap::{Parser, ValueEnum};
 use specimen::Specimen;
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ enum Mode {
     Mesh,
     Voxels,
 }
-impl From<Mode> for VoxletHandoffMode {
+impl From<Mode> for HandoffMode {
     fn from(m: Mode) -> Self {
         match m {
             Mode::Auto => Self::Auto,
@@ -192,7 +192,7 @@ struct Pose {
     fade: f32,
     cell: f32,
     blend: bool,
-    mode: VoxletHandoffMode,
+    mode: HandoffMode,
     wind: bool,
     ground: bool,
     wood: bool,
@@ -431,13 +431,13 @@ fn input(
     }
     let mut p = rig.current;
     if hit(Digit1) {
-        p.mode = VoxletHandoffMode::Mesh;
+        p.mode = HandoffMode::Mesh;
     }
     if hit(Digit2) {
-        p.mode = VoxletHandoffMode::Voxels;
+        p.mode = HandoffMode::Voxels;
     }
     if hit(Digit3) {
-        p.mode = VoxletHandoffMode::Auto;
+        p.mode = HandoffMode::Auto;
     }
     if hit(Space) {
         p.wind = !p.wind;
@@ -549,7 +549,7 @@ fn reset_history(
     keys: Res<ButtonInput<KeyCode>>,
     mut cameras: Query<&mut TemporalAntiAliasing>,
     mut frames: Local<u32>,
-    mut last: Local<VoxletHandoffMode>,
+    mut last: Local<HandoffMode>,
 ) {
     *frames = frames.saturating_add(1);
     if *frames == 16 || *last != rig.current.mode || keys.just_pressed(KeyCode::KeyR) {
@@ -596,7 +596,7 @@ fn main() -> Result<()> {
     }
     app.insert_resource(DefaultOpaqueRendererMethod::deferred())
         .add_plugins(plugins)
-        .add_plugins(VoxletsPlugin)
+        .add_plugins(LodletsPlugin)
         .add_systems(Update, drive)
         .add_systems(PostUpdate, sway::apply.before(TransformSystems::Propagate));
     while app.plugins_state() == PluginsState::Adding {
@@ -699,7 +699,7 @@ mod tests {
             fade: 120.,
             cell: 1.5,
             blend: false,
-            mode: VoxletHandoffMode::Auto,
+            mode: HandoffMode::Auto,
             wind: false,
             wood: true,
             ground: true,
@@ -754,7 +754,7 @@ mod tests {
             Some(MouseButton::Left),
         );
         assert!(p.wind && p.blend && p.pixels < 240. && p.sun > 45. && p.angle != 0.);
-        assert_eq!(p.mode, VoxletHandoffMode::Mesh);
+        assert_eq!(p.mode, HandoffMode::Mesh);
         assert!(
             app.world()
                 .get::<TemporalAntiAliasing>(camera)
@@ -768,9 +768,9 @@ mod tests {
             Some(MouseButton::Right),
         );
         assert!(!p.ground && !p.wood && p.offset != Vec3::ZERO);
-        assert_eq!(p.mode, VoxletHandoffMode::Voxels);
+        assert_eq!(p.mode, HandoffMode::Voxels);
         assert_eq!(p.fade, 120.);
-        assert_eq!(run(&mut app, &[Digit3], None).mode, VoxletHandoffMode::Auto);
+        assert_eq!(run(&mut app, &[Digit3], None).mode, HandoffMode::Auto);
         let p = run(&mut app, &[KeyR], None);
         assert!(p.wood && p.ground && !p.wind && p.offset == Vec3::ZERO);
     }

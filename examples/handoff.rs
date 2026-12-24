@@ -16,7 +16,7 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
-use bevy_voxlets::{VoxletHandoff, VoxletHandoffMode, VoxletsPlugin};
+use bevy_lodlets::{HandoffMode, LodletsPlugin, VoxletHandoff};
 use clap::Parser;
 use objects::Object;
 use std::path::{Path, PathBuf};
@@ -40,7 +40,7 @@ fn main() -> Result<()> {
     if let Some(dir) = args.capture {
         return capture(app, &dir);
     }
-    app.add_plugins((DefaultPlugins, VoxletsPlugin))
+    app.add_plugins((DefaultPlugins, LodletsPlugin))
         .add_systems(Update, controls)
         .run();
     Ok(())
@@ -62,7 +62,7 @@ fn capture(mut app: App, dir: &Path) -> Result<()> {
         })
         .disable::<WinitPlugin>()
         .disable::<PipelinedRenderingPlugin>();
-    app.add_plugins((plugins, VoxletsPlugin));
+    app.add_plugins((plugins, LodletsPlugin));
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
@@ -86,10 +86,10 @@ fn capture(mut app: App, dir: &Path) -> Result<()> {
     let device = app.world().resource::<RenderDevice>().clone();
     let timer = measure::Timer::install(&mut app, device.wgpu_device(), false)?;
     for (name, mode, distance) in [
-        ("mesh", VoxletHandoffMode::Mesh, 3.),
-        ("voxlets", VoxletHandoffMode::Voxels, 3.),
-        ("fading", VoxletHandoffMode::Auto, 8.),
-        ("far", VoxletHandoffMode::Auto, 20.),
+        ("mesh", HandoffMode::Mesh, 3.),
+        ("voxlets", HandoffMode::Voxels, 3.),
+        ("fading", HandoffMode::Auto, 8.),
+        ("far", HandoffMode::Auto, 20.),
     ] {
         let world = app.world_mut();
         for mut pair in world.query::<&mut VoxletHandoff>().iter_mut(world) {
@@ -181,9 +181,9 @@ fn controls(
         camera.translation = camera.translation.normalize() * distance;
     }
     for (key, mode) in [
-        (Digit1, VoxletHandoffMode::Mesh),
-        (Digit2, VoxletHandoffMode::Voxels),
-        (Digit3, VoxletHandoffMode::Auto),
+        (Digit1, HandoffMode::Mesh),
+        (Digit2, HandoffMode::Voxels),
+        (Digit3, HandoffMode::Auto),
     ] {
         if keys.just_pressed(key) {
             for mut pair in &mut pairs {
@@ -195,7 +195,7 @@ fn controls(
 
 #[test]
 fn opaque_and_masked_sources_share_the_same_handoff() {
-    use bevy_voxlets::{Fit, Voxlet, VoxletAsset, VoxletFadeMaterial};
+    use bevy_lodlets::{Fit, Voxlet, VoxletAsset, VoxletFadeMaterial};
     let mut world = World::new();
     world.init_resource::<Assets<Mesh>>();
     world.init_resource::<Assets<Image>>();

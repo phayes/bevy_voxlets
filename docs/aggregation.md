@@ -9,7 +9,7 @@ the fallback. There is no automatic switch in the plugin.
 
 ## What changed
 
-Enable `aggregate-study` to use `bevy_voxlets::bake::aggregate` and the
+Enable `aggregate-study` to use `bevy_lodlets::bake::aggregate` and the
 `groups` example. The offline CPU prototype accepts child `Level` references
 and invertible affine transforms. It uses no source geometry or vegetation
 tags. The caller chooses a grid, one or three extinction rates, and the

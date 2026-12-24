@@ -96,7 +96,7 @@ impl Shader {
     pub fn new(device: &w::Device, program: Program) -> Self {
         Self {
             module: device.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("Voxlets meshlets"),
+                label: Some("LODlets meshlets"),
                 source: w::ShaderSource::Wgsl(program.source.into()),
             }),
             program,
@@ -140,14 +140,14 @@ impl Pipelines {
     pub fn new(device: &w::Device, formats: Formats, matte: Program) -> Self {
         let layout = |entries: &[w::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-                label: Some("Voxlets meshlets"),
+                label: Some("LODlets meshlets"),
                 entries,
             })
         };
 
         // Bind only the buffers each stage uses to stay within device limits.
         let pick = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("Voxlets meshlets"),
+            label: Some("LODlets meshlets"),
             source: w::ShaderSource::Wgsl(PICK.into()),
         });
         const COMPUTE: w::ShaderStages = w::ShaderStages::COMPUTE;
@@ -249,7 +249,7 @@ impl Pipelines {
             buffer_entry(k, both, w::BufferBindingType::Uniform, Some(size))
         };
         let blank = device.create_texture(&w::TextureDescriptor {
-            label: Some("Voxlets meshlets"),
+            label: Some("LODlets meshlets"),
             size: w::Extent3d::default(),
             mip_level_count: 1,
             sample_count: 1,
@@ -319,7 +319,7 @@ impl Pipelines {
         shader.made[usize::from(shadow)][slot].get_or_init(|| {
             let camera = [Some(&self.frame), Some(&self.mesh), Some(&self.views)];
             let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-                label: Some("Voxlets meshlets"),
+                label: Some("LODlets meshlets"),
                 bind_group_layouts: if shadow { &camera[..2] } else { &camera },
                 immediate_size: 0,
             });
@@ -337,7 +337,7 @@ impl Pipelines {
             };
             let constants = [("1", f64::from(u8::from(fades)))];
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
-                label: Some("Voxlets meshlets"),
+                label: Some("LODlets meshlets"),
                 layout: Some(&layout),
                 vertex: w::VertexState {
                     module: &shader.module,
@@ -614,7 +614,7 @@ impl Frame {
                 .chain(pyramid)
                 .collect();
             device.create_bind_group(&w::BindGroupDescriptor {
-                label: Some("Voxlets meshlets"),
+                label: Some("LODlets meshlets"),
                 layout,
                 entries: &entries,
             })
@@ -653,7 +653,7 @@ impl Frame {
                 &[(1, &placed), (2, &visible), (3, &poses)],
             ),
             table: device.create_bind_group(&w::BindGroupDescriptor {
-                label: Some("Voxlets material meshlets"),
+                label: Some("LODlets material meshlets"),
                 layout: &pipelines.table,
                 entries: &[
                     whole(&(0, &table)),
@@ -774,7 +774,7 @@ impl Frame {
         target: &impl for<'e> Fn(&'e mut w::CommandEncoder, usize) -> w::RenderPass<'e>,
     ) {
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-            label: Some("Voxlets find hidden meshlets"),
+            label: Some("LODlets find hidden meshlets"),
             timestamp_writes: None,
         });
         self.stage(pipelines, &mut pass, 3, rows.clone());
@@ -871,7 +871,7 @@ impl Frame {
     /// Selects meshlets for one round. Plan the next dispatch after each stage.
     fn choose(&self, pipelines: &Pipelines, encoder: &mut w::CommandEncoder, round: Range<usize>) {
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-            label: Some("Voxlets choose meshlets"),
+            label: Some("LODlets choose meshlets"),
             timestamp_writes: None,
         });
         for k in 0..3 {
@@ -908,7 +908,7 @@ pub fn bind_views(
     previous: &w::Buffer,
 ) -> w::BindGroup {
     device.create_bind_group(&w::BindGroupDescriptor {
-        label: Some("Voxlets meshlets"),
+        label: Some("LODlets meshlets"),
         layout: &pipelines.views,
         entries: &[
             w::BindGroupEntry {

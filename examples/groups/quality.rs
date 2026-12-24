@@ -5,7 +5,7 @@ use super::{
     models::{self, Placement},
 };
 use anyhow::{Result, ensure};
-use bevy_voxlets::{
+use bevy_lodlets::{
     Level,
     bake::aggregate::{Child, Mat4, Scene, Vec3},
 };
@@ -236,7 +236,7 @@ pub(super) fn run(
 /// The regular lattice isolates draw grouping. Here multiple fields can
 /// occupy the very same parent cell, with different axes and local scales.
 pub(super) fn irregular(a: &Args, models: &[Vec<Level>]) -> Result<()> {
-    use bevy_voxlets::{
+    use bevy_lodlets::{
         Fit, Grid, Voxels,
         bake::aggregate::{UVec3, asset},
     };

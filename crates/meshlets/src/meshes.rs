@@ -219,7 +219,7 @@ impl Meshes {
             rows.len()
         );
         let placements = device.create_buffer_init(&w::util::BufferInitDescriptor {
-            label: Some("Voxlets placements"),
+            label: Some("LODlets placements"),
             contents: if rows.is_empty() {
                 bytemuck::bytes_of(&Mat4::ZERO)
             } else {
@@ -328,7 +328,7 @@ impl DrawMesh {
         let bind = |layout: &w::BindGroupLayout, buffers: &[(u32, &w::Buffer)]| {
             let entries: Vec<_> = buffers.iter().map(whole).collect();
             device.create_bind_group(&w::BindGroupDescriptor {
-                label: Some("Voxlets mesh"),
+                label: Some("LODlets mesh"),
                 layout,
                 entries: &entries,
             })
@@ -361,7 +361,7 @@ impl DrawMesh {
             .map(|(binding, resource)| w::BindGroupEntry { binding, resource })
             .collect();
         let draw = device.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("Voxlets mesh"),
+            label: Some("LODlets mesh"),
             layout: &pipelines.mesh,
             entries: &entries,
         });

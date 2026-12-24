@@ -1,4 +1,4 @@
-# Using Voxlets in Bevy
+# Using LODlets in Bevy
 
 The plugin for Bevy's development version draws independently transformed objects into a
 deferred camera and directional shadow cascades. The CPU and WESL GPU
@@ -146,7 +146,7 @@ your app's manifest. Leave out `features` if you already have baked assets.
 ```toml
 [dependencies]
 bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27" }
-bevy_voxlets = { path = "../bevy_voxlets", features = ["gpu-bake"] }
+bevy_lodlets = { path = "../bevy_voxlets", features = ["gpu-bake"] }
 
 [patch.crates-io]
 naga = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
@@ -154,12 +154,12 @@ wgpu = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069f
 wgpu-types = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
 ```
 
-Voxlets needs a fork of wgpu, and a fork of Bevy's development version that
-works with it. Copy the whole `[patch.crates-io]` section. Cargo ignores the one in the Voxlets
-manifest when Voxlets is a dependency, and Bevy and Voxlets must share
+LODlets needs a fork of wgpu, and a fork of Bevy's development version that
+works with it. Copy the whole `[patch.crates-io]` section. Cargo ignores the one in the LODlets
+manifest when LODlets is a dependency, and Bevy and LODlets must share
 the same copy of wgpu.
 
-Install `VoxletsPlugin` after `DefaultPlugins`. Enable the normal Bevy PBR
+Install `LodletsPlugin` after `DefaultPlugins`. Enable the normal Bevy PBR
 and anti-aliasing features in the host. Put a baked asset under the host's
 asset root, for example `assets/trees/linden.voxlets`.
 
@@ -173,12 +173,12 @@ use bevy::{
     pbr::DefaultOpaqueRendererMethod,
     prelude::*,
 };
-use bevy_voxlets::{Voxlet, VoxletAsset, VoxletsPlugin};
+use bevy_lodlets::{Voxlet, VoxletAsset, LodletsPlugin};
 
 fn main() {
     App::new()
         .insert_resource(DefaultOpaqueRendererMethod::deferred())
-        .add_plugins((DefaultPlugins, VoxletsPlugin))
+        .add_plugins((DefaultPlugins, LodletsPlugin))
         .add_systems(Startup, setup)
         .run();
 }
@@ -255,7 +255,7 @@ commands.spawn((
 
 The mesh and volume evaluate the same integer test before writing depth,
 including in the shadow pass. If the volume owns a sample and misses, it
-leaves a real hole. `VoxletHandoffMode` can force either endpoint for comparison.
+leaves a real hole. `HandoffMode` can force either endpoint for comparison.
 Both constructors use hysteresis until you opt into a fade.
 
 `VoxletSettings::sampling` defaults to `VoxletSampling::Auto`. Cameras
@@ -291,7 +291,7 @@ offset viewports, cut-based lights and layers beyond
 a total 64 MiB of depth storage. Inspect `VoxletStats::cached_shadow_views`
 and `shadow_cache_bytes` or select `ShadowCache::Off` for a fresh draw.
 
-Whole models (`VoxletModel`) store their meshlet and voxel shadows
+Whole models (`LodModel`) store their meshlet and voxel shadows
 together in the same way, with a separate 64 MiB limit shared by all
 cameras. Where a part is changing between meshlets and voxels, its
 shadow follows the camera, so the layer is drawn again whenever the
@@ -313,7 +313,7 @@ a set of triangle meshes, materials and affine placements.
 
 ```rust
 use bevy::prelude::*;
-use bevy_voxlets::{bake, VoxletAsset};
+use bevy_lodlets::{bake, VoxletAsset};
 
 fn prepare(mesh: &Mesh, albedo: &Image, normal: &Image)
     -> anyhow::Result<bake::Prepared>
@@ -371,7 +371,7 @@ For example, exclude the material at index 0 except for the mesh at
 index 3, a masked primitive that gets a directional fit.
 
 ```rust
-use bevy_voxlets::bake::{BakeOptions, BakeTags, Fit, TagOptions};
+use bevy_lodlets::bake::{BakeOptions, BakeTags, Fit, TagOptions};
 
 let mut tags = BakeTags::default();
 tags.materials.insert(0, "frame".into());
@@ -652,7 +652,7 @@ Run the following checks in the workspace.
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 cargo test --locked --workspace --all-features --lib --bins --tests
-cargo test --locked -p bevy_voxlets --all-features --examples
+cargo test --locked -p bevy_lodlets --all-features --examples
 cargo test --locked --workspace --all-features --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 ```

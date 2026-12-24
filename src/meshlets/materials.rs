@@ -1,5 +1,5 @@
 //! Gives every model a Bevy material for each of its surfaces, and lets apps replace them.
-use super::{VoxletModel, VoxletModelAsset};
+use super::{LodModel, LodModelAsset};
 use bevy::{
     asset::{UntypedHandle, uuid_handle},
     material::OpaqueRendererMethod,
@@ -19,22 +19,22 @@ use wgpu as w;
 mod looks;
 pub(super) use looks::{Looks, Status, install_render};
 
-type Id = AssetId<VoxletModelAsset>;
+type Id = AssetId<LodModelAsset>;
 
 const VERTEX: Handle<Shader> = uuid_handle!("6f0b1c52-6a53-4c0e-9d0f-0c6a3a5d7e11");
 const FADE: Handle<Shader> = uuid_handle!("a3f5e2d8-7f0c-4b8e-8f3a-51c2d9b0e422");
 const FADING: Handle<Shader> = uuid_handle!("d81c7b96-2e4d-4f6a-b7c1-93e08a6f2b33");
 
-/// Draws parts of a [`VoxletModel`] with an app's own materials. Add it to the model's entity.
+/// Draws parts of a [`LodModel`] with an app's own materials. Add it to the model's entity.
 ///
-/// A [`VoxletModel`] normally draws each surface with a [`StandardMaterial`] made from the
+/// A [`LodModel`] normally draws each surface with a [`StandardMaterial`] made from the
 /// file. Give a material's name to draw that surface with something else, such as a
 /// [`StandardMaterial`] with other settings, an `ExtendedMaterial` or a material of your own.
 /// Triangles use the new material. Voxels and far meshes keep their baked colours.
 ///
 /// ```
 /// use bevy::prelude::*;
-/// use bevy_voxlets::{VoxletModel, VoxletModelAsset, VoxletModelMaterials};
+/// use bevy_lodlets::{LodModel, LodModelAsset, LodModelMaterials};
 ///
 /// fn plant(
 ///     mut commands: Commands,
@@ -43,8 +43,8 @@ const FADING: Handle<Shader> = uuid_handle!("d81c7b96-2e4d-4f6a-b7c1-93e08a6f2b3
 /// ) {
 ///     let bark = materials.add(Color::srgb(0.4, 0.3, 0.2));
 ///     commands.spawn((
-///         VoxletModel::new(server.load("oak.voxmodel")),
-///         VoxletModelMaterials::default().with("Bark", bark),
+///         LodModel::new(server.load("oak.lodlets")),
+///         LodModelMaterials::default().with("Bark", bark),
 ///     ));
 /// }
 /// # bevy::ecs::system::assert_is_system(plant);
@@ -70,9 +70,9 @@ const FADING: Handle<Shader> = uuid_handle!("d81c7b96-2e4d-4f6a-b7c1-93e08a6f2b3
 /// Stored shadows don't notice a shader that changes its holes over time. Turn them off with
 /// [`ShadowCache::Off`](crate::ShadowCache::Off) if you use one.
 #[derive(Component, Clone, Debug, Default)]
-pub struct VoxletModelMaterials(Arc<BTreeMap<String, UntypedHandle>>);
+pub struct LodModelMaterials(Arc<BTreeMap<String, UntypedHandle>>);
 
-impl VoxletModelMaterials {
+impl LodModelMaterials {
     /// Uses `material` wherever the model has a material with this name. Names match
     /// exactly, including capitals.
     pub fn with<M: Material>(mut self, name: impl Into<String>, material: Handle<M>) -> Self {
@@ -91,7 +91,7 @@ impl VoxletModelMaterials {
     }
 }
 
-/// Lets parts of a [`VoxletModel`] that turn into voxels use the material `M`.
+/// Lets parts of a [`LodModel`] that turn into voxels use the material `M`.
 ///
 /// Triangles fade into voxels pixel by pixel. While that happens, a material must leave out
 /// the pixels that voxels draw. [`StandardMaterial`] and extensions that keep its shaders do
@@ -99,7 +99,7 @@ impl VoxletModelMaterials {
 /// the prepass fragment shader, then add this plugin once:
 ///
 /// ```wesl
-/// import bevy_voxlets::fade::fade;
+/// import bevy_lodlets::fade::fade;
 ///
 /// @fragment
 /// fn fragment(in: VertexOutput) -> FragmentOutput {
@@ -128,14 +128,14 @@ impl<M: Material> Plugin for FadingMaterialPlugin<M> {
     }
 }
 
-/// Material types whose shaders call `bevy_voxlets::fade::fade`.
+/// Material types whose shaders call `bevy_lodlets::fade::fade`.
 #[derive(Resource, Clone, Default)]
 pub(super) struct FadingMaterials(HashSet<TypeId>);
 
 /// The materials that a model starts with.
 pub(super) struct Own {
     id: Id,
-    asset: VoxletModelAsset,
+    asset: LodModelAsset,
     /// In the order of the model's materials. Materials that no meshlets use are missing.
     materials: Vec<Option<UntypedHandle>>,
     pictures: Vec<Picture>,
@@ -200,7 +200,7 @@ impl Hash for MaterialSet {
 #[derive(Resource, Clone, Default)]
 pub(super) struct Made(HashMap<Id, Arc<Own>>);
 
-/// Remembers which materials each [`VoxletModelMaterials`] selects.
+/// Remembers which materials each [`LodModelMaterials`] selects.
 #[derive(Default)]
 pub(super) struct Choices(HashMap<[usize; 2], Choice>);
 
@@ -221,7 +221,7 @@ impl Choices {
         &mut self,
         made: &Made,
         id: Id,
-        names: Option<&VoxletModelMaterials>,
+        names: Option<&LodModelMaterials>,
     ) -> Option<MaterialSet> {
         let own = made.0.get(&id)?;
         let Some(names) = names.filter(|names| !names.0.is_empty()) else {
@@ -248,7 +248,7 @@ impl MaterialSet {
         let surfaces = &own.asset.layout().scene.materials;
         for name in names.keys() {
             if surfaces.iter().all(|s| s.name.as_ref() != Some(name)) {
-                tracing::warn!("a Voxlets model has no material named \"{name}\" to replace");
+                tracing::warn!("a LODlets model has no material named \"{name}\" to replace");
             }
         }
         let swaps = surfaces.iter().enumerate().filter_map(|(i, surface)| {
@@ -258,7 +258,7 @@ impl MaterialSet {
             if !known && !surface.has_uvs() {
                 let name = title(surfaces, i);
                 tracing::info!(
-                    "the new {name} of a Voxlets model gets no texture coordinates, because the \
+                    "the new {name} of a LODlets model gets no texture coordinates, because the \
                      model was baked without them. If it needs them, list it under keep_uvs in \
                      the bake settings"
                 );
@@ -323,15 +323,15 @@ pub(super) fn install(app: &mut App) {
     let shaders = [
         (
             VERTEX,
-            Shader::from_wgsl(voxlets_shaders::MATERIALS, "bevy_voxlets/materials.wgsl"),
+            Shader::from_wgsl(voxlets_shaders::MATERIALS, "bevy_lodlets/materials.wgsl"),
         ),
         (
             FADE,
-            Shader::from_wesl(fade, "embedded://bevy_voxlets/fade.wesl"),
+            Shader::from_wesl(fade, "embedded://bevy_lodlets/fade.wesl"),
         ),
         (
             FADING,
-            Shader::from_wesl(fading, "embedded://bevy_voxlets/fading.wesl"),
+            Shader::from_wesl(fading, "embedded://bevy_lodlets/fading.wesl"),
         ),
     ];
     let mut assets = app.world_mut().resource_mut::<Assets<Shader>>();
@@ -344,8 +344,8 @@ pub(super) fn install(app: &mut App) {
 /// Creates Bevy materials for newly loaded models and drops those of removed models.
 fn make(
     mut made: ResMut<Made>,
-    models: Query<&VoxletModel>,
-    assets: Res<Assets<VoxletModelAsset>>,
+    models: Query<&LodModel>,
+    assets: Res<Assets<LodModelAsset>>,
     images: Res<Assets<Image>>,
     materials: Option<ResMut<Assets<StandardMaterial>>>,
 ) {
@@ -372,7 +372,7 @@ fn make(
 impl Own {
     fn new(
         id: Id,
-        asset: &VoxletModelAsset,
+        asset: &LodModelAsset,
         images: &Assets<Image>,
         materials: &mut Assets<StandardMaterial>,
     ) -> Self {

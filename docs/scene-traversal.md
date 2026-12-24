@@ -12,7 +12,7 @@ draws, [even with ray tracing hardware](#dedicated-ray-tracing-hardware).
 ## Try the methods
 
 ```rust
-use bevy_voxlets::{VoxletSettings, VoxletTraversal};
+use bevy_lodlets::{VoxletSettings, VoxletTraversal};
 
 app.insert_resource(VoxletSettings {
     traversal: VoxletTraversal::TileLists,

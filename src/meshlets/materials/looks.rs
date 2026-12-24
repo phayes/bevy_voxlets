@@ -376,7 +376,7 @@ impl Materials {
             Err(error) => {
                 let error = format!("{error:#}");
                 if self.logged.get(set) != Some(&error) {
-                    tracing::error!("a Voxlets model can't be drawn: {error}");
+                    tracing::error!("a LODlets model can't be drawn: {error}");
                     self.logged.insert(set.clone(), error);
                 }
                 Status::Failed
@@ -680,7 +680,7 @@ fn adapt(own: &Pipelines, pipeline: &mut RenderPipelineDescriptor, camera: bool)
         ..default()
     };
     let group =
-        |entries: &[_]| BindGroupLayoutDescriptor::new("Voxlets material meshlets", entries);
+        |entries: &[_]| BindGroupLayoutDescriptor::new("LODlets material meshlets", entries);
     pipeline.layout[1] = group(&own.shape_entries);
     pipeline.layout[2] = group(&own.table_entries);
     if pipeline.fragment.is_none() {

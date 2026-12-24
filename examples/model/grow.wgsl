@@ -1,7 +1,7 @@
-// Grows a small tree straight into the buffers that Voxlets reads. Only the GPU knows how many
+// Grows a small tree straight into the buffers that LODlets reads. Only the GPU knows how many
 // triangles it made, because it leaves out some limbs and leaves at random.
 
-// 48 bytes, as Voxlets expects: position, texture position, normal, then tangent. The tangent
+// 48 bytes, as LODlets expects: position, texture position, normal, then tangent. The tangent
 // is only for normal maps, which this tree doesn't have.
 struct Vertex { position: vec3f, u: f32, v_normal: vec4f, tangent: vec4f }
 

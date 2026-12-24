@@ -13,9 +13,9 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 }
 
 /// Uses `material` for a [`Subject`]'s surface.
-pub(super) fn wear<M: Material>(check: &mut Check, material: M) -> VoxletModelMaterials {
+pub(super) fn wear<M: Material>(check: &mut Check, material: M) -> LodModelMaterials {
     let mut materials = check.app.world_mut().resource_mut::<Assets<M>>();
-    VoxletModelMaterials::default().with(NAME, materials.add(material))
+    LodModelMaterials::default().with(NAME, materials.add(material))
 }
 
 /// Compares roughness, reflectance, metal, occlusion and glow.
@@ -165,7 +165,7 @@ fn finishes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 fn built_in(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     check.look(&shots()[1]);
     let asset = check.add(rock(12, false).bake(baker)?);
-    let model = check.app.world_mut().spawn(VoxletModel::new(asset)).id();
+    let model = check.app.world_mut().spawn(LodModel::new(asset)).id();
     check.wait()?;
     check.app.update();
     let stats = check.stats();
@@ -207,8 +207,8 @@ fn turned_around(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             .world_mut()
             .resource_mut::<Assets<StandardMaterial>>()
             .add(sided(false));
-        let own = VoxletModelMaterials::default().with(NAME, material.clone());
-        let mut model = VoxletModel::new(asset);
+        let own = LodModelMaterials::default().with(NAME, material.clone());
+        let mut model = LodModel::new(asset);
         model.error_scale = 0.;
         let world = check.app.world_mut();
         let model = world.spawn((model, own, behind)).id();
@@ -277,7 +277,7 @@ fn compare_still(
         .resource_mut::<Assets<StandardMaterial>>()
         .add(subject.base.clone());
     // Hide the model meanwhile. It would cover the mesh.
-    let mut models = world.query_filtered::<&mut Visibility, With<VoxletModel>>();
+    let mut models = world.query_filtered::<&mut Visibility, With<LodModel>>();
     models
         .iter_mut(world)
         .for_each(|mut v| *v = Visibility::Hidden);
@@ -289,7 +289,7 @@ fn compare_still(
     let expected = check.read()?;
     let world = check.app.world_mut();
     world.despawn(reference);
-    let mut models = world.query_filtered::<&mut Visibility, With<VoxletModel>>();
+    let mut models = world.query_filtered::<&mut Visibility, With<LodModel>>();
     models
         .iter_mut(world)
         .for_each(|mut v| *v = Visibility::Inherited);
@@ -313,8 +313,8 @@ fn edited(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let material = world
         .resource_mut::<Assets<StandardMaterial>>()
         .add(subject.base.clone());
-    let own = VoxletModelMaterials::default().with(NAME, material.clone());
-    let model = world.spawn((VoxletModel::new(asset), own)).id();
+    let own = LodModelMaterials::default().with(NAME, material.clone());
+    let model = world.spawn((LodModel::new(asset), own)).id();
     let edit = |check: &mut Check, new: StandardMaterial| {
         let world = check.app.world_mut();
         let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
@@ -388,7 +388,7 @@ fn holes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     };
     check.look(&shots()[0]);
     let asset = check.add(subject.bake(baker)?);
-    let model = check.app.world_mut().spawn(VoxletModel::new(asset)).id();
+    let model = check.app.world_mut().spawn(LodModel::new(asset)).id();
     let shadow = |image: &Pixels| -> Vec<u32> { image.iter().map(|p| p[4]).collect() };
 
     // Draws the shadow in this frame, after two frames for the change to arrive.
@@ -426,7 +426,7 @@ fn holes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             *materials.get_mut(&filled).unwrap() = material.clone();
         }
     };
-    let worn = VoxletModelMaterials::default().with(NAME, filled.clone());
+    let worn = LodModelMaterials::default().with(NAME, filled.clone());
     let changes: [(&str, bool, Change); 4] = [
         (
             "replaced",
@@ -441,7 +441,7 @@ fn holes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             "returned to its own",
             false,
             Box::new(|world| {
-                let mut own = world.get_mut::<VoxletModelMaterials>(model).unwrap();
+                let mut own = world.get_mut::<LodModelMaterials>(model).unwrap();
                 own.remove(NAME);
             }),
         ),

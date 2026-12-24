@@ -4,7 +4,7 @@ use bevy::{
     prelude::{UVec3, Vec3, World},
     render::renderer::{RenderAdapter, RenderDevice, RenderQueue},
 };
-use bevy_voxlets::{Fit, Level, Voxels};
+use bevy_lodlets::{Fit, Level, Voxels};
 use std::{fs, path::Path};
 use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 

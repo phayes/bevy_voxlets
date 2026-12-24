@@ -327,7 +327,7 @@ fn main() -> Result<()> {
             let packed = verify(&file, &data, &Profile::new(&data))?;
             let fallback = packed.levels().last().map_or(0, |l| l.field_bytes);
             ensure!(
-                packed.head_len().max(u64::from(fallback)) <= bevy_voxlets::HEAD_LIMIT,
+                packed.head_len().max(u64::from(fallback)) <= bevy_lodlets::HEAD_LIMIT,
                 "{name}: the coarsest mip is too large for the loader"
             );
             let variant = args.policy.label(layout, args.chunk_kib);

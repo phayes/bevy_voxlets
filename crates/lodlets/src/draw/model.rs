@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{GpuModel, Wrap};
 use anyhow::{Context, Result};
-use lodlets_core::rules::VoxletHandoffMode;
+use lodlets_core::rules::HandoffMode;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -119,7 +119,7 @@ impl DrawModel {
     }
 
     /// List parts a far mesh can replace in this mode, with their switch thresholds.
-    pub(super) fn far_parts(&self, mode: VoxletHandoffMode) -> impl Iterator<Item = FarPart<'_>> {
+    pub(super) fn far_parts(&self, mode: HandoffMode) -> impl Iterator<Item = FarPart<'_>> {
         self.handoff.far_parts(&self.voxels, mode)
     }
 }
@@ -176,7 +176,7 @@ pub fn sampler(device: &w::Device, (wrap, smooth): ([Wrap; 2], bool)) -> w::Samp
         Wrap::Clamp => w::AddressMode::ClampToEdge,
     });
     device.create_sampler(&w::SamplerDescriptor {
-        label: Some("Voxlets mesh"),
+        label: Some("LODlets mesh"),
         address_mode_u: across,
         address_mode_v: down,
         mag_filter: if smooth {

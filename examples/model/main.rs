@@ -6,10 +6,10 @@
 //! ```sh
 //! cargo run --release --features models --example model
 //! cargo run --release --features models --example model -- --grow
-//! cargo run --release --features models --example model -- tree.voxmodel
+//! cargo run --release --features models --example model -- tree.lodlets
 //! ```
 //!
-//! Make a `.voxmodel` file with `voxlets bake tree.glb`.
+//! Make a `.lodlets` file with `lodlets bake tree.glb`.
 #[path = "../common/measure.rs"]
 pub mod measure;
 
@@ -32,10 +32,9 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
-use bevy_voxlets::{
-    LodQuality, ShowRepresentations, SkipHiddenMeshlets, VoxletFarGroup, VoxletFarMember,
-    VoxletHandoffMode, VoxletModel, VoxletModelAsset, VoxletModelSettings, VoxletModelStats,
-    VoxletsPlugin,
+use bevy_lodlets::{
+    HandoffMode, LodGroup, LodMember, LodModel, LodModelAsset, LodModelSettings, LodModelStats,
+    LodQuality, LodletsPlugin, ShowRepresentations, SkipHiddenMeshlets,
     models::{Model, ModelBaker, ModelConfig, ModelFile, ModelLayout, ModelPlan},
 };
 use clap::Parser;
@@ -55,7 +54,7 @@ const QUALITY: [(&str, LodQuality); 3] = [
 
 #[derive(Parser, Resource, Clone)]
 struct Args {
-    /// Load a baked `.voxmodel` file. The default example bakes a bush and a rock.
+    /// Load a baked `.lodlets` file. The default example bakes a bush and a rock.
     model: Option<PathBuf>,
     /// Generate, bake and draw a tree while keeping its triangles on the GPU.
     #[arg(long, conflicts_with = "model")]
@@ -142,14 +141,14 @@ fn main() -> Result<()> {
         .add_systems(Update, arrive.run_if(resource_exists::<Baking>));
     if let Some(dir) = &args.capture {
         // Remove the far mesh memory budget for captures.
-        app.insert_resource(VoxletModelSettings {
+        app.insert_resource(LodModelSettings {
             far_bytes: u64::MAX,
             ..default()
         });
         return capture(app, &args, dir);
     }
     let exit = app
-        .add_plugins((DefaultPlugins, VoxletsPlugin))
+        .add_plugins((DefaultPlugins, LodletsPlugin))
         .add_systems(Update, controls.run_if(resource_exists::<Bounds>))
         .add_systems(Update, change_quality)
         .run();
@@ -159,7 +158,7 @@ fn main() -> Result<()> {
 
 /// Background thread loading or baking the model.
 #[derive(Resource)]
-struct Baking(Option<JoinHandle<Result<(VoxletModelAsset, Bounds)>>>);
+struct Baking(Option<JoinHandle<Result<(LodModelAsset, Bounds)>>>);
 
 impl Drop for Baking {
     /// Wait for the worker to finish using the GPU before the app shuts down.
@@ -186,7 +185,7 @@ fn make(
     args: &Args,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-) -> Result<(VoxletModelAsset, Bounds)> {
+) -> Result<(LodModelAsset, Bounds)> {
     if let Some(path) = &args.model {
         let bytes = Context::with_context(std::fs::read(path), || {
             format!("reading {}", path.display())
@@ -233,20 +232,20 @@ fn arrive(world: &mut World) {
     }
 }
 
-fn spawn(world: &mut World, model: VoxletModelAsset, bounds: Bounds) {
+fn spawn(world: &mut World, model: LodModelAsset, bounds: Bounds) {
     let args = &world.resource::<Args>().clone();
-    let asset = world.resource_mut::<Assets<VoxletModelAsset>>().add(model);
+    let asset = world.resource_mut::<Assets<LodModelAsset>>().add(model);
     let size = bounds.1 - bounds.0;
     let step = size.xz().max_element();
     let mode = match args.mode.as_str() {
-        "meshlets" => VoxletHandoffMode::Mesh,
-        "voxels" => VoxletHandoffMode::Voxels,
-        _ => VoxletHandoffMode::Auto,
+        "meshlets" => HandoffMode::Mesh,
+        "voxels" => HandoffMode::Voxels,
+        _ => HandoffMode::Auto,
     };
     let blocks = args.copies.div_ceil(args.block);
     let groups: Vec<_> = match args.far {
         Some(pitch) => (0..blocks * blocks)
-            .map(|_| world.spawn(VoxletFarGroup::new(pitch)).id())
+            .map(|_| world.spawn(LodGroup::new(pitch)).id())
             .collect(),
         None => vec![],
     };
@@ -255,16 +254,16 @@ fn spawn(world: &mut World, model: VoxletModelAsset, bounds: Bounds) {
         let middle = (args.copies / 2) as f32;
         let turn = Quat::from_rotation_y(2.4 * i as f32);
         let mut model = world.spawn((
-            VoxletModel {
+            LodModel {
                 mode,
-                ..VoxletModel::new(asset.clone())
+                ..LodModel::new(asset.clone())
             },
             Transform::from_xyz((x as f32 - middle) * step, 0., -(z as f32) * step)
                 .with_rotation(turn),
         ));
         let block = x / args.block + z / args.block * blocks;
         if let Some(&group) = groups.get(block as usize) {
-            model.insert(VoxletFarMember(group));
+            model.insert(LodMember(group));
         }
     }
 
@@ -328,7 +327,7 @@ fn controls(
     time: Res<Time>,
     bounds: Res<Bounds>,
     camera: Single<(Entity, &mut Transform, Has<ShowRepresentations>), With<Camera3d>>,
-    mut models: Query<&mut VoxletModel>,
+    mut models: Query<&mut LodModel>,
     mut distance: Local<Option<f32>>,
     mut commands: Commands,
 ) {
@@ -347,9 +346,9 @@ fn controls(
         }
     }
     for (key, mode) in [
-        (Digit1, VoxletHandoffMode::Mesh),
-        (Digit2, VoxletHandoffMode::Voxels),
-        (Digit3, VoxletHandoffMode::Auto),
+        (Digit1, HandoffMode::Mesh),
+        (Digit2, HandoffMode::Voxels),
+        (Digit3, HandoffMode::Auto),
     ] {
         if keys.just_pressed(key) {
             models.iter_mut().for_each(|mut model| model.mode = mode);
@@ -379,7 +378,7 @@ fn capture(mut app: App, args: &Args, dir: &Path) -> Result<()> {
         })
         .disable::<WinitPlugin>()
         .disable::<PipelinedRenderingPlugin>();
-    app.add_plugins((plugins, VoxletsPlugin));
+    app.add_plugins((plugins, LodletsPlugin));
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
@@ -419,11 +418,7 @@ fn capture(mut app: App, args: &Args, dir: &Path) -> Result<()> {
     let queue = app.sub_app(RenderApp).world().resource::<RenderQueue>();
     let period = queue.get_timestamp_period();
     let timer = measure::Timer::install(&mut app, device, true)?;
-    let stats = |app: &App| {
-        *app.sub_app(RenderApp)
-            .world()
-            .resource::<VoxletModelStats>()
-    };
+    let stats = |app: &App| *app.sub_app(RenderApp).world().resource::<LodModelStats>();
 
     let start = Instant::now();
     loop {

@@ -3,9 +3,7 @@ use super::{
     far::{Look, cell_size, far_group, settle, view},
     *,
 };
-use bevy_voxlets::{
-    CameraQuality, FarQuality, LodQuality, ViewQuality, VoxletFarGroup, VoxletFarMember,
-};
+use bevy_lodlets::{CameraQuality, FarQuality, LodGroup, LodMember, LodQuality, ViewQuality};
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
 /// Far mesh cell width in world units.
@@ -56,19 +54,19 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-fn spawn(check: &mut Check, assets: &[Handle<VoxletModelAsset>; 3]) -> Rocks {
+fn spawn(check: &mut Check, assets: &[Handle<LodModelAsset>; 3]) -> Rocks {
     let world = check.app.world_mut();
     let group = world.spawn(far_group(PITCH, f32::INFINITY)).id();
     let places = [(-0.3, 0.45), (0., 0.3), (0.3, 0.45)];
     let mut rocks = assets.iter().zip(places).map(|(asset, (x, scale))| {
-        let mut model = VoxletModel::new(asset.clone());
+        let mut model = LodModel::new(asset.clone());
         model.seed = Some(0x5a17_93c1);
         let pose = Transform::from_xyz(x, 0., 0.).with_scale(Vec3::splat(scale));
         world.spawn((model, pose)).id()
     });
     let [both, solid, far] = std::array::from_fn(|_| rocks.next().unwrap());
     drop(rocks);
-    world.entity_mut(far).insert(VoxletFarMember(group));
+    world.entity_mut(far).insert(LodMember(group));
     Rocks {
         both,
         solid,
@@ -150,15 +148,15 @@ fn counterparts(
     check: &mut Check,
     shot: &Shot,
     rocks: &Rocks,
-    assets: &[Handle<VoxletModelAsset>; 3],
-    sooner: &[Handle<VoxletModelAsset>; 2],
+    assets: &[Handle<LodModelAsset>; 3],
+    sooner: &[Handle<LodModelAsset>; 2],
 ) -> Result<()> {
     const HIGH: ViewQuality = ViewQuality::HIGH;
-    fn asset(world: &mut World, entity: Entity, asset: &Handle<VoxletModelAsset>) {
-        world.get_mut::<VoxletModel>(entity).unwrap().asset = asset.clone();
+    fn asset(world: &mut World, entity: Entity, asset: &Handle<LodModelAsset>) {
+        world.get_mut::<LodModel>(entity).unwrap().asset = asset.clone();
     }
     let voxels = |world: &mut World, mode| {
-        world.get_mut::<VoxletModel>(rocks.both).unwrap().mode = mode;
+        world.get_mut::<LodModel>(rocks.both).unwrap().mode = mode;
     };
 
     let own = ViewQuality {
@@ -175,17 +173,11 @@ fn counterparts(
     };
     let change = |world: &mut World| {
         asset(world, rocks.solid, &sooner[1]);
-        world
-            .get_mut::<VoxletFarGroup>(rocks.group)
-            .unwrap()
-            .fade_scale = 4.;
+        world.get_mut::<LodGroup>(rocks.group).unwrap().fade_scale = 4.;
     };
     let undo = |world: &mut World| {
         asset(world, rocks.solid, &assets[1]);
-        world
-            .get_mut::<VoxletFarGroup>(rocks.group)
-            .unwrap()
-            .fade_scale = 1.;
+        world.get_mut::<LodGroup>(rocks.group).unwrap().fade_scale = 1.;
     };
     same(check, shot, "fade out", own, change, undo)?;
 
@@ -195,9 +187,9 @@ fn counterparts(
     };
     let scale = |world: &mut World, scale: f32| {
         for entity in [rocks.both, rocks.solid] {
-            world.get_mut::<VoxletModel>(entity).unwrap().error_scale = scale;
+            world.get_mut::<LodModel>(entity).unwrap().error_scale = scale;
         }
-        let mut group = world.get_mut::<VoxletFarGroup>(rocks.group).unwrap();
+        let mut group = world.get_mut::<LodGroup>(rocks.group).unwrap();
         group.error_scale = 0.5 * scale;
     };
     let change = |world: &mut World| scale(world, 6.);
@@ -205,17 +197,14 @@ fn counterparts(
     same(check, shot, "triangle error", own, change, undo)?;
 
     // Force voxels while comparing voxel size and shadow detail.
-    voxels(check.app.world_mut(), VoxletHandoffMode::Voxels);
+    voxels(check.app.world_mut(), HandoffMode::Voxels);
     let own = ViewQuality {
         voxel_size: 6.,
         ..HIGH
     };
     let scale = |world: &mut World, scale| {
-        world
-            .get_mut::<VoxletModel>(rocks.both)
-            .unwrap()
-            .voxel_scale = scale;
-        world.get_mut::<VoxletModel>(rocks.far).unwrap().voxel_scale = scale;
+        world.get_mut::<LodModel>(rocks.both).unwrap().voxel_scale = scale;
+        world.get_mut::<LodModel>(rocks.far).unwrap().voxel_scale = scale;
     };
     let change = |world: &mut World| scale(world, 4.);
     let undo = |world: &mut World| scale(world, 1.);
@@ -231,12 +220,12 @@ fn counterparts(
     let change = |world: &mut World| bias(world, 3.);
     let undo = |world: &mut World| bias(world, 0.);
     same(check, shot, "shadows", own, change, undo)?;
-    voxels(check.app.world_mut(), VoxletHandoffMode::Auto);
+    voxels(check.app.world_mut(), HandoffMode::Auto);
 
     // Doubling the threshold should move the far mesh from invisible to halfway visible.
     let start = cell_size(shot, bounds(check, rocks.far)) / HIGH.far_switch / 2.;
     let scale = |world: &mut World, scale: f32| {
-        let mut group = world.get_mut::<VoxletFarGroup>(rocks.group).unwrap();
+        let mut group = world.get_mut::<LodGroup>(rocks.group).unwrap();
         group.switch_scale = scale;
     };
     scale(check.app.world_mut(), start);
@@ -382,7 +371,7 @@ fn remade(check: &mut Check, shot: &Shot, rocks: &Rocks) -> Result<()> {
     let size = cell_size(shot, bounds(check, rocks.far));
     let scale = |check: &mut Check, scale| {
         let world = check.app.world_mut();
-        let mut group = world.get_mut::<VoxletFarGroup>(rocks.group).unwrap();
+        let mut group = world.get_mut::<LodGroup>(rocks.group).unwrap();
         group.switch_scale = scale;
     };
     scale(check, size / ViewQuality::HIGH.far_switch / 0.7);

@@ -43,12 +43,12 @@ impl Picture {
 impl Shrink {
     pub fn new(device: &w::Device) -> Self {
         let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("Voxlets shrink"),
+            label: Some("LODlets shrink"),
             source: w::ShaderSource::Wgsl(crate::SHRINK.into()),
         });
         let pipeline = |entry, format: w::TextureFormat| {
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
-                label: Some("Voxlets shrink"),
+                label: Some("LODlets shrink"),
                 layout: None,
                 vertex: w::VertexState {
                     module: &module,
@@ -99,7 +99,7 @@ impl Shrink {
         // Render to a temporary texture if the source format or usage prevents a direct copy.
         if texture.format() != format || !texture.usage().contains(w::TextureUsages::COPY_SRC) {
             texture = device.create_texture(&w::TextureDescriptor {
-                label: Some("Voxlets model texture"),
+                label: Some("LODlets model texture"),
                 size,
                 mip_level_count: 1,
                 sample_count: 1,
@@ -169,7 +169,7 @@ impl Shrink {
                     "an image is empty, larger than {limit} pixels or the wrong length"
                 );
                 let texture = device.create_texture(&w::TextureDescriptor {
-                    label: Some("Voxlets model texture"),
+                    label: Some("LODlets model texture"),
                     size,
                     mip_level_count: size.max_mips(w::TextureDimension::D2),
                     sample_count: 1,
@@ -237,7 +237,7 @@ fn draw(
     target: &w::TextureView,
 ) {
     let group = device.create_bind_group(&w::BindGroupDescriptor {
-        label: Some("Voxlets shrink"),
+        label: Some("LODlets shrink"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[w::BindGroupEntry {
             binding: 0,
@@ -245,7 +245,7 @@ fn draw(
         }],
     });
     let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-        label: Some("Voxlets shrink"),
+        label: Some("LODlets shrink"),
         color_attachments: &[Some(w::RenderPassColorAttachment {
             view: target,
             depth_slice: None,

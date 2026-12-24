@@ -15,7 +15,7 @@ use bevy::{
         renderer::{RenderDevice, RenderQueue},
     },
 };
-use bevy_voxlets::{VoxletEncoding, VoxletSettings, VoxletStreamStats, VoxletStreaming};
+use bevy_lodlets::{VoxletEncoding, VoxletSettings, VoxletStreamStats, VoxletStreaming};
 use clap::{Parser, ValueEnum};
 use lodlets::far::{
     Mesh, Tile,

@@ -1,6 +1,6 @@
 //! Checks how tiny triangle-only placements and their shadows fade out.
 use super::*;
-use bevy_voxlets::LodQuality;
+use bevy_lodlets::LodQuality;
 
 /// On-screen width in pixels at half visibility.
 const HALFWAY: f32 = 32.;
@@ -8,13 +8,13 @@ const SEED: u32 = 0x31c5_08ef;
 
 fn film(
     check: &mut Check,
-    asset: Option<&Handle<VoxletModelAsset>>,
+    asset: Option<&Handle<LodModelAsset>>,
     pose: Transform,
     error_scale: f32,
 ) -> Result<Pixels> {
     check.film(|world, parent| {
         if let Some(asset) = asset {
-            let mut model = VoxletModel::new(asset.clone());
+            let mut model = LodModel::new(asset.clone());
             (model.seed, model.error_scale) = (Some(SEED), error_scale);
             world.spawn((model, pose, ChildOf(parent)));
         }
@@ -142,7 +142,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 }
 
 /// Cached shadows must follow the rock's fade as the camera moves away.
-fn stored(check: &mut Check, asset: &Handle<VoxletModelAsset>, shot: &Shot) -> Result<()> {
+fn stored(check: &mut Check, asset: &Handle<LodModelAsset>, shot: &Shot) -> Result<()> {
     let cache = |check: &mut Check, cache| {
         let mut settings = check.app.world_mut().resource_mut::<VoxletSettings>();
         std::mem::replace(&mut settings.shadow_cache, cache)
@@ -161,7 +161,7 @@ fn stored(check: &mut Check, asset: &Handle<VoxletModelAsset>, shot: &Shot) -> R
         ..default()
     };
     let near = cascades(check, far.build())?;
-    let mut model = VoxletModel::new(asset.clone());
+    let mut model = LodModel::new(asset.clone());
     model.seed = Some(SEED);
     let model = check.app.world_mut().spawn(model).id();
     let look = |check: &mut Check, distance: f32| {

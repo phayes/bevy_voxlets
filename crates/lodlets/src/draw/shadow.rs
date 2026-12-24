@@ -66,7 +66,7 @@ pub struct Layer {
 impl Layer {
     fn new(device: &w::Device, format: w::TextureFormat, size: UVec2, scissor: [u32; 4]) -> Self {
         let texture = device.create_texture(&w::TextureDescriptor {
-            label: Some("Voxlets model shadow layer"),
+            label: Some("LODlets model shadow layer"),
             size: w::Extent3d {
                 width: size.x,
                 height: size.y,
@@ -95,7 +95,7 @@ impl Layer {
         load: w::LoadOp<f32>,
     ) -> w::RenderPass<'e> {
         encoder.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("Voxlets store model shadows"),
+            label: Some("LODlets store model shadows"),
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                 view: &self.depth,
                 depth_ops: Some(w::Operations {

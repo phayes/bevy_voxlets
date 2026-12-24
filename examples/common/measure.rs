@@ -112,7 +112,7 @@ impl Timer {
             .resource::<bevy::render::renderer::RenderAdapter>();
         let info = adapter.get_info();
         let queries = w::Features::EXPERIMENTAL_RAY_QUERY;
-        let settings = app.world().resource::<bevy_voxlets::VoxletSettings>();
+        let settings = app.world().resource::<bevy_lodlets::VoxletSettings>();
         println!(
             "GPU {} | {:?} | {} {} | ray query advertised={} enabled={} | camera {:?}, light {:?}, clip {} | pass overrides {:?}",
             info.name,
@@ -125,7 +125,7 @@ impl Timer {
             settings.shadow_traversal,
             settings.opaque_depth_clipping,
             app.world()
-                .get_resource::<bevy_voxlets::VoxletPassExperiment>()
+                .get_resource::<bevy_lodlets::VoxletPassExperiment>()
         );
         ensure!(
             !timed || d.features().contains(w::Features::TIMESTAMP_QUERY),
@@ -312,7 +312,7 @@ pub fn report([a, b]: [Vec<f64>; 2]) -> Result<()> {
 /// These intervals can overlap on a tile-based GPU.
 pub fn pass_times(
     device: &w::Device,
-    p: &bevy_voxlets::VoxletPassProbe,
+    p: &bevy_lodlets::VoxletPassProbe,
     period: f32,
 ) -> Result<[f64; 4]> {
     Ok(pass_details(device, p, period)?.0)
@@ -322,7 +322,7 @@ pub fn pass_times(
 /// In split mode the first camera pair covers only the material resolve.
 pub fn pass_details(
     device: &w::Device,
-    p: &bevy_voxlets::VoxletPassProbe,
+    p: &bevy_lodlets::VoxletPassProbe,
     period: f32,
 ) -> Result<([f64; 4], [f64; 4])> {
     let bytes = read(device, p.readback())?;

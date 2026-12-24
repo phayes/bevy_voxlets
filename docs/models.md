@@ -19,7 +19,7 @@ result.
 
 | | Input | Result |
 | --- | --- | --- |
-| [Bake a tagged model](#bake-a-tagged-model) | A glTF file | A `.voxmodel` file, loaded like any other asset |
+| [Bake a tagged model](#bake-a-tagged-model) | A glTF file | A `.lodlets` file, loaded like any other asset |
 | [Bake a model already on the GPU](#bake-a-model-already-on-the-gpu) | Triangles in GPU buffers | Buffers ready to draw. No files, and no triangles on the CPU. |
 
 ## Try it
@@ -98,7 +98,7 @@ The other settings have defaults that suit most models:
 
 A misspelled setting stops the bake with an error. So does a `bake_tag` that isn't listed. For the
 settings under `voxlets` and `meshlets`, see `VoxletSettings` and `MeshletSettings` in
-`bevy_voxlets::models`.
+`bevy_lodlets::models`.
 
 ### 3. Choose the voxel sizes
 
@@ -127,16 +127,16 @@ largest voxels.
 First check that every part has the tag you expect:
 
 ```sh
-cargo run --release -p voxlets_model_cli -- bake pine.glb --dry-run
+cargo run --release -p lodlets_cli -- bake pine.glb --dry-run
 ```
 
 Then bake one model, or a folder of them:
 
 ```sh
-cargo run --release -p voxlets_model_cli -- bake models/
+cargo run --release -p lodlets_cli -- bake models/
 ```
 
-This writes `pine.voxmodel` beside `pine.glb`. Models that haven't changed are skipped. To
+This writes `pine.lodlets` beside `pine.glb`. Models that haven't changed are skipped. To
 try this without a model of your own, save the example's:
 
 ```sh
@@ -150,13 +150,13 @@ as for any voxlet.
 
 ```rust
 use bevy::prelude::*;
-use bevy_voxlets::VoxletModel;
+use bevy_lodlets::LodModel;
 
 fn setup(mut commands: Commands, assets: Res<AssetServer>) {
-    let pine = assets.load("pine.voxmodel");
+    let pine = assets.load("pine.lodlets");
     for x in 0..10 {
         commands.spawn((
-            VoxletModel::new(pine.clone()),
+            LodModel::new(pine.clone()),
             Transform::from_xyz(8. * x as f32, 0., 0.),
         ));
     }
@@ -171,7 +171,7 @@ Bevy material:
 
 ```rust
 use bevy::prelude::*;
-use bevy_voxlets::{VoxletModel, VoxletModelMaterials};
+use bevy_lodlets::{LodModel, LodModelMaterials};
 
 fn plant(
     mut commands: Commands,
@@ -184,8 +184,8 @@ fn plant(
         ..default()
     });
     commands.spawn((
-        VoxletModel::new(assets.load("pine.voxmodel")),
-        VoxletModelMaterials::default().with("Wood", wet),
+        LodModel::new(assets.load("pine.lodlets")),
+        LodModelMaterials::default().with("Wood", wet),
     ));
 }
 ```
@@ -227,8 +227,8 @@ use bevy::{
     prelude::*,
     render::renderer::{RenderDevice, RenderQueue},
 };
-use bevy_voxlets::{
-    VoxletModelAsset,
+use bevy_lodlets::{
+    LodModelAsset,
     models::{GeneratedModel, ModelBaker, ModelConfig, ModelPlan},
 };
 
@@ -238,7 +238,7 @@ fn bake(
     queue: RenderQueue,
     model: GeneratedModel,
     config: ModelConfig,
-) -> Result<VoxletModelAsset> {
+) -> Result<LodModelAsset> {
     let baker = ModelBaker::new(device.wgpu_device(), &queue)?;
     let source = baker.importer().start(model)?.finish()?;
     let plan = ModelPlan::new(&source.scene, &config)?;
@@ -248,7 +248,7 @@ fn bake(
 
 Keep the `ModelBaker` if you bake more than one model, because making it compiles shaders.
 
-**4. Draw it.** Add the result to `Assets<VoxletModelAsset>` and spawn a `VoxletModel` with
+**4. Draw it.** Add the result to `Assets<LodModelAsset>` and spawn a `LodModel` with
 that handle.
 
 To keep a generated model, pass the result of `bake` to `ModelBaker::read` before you turn it
@@ -268,15 +268,15 @@ objects. Put nearby models in a group to draw their voxels as one mesh there.
 
 ```rust
 use bevy::prelude::*;
-use bevy_voxlets::{VoxletFarGroup, VoxletFarMember, VoxletModel};
+use bevy_lodlets::{LodGroup, LodMember, LodModel};
 
 fn plant(mut commands: Commands, assets: Res<AssetServer>) {
-    let pine = assets.load("pine.voxmodel");
-    let group = commands.spawn(VoxletFarGroup::new(1.5)).id();
+    let pine = assets.load("pine.lodlets");
+    let group = commands.spawn(LodGroup::new(1.5)).id();
     for i in 0..64 {
         commands.spawn((
-            VoxletModel::new(pine.clone()),
-            VoxletFarMember(group),
+            LodModel::new(pine.clone()),
+            LodMember(group),
             Transform::from_xyz(8. * (i % 8) as f32, 0., 8. * (i / 8) as f32),
         ));
     }
@@ -295,7 +295,7 @@ through taking over at about 750 times that width.
 - **Meshes take time to appear.** They are made in the background once a camera gets almost
   far enough away. With 1,024 pines in 16 groups, the last mesh was ready after 8 seconds on an
   M1 Max. The models draw themselves until then.
-- **Memory is limited.** `VoxletModelSettings::far_bytes` is 512 MiB by default. If it runs
+- **Memory is limited.** `LodModelSettings::far_bytes` is 512 MiB by default. If it runs
   out, some groups keep drawing their members.
 - **Shadows come from the models**, not from the mesh.
 - **Direct3D 12 needs [the DXC compiler](implementation.md#graphics-backends)** to make far
@@ -307,12 +307,12 @@ can show a landscape texture there instead.
 ## Choose a quality
 
 `LodQuality` sets how much detail every camera draws. Use a preset for the graphics options
-of a game, for example. It works with the same `.voxmodel` files and can change while the app
+of a game, for example. It works with the same `.lodlets` files and can change while the app
 runs.
 
 ```rust
 use bevy::prelude::*;
-use bevy_voxlets::{CameraQuality, LodQuality, ViewQuality};
+use bevy_lodlets::{CameraQuality, LodQuality, ViewQuality};
 
 fn lower(mut quality: ResMut<LodQuality>) {
     *quality = LodQuality::MEDIUM;
@@ -335,7 +335,7 @@ voxels and fewer triangles, and simplify shadows more. You can also change singl
   new meshes are made in the background, and the old ones stay until then. If there isn't
   enough memory for finer ones, some of the old ones stay longer.
 
-Settings of a tag, a `VoxletModel` or a `VoxletFarGroup` multiply these. A part whose tag has
+Settings of a tag, a `LodModel` or a `LodGroup` multiply these. A part whose tag has
 `switch: 2` changes sooner than others at every quality.
 
 ## What to expect
@@ -368,7 +368,7 @@ of its tag instead.
 | Time in the baker | 1.5 s | 2.6 s |
 | Time for the whole command | 7.5 s | 8.8 s |
 | Size of the glTF file | 6.9 MB | 76 MB |
-| Size of the `.voxmodel` file | 13.4 MB | 120 MB |
+| Size of the `.lodlets` file | 13.4 MB | 120 MB |
 
 The first bake after an update takes longer, because the GPU driver compiles the shaders.
 
@@ -388,6 +388,6 @@ pine took 1.7 s with frames of up to 64 ms. Bake while a loading screen is up if
 - **Set the metal value of every glTF material.** The format treats a missing
   `metallicFactor` as fully metal. If a model looks too dark or mirror-like, check this first.
 - **Your app needs forks of Bevy and wgpu.** Copy [these lines](implementation.md#add-to-a-bevy-app)
-  to its manifest, as for any other use of Voxlets.
+  to its manifest, as for any other use of LODlets.
 - **Parts change as a whole.** Use `split` for a model that is large compared with its
   distance, such as a hedge along a road.

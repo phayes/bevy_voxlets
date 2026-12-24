@@ -263,8 +263,8 @@ impl Renderer {
                 source: w::ShaderSource::Wgsl(src.into()),
             })
         };
-        let compute = shader("Voxlets proxy bake", BAKE);
-        let draw = shader("Voxlets proxy draw", DRAW);
+        let compute = shader("LODlets proxy bake", BAKE);
+        let draw = shader("LODlets proxy draw", DRAW);
         let constants = [("2", f64::from(packed)), ("3", f64::from(packed))];
         let kernels = KERNELS
             .iter()

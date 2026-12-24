@@ -2,7 +2,7 @@
 use super::voxels::{self, Coarsest, Eye, ModelVoxels, Shares};
 use crate::{Part, SHARE, Use};
 use glam::{Mat4, Vec2};
-use lodlets_core::rules::{ALL, UNDECIDED, VoxletHandoffMode, pixel_scale};
+use lodlets_core::rules::{ALL, HandoffMode, UNDECIDED, pixel_scale};
 use wgpu as w;
 
 /// Transition width as a fraction of the finest voxel's pixel size at the midpoint.
@@ -60,13 +60,13 @@ impl Handoff {
     pub fn far_parts<'a>(
         &'a self,
         voxels: &'a ModelVoxels,
-        mode: VoxletHandoffMode,
+        mode: HandoffMode,
     ) -> impl Iterator<Item = FarPart<'a>> {
         self.uses.iter().enumerate().filter_map(move |(i, uses)| {
             let pixels_per_unit = match ((*uses)?, mode) {
-                (Use::Meshlets, _) | (Use::Both, VoxletHandoffMode::Mesh) => return None,
-                (Use::Voxlets, _) | (Use::Both, VoxletHandoffMode::Voxels) => f32::INFINITY,
-                (Use::Both, VoxletHandoffMode::Auto) => {
+                (Use::Meshlets, _) | (Use::Both, HandoffMode::Mesh) => return None,
+                (Use::Voxlets, _) | (Use::Both, HandoffMode::Voxels) => f32::INFINITY,
+                (Use::Both, HandoffMode::Auto) => {
                     let finest = voxels.finest(i)?;
                     (1. - 0.5 * WIDTH) * finest.switch / finest.edge
                 }
@@ -86,7 +86,7 @@ pub struct Object<'a> {
     /// The voxels given to [`Handoff::new`].
     pub voxels: &'a ModelVoxels,
     pub world: Mat4,
-    pub mode: VoxletHandoffMode,
+    pub mode: HandoffMode,
 }
 
 impl Object<'_> {
@@ -101,9 +101,9 @@ impl Object<'_> {
             match (uses, self.mode) {
                 (None | Some(Use::Meshlets), _) => return 0,
                 (Some(Use::Voxlets), _) => return ALL,
-                (Some(Use::Both), VoxletHandoffMode::Mesh) => return 0,
-                (Some(Use::Both), VoxletHandoffMode::Voxels) => return ALL,
-                (Some(Use::Both), VoxletHandoffMode::Auto) => {}
+                (Some(Use::Both), HandoffMode::Mesh) => return 0,
+                (Some(Use::Both), HandoffMode::Voxels) => return ALL,
+                (Some(Use::Both), HandoffMode::Auto) => {}
             }
             let Some(finest) = self.voxels.finest(p) else {
                 return 0;

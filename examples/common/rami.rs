@@ -5,7 +5,7 @@ use bevy::{
     mesh::Indices,
     prelude::{Assets, Handle, Mesh, StandardMaterial, World, default},
 };
-use bevy_voxlets::VoxletFadeMaterial;
+use bevy_lodlets::VoxletFadeMaterial;
 
 pub struct Primitive {
     pub mesh: Handle<Mesh>,

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Headless Bevy GPU comparisons for bevy_voxlets"
+description = "Headless Bevy GPU comparisons for bevy_lodlets"
 
 # Build this GPU tool separately so the CPU reference can run without GPU dependencies.
 [workspace]
@@ -32,7 +32,7 @@ opt-level = 3
 opt-level = 2
 
 # Copy these patches into your application's workspace root. Cargo ignores patches
-# in dependencies, and Bevy, Pecania and Voxlets must use the same wgpu fork.
+# in dependencies, and Bevy, Pecania and LODlets must use the same wgpu fork.
 [patch.crates-io]
 naga = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
 wgpu = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }

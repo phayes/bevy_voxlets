@@ -5,7 +5,7 @@ use bevy::{
     mesh::MeshTag,
     prelude::*,
 };
-use bevy_voxlets::*;
+use bevy_lodlets::*;
 use std::{
     fs,
     path::PathBuf,
@@ -25,7 +25,7 @@ fn field(edge: f32) -> VoxletAsset {
 
 fn scene(asset_plugin: AssetPlugin) -> (App, Entity, Entity, Entity) {
     let mut app = App::new();
-    app.add_plugins((MinimalPlugins, asset_plugin, VoxletsPlugin));
+    app.add_plugins((MinimalPlugins, asset_plugin, LodletsPlugin));
     app.finish();
     app.cleanup();
     let world = app.world_mut();
@@ -74,21 +74,17 @@ fn fading(app: &App, far: Entity, leaf: Entity) {
 
 #[test]
 fn release_on_remove_or_despawn_at_both_endpoints_and_mid_fade() {
-    for mode in [
-        VoxletHandoffMode::Mesh,
-        VoxletHandoffMode::Auto,
-        VoxletHandoffMode::Voxels,
-    ] {
+    for mode in [HandoffMode::Mesh, HandoffMode::Auto, HandoffMode::Voxels] {
         for op in 0..3 {
             let (mut app, far, near, leaf) = scene(default());
             app.world_mut().get_mut::<VoxletHandoff>(far).unwrap().mode = mode;
             app.update();
-            if mode == VoxletHandoffMode::Auto {
+            if mode == HandoffMode::Auto {
                 fading(&app, far, leaf);
             }
             assert_eq!(
                 *app.world().get::<Visibility>(near).unwrap(),
-                if mode == VoxletHandoffMode::Voxels {
+                if mode == HandoffMode::Voxels {
                     Visibility::Hidden
                 } else {
                     Visibility::Inherited

@@ -35,7 +35,7 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
-use bevy_voxlets::*;
+use bevy_lodlets::*;
 use passes::check_passes;
 use std::{fmt::Debug, sync::Mutex};
 use wgpu::{self as w, BufferUsages as U};
@@ -307,7 +307,7 @@ fn main() -> Result<()> {
                 .disable::<PipelinedRenderingPlugin>()
                 .disable::<WinitPlugin>(),
         )
-        .add_plugins(VoxletsPlugin);
+        .add_plugins(LodletsPlugin);
     #[cfg(all(feature = "bake", feature = "models"))]
     meshlets::custom::install(&mut app);
     while app.plugins_state() == PluginsState::Adding {
@@ -1059,14 +1059,14 @@ fn main() -> Result<()> {
         ))
         .id();
     let mut fade = VoxletHandoff::new(camera, near, 1.).with_fade(128.);
-    fade.mode = VoxletHandoffMode::Mesh;
+    fade.mode = HandoffMode::Mesh;
     app.world_mut().entity_mut(c).insert(fade);
     for _ in 0..8 {
         app.update();
     }
     let red = read()?;
     ensure!(red.iter().all(|p| p[6] > 0.95), "missing near material");
-    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = VoxletHandoffMode::Voxels;
+    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = HandoffMode::Voxels;
     app.update();
     let far = read()?;
     ensure!((sky(&far) - 0.5).abs() < 0.02);
@@ -1074,7 +1074,7 @@ fn main() -> Result<()> {
     for offset in [-32., 0., 32., 0.] {
         {
             let mut pair = app.world_mut().get_mut::<VoxletHandoff>(c).unwrap();
-            pair.mode = VoxletHandoffMode::Auto;
+            pair.mode = HandoffMode::Auto;
             pair.switch_pixels = pair.projected_pixels().unwrap() + offset;
         }
         app.update();
@@ -1143,7 +1143,7 @@ fn main() -> Result<()> {
         .temporal_sampling = false;
     // Move a parent while only the mesh is showing. On the first volume
     // frame the matrix history must still contain that prior world pose.
-    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = VoxletHandoffMode::Mesh;
+    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = HandoffMode::Mesh;
     let parent = app
         .world_mut()
         .spawn((Transform::from_xyz(-0.125, 0., 0.), Visibility::Inherited))
@@ -1156,7 +1156,7 @@ fn main() -> Result<()> {
         .get_mut::<Transform>(parent)
         .unwrap()
         .translation = Vec3::ZERO;
-    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = VoxletHandoffMode::Voxels;
+    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = HandoffMode::Voxels;
     app.update();
     let moved = read()?;
     ensure!(
@@ -1179,14 +1179,14 @@ fn main() -> Result<()> {
         .unwrap()
         .translation
         .x = -0.125;
-    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = VoxletHandoffMode::Mesh;
+    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = HandoffMode::Mesh;
     app.update();
     app.world_mut()
         .get_mut::<Transform>(parent)
         .unwrap()
         .translation
         .x = 0.;
-    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = VoxletHandoffMode::Voxels;
+    app.world_mut().get_mut::<VoxletHandoff>(c).unwrap().mode = HandoffMode::Voxels;
     app.update();
     ensure!(
         status(&app).visibility_bytes > 0 && read()? == moved,

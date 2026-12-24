@@ -2,7 +2,7 @@
 //! Cache only completed, decoded assets. Change the recipe key with bake inputs.
 use super::*;
 use bevy::render::renderer::{RenderDevice, RenderQueue};
-use bevy_voxlets::bake::{self, GpuBaker};
+use bevy_lodlets::bake::{self, GpuBaker};
 use std::{
     fs,
     io::{BufWriter, Write},

@@ -103,7 +103,7 @@ impl Growing {
         let most = check(device, bytes)?;
         let size = bytes.max(256).next_power_of_two();
         let buffer = device.create_buffer(&w::BufferDescriptor {
-            label: Some("Voxlets meshlet lists"),
+            label: Some("LODlets meshlet lists"),
             size: if size > most { bytes } else { size },
             usage: usage | U::STORAGE,
             mapped_at_creation: false,

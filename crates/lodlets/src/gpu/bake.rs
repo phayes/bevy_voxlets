@@ -188,7 +188,7 @@ impl Shared {
         let params = self
             .device
             .create_buffer_init(&w::util::BufferInitDescriptor {
-                label: Some("Voxlets material"),
+                label: Some("LODlets material"),
                 contents: bytemuck::bytes_of(&from.params),
                 usage: U::UNIFORM,
             });
@@ -203,7 +203,7 @@ impl Shared {
             .map(|(binding, resource)| w::BindGroupEntry { binding, resource })
             .collect();
         let group = self.device.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("Voxlets material"),
+            label: Some("LODlets material"),
             layout: &self.pipelines.texels.get_bind_group_layout(0),
             entries: &entries,
         });

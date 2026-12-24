@@ -268,7 +268,7 @@ fn draw_runs(app: &mut App, dev: &Device, mut variants: Vec<Variant>, dir: &Path
                     let stats = app
                         .sub_app(RenderApp)
                         .world()
-                        .resource::<bevy_voxlets::VoxletStats>();
+                        .resource::<bevy_lodlets::VoxletStats>();
                     ensure!(
                         stats.missing_instances == 0 && stats.uploaded_bytes == 0,
                         "streaming during draw measurement"

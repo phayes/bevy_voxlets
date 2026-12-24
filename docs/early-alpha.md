@@ -64,9 +64,9 @@ again if they were made before the format was reset to version 1.
 | Old | New | Use |
 | --- | --- | --- |
 | `NearFoliage` | `VoxletHandoff` | Attach to the voxel entity and point to its near sibling. |
-| `FoliageMode` | `VoxletHandoffMode` | `Auto`, `Mesh` or `Voxels`. |
+| `FoliageMode` | `HandoffMode` | `Auto`, `Mesh` or `Voxels`. |
 | `FoliageMaterial` | `VoxletFadeMaterial` | Extend an opaque or masked Bevy `StandardMaterial`. |
-| `FoliageFade` | `VoxletFade` | Material extension installed by `VoxletsPlugin`. |
+| `FoliageFade` | `VoxletFade` | Material extension installed by `LodletsPlugin`. |
 
 `VoxletHandoff::for_camera` still uses a one-pixel finest cell and 10%
 hysteresis. `new` measures projected diameter. `with_fade` uses the same

@@ -25,7 +25,7 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
-use bevy_voxlets::*;
+use bevy_lodlets::*;
 use clap::Parser;
 use std::path::PathBuf;
 use std::{fs, io::Write, time::Instant};
@@ -89,7 +89,7 @@ fn setup(a: &Args) -> Result<(App, Entity, Option<Entity>, f32)> {
         .disable::<PipelinedRenderingPlugin>();
     app.insert_resource(DefaultOpaqueRendererMethod::deferred())
         .add_plugins(plugins)
-        .add_plugins(VoxletsPlugin);
+        .add_plugins(LodletsPlugin);
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }

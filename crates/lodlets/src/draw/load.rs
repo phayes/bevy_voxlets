@@ -112,7 +112,7 @@ impl Loader {
         let left_out: usize = room.skip.iter().sum();
         if left_out > 0 {
             tracing::warn!(
-                "a Voxlets model was loaded without some of its voxels, because they \
+                "a LODlets model was loaded without some of its voxels, because they \
                  don't fit in memory ({left_out} levels left out)"
             );
         }

@@ -221,7 +221,7 @@ fn colours(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             // Draw the models first, before any ordinary mesh uses the same kind of material.
             let image = check.film(|world, parent| {
                 for (materials, pose) in materials.iter().zip(poses) {
-                    let mut model = VoxletModel::new(asset.clone());
+                    let mut model = LodModel::new(asset.clone());
                     model.error_scale = 0.;
                     world.spawn((model, materials.clone(), pose, ChildOf(parent)));
                 }
@@ -297,7 +297,7 @@ fn ghosts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     check.look(&shots()[1]);
     let mut images = vec![];
     for materials in [solid, ghost] {
-        let model = VoxletModel::new(asset.clone());
+        let model = LodModel::new(asset.clone());
         let model = check.app.world_mut().spawn((model, materials)).id();
         check.wait()?;
         // The GPU's counts arrive a few frames late.
@@ -338,7 +338,7 @@ fn reloaded(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let tint = Vec4::new(1., 0.3, 0.1, 1.);
     let materials = wear(check, tinted(&subject, tint, Forgets::Nothing));
     check.look(&shots()[0]);
-    let model = (VoxletModel::new(asset), materials);
+    let model = (LodModel::new(asset), materials);
     let model = check.app.world_mut().spawn(model).id();
     check.wait()?;
     check.app.update();
@@ -390,7 +390,7 @@ fn late(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let asset = check.add(subject.bake(baker)?);
     let materials = wear(check, Late::on(&subject, Vec4::new(1., 0.3, 0.1, 1.)));
     check.look(&shots()[0]);
-    let model = check.app.world_mut().spawn(VoxletModel::new(asset.clone()));
+    let model = check.app.world_mut().spawn(LodModel::new(asset.clone()));
     let model = model.id();
     check.wait()?;
     check.app.update();
@@ -411,7 +411,7 @@ fn late(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     // Draw nothing instead of the wrong material.
     let world = check.app.world_mut();
     world.despawn(model);
-    let model = world.spawn((VoxletModel::new(asset), materials)).id();
+    let model = world.spawn((LodModel::new(asset), materials)).id();
     for _ in 0..10 {
         check.app.update();
         let (stats, image) = (check.stats(), check.read()?);
@@ -460,7 +460,7 @@ fn refused(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let forward = with(&|m| m.opaque_render_method = forward, &subject);
 
     // The last entry is part of the expected message, or `None` if the material works.
-    let cases: Vec<(&str, &Subject, &str, VoxletModelMaterials, Option<&str>)> = vec![
+    let cases: Vec<(&str, &Subject, &str, LodModelMaterials, Option<&str>)> = vec![
         (
             "unregistered",
             &subject,
@@ -544,7 +544,7 @@ fn refused(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     for (name, subject, settings, materials, reason) in cases {
         let asset = check.add(subject.bake_with(baker, settings)?);
         Errors::take();
-        let model = (VoxletModel::new(asset), materials);
+        let model = (LodModel::new(asset), materials);
         let model = check.app.world_mut().spawn(model).id();
         let start = Instant::now();
         let stats = loop {

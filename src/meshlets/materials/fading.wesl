@@ -1,7 +1,7 @@
 // Bevy's deferred and shadow shaders for `StandardMaterial`, for parts that can fade. Apart
 // from the calls to `fade`, keep these the same as `pbr.wesl` and `pbr_prepass.wesl` in Bevy.
 import bevy_pbr::prepass::io::VertexOutput;
-import bevy_voxlets::fade::fade;
+import bevy_lodlets::fade::fade;
 @if(PREPASS_FRAGMENT)
 import bevy_pbr::prepass::io::FragmentOutput;
 @if(DEFERRED_PREPASS)

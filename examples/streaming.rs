@@ -26,7 +26,7 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
-use bevy_voxlets::*;
+use bevy_lodlets::*;
 use clap::{Parser, ValueEnum};
 use std::{
     fs::{self, OpenOptions},
@@ -306,7 +306,7 @@ fn build(args: &Args, root: &Path) -> App {
                 .disable::<PipelinedRenderingPlugin>()
                 .disable::<WinitPlugin>(),
         )
-        .add_plugins(VoxletsPlugin)
+        .add_plugins(LodletsPlugin)
         .insert_resource(VoxletStreaming {
             paused: false,
             batch_bytes: u64::from(args.batch_kib) << 10,

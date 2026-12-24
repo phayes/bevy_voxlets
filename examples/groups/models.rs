@@ -1,7 +1,7 @@
 //! Fixed model pitches let the study change only the grouping. All fields
 //! are in a common unit system where the finest input edge is one.
 use anyhow::{Result, ensure};
-use bevy_voxlets::{
+use bevy_lodlets::{
     Fit, Grid, Level, Voxels,
     bake::aggregate::{self, Child, Mat4, Scene, UVec3, Vec3},
 };

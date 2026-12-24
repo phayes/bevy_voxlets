@@ -97,7 +97,7 @@ bit 1 missing input), and word 7 the accepted patch count. The indirect
 dispatch begins at byte 32. `Mesh::bytes` reports reservations before
 driver padding. The baker requires no count or payload readback.
 
-The `far-mesh` feature exposes `bevy_voxlets::ProxyHandoff` independently
+The `far-mesh` feature exposes `bevy_lodlets::ProxyHandoff` independently
 of the aggregate and cut studies. This resource coordinates single-camera
 ownership. The viewer supplies the scheduler and deferred mesh pass.
 During extraction clear the resource, then call `insert_group` for each
@@ -165,7 +165,7 @@ tile seams. Evaluate on held-out views independently.
 ## Validation
 
 ```sh
-cargo test --locked -p bevy_voxlets --features far-mesh --lib far::
+cargo test --locked -p bevy_lodlets --features far-mesh --lib far::
 cargo test --locked -p voxlets --lib --no-default-features --features aggregate-study aggregate::
 cargo test --locked -p lodlets --lib far::
 cargo test --locked -p lodlets --lib far:: -- --ignored --test-threads=1

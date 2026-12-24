@@ -61,7 +61,7 @@ impl Colorer {
     /// Compiles the shaders.
     pub fn new(d: &w::Device) -> Self {
         let module = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("Voxlets far vertices"),
+            label: Some("LODlets far vertices"),
             source: w::ShaderSource::Wgsl(SOURCE.into()),
         });
         let kernels = KERNELS.map(|(name, bindings)| Kernel {
@@ -103,8 +103,8 @@ impl Colorer {
         );
         let points = mesh.geometry().positions.size() / 16;
         let numbered = Numbered {
-            slots: buffer(d, "Voxlets far lattice", 4 * points)?,
-            report: buffer(d, "Voxlets far report", 36)?,
+            slots: buffer(d, "LODlets far lattice", 4 * points)?,
+            report: buffer(d, "LODlets far report", 36)?,
         };
         e.copy_buffer_to_buffer(mesh.commands(), 0, &numbered.report, 0, 32);
         let entries = [(34, &numbered.slots), (35, &numbered.report)];
@@ -128,12 +128,12 @@ impl Colorer {
         ensure!(corners > 0 && vertices > 0, "the mesh is empty");
         let count = u64::from(vertices);
         let mesh = ColoredMesh {
-            positions: buffer(d, "Voxlets far positions", 16 * count)?,
-            values: buffer(d, "Voxlets far values", 4 * VALUES as u64 * count)?,
-            packed: buffer(d, "Voxlets far vertices", PACKED * count)?,
-            indices: buffer(d, "Voxlets far triangles", 4 * u64::from(corners))?,
+            positions: buffer(d, "LODlets far positions", 16 * count)?,
+            values: buffer(d, "LODlets far values", 4 * VALUES as u64 * count)?,
+            packed: buffer(d, "LODlets far vertices", PACKED * count)?,
+            indices: buffer(d, "LODlets far triangles", 4 * u64::from(corners))?,
         };
-        let sums = buffer(d, "Voxlets far sums", SUMS * count)?;
+        let sums = buffer(d, "LODlets far sums", SUMS * count)?;
         let slots = (34, &numbered.slots);
         self.run(d, e, painting, 1, &[slots, (36, &sums)], None);
         let entries = [
@@ -179,12 +179,12 @@ impl Colorer {
             })
             .collect();
         let group = d.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("Voxlets far vertices"),
+            label: Some("LODlets far vertices"),
             layout: &kernel.pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
         let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
-            label: Some("Voxlets far vertices"),
+            label: Some("LODlets far vertices"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&kernel.pipeline);

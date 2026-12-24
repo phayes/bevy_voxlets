@@ -1,6 +1,6 @@
-//! Draws combined models from `.voxmodel` files, or straight from GPU buffers.
+//! Draws combined models from `.lodlets` files, or straight from GPU buffers.
 use crate::{
-    ShadowCache, VoxletHandoffMode, VoxletSettings,
+    HandoffMode, ShadowCache, VoxletSettings,
     prepare::sample_mode,
     render::{Composite, TARGETS},
 };
@@ -59,7 +59,7 @@ mod materials;
 mod quality;
 
 use materials::{Choices, Looks, Made, MaterialSet, Status};
-pub use materials::{FadingMaterialPlugin, VoxletModelMaterials};
+pub use materials::{FadingMaterialPlugin, LodModelMaterials};
 pub use quality::{CameraQuality, LodQuality};
 
 /// What Bevy's cameras draw to. In the last field, the first word disables glow. The second
@@ -97,26 +97,26 @@ const PROGRAMS: Programs = Programs {
     },
 };
 
-/// A combined model shared by any number of [`VoxletModel`] entities. Load a
-/// `.voxmodel` file or convert a [`ModelFile`] or [`GpuModel`] with `.into()`.
+/// A combined model shared by any number of [`LodModel`] entities. Load a
+/// `.lodlets` file or convert a [`ModelFile`] or [`GpuModel`] with `.into()`.
 ///
 /// A [`GpuModel`] must come from the same GPU device that Bevy uses.
 #[derive(Asset, TypePath, Clone)]
-pub struct VoxletModelAsset(Arc<Source>);
+pub struct LodModelAsset(Arc<Source>);
 
-impl VoxletModelAsset {
+impl LodModelAsset {
     fn layout(&self) -> &ModelLayout {
         self.0.layout()
     }
 }
 
-impl From<ModelFile> for VoxletModelAsset {
+impl From<ModelFile> for LodModelAsset {
     fn from(file: ModelFile) -> Self {
         Self(Arc::new(Source::File(file)))
     }
 }
 
-impl From<GpuModel> for VoxletModelAsset {
+impl From<GpuModel> for LodModelAsset {
     fn from(model: GpuModel) -> Self {
         Self(Arc::new(Source::Gpu(model)))
     }
@@ -126,7 +126,7 @@ impl From<GpuModel> for VoxletModelAsset {
 struct FileLoader;
 
 impl AssetLoader for FileLoader {
-    type Asset = VoxletModelAsset;
+    type Asset = LodModelAsset;
     type Settings = ();
     type Error = BevyError;
 
@@ -142,23 +142,23 @@ impl AssetLoader for FileLoader {
     }
 
     fn extensions(&self) -> &[&str] {
-        &["voxmodel"]
+        &["lodlets"]
     }
 }
 
-/// Spawn this component with a [`VoxletModelAsset`] handle. The model appears once
+/// Spawn this component with a [`LodModelAsset`] handle. The model appears once
 /// its asset and materials are ready on the GPU.
 ///
 /// Triangles use a [`StandardMaterial`] for each surface of the model. Add
-/// [`VoxletModelMaterials`] to use your own materials instead.
+/// [`LodModelMaterials`] to use your own materials instead.
 ///
 /// Every camera set up for [`Voxlet`](crate::Voxlet) can see the model regardless of
 /// `RenderLayers`. Set detail with [`LodQuality`] or override it per camera with
 /// [`CameraQuality`].
 #[derive(Component, Clone, Debug)]
 #[require(Transform, Visibility)]
-pub struct VoxletModel {
-    pub asset: Handle<VoxletModelAsset>,
+pub struct LodModel {
+    pub asset: Handle<LodModelAsset>,
     /// Whether the model casts shadows from directional lights. Defaults to true.
     pub cast_shadows: bool,
     /// Multiplies [`ViewQuality::triangle_error`]. Increase it to draw fewer triangles.
@@ -170,51 +170,51 @@ pub struct VoxletModel {
     /// Affects only parts baked with both triangles and voxels. By default they switch
     /// to voxels with distance, according to [`ViewQuality::voxel_switch`] and the tag's
     /// `switch` setting.
-    pub mode: VoxletHandoffMode,
+    pub mode: HandoffMode,
     /// Seed for voxel sampling and fades. Set it for repeatable patterns across runs.
     /// The default, `None`, derives a seed from the entity ID.
     pub seed: Option<u32>,
 }
 
-impl VoxletModel {
-    pub fn new(asset: Handle<VoxletModelAsset>) -> Self {
+impl LodModel {
+    pub fn new(asset: Handle<LodModelAsset>) -> Self {
         Self {
             asset,
             cast_shadows: true,
             error_scale: 1.,
             voxel_scale: 1.,
-            mode: VoxletHandoffMode::Auto,
+            mode: HandoffMode::Auto,
             seed: None,
         }
     }
 }
 
 /// Draws the voxels of nearby models as one mesh in the distance. Put this component on
-/// a group entity and give each [`VoxletModel`] a [`VoxletFarMember`] pointing to that entity.
+/// a group entity and give each [`LodModel`] a [`LodMember`] pointing to that entity.
 ///
 /// See [`FarGroup`] for how to choose groups and their settings. Set the memory budget with
-/// [`VoxletModelSettings::far_bytes`].
+/// [`LodModelSettings::far_bytes`].
 ///
 /// ```
-/// use bevy_voxlets::{FarGroup, VoxletFarGroup};
+/// use bevy_lodlets::{FarGroup, LodGroup};
 ///
 /// // Cells one and a half units wide, switching later than usual.
-/// let group = VoxletFarGroup(FarGroup { switch_scale: 0.8, ..FarGroup::new(1.5) });
+/// let group = LodGroup(FarGroup { switch_scale: 0.8, ..FarGroup::new(1.5) });
 /// ```
 #[derive(Component, Deref, DerefMut, Clone, Copy, Debug, PartialEq)]
-pub struct VoxletFarGroup(pub FarGroup);
+pub struct LodGroup(pub FarGroup);
 
-impl VoxletFarGroup {
+impl LodGroup {
     /// Creates a group with cell width `pitch` in world units and the default quality scales.
     pub fn new(pitch: f32) -> Self {
         Self(FarGroup::new(pitch))
     }
 }
 
-/// Add this to a [`VoxletModel`] and pass the group entity.
-/// It has no effect if that entity lacks [`VoxletFarGroup`].
+/// Add this to a [`LodModel`] and pass the group entity.
+/// It has no effect if that entity lacks [`LodGroup`].
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VoxletFarMember(pub Entity);
+pub struct LodMember(pub Entity);
 
 /// Add this to a camera to skip hidden meshlets without changing the image.
 ///
@@ -222,14 +222,14 @@ pub struct VoxletFarMember(pub Entity);
 /// each frame (about 0.3 ms at 1920×1080 on an Apple M1 Max). Gaps between leaves
 /// make it less effective in forests, where disabling it can be faster.
 ///
-/// Bevy's opaque meshes in the prepass and other [`VoxletModel`]s can hide meshlets. A plain
+/// Bevy's opaque meshes in the prepass and other [`LodModel`]s can hide meshlets. A plain
 /// [`Voxlet`](crate::Voxlet) can't.
 #[derive(Component, ExtractComponent, Clone, Copy, Debug, Default)]
 #[extract_app(RenderApp)]
 pub struct SkipHiddenMeshlets;
 
-/// Add this to a camera to check when each [`VoxletModel`] changes detail. Meshlets
-/// appear orange, voxels blue and the far meshes of a [`VoxletFarGroup`] pink.
+/// Add this to a camera to check when each [`LodModel`] changes detail. Meshlets
+/// appear orange, voxels blue and the far meshes of a [`LodGroup`] pink.
 #[derive(Component, ExtractComponent, Clone, Copy, Debug, Default)]
 #[extract_app(RenderApp)]
 pub struct ShowRepresentations;
@@ -241,9 +241,9 @@ pub struct ShowRepresentations;
 #[extract_app(RenderApp)]
 pub struct MatteMeshlets;
 
-/// GPU memory budgets shared by all [`VoxletModel`] entities. Set detail with [`LodQuality`].
+/// GPU memory budgets shared by all [`LodModel`] entities. Set detail with [`LodQuality`].
 #[derive(Resource, Clone, Copy, Debug)]
-pub struct VoxletModelSettings {
+pub struct LodModelSettings {
     /// Target bytes per meshlet selection list. Each of the three lists defaults to
     /// 64 MiB. Larger scenes draw in multiple rounds, which costs time but preserves
     /// the image.
@@ -255,12 +255,12 @@ pub struct VoxletModelSettings {
     pub list_bytes: u64,
     /// Budget in bytes for model voxels. Defaults to 256 MiB.
     ///
-    /// At load time, a `.voxmodel` file may drop its finest voxel sizes to fit the
+    /// At load time, a `.lodlets` file may drop its finest voxel sizes to fit the
     /// remaining budget. Affected parts keep drawing triangles farther away. If even
     /// the coarsest size cannot fit, only triangles remain and voxel-only parts disappear.
     /// Models made from a [`GpuModel`] count toward the budget and keep all their voxels.
     pub voxel_bytes: u64,
-    /// Target bytes for all [`VoxletFarGroup`] meshes together. Defaults to 512 MiB.
+    /// Target bytes for all [`LodGroup`] meshes together. Defaults to 512 MiB.
     ///
     /// Groups without room for a mesh draw their members separately until lower-priority
     /// groups free space. The last mesh can exceed the target. Buffers reserve room for
@@ -269,7 +269,7 @@ pub struct VoxletModelSettings {
     pub far_bytes: u64,
 }
 
-impl Default for VoxletModelSettings {
+impl Default for LodModelSettings {
     fn default() -> Self {
         Self {
             list_bytes: 64 << 20,
@@ -282,7 +282,7 @@ impl Default for VoxletModelSettings {
 /// Model loading, drawing and GPU memory statistics in Bevy's render world.
 /// Asset counts include a shared model once, regardless of how many entities use it.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
-pub struct VoxletModelStats {
+pub struct LodModelStats {
     /// Assets being prepared or uploaded to the GPU, or waiting for a material.
     pub loading: usize,
     /// Assets ready to draw.
@@ -297,14 +297,14 @@ pub struct VoxletModelStats {
     /// How many of these draw meshlets with a Bevy material.
     pub material_draws: usize,
     /// Meshlet selection rounds across cameras this frame. Multiple rounds for one
-    /// camera suggest increasing [`VoxletModelSettings::list_bytes`].
+    /// camera suggest increasing [`LodModelSettings::list_bytes`].
     pub rounds: usize,
     /// Bytes allocated for meshlet and voxel draw lists.
     pub list_bytes: u64,
     /// Bytes reserved for voxels across all models.
     pub voxel_bytes: u64,
     /// Voxel-only parts missing from ready models because their voxels exceeded
-    /// [`VoxletModelSettings::voxel_bytes`].
+    /// [`LodModelSettings::voxel_bytes`].
     pub missing_parts: usize,
     /// Shadow views that reused cached layers this frame. Set [`VoxletSettings::shadow_cache`]
     /// to [`ShadowCache::Off`] to disable reuse.
@@ -327,7 +327,7 @@ pub struct VoxletModelStats {
     /// The paired `shadow_voxels` count covers its shadow views.
     pub camera_voxels: u64,
     pub shadow_voxels: u64,
-    /// Groups with a far mesh ready to draw. See [`VoxletFarGroup`].
+    /// Groups with a far mesh ready to draw. See [`LodGroup`].
     pub far_ready: usize,
     /// Groups waiting for a new far mesh. They keep drawing the old mesh or individual models.
     pub far_waiting: usize,
@@ -337,11 +337,11 @@ pub struct VoxletModelStats {
     pub far_draws: usize,
     /// Bytes used to store and build far meshes.
     pub far_bytes: u64,
-    /// Entries lost to list overflow since startup. Report any nonzero count as a Voxlets bug.
+    /// Entries lost to list overflow since startup. Report any nonzero count as a LODlets bug.
     pub missed: u64,
 }
 
-type Id = AssetId<VoxletModelAsset>;
+type Id = AssetId<LodModelAsset>;
 
 /// A model to draw in this frame.
 struct Placed {
@@ -352,7 +352,7 @@ struct Placed {
     shadows: bool,
     error_scale: f32,
     voxel_scale: f32,
-    mode: VoxletHandoffMode,
+    mode: HandoffMode,
     seed: u32,
     /// Entity holding this model's optional far group.
     group: Option<Entity>,
@@ -386,10 +386,10 @@ struct Scene {
     sets: Vec<MaterialSet>,
     /// For each set, why the model's meshes can't be drawn with it.
     lacks: Vec<Option<String>>,
-    groups: HashMap<Entity, VoxletFarGroup>,
+    groups: HashMap<Entity, LodGroup>,
     /// Where each entity was in the last frame, and the materials it had.
     last: HashMap<(Entity, Id), (Mat4, Option<MaterialSet>)>,
-    settings: VoxletModelSettings,
+    settings: LodModelSettings,
     quality: LodQuality,
     voxlets: VoxletSettings,
 }
@@ -419,7 +419,7 @@ impl Default for Shared {
 
 #[derive(Resource, Default)]
 struct Models {
-    states: HashMap<Id, (VoxletModelAsset, State)>,
+    states: HashMap<Id, (LodModelAsset, State)>,
     shared: Arc<Shared>,
     /// What to draw meshes with, in the order of [`Scene::sets`].
     looks: Vec<Status>,
@@ -429,9 +429,9 @@ struct Models {
 }
 
 pub(crate) fn install(app: &mut App) {
-    app.init_asset::<VoxletModelAsset>()
+    app.init_asset::<LodModelAsset>()
         .init_asset_loader::<FileLoader>()
-        .init_resource::<VoxletModelSettings>()
+        .init_resource::<LodModelSettings>()
         .init_resource::<LodQuality>()
         .add_plugins((
             ExtractComponentPlugin::<CameraQuality>::default(),
@@ -449,7 +449,7 @@ fn install_render(app: &mut SubApp) {
     materials::install_render(app);
     app.init_resource::<Scene>()
         .init_resource::<Models>()
-        .init_resource::<VoxletModelStats>()
+        .init_resource::<LodModelStats>()
         .add_systems(ExtractSchedule, extract)
         .add_systems(Render, load.in_set(RenderSystems::PrepareResources))
         .add_systems(
@@ -467,22 +467,22 @@ type Instances<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static VoxletModel,
+        &'static LodModel,
         &'static GlobalTransform,
         &'static InheritedVisibility,
-        Option<&'static VoxletFarMember>,
-        Option<&'static VoxletModelMaterials>,
+        Option<&'static LodMember>,
+        Option<&'static LodModelMaterials>,
     ),
 >;
 
 type Sources<'w> = (
-    Res<'w, Assets<VoxletModelAsset>>,
+    Res<'w, Assets<LodModelAsset>>,
     Res<'w, Made>,
     Option<Res<'w, Assets<StandardMaterial>>>,
 );
 
 type Settings<'w> = (
-    Res<'w, VoxletModelSettings>,
+    Res<'w, LodModelSettings>,
     Res<'w, LodQuality>,
     Res<'w, VoxletSettings>,
 );
@@ -494,7 +494,7 @@ type Settings<'w> = (
 fn extract(
     (mut scene, mut models): (ResMut<Scene>, ResMut<Models>),
     items: Extract<Instances>,
-    groups: Extract<Query<(Entity, &VoxletFarGroup)>>,
+    groups: Extract<Query<(Entity, &LodGroup)>>,
     sources: Extract<Sources>,
     mut choices: Local<Choices>,
     settings: Extract<Settings>,
@@ -514,7 +514,7 @@ fn extract(
     scene.groups.extend(groups.iter().map(|(id, g)| (id, *g)));
 
     // A replacement can reuse the asset ID. Discard the old state if the asset changed.
-    let current = |id: &Id, old: &VoxletModelAsset| {
+    let current = |id: &Id, old: &LodModelAsset| {
         assets
             .get(*id)
             .is_some_and(|new| Arc::ptr_eq(&new.0, &old.0))
@@ -567,7 +567,7 @@ impl Models {
     fn start(
         &mut self,
         id: Id,
-        asset: &VoxletModelAsset,
+        asset: &LodModelAsset,
         device: &RenderDevice,
         queue: &RenderQueue,
         voxel_bytes: u64,
@@ -633,12 +633,12 @@ impl State {
 fn load(
     scene: Res<Scene>,
     mut models: ResMut<Models>,
-    mut stats: ResMut<VoxletModelStats>,
+    mut stats: ResMut<LodModelStats>,
     views: Query<&ExtractedView, With<ExtractedCamera>>,
     (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
 ) {
     let models = &mut *models;
-    let mut next = VoxletModelStats {
+    let mut next = LodModelStats {
         camera_meshlets: stats.camera_meshlets,
         shadow_meshlets: stats.shadow_meshlets,
         hidden_meshlets: stats.hidden_meshlets,
@@ -652,7 +652,7 @@ fn load(
     let undressed = models.undressed(&scene);
     for (id, (_, state)) in &mut models.states {
         if let Err(error) = state.advance() {
-            tracing::error!("a Voxlets model can't be drawn: {error:#}");
+            tracing::error!("a LODlets model can't be drawn: {error:#}");
             *state = State::Failed;
         }
         match (state, undressed.get(id)) {
@@ -720,7 +720,7 @@ fn load(
         next.missed += meshlets.missed;
     }
     if next.missed > stats.missed {
-        tracing::error!("Voxlets lost {} meshlets", next.missed - stats.missed);
+        tracing::error!("LODlets lost {} meshlets", next.missed - stats.missed);
     }
     next.shadow_cache_bytes = models.renderer.shadow_bytes();
     next.hidden_bytes = models.renderer.hidden_bytes();
@@ -805,7 +805,7 @@ impl Canvas for Screen<'_> {
             let (shadow, view, _) = self.lights[light];
             let depth = shadow.depth_attachment.get_attachment(w::StoreOp::Store);
             let pass = w::RenderPassDescriptor {
-                label: Some("Voxlets model shadows"),
+                label: Some("LODlets model shadows"),
                 depth_stencil_attachment: Some(depth),
                 ..default()
             };
@@ -813,7 +813,7 @@ impl Canvas for Screen<'_> {
         }
         let depth = self.depth.get_attachment(w::StoreOp::Store);
         let pass = w::RenderPassDescriptor {
-            label: Some("Voxlets models"),
+            label: Some("LODlets models"),
             color_attachments: &self.colors.map(|c| Some(c.get_attachment())),
             depth_stencil_attachment: Some(depth),
             ..default()
@@ -834,7 +834,7 @@ fn draw_models(
     camera: ViewQuery<CameraData>,
     shadows: Query<(&ShadowView, &ExtractedView, &ViewUniformOffset), Without<Camera3d>>,
     (scene, number): (Res<Scene>, Res<FrameCount>),
-    (mut models, mut stats): (ResMut<Models>, ResMut<VoxletModelStats>),
+    (mut models, mut stats): (ResMut<Models>, ResMut<LodModelStats>),
     (views, last_views): (Res<ViewUniforms>, Res<PreviousViewUniforms>),
     (bevy_views, groups): (Res<PrepassViewBindGroup>, Res<MaterialBindGroupAllocators>),
     (device, queue, mut ctx): (Res<RenderDevice>, Res<RenderQueue>, RenderContext),
@@ -967,7 +967,7 @@ fn draw_models(
         Ok(frame) => frame,
         Err(error) => {
             if models.too_large.insert(id) {
-                tracing::error!("Voxlets models can't be drawn: {error:#}");
+                tracing::error!("LODlets models can't be drawn: {error:#}");
             }
             return;
         }
@@ -1009,7 +1009,7 @@ fn draw_models(
         let shadow = lights[light].0;
         let depth = shadow.depth_attachment.get_attachment(w::StoreOp::Store);
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("Voxlets add model shadows"),
+            label: Some("LODlets add model shadows"),
             depth_stencil_attachment: Some(depth),
             ..default()
         });

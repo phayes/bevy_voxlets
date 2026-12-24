@@ -1,5 +1,5 @@
 //! Try different GPU upload formats without changing the input files.
-use bevy_voxlets::{VoxletEncoding, VoxletSettings};
+use bevy_lodlets::{VoxletEncoding, VoxletSettings};
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Format {
     Original,

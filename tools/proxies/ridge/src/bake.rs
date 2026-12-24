@@ -9,7 +9,7 @@ use bevy::{
         renderer::{RenderDevice, RenderQueue},
     },
 };
-use bevy_voxlets::{GatheredFields, Voxlet, VoxletAsset, VoxletFields};
+use bevy_lodlets::{GatheredFields, Voxlet, VoxletAsset, VoxletFields};
 use lodlets::far::{
     Mesh, Quality, Renderer, Resident, Target, Tile, View,
     bounds::{self, Shape},

@@ -16,7 +16,7 @@ use super::{
 use crate::ViewQuality;
 use anyhow::Result;
 use glam::{DMat4, Mat4, UVec4};
-use lodlets_core::rules::VoxletHandoffMode;
+use lodlets_core::rules::HandoffMode;
 use std::{collections::HashMap, sync::Arc};
 use wgpu as w;
 
@@ -64,7 +64,7 @@ pub struct Object {
     pub world: Mat4,
     /// Where the object was in the last frame.
     pub previous: Mat4,
-    pub mode: VoxletHandoffMode,
+    pub mode: HandoffMode,
     /// Varies the pattern of samples between objects.
     pub seed: u32,
     pub shadows: bool,

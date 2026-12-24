@@ -26,7 +26,7 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
-use bevy_voxlets::*;
+use bevy_lodlets::*;
 use clap::Parser;
 use std::path::PathBuf;
 use trees::Tree;
@@ -171,7 +171,7 @@ fn main() -> Result<()> {
     }
     app.insert_resource(DefaultOpaqueRendererMethod::deferred())
         .add_plugins(plugins)
-        .add_plugins(VoxletsPlugin)
+        .add_plugins(LodletsPlugin)
         .add_systems(
             PostUpdate,
             sway::apply.before(bevy::transform::TransformSystems::Propagate),

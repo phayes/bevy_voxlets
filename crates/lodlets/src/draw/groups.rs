@@ -21,7 +21,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use glam::{Mat3, Mat3A, Mat4, UVec3, Vec3, Vec4};
-use lodlets_core::rules::{self, ALL, VoxletHandoffMode};
+use lodlets_core::rules::{self, ALL, HandoffMode};
 use meshlets::{MeshletLimits, MeshletTables};
 use pecania::workgroup::{
     MeshletLodOptions, MeshletOptions,
@@ -126,7 +126,7 @@ pub struct Member {
     pub world: Mat4,
     pub seed: u32,
     /// Forcing meshlets excludes parts that could otherwise switch to voxels.
-    pub mode: VoxletHandoffMode,
+    pub mode: HandoffMode,
 }
 
 /// Cell width and members used to build a particular mesh.
@@ -708,7 +708,7 @@ impl Groups {
         }
         let start = || {
             let (device, pipelines) = (device.clone(), pipelines.clone());
-            let thread = std::thread::Builder::new().name("Voxlets far shaders".into());
+            let thread = std::thread::Builder::new().name("LODlets far shaders".into());
             thread.spawn(move || guarded(&device, || Tools::new(&device, &pipelines)))
         };
         let tools = match self.starting.take().map_or_else(start, Ok) {
@@ -807,7 +807,7 @@ impl Groups {
     pub(super) fn choose(
         &mut self,
         (camera, eye, quality): (&View, &Eye, &ViewQuality),
-        objects: &[(Key, VoxletHandoffMode, &Arc<DrawModel>)],
+        objects: &[(Key, HandoffMode, &Arc<DrawModel>)],
         shares: &Shares,
     ) -> Choice {
         let mut choice = Choice {
@@ -1044,7 +1044,7 @@ impl Tools {
         let (start, cells) = grid(pitch, a.min(b), a.max(b))?;
 
         let mut encoder = device.create_command_encoder(&w::CommandEncoderDescriptor {
-            label: Some("Voxlets far mesh"),
+            label: Some("LODlets far mesh"),
         });
         let input = Input::new(device, &mut encoder, recipe, models)?;
         let origin = axes * (start * pitch);
@@ -1097,7 +1097,7 @@ impl Tools {
         mut job: Box<Painting>,
     ) -> Result<Step> {
         let mut encoder = device.create_command_encoder(&w::CommandEncoderDescriptor {
-            label: Some("Voxlets far mesh"),
+            label: Some("LODlets far mesh"),
         });
         job.advance(&mut encoder)?;
         if job.completed_views() < SIDES {
@@ -1119,7 +1119,7 @@ impl Tools {
         counts: (u32, u32),
     ) -> Result<ColoredMesh> {
         let mut encoder = device.create_command_encoder(&w::CommandEncoderDescriptor {
-            label: Some("Voxlets far mesh"),
+            label: Some("LODlets far mesh"),
         });
         let mesh = self
             .colorer
@@ -1144,7 +1144,7 @@ impl Tools {
         // vertex count because neighbouring meshlets duplicate vertices along shared edges.
         let workspace = 4 * (2 * 109 * u64::from(counts.1) + 10 * u64::from(counts.0));
         let build = move || guarded(&device, || simplify(&queue, &runtime, mesh, counts.0 / 3));
-        let thread = std::thread::Builder::new().name("Voxlets far mesh".into());
+        let thread = std::thread::Builder::new().name("LODlets far mesh".into());
         Ok((thread.spawn(build)?, bytes, workspace))
     }
 }
@@ -1274,7 +1274,7 @@ impl Input {
         );
         let upload = |label, contents: &[u8]| filled(device, label, contents, U::STORAGE);
         let blocks = device.create_buffer(&w::BufferDescriptor {
-            label: Some("Voxlets far voxels"),
+            label: Some("LODlets far voxels"),
             size: sizes[0],
             usage: U::STORAGE | U::COPY_DST,
             mapped_at_creation: false,
@@ -1286,9 +1286,9 @@ impl Input {
         Ok(Self {
             count: u32::try_from(count)?,
             bytes,
-            instances: upload("Voxlets far copies", bytemuck::cast_slice(&rows)),
+            instances: upload("LODlets far copies", bytemuck::cast_slice(&rows)),
             blocks,
-            levels: upload("Voxlets far fields", bytemuck::cast_slice(&levels)),
+            levels: upload("LODlets far fields", bytemuck::cast_slice(&levels)),
         })
     }
 
@@ -1315,7 +1315,7 @@ mod tests {
             key: (ObjectId(object.into()), 7),
             world: Mat4::from_translation(Vec3::new(x, 0., 0.)),
             seed: object,
-            mode: VoxletHandoffMode::Auto,
+            mode: HandoffMode::Auto,
         }
     }
 

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 publish = false
-description = "Deterministic CPU coverage reference for bevy_voxlets"
+description = "Deterministic CPU coverage reference for bevy_lodlets"
 
 [dependencies]
 anyhow = "1"

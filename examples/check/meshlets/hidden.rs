@@ -20,24 +20,24 @@ struct Shown {
 fn film(
     check: &mut Check,
     shot: &Shot,
-    (behind, poses): (&Handle<VoxletModelAsset>, &[Transform]),
-    (front, mode): (&Handle<VoxletModelAsset>, VoxletHandoffMode),
+    (behind, poses): (&Handle<LodModelAsset>, &[Transform]),
+    (front, mode): (&Handle<LodModelAsset>, HandoffMode),
     mut viewport: Option<Viewport>,
 ) -> Result<Vec<Shown>> {
     let camera = check.camera;
     let world = check.app.world_mut();
     world.get_mut::<Camera>(camera).unwrap().viewport = viewport.clone();
     // Disable shadows for small draw lists so only the camera needs multiple rounds.
-    let settings = world.resource::<VoxletModelSettings>();
-    let cast_shadows = settings.list_bytes == VoxletModelSettings::default().list_bytes;
+    let settings = world.resource::<LodModelSettings>();
+    let cast_shadows = settings.list_bytes == LodModelSettings::default().list_bytes;
     let mut spawn = |asset: &Handle<_>, pose, mode, seed| {
-        let mut model = VoxletModel::new(asset.clone());
+        let mut model = LodModel::new(asset.clone());
         (model.seed, model.mode) = (Some(seed), mode);
         model.error_scale = 0.3;
         model.cast_shadows = cast_shadows;
         world.spawn((model, pose)).id()
     };
-    let auto = VoxletHandoffMode::Auto;
+    let auto = HandoffMode::Auto;
     let entities = poses.iter().map(|&p| spawn(behind, p, auto, 5));
     let entities: Vec<_> = entities.collect();
     // Face the camera halfway between it and the origin.
@@ -48,11 +48,7 @@ fn film(
     };
     // Layer different voxel sample patterns to fill gaps. Separate the layers in depth
     // so ties cannot change which one appears in front.
-    let count = if mode == VoxletHandoffMode::Voxels {
-        30
-    } else {
-        1
-    };
+    let count = if mode == HandoffMode::Voxels { 30 } else { 1 };
     let places = (0..count).map(|i| {
         let back = 0.0037 * i as f32 * shot.camera.back();
         Transform {
@@ -148,8 +144,8 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         physical_size: UVec2::new(30, 33),
         ..default()
     };
-    let normal = VoxletModelSettings::default().list_bytes;
-    let (mesh, voxels) = (VoxletHandoffMode::Mesh, VoxletHandoffMode::Voxels);
+    let normal = LodModelSettings::default().list_bytes;
+    let (mesh, voxels) = (HandoffMode::Mesh, HandoffMode::Voxels);
     let mut most = [0; 2];
     for shot in &shots()[..2] {
         for (name, front, mode, viewport, list_bytes) in [
@@ -174,7 +170,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             ("a rock with tiny lists", &rock, mesh, None, 1 << 14),
         ] {
             let name = format!("behind {name}, {}", shot.name);
-            check.app.insert_resource(VoxletModelSettings {
+            check.app.insert_resource(LodModelSettings {
                 list_bytes,
                 ..default()
             });
@@ -226,7 +222,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     }
     let world = check.app.world_mut();
     world.get_mut::<Camera>(camera).unwrap().viewport = None;
-    check.app.insert_resource(VoxletModelSettings::default());
+    check.app.insert_resource(LodModelSettings::default());
     println!(
         "Skipping up to {} of {} meshlets doesn't change the image.",
         most[0], most[1]

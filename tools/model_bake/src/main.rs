@@ -1,4 +1,4 @@
-//! Use `voxlets bake` to turn tagged glTF models into `.voxmodel` files.
+//! Use `lodlets bake` to turn tagged glTF models into `.lodlets` files.
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use lodlets::{Model, ModelBaker, ModelConfig, ModelFile, ModelPlan, file_identity};
@@ -12,9 +12,9 @@ use std::{
 use voxlets::bake::GpuBaker;
 
 #[derive(Parser)]
-#[command(name = "voxlets", about = "Prepare models for Voxlets")]
+#[command(name = "lodlets", about = "Prepare models for LODlets")]
 enum Command {
-    /// Bake glTF models into .voxmodel files with meshlets, voxels or both for each part.
+    /// Bake glTF models into .lodlets files with meshlets, voxels or both for each part.
     ///
     /// For pine.glb, look for pine.bake.yaml first, then bake.yaml in the same folder.
     /// Use defaults if neither exists. Skip models whose output is up to date.
@@ -26,7 +26,7 @@ struct Bake {
     /// Pass .glb or .gltf files or folders containing them. Subfolders are skipped.
     #[arg(required = true)]
     models: Vec<PathBuf>,
-    /// Choose a .voxmodel path for one model or an output folder for all models.
+    /// Choose a .lodlets path for one model or an output folder for all models.
     /// By default each file goes beside its source.
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -108,7 +108,7 @@ fn jobs(inputs: &[PathBuf], output: Option<&Path>) -> Result<Vec<Job>> {
         }
     }
 
-    let is_output = |path: &Path| path.extension().is_some_and(|e| e == "voxmodel");
+    let is_output = |path: &Path| path.extension().is_some_and(|e| e == "lodlets");
     let single = output.filter(|path| is_output(path));
     ensure!(
         single.is_none() || models.len() == 1,
@@ -118,7 +118,7 @@ fn jobs(inputs: &[PathBuf], output: Option<&Path>) -> Result<Vec<Job>> {
     let mut makers = HashMap::new();
     let mut jobs = vec![];
     for model in models {
-        let beside = model.with_extension("voxmodel");
+        let beside = model.with_extension("lodlets");
         let output = match (single, output) {
             (Some(file), _) => file.to_owned(),
             (None, Some(folder)) => folder.join(beside.file_name().unwrap()),
@@ -252,7 +252,7 @@ mod tests {
     impl Folder {
         fn new(name: &str, files: &[&str]) -> Self {
             let id = std::process::id();
-            let path = std::env::temp_dir().join(format!("voxlets-cli-{name}-{id}"));
+            let path = std::env::temp_dir().join(format!("lodlets-cli-{name}-{id}"));
             fs::create_dir_all(&path).unwrap();
             for file in files {
                 fs::write(path.join(file), "").unwrap();
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn folders_and_outputs_become_jobs() {
-        let files = ["b.glb", "a.GLTF", "a.bin", "bake.yaml", "old.voxmodel"];
+        let files = ["b.glb", "a.GLTF", "a.bin", "bake.yaml", "old.lodlets"];
         let dir = Folder::new("jobs", &files);
         let job = |model: &str, output: PathBuf| Job {
             model: dir.at(model),
@@ -281,15 +281,15 @@ mod tests {
         };
         let all = jobs(slice(&dir.0), None).unwrap();
         let expected = [
-            job("a.GLTF", dir.at("a.voxmodel")),
-            job("b.glb", dir.at("b.voxmodel")),
+            job("a.GLTF", dir.at("a.lodlets")),
+            job("b.glb", dir.at("b.lodlets")),
         ];
         assert_eq!(all, expected);
 
         let out = Path::new("out");
         let all = jobs(slice(&dir.0), Some(out)).unwrap();
-        assert_eq!(all[1], job("b.glb", out.join("b.voxmodel")));
-        let one = Path::new("tree.voxmodel");
+        assert_eq!(all[1], job("b.glb", out.join("b.lodlets")));
+        let one = Path::new("tree.lodlets");
         let all = jobs(&[dir.at("b.glb")], Some(one)).unwrap();
         assert_eq!(all, [job("b.glb", one.into())]);
     }
@@ -303,7 +303,7 @@ mod tests {
         let dir = Folder::new("unclear", &["a.glb", "a.gltf", "b.glb", "notes.txt"]);
         let empty = Folder::new("empty", &["notes.txt"]);
         let [a, b] = ["a.glb", "b.glb"].map(|name| dir.at(name));
-        let one = Some(Path::new("all.voxmodel"));
+        let one = Some(Path::new("all.lodlets"));
         let error = |inputs: &[PathBuf], output| jobs(inputs, output).unwrap_err().to_string();
         assert!(error(slice(&dir.0), None).contains("would both become"));
         assert!(error(&[a.clone(), a.clone()], None).contains("would both become"));

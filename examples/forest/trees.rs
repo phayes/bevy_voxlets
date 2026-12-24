@@ -4,7 +4,7 @@ use bevy::prelude::{
     Assets, ChildOf, Color, Entity, Handle, Mat4, Mesh, Mesh3d, MeshMaterial3d, Quat,
     StandardMaterial, Transform, Vec3, Vec4, World, default,
 };
-use bevy_voxlets::*;
+use bevy_lodlets::*;
 use std::fs;
 
 struct Species {

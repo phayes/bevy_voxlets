@@ -9,14 +9,14 @@ publish = false
 [workspace]
 
 [features]
-zstd = ["bevy_voxlets/zstd", "voxlets/zstd"]
+zstd = ["bevy_lodlets/zstd", "voxlets/zstd"]
 
 [dependencies]
 lodlets = { path = "../../../crates/lodlets" }
 voxlets = { path = "../../../crates/voxlets", default-features = false }
 voxlets_shaders = { path = "../../../crates/voxlets_shaders", features = ["meshlets"] }
 anyhow = "1"
-bevy_voxlets = { path = "../../..", features = ["gpu-bake", "far-mesh"] }
+bevy_lodlets = { path = "../../..", features = ["gpu-bake", "far-mesh"] }
 bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
     "default_app", "multi_threaded", "bevy_winit", "x11", "bevy_anti_alias", "bevy_post_process",
     "png", "tonemapping_luts", "zstd_rust", "bevy_ui_render", "default_font", "bevy_log"
@@ -36,7 +36,7 @@ debug = 0
 [profile.dev.package.voxlets]
 opt-level = 2
 
-# Bevy, Pecania and Voxlets must share one copy of this wgpu fork. Cargo ignores
+# Bevy, Pecania and LODlets must share one copy of this wgpu fork. Cargo ignores
 # this section in dependencies, so applications need the same lines.
 [patch.crates-io]
 naga = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }

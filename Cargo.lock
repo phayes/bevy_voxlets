@@ -905,6 +905,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "bevy_lodlets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bevy",
+ "bytemuck",
+ "clap",
+ "glam",
+ "gltf",
+ "half",
+ "image",
+ "lodlets",
+ "lodlets_core",
+ "meshlets",
+ "png",
+ "serde",
+ "serde_json",
+ "tracing",
+ "twox-hash",
+ "voxlets",
+ "voxlets_shaders",
+ "wgpu",
+]
+
+[[package]]
 name = "bevy_log"
 version = "0.20.0-dev"
 source = "git+https://github.com/phayes/bevy?rev=61e62ea87cfcea4537450f8ba0a26e5814431a27#61e62ea87cfcea4537450f8ba0a26e5814431a27"
@@ -1491,31 +1516,6 @@ dependencies = [
  "disqualified",
  "indexmap",
  "thread_local",
-]
-
-[[package]]
-name = "bevy_voxlets"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bevy",
- "bytemuck",
- "clap",
- "glam",
- "gltf",
- "half",
- "image",
- "lodlets",
- "lodlets_core",
- "meshlets",
- "png",
- "serde",
- "serde_json",
- "tracing",
- "twox-hash",
- "voxlets",
- "voxlets_shaders",
- "wgpu",
 ]
 
 [[package]]
@@ -3055,6 +3055,18 @@ dependencies = [
  "wgpu",
  "workgroup",
  "yaml_serde",
+]
+
+[[package]]
+name = "lodlets_cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "lodlets",
+ "pollster",
+ "voxlets",
+ "wgpu",
 ]
 
 [[package]]
@@ -4818,18 +4830,6 @@ dependencies = [
  "voxlets_reference",
  "wgpu",
  "yaml_serde",
-]
-
-[[package]]
-name = "voxlets_model_cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "lodlets",
- "pollster",
- "voxlets",
- "wgpu",
 ]
 
 [[package]]

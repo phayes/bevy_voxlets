@@ -2,7 +2,7 @@
 mod packing;
 use anyhow::{Result, ensure};
 use bevy::prelude::App;
-use bevy_voxlets::{
+use bevy_lodlets::{
     ShadowCache, VoxletPassExperiment, VoxletSampling, VoxletSettings, VoxletStats, VoxletTraversal,
 };
 

@@ -1,6 +1,6 @@
 // A custom material for the checks: `StandardMaterial` with its base colour multiplied.
 import bevy_pbr::prepass::io::VertexOutput;
-import bevy_voxlets::fade::fade;
+import bevy_lodlets::fade::fade;
 @if(PREPASS_FRAGMENT)
 import bevy_pbr::prepass::io::FragmentOutput;
 @if(DEFERRED_PREPASS)

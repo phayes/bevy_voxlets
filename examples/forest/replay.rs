@@ -8,7 +8,7 @@ use bevy::{
         renderer::{RenderDevice, RenderQueue},
     },
 };
-use bevy_voxlets::{VoxletHandoff, VoxletPassProbe, VoxletStats, VoxletWorkProbe};
+use bevy_lodlets::{VoxletHandoff, VoxletPassProbe, VoxletStats, VoxletWorkProbe};
 use std::{
     fs,
     io::{BufWriter, Write},

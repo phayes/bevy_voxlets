@@ -1,4 +1,4 @@
-name: Voxlets
+name: LODlets
 on:
   push:
     branches: [master]
@@ -25,7 +25,7 @@ jobs:
           rustup default stable
           rustup component add clippy rustfmt
       - name: Check the plugin without example or bake features
-        run: cargo check --locked -p bevy_voxlets --lib --no-default-features
+        run: cargo check --locked -p bevy_lodlets --lib --no-default-features
       - name: Check the documented demo without downloaded assets
         run: cargo check --locked --features bake --example handoff
       - name: Check that the libraries don't depend on Bevy
@@ -37,7 +37,7 @@ jobs:
       - name: Test without a GPU or downloaded assets
         run: |
           cargo test --locked --workspace --all-features --lib --bins --tests
-          cargo test --locked -p bevy_voxlets --all-features --examples
+          cargo test --locked -p bevy_lodlets --all-features --examples
           cargo test --locked --workspace --all-features --doc
           cargo doc --locked --workspace --all-features --no-deps
 

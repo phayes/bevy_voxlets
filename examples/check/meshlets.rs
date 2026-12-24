@@ -11,7 +11,7 @@ use bevy::{
         renderer::RenderQueue,
     },
 };
-use bevy_voxlets::{
+use bevy_lodlets::{
     SkipHiddenMeshlets,
     models::{
         self, GpuModel, ModelBaker, ModelConfig, ModelFile, ModelPlan, Placement, Scene, Surface,
@@ -486,14 +486,14 @@ fn step() -> Transform {
 }
 
 impl Check<'_> {
-    fn stats(&self) -> VoxletModelStats {
+    fn stats(&self) -> LodModelStats {
         *self.app.sub_app(RenderApp).world().resource()
     }
 
-    fn add(&mut self, model: impl Into<VoxletModelAsset>) -> Handle<VoxletModelAsset> {
+    fn add(&mut self, model: impl Into<LodModelAsset>) -> Handle<LodModelAsset> {
         self.app
             .world_mut()
-            .resource_mut::<Assets<VoxletModelAsset>>()
+            .resource_mut::<Assets<LodModelAsset>>()
             .add(model.into())
     }
 
@@ -550,13 +550,13 @@ impl Check<'_> {
 
     fn models(
         &mut self,
-        asset: &Handle<VoxletModelAsset>,
+        asset: &Handle<LodModelAsset>,
         poses: &[Transform],
         error_scale: f32,
     ) -> Result<Pixels> {
         self.film(|world, parent| {
             for &pose in poses {
-                let mut model = VoxletModel::new(asset.clone());
+                let mut model = LodModel::new(asset.clone());
                 model.error_scale = error_scale;
                 world.spawn((model, pose, ChildOf(parent)));
             }
@@ -583,7 +583,7 @@ impl Check<'_> {
         &mut self,
         name: &str,
         subject: &Subject,
-        asset: &Handle<VoxletModelAsset>,
+        asset: &Handle<LodModelAsset>,
         poses: &[Transform],
     ) -> Result<Pixels> {
         let expected = self.reference(subject, poses)?;
@@ -715,7 +715,7 @@ fn counts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let model = rock(24, true).bake(baker)?;
     let hierarchy = model.lods[0].meshlets.hierarchy.clone();
     let asset = check.add(model);
-    let entity = check.app.world_mut().spawn(VoxletModel::new(asset)).id();
+    let entity = check.app.world_mut().spawn(LodModel::new(asset)).id();
 
     // Close enough for some groups' spheres to reach past the near plane.
     let (fov, near) = (1.2, 0.3);
@@ -736,7 +736,7 @@ fn counts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let mut seen = vec![];
         for pixels in [0., 0.03, 0.1, 0.4, 1.5, 6., 1000., f32::INFINITY] {
             let world = check.app.world_mut();
-            world.get_mut::<VoxletModel>(entity).unwrap().error_scale = pixels;
+            world.get_mut::<LodModel>(entity).unwrap().error_scale = pixels;
             for _ in 0..3 {
                 check.app.update();
                 check.read()?;
@@ -955,7 +955,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let simple = check.models(&asset, &poses, 1.)?;
         ensure!(check.rounds == 1, "{title}: the lists are too short");
         for bytes in [1 << 14, 1] {
-            let limit = VoxletModelSettings {
+            let limit = LodModelSettings {
                 list_bytes: bytes,
                 ..default()
             };
@@ -968,7 +968,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                     check.rounds
                 );
             }
-            check.app.insert_resource(VoxletModelSettings::default());
+            check.app.insert_resource(LodModelSettings::default());
         }
     }
     println!("Stretched and mirrored objects match, and tiny lists give the same images.");
@@ -1015,7 +1015,7 @@ fn lifecycle(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut first: Option<Pixels> = None;
     for _ in 0..4 {
         let asset = check.add(small.clone());
-        let model = VoxletModel::new(asset.clone());
+        let model = LodModel::new(asset.clone());
         check.app.world_mut().entity_mut(entity).insert(model);
         check.wait()?;
         check.app.update();
@@ -1026,7 +1026,7 @@ fn lifecycle(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         // Replace it under the same handle.
         let world = check.app.world_mut();
         world
-            .resource_mut::<Assets<VoxletModelAsset>>()
+            .resource_mut::<Assets<LodModelAsset>>()
             .insert(asset.id(), large.clone().into())?;
         check.wait()?;
         check.app.update();
@@ -1035,7 +1035,7 @@ fn lifecycle(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         // Keep the entity. It should wait for the missing asset without drawing.
         let world = check.app.world_mut();
         world
-            .resource_mut::<Assets<VoxletModelAsset>>()
+            .resource_mut::<Assets<LodModelAsset>>()
             .remove(asset.id());
         check.app.update();
         let stats = check.stats();
@@ -1046,7 +1046,7 @@ fn lifecycle(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     check
         .app
         .world_mut()
-        .run_system_cached(|mut assets: ResMut<Assets<VoxletModelAsset>>| {
+        .run_system_cached(|mut assets: ResMut<Assets<LodModelAsset>>| {
             let ids: Vec<_> = assets.ids().collect();
             ids.into_iter().for_each(|id| {
                 assets.remove(id);

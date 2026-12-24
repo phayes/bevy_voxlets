@@ -1,6 +1,6 @@
 //! Check how a group of models switches from individual voxels to a shared far mesh.
 use super::*;
-use bevy_voxlets::{FarGroup, ShowRepresentations, ViewQuality, VoxletFarGroup, VoxletFarMember};
+use bevy_lodlets::{FarGroup, LodGroup, LodMember, ShowRepresentations, ViewQuality};
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
 /// Far mesh cell width in world units.
@@ -10,18 +10,18 @@ const SEEDS: [u32; 3] = [0x5a17_93c1, 0x0bad_cafe, 0x7777_1234];
 /// Spawn one model per paired transform and sample seed, optionally in a far group.
 fn spawn(
     check: &mut Check,
-    asset: &Handle<VoxletModelAsset>,
+    asset: &Handle<LodModelAsset>,
     poses: &[Transform],
     seeds: &[u32],
     group: Option<Entity>,
 ) -> Vec<Entity> {
     let world = check.app.world_mut();
     let models = poses.iter().zip(seeds).map(|(&pose, &seed)| {
-        let mut model = VoxletModel::new(asset.clone());
+        let mut model = LodModel::new(asset.clone());
         model.seed = Some(seed);
         let mut entity = world.spawn((model, pose));
         if let Some(group) = group {
-            entity.insert(VoxletFarMember(group));
+            entity.insert(LodMember(group));
         }
         entity.id()
     });
@@ -36,14 +36,14 @@ fn despawn(check: &mut Check, entities: Vec<Entity>) {
 }
 
 /// Pass infinity as `switch_scale` to use the mesh at any distance.
-pub(super) fn far_group(pitch: f32, switch_scale: f32) -> VoxletFarGroup {
-    VoxletFarGroup(FarGroup {
+pub(super) fn far_group(pitch: f32, switch_scale: f32) -> LodGroup {
+    LodGroup(FarGroup {
         switch_scale,
         ..FarGroup::new(pitch)
     })
 }
 
-fn group(check: &mut Check, group: Entity, change: impl FnOnce(&mut VoxletFarGroup)) {
+fn group(check: &mut Check, group: Entity, change: impl FnOnce(&mut LodGroup)) {
     let mut own = check.app.world_mut().get_mut(group).unwrap();
     change(&mut own);
 }
@@ -61,7 +61,7 @@ pub(super) fn view(check: &mut Check, shot: &Shot) -> Result<Pixels> {
 }
 
 /// Wait for 12 consecutive updates without a pending far mesh. Time out after 60 seconds.
-pub(super) fn settle(check: &mut Check) -> Result<VoxletModelStats> {
+pub(super) fn settle(check: &mut Check) -> Result<LodModelStats> {
     check.wait()?;
     let start = Instant::now();
     let mut calm = 0;
@@ -200,7 +200,7 @@ impl Look {
 /// sample patterns, because the result for a single one varies by about 0.01.
 fn normals_apart(
     check: &mut Check,
-    asset: &Handle<VoxletModelAsset>,
+    asset: &Handle<LodModelAsset>,
     poses: &[Transform],
     shot: &Shot,
 ) -> Result<f32> {
@@ -349,7 +349,7 @@ fn ungrouped(check: &mut Check, id: Entity, shot: &Shot, name: &str) -> Result<(
     let own = view(check, shot)?;
     let stats = check.stats();
     let settings = check.app.world_mut().entity_mut(id).take();
-    let settings: VoxletFarGroup = settings.unwrap();
+    let settings: LodGroup = settings.unwrap();
     let plain = view(check, shot)?;
     check.app.world_mut().entity_mut(id).insert(settings);
     let apart = own.iter().zip(&plain).filter(|(a, b)| a != b).count();
@@ -386,22 +386,22 @@ fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             world.entity_mut(model).insert(Visibility::Inherited);
         }),
         ("meshlets", |world, model, _| {
-            world.get_mut::<VoxletModel>(model).unwrap().mode = VoxletHandoffMode::Mesh;
+            world.get_mut::<LodModel>(model).unwrap().mode = HandoffMode::Mesh;
         }),
         ("automatic", |world, model, _| {
-            world.get_mut::<VoxletModel>(model).unwrap().mode = VoxletHandoffMode::Auto;
+            world.get_mut::<LodModel>(model).unwrap().mode = HandoffMode::Auto;
         }),
         ("another seed", |world, model, _| {
-            world.get_mut::<VoxletModel>(model).unwrap().seed = Some(99);
+            world.get_mut::<LodModel>(model).unwrap().seed = Some(99);
         }),
         ("left the group", |world, model, _| {
-            world.entity_mut(model).remove::<VoxletFarMember>();
+            world.entity_mut(model).remove::<LodMember>();
         }),
         ("joined the group", |world, model, group| {
-            world.entity_mut(model).insert(VoxletFarMember(group));
+            world.entity_mut(model).insert(LodMember(group));
         }),
         ("another pitch", |world, _, group| {
-            world.get_mut::<VoxletFarGroup>(group).unwrap().pitch = 0.04;
+            world.get_mut::<LodGroup>(group).unwrap().pitch = 0.04;
         }),
     ];
     for (name, change) in cases {
@@ -422,7 +422,7 @@ fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         }
         // Compare with individual draws to catch missing or duplicated models.
         let taken = check.app.world_mut().entity_mut(id).take();
-        let settings: VoxletFarGroup = taken.unwrap();
+        let settings: LodGroup = taken.unwrap();
         check.app.update();
         let plain = check.read()?;
         check.app.world_mut().entity_mut(id).insert(settings);
@@ -621,7 +621,7 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         .map(|x| [0.2, -0.2].map(|y| Transform::from_xyz(x, y, 0.).with_scale(Vec3::splat(0.45))));
     let mut models = vec![];
     let ids = poses.map(|poses| {
-        let id = check.app.world_mut().spawn(VoxletFarGroup::new(PITCH)).id();
+        let id = check.app.world_mut().spawn(LodGroup::new(PITCH)).id();
         models.push(spawn(check, &asset, &poses, &SEEDS[..2], Some(id)));
         id
     });
@@ -629,10 +629,10 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         poses.map(|poses| cell_size(&shot, around(poses.iter().map(|p| (p.to_matrix(), bounds)))));
     // Changing a member's seed invalidates the group's mesh.
     let renew = |check: &mut Check, models: &[Entity], seed| {
-        let mut model = check.app.world_mut().get_mut::<VoxletModel>(models[0]);
+        let mut model = check.app.world_mut().get_mut::<LodModel>(models[0]);
         model.as_mut().unwrap().seed = Some(seed);
     };
-    let take = |check: &mut Check, id: Entity| -> VoxletFarGroup {
+    let take = |check: &mut Check, id: Entity| -> LodGroup {
         check.app.world_mut().entity_mut(id).take().unwrap()
     };
     for (a, b) in [(0.7, 1.05), (1.05, 0.9), (0.95, 0.7), (0.9, 1.3)] {
@@ -747,7 +747,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         id
     });
     let limit = |check: &mut Check, far_bytes| {
-        check.app.insert_resource(VoxletModelSettings {
+        check.app.insert_resource(LodModelSettings {
             far_bytes,
             ..default()
         });
@@ -784,7 +784,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             );
         }
     }
-    limit(check, VoxletModelSettings::default().far_bytes);
+    limit(check, LodModelSettings::default().far_bytes);
     let stats = settle(check)?;
     ensure!(stats.far_ready == 3 && stats.far_draws == 1, "{stats:?}");
 
@@ -821,7 +821,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             check.stats()
         );
     }
-    limit(check, VoxletModelSettings::default().far_bytes);
+    limit(check, LodModelSettings::default().far_bytes);
     despawn(check, models);
     for id in ids.into_iter().chain([greedy]) {
         check.app.world_mut().despawn(id);
@@ -844,13 +844,13 @@ fn replaced(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         id
     });
     let limit = |check: &mut Check, far_bytes| {
-        let mut settings = check.app.world_mut().resource_mut::<VoxletModelSettings>();
+        let mut settings = check.app.world_mut().resource_mut::<LodModelSettings>();
         settings.far_bytes = far_bytes;
         check.app.update();
         check.app.update();
         check.stats().far_ready
     };
-    let usual = VoxletModelSettings::default().far_bytes;
+    let usual = LodModelSettings::default().far_bytes;
 
     // Halve the budget until only one mesh fits. The larger mesh may exceed the limit.
     ensure!(settle(check)?.far_ready == 2, "{:?}", check.stats());
@@ -912,13 +912,13 @@ fn reload(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let models = spawn(check, &asset, &pose, &SEEDS[..1], Some(id));
     settle(check)?;
     let used = check.stats().voxel_bytes - before;
-    check.app.insert_resource(VoxletModelSettings {
+    check.app.insert_resource(LodModelSettings {
         voxel_bytes: before + used,
         ..default()
     });
     for _ in 0..4 {
         let world = check.app.world_mut();
-        let mut assets = world.resource_mut::<Assets<VoxletModelAsset>>();
+        let mut assets = world.resource_mut::<Assets<LodModelAsset>>();
         assets.insert(asset.id(), file.clone().into())?;
         check.app.update();
         let stats = settle(check)?;
@@ -928,7 +928,7 @@ fn reload(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         );
         ensure!(stats.far_ready == 1 && stats.far_draws == 1, "{stats:?}");
     }
-    check.app.insert_resource(VoxletModelSettings::default());
+    check.app.insert_resource(LodModelSettings::default());
     despawn(check, models);
     check.app.world_mut().despawn(id);
     println!("A model that is replaced makes room for the next one.");
@@ -989,7 +989,7 @@ fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let bounds = bounds.profile.occupied_bounds(2).unwrap();
     let place = around([(Mat4::IDENTITY, bounds)]);
     let asset = check.add(model);
-    let settings = VoxletFarGroup(FarGroup {
+    let settings = LodGroup(FarGroup {
         switch_scale: f32::INFINITY,
         fade_scale: 0.,
         ..FarGroup::new(0.02)
@@ -1191,7 +1191,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     // Skipping meshlets hidden by the foreground rock must preserve the image.
     let door = Transform::from_xyz(0., 0., 0.6).with_scale(Vec3::new(1.2, 1.2, 0.1));
     let solid = check.add(rock(12, false).bake_with(baker, "defaults: { use: meshlets }")?);
-    let mut model = VoxletModel::new(solid);
+    let mut model = LodModel::new(solid);
     model.error_scale = 0.;
     let door = check.app.world_mut().spawn((model, door)).id();
     let camera = check.camera;
@@ -1239,21 +1239,16 @@ fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
     // Expected RGB values normalized by the brightest channel.
     let cases = [
-        ("meshlets", VoxletHandoffMode::Mesh, None, [1., 0.61, 0.18]),
-        ("voxels", VoxletHandoffMode::Voxels, None, [0.22, 0.57, 1.]),
-        (
-            "far mesh",
-            VoxletHandoffMode::Voxels,
-            Some(id),
-            [1., 0.41, 0.79],
-        ),
+        ("meshlets", HandoffMode::Mesh, None, [1., 0.61, 0.18]),
+        ("voxels", HandoffMode::Voxels, None, [0.22, 0.57, 1.]),
+        ("far mesh", HandoffMode::Voxels, Some(id), [1., 0.41, 0.79]),
     ];
     // Try several voxel sample patterns to catch occasional missing pixels.
     let voxels = (0..32).map(|seed| (cases[1], seed));
     let all = cases.iter().map(|&case| (case, SEEDS[0])).chain(voxels);
     for ((name, mode, group, color), seed) in all {
         let models = spawn(check, &asset, &[Transform::IDENTITY], &[seed], group);
-        let mut model = check.app.world_mut().get_mut::<VoxletModel>(models[0]);
+        let mut model = check.app.world_mut().get_mut::<LodModel>(models[0]);
         model.as_mut().unwrap().mode = mode;
         settle(check)?;
         let plain = view(check, &shot)?;

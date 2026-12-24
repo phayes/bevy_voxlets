@@ -41,7 +41,7 @@ pub(crate) fn install(app: &mut App) {
         .resource_mut::<Assets<Shader>>()
         .insert(
             NEAR.id(),
-            Shader::from_wesl(source, "embedded://bevy_voxlets/near.wesl"),
+            Shader::from_wesl(source, "embedded://bevy_lodlets/near.wesl"),
         )
         .unwrap();
     app.add_plugins(MaterialPlugin::<VoxletFadeMaterial>::default());

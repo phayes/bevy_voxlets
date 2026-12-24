@@ -59,7 +59,7 @@ impl Readback {
         copy: impl FnOnce(&mut w::CommandEncoder, &w::Buffer),
     ) -> Self {
         let staging = device.create_buffer(&w::BufferDescriptor {
-            label: Some("Voxlets report"),
+            label: Some("LODlets report"),
             size,
             usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
             mapped_at_creation: false,

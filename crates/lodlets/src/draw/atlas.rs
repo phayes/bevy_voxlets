@@ -260,7 +260,7 @@ impl Atlas {
 
         // Copy indices and packed vertices directly between GPU buffers.
         let mut encoder = device.create_command_encoder(&w::CommandEncoderDescriptor {
-            label: Some("Voxlets far meshes"),
+            label: Some("LODlets far meshes"),
         });
         for (k, from) in [
             (LISTS, &mesh.meshlets.vertices),
@@ -305,7 +305,7 @@ impl Atlas {
         let length = needed.max(256).next_power_of_two().min(most);
         let buffer = guarded(device, || {
             let buffer = device.create_buffer(&w::BufferDescriptor {
-                label: Some("Voxlets far meshes"),
+                label: Some("LODlets far meshes"),
                 size: STRIDES[k] * length,
                 usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
                 mapped_at_creation: false,
@@ -336,7 +336,7 @@ impl Atlas {
     fn bind(&self, (device, queue): (&w::Device, &w::Queue), pipelines: &Pipelines) -> Meshes {
         // Allocate separately because `create_buffer_init` panics on allocation failure.
         let placements = device.create_buffer(&w::BufferDescriptor {
-            label: Some("Voxlets placements"),
+            label: Some("LODlets placements"),
             size: size_of::<Mat4>() as u64,
             usage: U::STORAGE | U::COPY_DST,
             mapped_at_creation: false,

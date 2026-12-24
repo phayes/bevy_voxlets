@@ -4,7 +4,7 @@
 //! its surfaces face. Copies share the baked voxels and can have their own transforms
 //! and sampling patterns.
 //!
-//! Add [`VoxletsPlugin`] after Bevy's default plugins. Use a deferred camera with depth,
+//! Add [`LodletsPlugin`] after Bevy's default plugins. Use a deferred camera with depth,
 //! normal, motion vector and deferred prepasses. Disable MSAA. Voxels can cast shadows
 //! in directional light cascades.
 //!
@@ -13,7 +13,7 @@
 //!
 //! ```
 //! use bevy::prelude::*;
-//! use bevy_voxlets::{Voxlet, VoxletAsset, VoxletFadeMaterial, VoxletHandoff};
+//! use bevy_lodlets::{Voxlet, VoxletAsset, VoxletFadeMaterial, VoxletHandoff};
 //!
 //! fn materials(assets: &mut Assets<VoxletFadeMaterial>, leaves: Handle<Image>) {
 //!     let rock = assets.add(VoxletFadeMaterial::default());
@@ -44,12 +44,12 @@
 //! switch abruptly, with a margin to prevent flicker near the switch distance.
 //! Enable `bake` to convert Bevy meshes and images, and `gpu-bake` to bake on the GPU.
 //!
-//! Enable `models` to draw a combined model from a `.voxmodel` file or GPU buffers.
-//! Tags decide which parts of a `VoxletModel` change from triangles to voxels.
-//! A `VoxletFarGroup` can draw the voxels of many distant models as one mesh.
+//! Enable `models` to draw a combined model from a `.lodlets` file or GPU buffers.
+//! Tags decide which parts of a `LodModel` change from triangles to voxels.
+//! A `LodGroup` can draw the voxels of many distant models as one mesh.
 #[cfg(feature = "bake")]
 pub mod bake;
-pub use lodlets_core::rules::VoxletHandoffMode;
+pub use lodlets_core::rules::HandoffMode;
 use lodlets_core::rules::{self, pixel_scale};
 #[cfg(feature = "far-mesh")]
 mod far;
@@ -57,7 +57,7 @@ mod far;
 pub use far::ProxyHandoff;
 #[cfg(feature = "models")]
 mod meshlets;
-/// Tools to bake, save and load combined models for [`VoxletModel`].
+/// Tools to bake, save and load combined models for [`LodModel`].
 #[cfg(feature = "models")]
 pub use lodlets as models;
 #[cfg(feature = "models")]
@@ -67,9 +67,9 @@ pub use lodlets::{FarQuality, Quality, ViewQuality, draw::FarGroup};
 pub use meshlets::MatteMeshlets;
 #[cfg(feature = "models")]
 pub use meshlets::{
-    CameraQuality, FadingMaterialPlugin, LodQuality, ShowRepresentations, SkipHiddenMeshlets,
-    VoxletFarGroup, VoxletFarMember, VoxletModel, VoxletModelAsset, VoxletModelMaterials,
-    VoxletModelSettings, VoxletModelStats,
+    CameraQuality, FadingMaterialPlugin, LodGroup, LodMember, LodModel, LodModelAsset,
+    LodModelMaterials, LodModelSettings, LodModelStats, LodQuality, ShowRepresentations,
+    SkipHiddenMeshlets,
 };
 mod near;
 mod ownership;
@@ -224,7 +224,7 @@ pub struct VoxletHandoff {
     pub metric: HandoffMetric,
     /// On-screen size halfway through the change, measured by [`HandoffMetric`] in
     /// physical pixels of the final image. With upscaling, the same threshold switches
-    /// farther away than for a `VoxletModel`, which measures pixels before upscaling.
+    /// farther away than for a `LodModel`, which measures pixels before upscaling.
     pub switch_pixels: f32,
     /// Fractional margin on either side of a hard switch. Defaults to 0.1.
     pub hysteresis: f32,
@@ -232,7 +232,7 @@ pub struct VoxletHandoff {
     /// a hard switch with hysteresis. A fade requires [`VoxletFadeMaterial`].
     pub fade_pixels: f32,
     /// Automatic selection or an explicit endpoint.
-    pub mode: VoxletHandoffMode,
+    pub mode: HandoffMode,
     share: u16,
     projected: Option<ProjectionSize>,
 }
@@ -246,7 +246,7 @@ impl VoxletHandoff {
             switch_pixels: 1.,
             hysteresis: 0.1,
             fade_pixels: 0.,
-            mode: VoxletHandoffMode::Auto,
+            mode: HandoffMode::Auto,
             share: 0,
             projected: None,
         }
@@ -290,13 +290,13 @@ impl VoxletHandoff {
             HandoffMetric::Diameter => size.diameter,
         };
         match self.mode {
-            VoxletHandoffMode::Mesh => 0,
-            VoxletHandoffMode::Voxels => u16::MAX,
-            VoxletHandoffMode::Auto if fade && self.fade_pixels > 0. => {
+            HandoffMode::Mesh => 0,
+            HandoffMode::Voxels => u16::MAX,
+            HandoffMode::Auto if fade && self.fade_pixels > 0. => {
                 let t = (0.5 + (self.switch_pixels - px) / self.fade_pixels).clamp(0., 1.);
                 (t * t * (3. - 2. * t) * u16::MAX as f32).round() as u16
             }
-            VoxletHandoffMode::Auto => {
+            HandoffMode::Auto => {
                 let margin = self.hysteresis.clamp(0., 0.95);
                 let limit = self.switch_pixels
                     * if self.showing_near() {
@@ -438,8 +438,8 @@ impl VoxletSettings {
 }
 
 /// Registers voxel assets, mesh transitions and deferred rendering.
-pub struct VoxletsPlugin;
-impl Plugin for VoxletsPlugin {
+pub struct LodletsPlugin;
+impl Plugin for LodletsPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<VoxletAsset>()
             .init_asset_loader::<Loader>()
@@ -722,7 +722,7 @@ mod tests {
             p.share = p.choose(true);
             assert_eq!(p.share, want);
         }
-        p.mode = VoxletHandoffMode::Voxels;
+        p.mode = HandoffMode::Voxels;
         assert_eq!(p.choose(true), 65535);
         p.projected = None;
         assert_eq!(p.choose(true), 0);

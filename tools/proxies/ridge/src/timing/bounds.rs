@@ -2,7 +2,7 @@
 //! Check that the mesh stays the same before comparing bake times.
 use super::*;
 use crate::{Schedule, bake::bounds_cases, ridge::PlacedTree};
-use bevy_voxlets::{Voxlet, VoxletAsset};
+use bevy_lodlets::{Voxlet, VoxletAsset};
 use clap::ValueEnum;
 use lodlets::far::{bounds, paint};
 use std::collections::BTreeMap;

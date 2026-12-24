@@ -1,7 +1,7 @@
 //! Two self-contained sources shared by the handoff demo and the GPU regression.
 use anyhow::Result;
 use bevy::{mesh::VertexAttributeValues, prelude::*};
-use bevy_voxlets::{Fit, Voxlet, VoxletAsset, VoxletFadeMaterial, VoxletHandoff, bake};
+use bevy_lodlets::{Fit, Voxlet, VoxletAsset, VoxletFadeMaterial, VoxletHandoff, bake};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Object {

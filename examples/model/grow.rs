@@ -2,7 +2,7 @@
 use super::sample::LEAF;
 use anyhow::{Result, ensure};
 use bevy::prelude::*;
-use bevy_voxlets::models::{
+use bevy_lodlets::models::{
     GeneratedMesh, GeneratedModel, GeneratedPlacement, Material, ModelConfig, Region, TagPolicy,
     TriangleCount, TriangleMaterial, Use, Vertex, VoxletSettings,
 };

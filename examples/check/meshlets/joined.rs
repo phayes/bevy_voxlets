@@ -1,7 +1,7 @@
 //! Checks the switch from meshlets to voxels in camera images and shadow maps.
 use super::*;
 use bevy::camera::Viewport;
-use bevy_voxlets::{LodQuality, ViewQuality};
+use bevy_lodlets::{LodQuality, ViewQuality};
 use std::ops::Range;
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
@@ -16,9 +16,9 @@ fn settings(uses: &str) -> String {
 
 fn film(
     check: &mut Check,
-    asset: &Handle<VoxletModelAsset>,
+    asset: &Handle<LodModelAsset>,
     poses: &[Transform],
-    mode: VoxletHandoffMode,
+    mode: HandoffMode,
 ) -> Result<Pixels> {
     film_with(check, asset, poses, mode, &default())
 }
@@ -26,14 +26,14 @@ fn film(
 /// Like [`film`], with replacements for some of the model's materials.
 fn film_with(
     check: &mut Check,
-    asset: &Handle<VoxletModelAsset>,
+    asset: &Handle<LodModelAsset>,
     poses: &[Transform],
-    mode: VoxletHandoffMode,
-    materials: &VoxletModelMaterials,
+    mode: HandoffMode,
+    materials: &LodModelMaterials,
 ) -> Result<Pixels> {
     check.film(|world, parent| {
         for &pose in poses {
-            let mut model = VoxletModel::new(asset.clone());
+            let mut model = LodModel::new(asset.clone());
             (model.seed, model.mode) = (Some(SEED), mode);
             world.spawn((model, materials.clone(), pose, ChildOf(parent)));
         }
@@ -143,7 +143,7 @@ pub(super) fn fade(
     baker: &ModelBaker,
     name: &str,
     subject: &Subject,
-    materials: &VoxletModelMaterials,
+    materials: &LodModelMaterials,
 ) -> Result<()> {
     let light = Vec3::new(0.5, 0.5, 1.).normalize();
     let model = subject.bake_with(baker, &settings("both"))?;
@@ -166,9 +166,9 @@ pub(super) fn fade(
             for pose in [Transform::IDENTITY, turned, outside] {
                 let title = format!("{name}, {}, step {step_}", shot.name);
                 let mut image = |mode| film_with(check, &asset, &[pose], mode, materials);
-                let mesh = image(VoxletHandoffMode::Mesh)?;
-                let voxels = image(VoxletHandoffMode::Voxels)?;
-                let mixed = image(VoxletHandoffMode::Auto)?;
+                let mesh = image(HandoffMode::Mesh)?;
+                let voxels = image(HandoffMode::Voxels)?;
+                let mixed = image(HandoffMode::Auto)?;
                 let all = [&mesh, &voxels, &mixed];
                 if pose == outside {
                     let shadows = |p: &&Pixels| p.iter().filter(|p| p[4] != 0).count();
@@ -242,8 +242,8 @@ fn same_as_voxlets(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                         voxlet.seed = seed;
                         own.insert(voxlet);
                     } else {
-                        let mut model = VoxletModel::new(asset.clone());
-                        (model.seed, model.mode) = (seed, VoxletHandoffMode::Voxels);
+                        let mut model = LodModel::new(asset.clone());
+                        (model.seed, model.mode) = (seed, HandoffMode::Voxels);
                         own.insert(model);
                     }
                     own.id()
@@ -301,11 +301,7 @@ fn resolution(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let pose = [Transform::IDENTITY];
 
     let images = |check: &mut Check| -> Result<Vec<Pixels>> {
-        let modes = [
-            VoxletHandoffMode::Mesh,
-            VoxletHandoffMode::Auto,
-            VoxletHandoffMode::Voxels,
-        ];
+        let modes = [HandoffMode::Mesh, HandoffMode::Auto, HandoffMode::Voxels];
         let mut images = vec![];
         for mode in modes {
             images.push(film(check, &asset, &pose, mode)?);
@@ -384,18 +380,14 @@ fn single(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         check.look(&away(shots().remove(1), distance));
         let pose = [Transform::IDENTITY];
         for (asset, mode) in [
-            (&meshlets, VoxletHandoffMode::Mesh),
-            (&voxlets, VoxletHandoffMode::Voxels),
+            (&meshlets, HandoffMode::Mesh),
+            (&voxlets, HandoffMode::Voxels),
         ] {
             let expected = film(check, &both, &pose, mode)?;
             // The farthest camera position puts the model beyond shadow range.
             let shadowed = expected.iter().any(|p| p[4] != 0);
             ensure!(expected.iter().any(|p| p[0] != 0) && (shadowed || distance > 3.));
-            for mode in [
-                VoxletHandoffMode::Auto,
-                VoxletHandoffMode::Mesh,
-                VoxletHandoffMode::Voxels,
-            ] {
+            for mode in [HandoffMode::Auto, HandoffMode::Mesh, HandoffMode::Voxels] {
                 let image = film(check, asset, &pose, mode)?;
                 ensure!(
                     image == expected,
@@ -421,7 +413,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let only = baker.read(&only, [7; 16])?;
     drop(model);
     let limit = |check: &mut Check, voxel_bytes| {
-        check.app.insert_resource(VoxletModelSettings {
+        check.app.insert_resource(LodModelSettings {
             voxel_bytes,
             ..default()
         });
@@ -433,7 +425,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
     // Compare with a model baked using only the two remaining voxel sizes.
     let pose = [Transform::IDENTITY];
-    let auto = VoxletHandoffMode::Auto;
+    let auto = HandoffMode::Auto;
     let coarser =
         format!("voxlets: {{ edges: [0.05, 0.1] }}\ndefaults: {{ use: both, switch: {SWITCH} }}");
     let coarser = check.add(subject.bake_with(baker, &coarser)?);
@@ -467,7 +459,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     check.look(&away(shots().remove(1), 9.));
     limit(check, u64::MAX);
     let asset = check.add(both.clone());
-    let expected = film(check, &asset, &pose, VoxletHandoffMode::Mesh)?;
+    let expected = film(check, &asset, &pose, HandoffMode::Mesh)?;
     let voxels = film(check, &asset, &pose, auto)?;
     ensure!(voxels != expected, "nothing changed over");
     limit(check, 0);
@@ -477,7 +469,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let empty = film(check, &assets[1], &pose, auto)?;
     ensure!(empty.iter().all(|p| p[0] == 0 && p[4] == 0));
     ensure!(check.stats().missing_parts == 1, "{:?}", check.stats());
-    limit(check, VoxletModelSettings::default().voxel_bytes);
+    limit(check, LodModelSettings::default().voxel_bytes);
     for asset in assets.iter().chain([&asset, &coarser]) {
         remove(check, asset);
     }
@@ -486,9 +478,9 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-fn remove(check: &mut Check, asset: &Handle<VoxletModelAsset>) {
+fn remove(check: &mut Check, asset: &Handle<LodModelAsset>) {
     let world = check.app.world_mut();
-    let mut assets = world.resource_mut::<Assets<VoxletModelAsset>>();
+    let mut assets = world.resource_mut::<Assets<LodModelAsset>>();
     assets.remove(asset.id());
     check.app.update();
     check.app.update();
@@ -502,7 +494,7 @@ fn cameras(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let shot = away(shots().remove(1), distance);
         check.look(&shot);
         let pose = [Transform::IDENTITY];
-        let auto = VoxletHandoffMode::Auto;
+        let auto = HandoffMode::Auto;
         let alone = film(check, &asset, &pose, auto)?;
         // Render the second camera first at a different distance.
         for other in [1.2, 2.2, 9.] {
@@ -579,15 +571,15 @@ fn parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let stats = check.stats();
         Ok((image, stats))
     };
-    let (mesh, stats) = image(VoxletHandoffMode::Mesh)?;
+    let (mesh, stats) = image(HandoffMode::Mesh)?;
     ensure!(
         stats.camera_voxels == 0 && stats.camera_meshlets > 12,
         "{stats:?}"
     );
-    let (voxels, stats) = image(VoxletHandoffMode::Voxels)?;
+    let (voxels, stats) = image(HandoffMode::Voxels)?;
     let pole = stats.camera_meshlets;
     ensure!(stats.camera_voxels == 12 && pole > 0, "{stats:?}");
-    let (mixed, stats) = image(VoxletHandoffMode::Auto)?;
+    let (mixed, stats) = image(HandoffMode::Auto)?;
     ensure!(
         stats.camera_voxels > 0 && stats.camera_voxels < 12 && stats.camera_meshlets > pole,
         "{stats:?}"
@@ -635,9 +627,9 @@ fn many_parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     check.look(&shot);
     let pose = [Transform::from_matrix(step().to_matrix().inverse())];
     let mut image = |mode| film(check, &asset, &pose, mode);
-    let mesh = image(VoxletHandoffMode::Mesh)?;
-    let voxels = image(VoxletHandoffMode::Voxels)?;
-    let mixed = image(VoxletHandoffMode::Auto)?;
+    let mesh = image(HandoffMode::Mesh)?;
+    let voxels = image(HandoffMode::Voxels)?;
+    let mixed = image(HandoffMode::Auto)?;
     let mut counts = vec![[0; 2]; ACROSS * ACROSS];
     let side = SIDE as usize;
     // Ignore shadow depth because the light sees different parts at these pixel coordinates.
@@ -671,7 +663,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         bool,
         fn(&mut World, [Entity; 4]),
     );
-    fn model(world: &mut World, entity: Entity) -> Mut<'_, VoxletModel> {
+    fn model(world: &mut World, entity: Entity) -> Mut<'_, LodModel> {
         world.get_mut(entity).unwrap()
     }
     fn bias(world: &mut World, bias: f32) {
@@ -691,12 +683,12 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             model(world, b).seed = Some(77);
         }),
         ("only meshlets", true, |world, [a, b, ..]| {
-            model(world, a).mode = VoxletHandoffMode::Mesh;
-            model(world, b).mode = VoxletHandoffMode::Mesh;
+            model(world, a).mode = HandoffMode::Mesh;
+            model(world, b).mode = HandoffMode::Mesh;
         }),
         ("only voxels", true, |world, [a, b, ..]| {
-            model(world, a).mode = VoxletHandoffMode::Voxels;
-            model(world, b).mode = VoxletHandoffMode::Voxels;
+            model(world, a).mode = HandoffMode::Voxels;
+            model(world, b).mode = HandoffMode::Voxels;
         }),
         ("coarser shadows", true, |world, _| bias(world, 4.)),
         ("finer shadows", true, |world, _| bias(world, 0.)),
@@ -713,8 +705,8 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             world.get_mut::<Transform>(c).unwrap().translation.x += 1.;
         }),
         ("back to automatic", true, |world, [a, b, ..]| {
-            model(world, a).mode = VoxletHandoffMode::Auto;
-            model(world, b).mode = VoxletHandoffMode::Auto;
+            model(world, a).mode = HandoffMode::Auto;
+            model(world, b).mode = HandoffMode::Auto;
         }),
         ("sooner voxels", true, |world, _| {
             quality(world).voxel_switch = 1.1;
@@ -763,7 +755,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     // Two rocks are switching, a third is out of view and a Bevy mesh covers some shadows.
     let world = check.app.world_mut();
     let mut rock = |x: f32, scale: f32| {
-        let mut own = VoxletModel::new(asset.clone());
+        let mut own = LodModel::new(asset.clone());
         own.seed = Some(SEED);
         let place = Transform::from_xyz(x, 0., 0.).with_scale(Vec3::splat(scale));
         world.spawn((own, place)).id()
@@ -830,14 +822,14 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     // objects. In either case, redraw shadows to avoid reusing the previous size.
     let world = check.app.world_mut();
     let parts = (
-        world.get::<VoxletModel>(a).unwrap().clone(),
+        world.get::<LodModel>(a).unwrap().clone(),
         *world.get::<Transform>(a).unwrap(),
     );
     world.despawn(a);
     let a = world.spawn(parts).id();
     try_change(check, "same again", true, false, 0)?;
     let far = (
-        VoxletModel::new(asset.clone()),
+        LodModel::new(asset.clone()),
         Transform::from_xyz(500., 0., 0.),
     );
     let world = check.app.world_mut();
@@ -848,7 +840,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     }
     // Replace the model while keeping its asset handle.
     let world = check.app.world_mut();
-    let mut assets = world.resource_mut::<Assets<VoxletModelAsset>>();
+    let mut assets = world.resource_mut::<Assets<LodModelAsset>>();
     let other = assets.remove(other.id()).unwrap();
     assets.insert(asset.id(), other)?;
     check.wait()?;
@@ -918,11 +910,11 @@ fn temporal(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let pose = Transform::IDENTITY;
     let share = share(&shot, pose, bounds, edge);
     ensure!(share > 10_000. && share < 55_000., "{share}");
-    let mesh = film(check, &asset, &[pose], VoxletHandoffMode::Mesh)?;
+    let mesh = film(check, &asset, &[pose], HandoffMode::Mesh)?;
     let salt = ((SEED ^ (SEED >> 16)) << 1) & 65534;
     let mut last = None;
     for _ in 0..4 {
-        let image = film(check, &asset, &[pose], VoxletHandoffMode::Auto)?;
+        let image = film(check, &asset, &[pose], HandoffMode::Auto)?;
         // The frame count includes the update that removed the objects after capture.
         let frames = check
             .app

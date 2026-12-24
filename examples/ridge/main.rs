@@ -35,7 +35,7 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
-use bevy_voxlets::*;
+use bevy_lodlets::*;
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -243,9 +243,9 @@ fn apply(w: &mut World) {
         pair.switch_pixels = item.kind.switch() * factor;
         pair.fade_pixels = 0.42 * pair.switch_pixels;
         pair.mode = if only {
-            VoxletHandoffMode::Voxels
+            HandoffMode::Voxels
         } else {
-            VoxletHandoffMode::Auto
+            HandoffMode::Auto
         };
     }
     trees::distant(w, pose);
@@ -414,7 +414,7 @@ pub fn scene(
     }
     app.insert_resource(DefaultOpaqueRendererMethod::deferred())
         .add_plugins(plugins)
-        .add_plugins(VoxletsPlugin)
+        .add_plugins(LodletsPlugin)
         .insert_resource(VoxletSettings {
             resident_bytes: 256 << 20,
             upload_bytes_per_frame: 16 << 20,

@@ -1,4 +1,4 @@
-# Voxlets roadmap
+# LODlets roadmap
 
 **Goal.** Preserve gaps, silhouette, lighting and shadows as detail
 becomes subpixel. Draw original meshes nearby, individual Voxlets at

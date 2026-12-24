@@ -16,7 +16,7 @@ pub struct Pipelines {
 impl Pipelines {
     pub fn new(device: &w::Device) -> Self {
         let shader = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("Voxlets hidden meshlets"),
+            label: Some("LODlets hidden meshlets"),
             source: w::ShaderSource::Wgsl(PYRAMID.into()),
         });
         let entry = |binding, ty| w::BindGroupLayoutEntry {
@@ -95,7 +95,7 @@ impl Pyramid {
         let size = viewport.zw();
         let count = size.max_element().ilog2() + 1;
         let texture = device.create_texture(&w::TextureDescriptor {
-            label: Some("Voxlets hidden meshlets"),
+            label: Some("LODlets hidden meshlets"),
             size: w::Extent3d {
                 width: size.x,
                 height: size.y,
@@ -124,7 +124,7 @@ impl Pyramid {
         };
         let groups = levels.windows(2).map(|pair| {
             device.create_bind_group(&w::BindGroupDescriptor {
-                label: Some("Voxlets hidden meshlets"),
+                label: Some("LODlets hidden meshlets"),
                 layout: &pipelines.reduce.get_bind_group_layout(0),
                 entries: &[view(0, &pair[1]), view(3, &pair[0])],
             })
@@ -136,7 +136,7 @@ impl Pyramid {
             groups,
             all: texture.create_view(&Default::default()),
             corner: device.create_buffer_init(&w::util::BufferInitDescriptor {
-                label: Some("Voxlets hidden meshlets"),
+                label: Some("LODlets hidden meshlets"),
                 contents: bytemuck::bytes_of(&viewport),
                 usage: w::BufferUsages::UNIFORM,
             }),
@@ -168,7 +168,7 @@ impl Pyramid {
             resource: w::BindingResource::TextureView(view),
         };
         let first = device.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("Voxlets hidden meshlets"),
+            label: Some("LODlets hidden meshlets"),
             layout: &pipelines.copy.get_bind_group_layout(0),
             entries: &[
                 view(0, &self.levels[0]),
@@ -177,7 +177,7 @@ impl Pyramid {
             ],
         });
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-            label: Some("Voxlets hidden meshlets"),
+            label: Some("LODlets hidden meshlets"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&pipelines.copy);

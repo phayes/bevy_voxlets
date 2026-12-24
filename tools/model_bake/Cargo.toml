@@ -1,12 +1,12 @@
 [package]
-name = "voxlets_model_cli"
+name = "lodlets_cli"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
 publish = false
 
 [[bin]]
-name = "voxlets"
+name = "lodlets"
 path = "src/main.rs"
 # The library with the same name already has documentation there.
 doc = false

@@ -22,7 +22,7 @@ pecania = { git = "https://github.com/phayes/pecania", rev = "afecd252d4b2280798
 pollster = "0.4"
 
 [package]
-name = "bevy_voxlets"
+name = "bevy_lodlets"
 version = "0.1.0"
 edition = "2024"
 repository = "https://github.com/phayes/bevy_voxlets"
@@ -39,7 +39,7 @@ zstd = ["voxlets/zstd"]
 cut-study = ["dep:anyhow", "voxlets_shaders/cut-study"]
 bake = ["dep:anyhow", "voxlets/bake"]
 gpu-bake = ["bake", "voxlets/gpu"]
-# Draw combined models from .voxmodel files.
+# Draw combined models from .lodlets files.
 models = [
     "bevy/multi_threaded", "dep:anyhow", "dep:lodlets", "dep:meshlets", "far-mesh",
     "lodlets_core/gpu", "voxlets/gpu", "voxlets_shaders/meshlets"
@@ -123,7 +123,7 @@ required-features = ["bake"]
 name = "model"
 required-features = ["models"]
 
-# Bevy, Pecania and Voxlets must share one copy of this wgpu fork. Cargo ignores
+# Bevy, Pecania and LODlets must share one copy of this wgpu fork. Cargo ignores
 # this section in dependencies, so applications need the same lines.
 [patch.crates-io]
 naga = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }

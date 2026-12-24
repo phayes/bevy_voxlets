@@ -1,4 +1,4 @@
-//! Read and write combined models as `.voxmodel` files.
+//! Read and write combined models as `.lodlets` files.
 use super::*;
 use crate::{Image, ModelLayout, Part};
 use image::ImageDecoder;
@@ -14,7 +14,7 @@ use twox_hash::XxHash3_128;
 use voxlets::bake::{Grid, Level, MAX_LEVELS, Profile, Voxels};
 
 /// File signature ending in the format version.
-const MAGIC: &[u8; 8] = b"VOXMODL1";
+const MAGIC: &[u8; 8] = b"LODLETS1";
 /// Header size in bytes, including the signature, fingerprint and section count.
 const FRONT: usize = 8 + 16 + 4;
 /// Bytes per table entry for the section kind, index, length and checksum.
@@ -141,7 +141,7 @@ impl VoxelDescription {
     }
 }
 
-/// A combined model in CPU memory, ready to save as a `.voxmodel` file.
+/// A combined model in CPU memory, ready to save as a `.lodlets` file.
 ///
 /// Read a bake from the GPU with [`ModelBaker::read`] or load file contents with
 /// [`ModelFile::from_bytes`]. Use [`ModelBaker::upload`] to draw the model.
@@ -271,7 +271,7 @@ impl ModelFile {
         self.voxels.iter().map(count).collect()
     }
 
-    /// Encodes a complete `.voxmodel` file in memory. Returns an error if a section
+    /// Encodes a complete `.lodlets` file in memory. Returns an error if a section
     /// can't be encoded.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let levels = self.level_counts();
@@ -343,7 +343,7 @@ impl ModelFile {
         })
     }
 
-    /// Pass the complete contents of one `.voxmodel` file.
+    /// Pass the complete contents of one `.lodlets` file.
     ///
     /// Rejects unsupported versions, checksum failures, missing or unexpected sections
     /// and trailing bytes. Unpacking the meshlets can reveal additional errors.
@@ -445,7 +445,7 @@ impl ModelFile {
         )
     }
 
-    /// Writes a `.voxmodel` file in an existing directory. Replaces the destination
+    /// Writes a `.lodlets` file in an existing directory. Replaces the destination
     /// only after writing the whole model. Returns encoding and file system errors.
     pub fn save(&self, path: &std::path::Path) -> Result<()> {
         // Distinguish concurrent saves by process ID and a counter within each process.
@@ -491,7 +491,7 @@ struct Section<'a> {
 fn split(bytes: &[u8]) -> Result<([u8; 16], Vec<Section<'_>>)> {
     ensure!(
         bytes.starts_with(MAGIC),
-        "this isn't a .voxmodel file, or its version isn't supported"
+        "this isn't a .lodlets file, or its version isn't supported"
     );
     let short = "the file is too short";
     let count = bytes.get(FRONT - 4..FRONT).context(short)?;

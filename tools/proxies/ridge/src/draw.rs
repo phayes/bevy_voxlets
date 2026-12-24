@@ -22,7 +22,7 @@ use bevy::{
         view::{ViewDepthStencilTexture, ViewUniformOffset, ViewUniforms},
     },
 };
-use bevy_voxlets::ProxyHandoff;
+use bevy_lodlets::ProxyHandoff;
 use lodlets::far::Mesh;
 use std::sync::Arc;
 use voxlets_shaders::DEFERRED_DRAW;

@@ -214,13 +214,13 @@ impl Importer {
         );
         let load = |shader: &'static str| {
             device.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("Voxlets import"),
+                label: Some("LODlets import"),
                 source: w::ShaderSource::Wgsl(shader.into()),
             })
         };
         let compile = |module, entry| {
             device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-                label: Some("Voxlets import"),
+                label: Some("LODlets import"),
                 layout: None,
                 module,
                 entry_point: Some(entry),
@@ -231,7 +231,7 @@ impl Importer {
         let [gather, split] = [crate::GATHER, crate::SPLIT].map(load);
         let pipeline = |entry| compile(&gather, entry);
         let blank = device.create_texture(&w::TextureDescriptor {
-            label: Some("Voxlets import"),
+            label: Some("LODlets import"),
             size: Default::default(),
             mip_level_count: 1,
             sample_count: 1,
@@ -717,7 +717,7 @@ fn unordered(bits: u32) -> f32 {
 
 fn storage(device: &w::Device, size: u64) -> w::Buffer {
     device.create_buffer(&w::BufferDescriptor {
-        label: Some("Voxlets model"),
+        label: Some("LODlets model"),
         size: size.max(4),
         usage: U::STORAGE | U::COPY_DST | U::COPY_SRC,
         mapped_at_creation: false,
@@ -977,7 +977,7 @@ impl Shared {
         let params = self
             .device
             .create_buffer_init(&w::util::BufferInitDescriptor {
-                label: Some("Voxlets import"),
+                label: Some("LODlets import"),
                 contents: bytemuck::bytes_of(params),
                 usage: U::UNIFORM,
             });
@@ -986,7 +986,7 @@ impl Shared {
             .map(|(binding, resource)| w::BindGroupEntry { binding, resource })
             .collect();
         let group = self.device.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("Voxlets import"),
+            label: Some("LODlets import"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
