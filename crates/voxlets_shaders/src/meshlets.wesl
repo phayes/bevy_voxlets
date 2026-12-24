@@ -1,32 +1,15 @@
-// Draw one instance for each meshlet selected by `pick.wesl`.
-import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX, corner_vertex, triangle_vertices};
-import pecania::meshlets::layout::Meshlet;
-import package::drawing::{Batch, COLOR_MAP, NORMAL_MAP, Object, PAINTED, Placed, TWO_SIDED};
-import package::fade::volume_pixel;
-import package::scene::{Previous, View};
-import package::surface::{MESHLET_PAINT, gbuffer, painted, screen};
-
-@if(!materials) @group(0) @binding(0) var<uniform> batch: Batch;
-@if(!materials) @group(0) @binding(1) var<storage, read> placed: array<Placed>;
-@if(!materials) @group(0) @binding(2) var<storage, read> visible: array<vec2u>;
-@if(!materials) @group(0) @binding(3) var<storage, read> objects: array<Object>;
-// Bevy's materials use groups 0 and 3 themselves.
-@if(materials) @group(2) @binding(1) var<uniform> batch: Batch;
-@if(materials) @group(2) @binding(2) var<storage, read> placed: array<Placed>;
-@if(materials) @group(2) @binding(3) var<storage, read> visible: array<vec2u>;
+// Draw one instance for each meshlet selected by `pick.wesl`, with a plain matte surface.
+import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
+import package::bevy::{Output, gbuffer};
+import package::drawing::{COLOR_MAP, NORMAL_MAP, PAINTED, TWO_SIDED};
+import package::fetch::{batch, facing, source, vec3_at, vertices};
+import package::mesh_view::{objects, previous, relinquished, view};
+import package::surface::{MESHLET_PAINT, painted, screen};
 
 @group(1) @binding(0) var<storage, read> placements: array<mat4x4f>;
-@group(1) @binding(1) var<storage, read> meshlets: array<Meshlet>;
-@group(1) @binding(2) var<storage, read> lists: array<u32>;
-@group(1) @binding(3) var<storage, read> triangles: array<u32>;
-// Twelve floats per vertex in order. Position uses three, UV two, normal three and tangent four.
-@group(1) @binding(4) var<storage, read> vertices: array<f32>;
 @group(1) @binding(5) var colors: texture_2d<f32>;
 @group(1) @binding(6) var normals: texture_2d<f32>;
 @group(1) @binding(7) var around: sampler;
-
-@group(2) @binding(0) var<uniform> view: View;
-@group(2) @binding(1) var<uniform> previous: Previous;
 
 struct Corner {
     @builtin(position) @invariant clip: vec4f,
@@ -36,33 +19,6 @@ struct Corner {
     @location(3) normal: vec3f,
     @location(4) tangent: vec4f,
     @location(5) @interpolate(flat) tag: u32,
-}
-
-// Placement, its row in `placed`, vertex index and meshlet index for one triangle corner.
-struct Source { own: Placed, place: u32, vertex: u32, meshlet: u32 }
-
-fn source(instance: u32, corner: u32) -> Source {
-    let own = visible[batch.first_visible + instance];
-    // Swap the last two corners to restore front faces after a reflection.
-    var k = corner;
-    if placed[own.x].mirrored != 0u && k % 3u != 0u { k = 3u * (k / 3u) + 3u - k % 3u; }
-    return Source(placed[own.x], own.x, corner_vertex(&lists, &triangles, meshlets[own.y], k), own.y);
-}
-
-fn vec3_at(i: u32) -> vec3f { return vec3f(vertices[i], vertices[i + 1u], vertices[i + 2u]); }
-fn largest(v: vec3f) -> f32 { return max(abs(v.x), max(abs(v.y), abs(v.z))); }
-
-// Face normal in mesh coordinates. Only its direction matters.
-fn facing(meshlet: u32, triangle: u32) -> vec3f {
-    var corners = 12u * triangle_vertices(&lists, &triangles, meshlets[meshlet], triangle);
-    // Saving can rotate the corner order. Always start at the lowest vertex index.
-    let first = min(corners.x, min(corners.y, corners.z));
-    if corners.y == first { corners = corners.yzx; } else if corners.z == first { corners = corners.zxy; }
-    let a = vec3_at(corners.x);
-    let x = vec3_at(corners.y) - a;
-    let y = vec3_at(corners.z) - a;
-    // Scale short edges before taking their cross product to avoid underflow.
-    return cross(x / max(largest(x), 1e-37), y / max(largest(y), 1e-37));
 }
 
 @vertex
@@ -128,24 +84,9 @@ fn color_at(uv: vec2f) -> vec4f {
     return select(batch.color, batch.color * own, (batch.flags & COLOR_MAP) != 0u);
 }
 
-// Locations match the order of Bevy's G-buffer targets.
-struct Output {
-    @location(2) g: vec4u,
-    @location(3) route: u32,
-    @location(0) normal: vec4f,
-    @location(1) motion: vec2f,
-}
-
 fn camera_color(uv: vec2f) -> vec4f {
     let own = textureSampleBias(colors, around, uv, batch.sharpness);
     return select(batch.color, batch.color * own, (batch.flags & COLOR_MAP) != 0u);
-}
-
-// Enable when placements give pixels to voxels or fade out.
-@id(1) override FADES: bool = false;
-
-fn relinquished(clip: vec4f, tag: u32, phase: u32) -> bool {
-    return FADES && volume_pixel(clip.xy, tag, phase);
 }
 
 // Solid surfaces allow an early depth check to skip hidden pixels.

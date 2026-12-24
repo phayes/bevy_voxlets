@@ -1,9 +1,11 @@
 // Draw the far meshlets selected by `pick.wesl`. Each vertex stores colour and the fraction
 // covered from different directions so gaps between leaves can still show through.
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
-import package::meshlets::{Output, batch, objects, previous, relinquished, source, view, visible};
+import package::bevy::{Output, gbuffer};
 import package::drawing::PAINTED;
-import package::surface::{FAR_PAINT, gbuffer, painted, screen};
+import package::fetch::{batch, source, visible};
+import package::mesh_view::{objects, previous, relinquished, view};
+import package::surface::{FAR_PAINT, painted, screen};
 
 // Ratio of represented surface area to the meshlet's own area.
 @group(1) @binding(0) var<storage, read> areas: array<f32>;

@@ -1,12 +1,4 @@
-// These layouts must match the leading fields of Bevy's ViewUniform and PreviousViewData.
-struct View {
-    clip:mat4x4f, stable:mat4x4f, world:mat4x4f, pose:mat4x4f,
-    eye:mat4x4f, projection:mat4x4f, unproject:mat4x4f,
-    camera:vec3f, exposure:f32,
-    // Full view followed by this pass's viewport. Upscaling can make their sizes differ.
-    whole:vec4f, viewport:vec4f,
-}
-struct Previous { eye:mat4x4f, clip:mat4x4f, stable:mat4x4f }
+// One box of voxels in one view.
 struct Instance {
     model:mat4x4f, inv:mat4x4f, old:mat3x4f, shift:u32, nearest:f32,
     rect:vec4f, lower:vec3f, edge:f32, dims:vec3u, flags:u32,

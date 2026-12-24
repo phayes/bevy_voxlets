@@ -1,7 +1,7 @@
 // Bake a far mesh from the renderer's GPU buffers. Always sample the children directly.
 // Never read a parent voxel field or a CPU mesh.
 import package::scene::Instance;
-import package::render::{items,word,PACKED,EMPTY,Events,Ray,RayBounds,walk,factor,transfer,Transfer};
+import package::voxels::{items,word,PACKED,EMPTY,Events,Ray,RayBounds,walk,factor,transfer,Transfer};
 import package::proxy_common::{Grid,axis,index_of,chart_coord,tangents,lattice};
 import pecania::field::binary_nets::binary_net;
 

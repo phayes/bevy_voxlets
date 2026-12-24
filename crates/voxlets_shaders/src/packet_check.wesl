@@ -1,6 +1,7 @@
 // Keep the reusable four-sample API under link and Naga validation.
 // The native deferred pass references only the single-sample entry points.
-import package::render::{items,packet,local_ray,Hit,key,pixel_shift,sample_normal,EMPTY};
+import package::voxel_view::{packet,local_ray};
+import package::voxels::{items,Hit,key,pixel_shift,sample_normal,EMPTY};
 import package::tiles::{count_rect,reserve_list,fill_rect};
 
 @group(0) @binding(13) var<storage,read_write> normals:array<vec4f>;

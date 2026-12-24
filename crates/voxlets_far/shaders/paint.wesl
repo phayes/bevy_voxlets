@@ -2,7 +2,7 @@
 // sorted entry and exit points to decide which parts of a ray to sample.
 import package::proxy_bake::{g,fields,present,child,coarse,probe,encode,bins,Sample,finish_probe,bounds_record,box_at,occupied_box,bin_pad};
 import package::proxy_common::{axis,index_of,lattice,tangents};
-import package::render::{EMPTY,word,PACKED,GROUPED,directory,descriptor,rate,compact_rate,factor,Events,Ray,RayBounds,walk,transfer,Transfer};
+import package::voxels::{EMPTY,word,PACKED,GROUPED,directory,descriptor,rate,compact_rate,factor,Events,Ray,RayBounds,walk,transfer,Transfer};
 
 struct Plane {
     u:vec4f, v:vec4f, eye:vec4f, origin:vec4f, // origin.w is sample spacing in tile units

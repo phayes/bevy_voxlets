@@ -1,8 +1,10 @@
 // Draw the far mesh in Bevy's deferred prepass. Each face has its own texture patch.
 // The mesh and individual voxels share the tile mask and opaque depth buffer.
 import package::proxy_common::{Grid,axis,index_of,tangents,lattice,chart_coord,fitted_alpha};
-import package::render::{view,previous,key,draw,world};
-import package::surface::{screen,oct};
+import package::bevy::oct;
+import package::surface::screen;
+import package::voxel_view::{view,previous,world};
+import package::voxels::{key,draw};
 import package::proxy_sampling::visible_normal;
 import package::fade::volume_pixel;
 
