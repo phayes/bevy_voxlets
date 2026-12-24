@@ -41,7 +41,7 @@ pub struct GpuMaterial {
 ///
 /// Check the buffer contents before baking. The baker trusts them, so invalid values can
 /// produce incorrect voxels. With hardware ray tracing, an out-of-range vertex index can
-/// crash the GPU driver. The `voxlets_model` importer can check triangles for you.
+/// crash the GPU driver. The importer in `lodlets` can check triangles for you.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuInput<'a> {
     pub meshes: &'a [GpuMesh],

@@ -1,6 +1,7 @@
 //! Use `voxlets bake` to turn tagged glTF models into `.voxmodel` files.
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
+use lodlets::{Model, ModelBaker, ModelConfig, ModelFile, ModelPlan, file_identity};
 use std::{
     collections::HashMap,
     fs,
@@ -9,7 +10,6 @@ use std::{
     time::Instant,
 };
 use voxlets::bake::GpuBaker;
-use voxlets_model::{Model, ModelBaker, ModelConfig, ModelFile, ModelPlan, file_identity};
 
 #[derive(Parser)]
 #[command(name = "voxlets", about = "Prepare models for Voxlets")]

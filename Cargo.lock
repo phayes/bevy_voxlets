@@ -1505,6 +1505,7 @@ dependencies = [
  "gltf",
  "half",
  "image",
+ "lodlets",
  "lodlets_core",
  "meshlets",
  "pecania",
@@ -1515,8 +1516,6 @@ dependencies = [
  "tracing",
  "twox-hash",
  "voxlets",
- "voxlets_far",
- "voxlets_model",
  "voxlets_shaders",
  "wgpu",
 ]
@@ -3029,6 +3028,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
+]
+
+[[package]]
+name = "lodlets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bevy_mikktspace",
+ "bytemuck",
+ "glam",
+ "gltf",
+ "half",
+ "image",
+ "lodlets_core",
+ "meshlets",
+ "naga",
+ "nibe_gpu",
+ "pecania",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tracing",
+ "twox-hash",
+ "voxlets",
+ "wesl",
+ "wesl-core",
+ "wgpu",
+ "workgroup",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -4795,56 +4823,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "voxlets_far"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "glam",
- "half",
- "lodlets_core",
- "naga",
- "nibe_gpu",
- "pecania",
- "pollster",
- "voxlets",
- "wesl",
- "wgpu",
- "workgroup",
-]
-
-[[package]]
-name = "voxlets_model"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bevy_mikktspace",
- "bytemuck",
- "glam",
- "gltf",
- "half",
- "image",
- "meshlets",
- "pecania",
- "pollster",
- "serde",
- "serde_json",
- "twox-hash",
- "voxlets",
- "voxlets_shaders",
- "wgpu",
- "yaml_serde",
-]
-
-[[package]]
 name = "voxlets_model_cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "lodlets",
  "pollster",
  "voxlets",
- "voxlets_model",
  "wgpu",
 ]
 
@@ -4867,6 +4853,7 @@ dependencies = [
 name = "voxlets_shaders"
 version = "0.1.0"
 dependencies = [
+ "lodlets",
  "lodlets_core",
  "meshlets",
  "naga",

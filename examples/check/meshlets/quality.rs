@@ -1,9 +1,11 @@
 //! Checks how global and per-camera quality settings affect models and far meshes.
 use super::{
-    far::{Look, cell_size, settle, view},
+    far::{Look, cell_size, far_group, settle, view},
     *,
 };
-use bevy_voxlets::{FarQuality, LodQuality, ViewQuality, VoxletFarGroup, VoxletFarMember};
+use bevy_voxlets::{
+    CameraQuality, FarQuality, LodQuality, ViewQuality, VoxletFarGroup, VoxletFarMember,
+};
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
 /// Far mesh cell width in world units.
@@ -56,11 +58,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
 fn spawn(check: &mut Check, assets: &[Handle<VoxletModelAsset>; 3]) -> Rocks {
     let world = check.app.world_mut();
-    let group = VoxletFarGroup {
-        switch_scale: f32::INFINITY,
-        ..VoxletFarGroup::new(PITCH)
-    };
-    let group = world.spawn(group).id();
+    let group = world.spawn(far_group(PITCH, f32::INFINITY)).id();
     let places = [(-0.3, 0.45), (0., 0.3), (0.3, 0.45)];
     let mut rocks = assets.iter().zip(places).map(|(asset, (x, scale))| {
         let mut model = VoxletModel::new(asset.clone());
@@ -112,13 +110,14 @@ fn same(
     set(check, ViewQuality::HIGH);
     ensure!(image(check, shot)? == before, "{name}: the change stayed");
 
-    check.app.world_mut().entity_mut(camera).insert(own);
+    let mut entity = check.app.world_mut().entity_mut(camera);
+    entity.insert(CameraQuality(own));
     let one = image(check, shot)?;
     check
         .app
         .world_mut()
         .entity_mut(camera)
-        .remove::<ViewQuality>();
+        .remove::<CameraQuality>();
     ensure!(image(check, shot)? == before, "{name}: the camera kept it");
 
     change(check.app.world_mut());
@@ -280,8 +279,8 @@ fn cameras(check: &mut Check, shot: &Shot) -> Result<()> {
         let world = check.app.world_mut();
         for (camera, quality) in [(check.camera, own), (second, other)] {
             match quality {
-                Some(quality) => world.entity_mut(camera).insert(quality),
-                None => world.entity_mut(camera).remove::<ViewQuality>(),
+                Some(quality) => world.entity_mut(camera).insert(CameraQuality(quality)),
+                None => world.entity_mut(camera).remove::<CameraQuality>(),
             };
         }
         for (order, expected) in [(-1, first), (1, last)] {
@@ -297,7 +296,7 @@ fn cameras(check: &mut Check, shot: &Shot) -> Result<()> {
 
     let world = check.app.world_mut();
     world.despawn(second);
-    world.entity_mut(check.camera).remove::<ViewQuality>();
+    world.entity_mut(check.camera).remove::<CameraQuality>();
     check.app.update();
     println!("Two cameras can have different quality.");
     Ok(())

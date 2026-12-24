@@ -57,18 +57,20 @@ mod far;
 pub use far::ProxyHandoff;
 #[cfg(feature = "models")]
 mod meshlets;
+/// Tools to bake, save and load combined models for [`VoxletModel`].
+#[cfg(feature = "models")]
+pub use lodlets as models;
+#[cfg(feature = "models")]
+pub use lodlets::{FarQuality, Quality, ViewQuality, draw::FarGroup};
 #[cfg(feature = "models")]
 #[doc(hidden)]
 pub use meshlets::MatteMeshlets;
 #[cfg(feature = "models")]
 pub use meshlets::{
-    FadingMaterialPlugin, FarQuality, LodQuality, ShowRepresentations, SkipHiddenMeshlets,
-    ViewQuality, VoxletFarGroup, VoxletFarMember, VoxletModel, VoxletModelAsset,
-    VoxletModelMaterials, VoxletModelSettings, VoxletModelStats,
+    CameraQuality, FadingMaterialPlugin, LodQuality, ShowRepresentations, SkipHiddenMeshlets,
+    VoxletFarGroup, VoxletFarMember, VoxletModel, VoxletModelAsset, VoxletModelMaterials,
+    VoxletModelSettings, VoxletModelStats,
 };
-/// Tools to bake, save and load combined models for [`VoxletModel`].
-#[cfg(feature = "models")]
-pub use voxlets_model as models;
 mod near;
 mod ownership;
 pub use near::{VoxletFade, VoxletFadeMaterial};

@@ -7,8 +7,8 @@ batched tracing, preview scheduling, GPU times and memory use. The normal
 plugin defaults and Voxlet asset format remain unchanged.
 
 [Proposal](projection-painting.md) · [Proxy study](proxy-meshes.md) ·
-[GPU passes](../crates/voxlets_far/shaders/paint.wesl) ·
-[Host scheduling](../crates/voxlets_far/src/paint.rs) ·
+[GPU passes](../crates/lodlets/shaders/paint.wesl) ·
+[Host scheduling](../crates/lodlets/src/far/paint.rs) ·
 [Captures](../tools/proxies/src/bin/painting.rs)
 
 The [Wooded Ridge study](wooded-ridge.md) takes the 1×1 projection-only

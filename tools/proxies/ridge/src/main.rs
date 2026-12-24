@@ -17,12 +17,12 @@ use bevy::{
 };
 use bevy_voxlets::{VoxletEncoding, VoxletSettings, VoxletStreamStats, VoxletStreaming};
 use clap::{Parser, ValueEnum};
-use ridge::{FarStatus, Walk};
-use std::sync::{Arc, OnceLock};
-use voxlets_far::{
+use lodlets::far::{
     Mesh, Tile,
     paint::{Fit, Painting, Source},
 };
+use ridge::{FarStatus, Walk};
+use std::sync::{Arc, OnceLock};
 use wooded::ridge;
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Debug)]

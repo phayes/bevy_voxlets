@@ -12,12 +12,6 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 
     for name in [
-        "gather",
-        "shrink",
-        "texels",
-        "split",
-        "unpacked",
-        "share",
         "model",
         "bin",
         "masks",
@@ -71,14 +65,17 @@ fn main() {
     {
         let mut resolver = StandardResolver::new("src");
         resolver.add_package(&lodlets_core::lodlets_core::PACKAGE);
+        resolver.add_package(&lodlets::lodlets::PACKAGE);
         resolver.add_package(&meshlets::meshlets::PACKAGE);
+        resolver.add_package(&voxlets::voxlets::PACKAGE);
         for package in pecania::shader_packages() {
             resolver.add_package(package);
         }
         let mut compiler = Compiler::new(Default::default()).with_resolver(resolver);
-        for name in ["meshlets", "far", "materials"] {
-            let materials = name == "materials";
-            compiler.options.features.set("materials", materials);
+        for name in ["meshlets", "far", "materials", "proxy_deferred"] {
+            let features = &mut compiler.options.features;
+            features.set("materials", name == "materials");
+            features.set("voxlet_proxy", name == "proxy_deferred");
             let module = format!("package::{name}").parse().unwrap();
             let wgsl = compiler
                 .compile_module(&module)

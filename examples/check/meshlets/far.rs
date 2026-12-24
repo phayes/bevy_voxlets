@@ -1,6 +1,6 @@
 //! Check how a group of models switches from individual voxels to a shared far mesh.
 use super::*;
-use bevy_voxlets::{ShowRepresentations, ViewQuality, VoxletFarGroup, VoxletFarMember};
+use bevy_voxlets::{FarGroup, ShowRepresentations, ViewQuality, VoxletFarGroup, VoxletFarMember};
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
 /// Far mesh cell width in world units.
@@ -33,6 +33,14 @@ fn despawn(check: &mut Check, entities: Vec<Entity>) {
         check.app.world_mut().despawn(entity);
     }
     check.app.update();
+}
+
+/// Pass infinity as `switch_scale` to use the mesh at any distance.
+pub(super) fn far_group(pitch: f32, switch_scale: f32) -> VoxletFarGroup {
+    VoxletFarGroup(FarGroup {
+        switch_scale,
+        ..FarGroup::new(pitch)
+    })
 }
 
 fn group(check: &mut Check, group: Entity, change: impl FnOnce(&mut VoxletFarGroup)) {
@@ -207,10 +215,8 @@ fn normals_apart(
         let voxels = Look::new(&view(check, shot)?);
         despawn(check, models);
 
-        check.app.world_mut().entity_mut(id).insert(VoxletFarGroup {
-            switch_scale: f32::INFINITY,
-            ..VoxletFarGroup::new(PITCH)
-        });
+        let settings = far_group(PITCH, f32::INFINITY);
+        check.app.world_mut().entity_mut(id).insert(settings);
         let models = spawn(check, asset, poses, &SEEDS, Some(id));
         let stats = settle(check)?;
         ensure!(stats.far_draws == 1, "{}: {stats:?}", shot.name);
@@ -249,10 +255,7 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let (plain, voxels) = (alone(&SEEDS)?, alone(&alike)?);
 
         // Capture the far mesh alone for comparison.
-        let settings = VoxletFarGroup {
-            switch_scale: f32::INFINITY,
-            ..VoxletFarGroup::new(PITCH)
-        };
+        let settings = far_group(PITCH, f32::INFINITY);
         check.app.world_mut().entity_mut(id).insert(settings);
         let models = spawn(check, &asset, &poses, &SEEDS, Some(id));
         check.look(shot);
@@ -364,10 +367,7 @@ fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
     let shot = shots().remove(1);
     check.look(&shot);
-    let settings = VoxletFarGroup {
-        switch_scale: f32::INFINITY,
-        ..VoxletFarGroup::new(PITCH)
-    };
+    let settings = far_group(PITCH, f32::INFINITY);
     let id = check.app.world_mut().spawn(settings).id();
     let mut models = spawn(check, &asset, &poses(), &SEEDS, Some(id));
     let extra = models.pop().unwrap();
@@ -485,10 +485,7 @@ fn kept(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let shot = shots().remove(1);
     check.look(&shot);
     let subject = rock(12, false);
-    let settings = VoxletFarGroup {
-        switch_scale: f32::INFINITY,
-        ..VoxletFarGroup::new(PITCH)
-    };
+    let settings = far_group(PITCH, f32::INFINITY);
     let id = check.app.world_mut().spawn(settings).id();
     let mut bake = |settings: &str| -> Result<_> {
         let settings = format!("{EDGES}\ndefaults: {{ {settings} }}");
@@ -547,11 +544,8 @@ fn waits(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         Transform::from_xyz(0.2, 0., 0.).with_scale(Vec3::splat(0.8)),
     ];
     let place = around(poses.iter().map(|p| (p.to_matrix(), bounds)));
-    let id = check.app.world_mut().spawn(VoxletFarGroup {
-        switch_scale: f32::INFINITY,
-        ..VoxletFarGroup::new(PITCH)
-    });
-    let id = id.id();
+    let settings = far_group(PITCH, f32::INFINITY);
+    let id = check.app.world_mut().spawn(settings).id();
     let away = |distance: f32| {
         let mut shot = shots().remove(1);
         shot.camera.translation = distance * shot.camera.translation.normalize();
@@ -704,14 +698,7 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     }
 
     // Alternate movement between two groups so one always appears to have just stopped.
-    let third = check
-        .app
-        .world_mut()
-        .spawn(VoxletFarGroup {
-            switch_scale: 1000.,
-            ..VoxletFarGroup::new(0.04)
-        })
-        .id();
+    let third = check.app.world_mut().spawn(far_group(0.04, 1000.)).id();
     models.push(spawn(check, &asset, &poses[0], &SEEDS[..2], Some(third)));
     group(check, ids[0], |g| g.switch_scale = 1000.);
     group(check, ids[1], |g| g.pitch = 0.041);
@@ -753,10 +740,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let places = [-20., 0., 20.];
     let mut models = vec![];
     let ids = places.map(|x| {
-        let settings = VoxletFarGroup {
-            switch_scale: 1000.,
-            ..VoxletFarGroup::new(PITCH)
-        };
+        let settings = far_group(PITCH, 1000.);
         let id = check.app.world_mut().spawn(settings).id();
         let pose = [Transform::from_xyz(x, 0., 0.)];
         models.extend(spawn(check, &asset, &pose, &SEEDS[..1], Some(id)));
@@ -816,10 +800,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
     // A higher-priority visible group must wait for space while the first group replaces
     // its own mesh.
-    let settings = VoxletFarGroup {
-        switch_scale: 2000.,
-        ..VoxletFarGroup::new(PITCH)
-    };
+    let settings = far_group(PITCH, 2000.);
     let greedy = check.app.world_mut().spawn(settings).id();
     let pose = [Transform::IDENTITY];
     models.extend(spawn(check, &asset, &pose, &SEEDS[1..2], Some(greedy)));
@@ -856,10 +837,7 @@ fn replaced(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     check.look(&shots()[0]);
     let mut models = vec![];
     let ids = [(-0.1, 0.8), (0.4, 0.3)].map(|(x, scale)| {
-        let settings = VoxletFarGroup {
-            switch_scale: 1000.,
-            ..VoxletFarGroup::new(PITCH)
-        };
+        let settings = far_group(PITCH, 1000.);
         let id = check.app.world_mut().spawn(settings).id();
         let pose = Transform::from_xyz(x, 0., 0.).with_scale(Vec3::splat(scale));
         models.extend(spawn(check, &asset, &[pose], &SEEDS[..1], Some(id)));
@@ -928,10 +906,7 @@ fn reload(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let before = check.stats().voxel_bytes;
     let asset = check.add(file.clone());
     check.look(&shots()[0]);
-    let settings = VoxletFarGroup {
-        switch_scale: f32::INFINITY,
-        ..VoxletFarGroup::new(PITCH)
-    };
+    let settings = far_group(PITCH, f32::INFINITY);
     let id = check.app.world_mut().spawn(settings).id();
     let pose = [Transform::IDENTITY];
     let models = spawn(check, &asset, &pose, &SEEDS[..1], Some(id));
@@ -966,10 +941,7 @@ fn parallel(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = card(&mut images);
     let settings = format!("{EDGES}\ndefaults: {{ use: voxlets, fit: directional }}");
     let asset = check.add(subject.bake_with(baker, &settings)?);
-    let settings = VoxletFarGroup {
-        switch_scale: f32::INFINITY,
-        ..VoxletFarGroup::new(PITCH)
-    };
+    let settings = far_group(PITCH, f32::INFINITY);
     let id = check.app.world_mut().spawn(settings).id();
     let pose = [Transform::from_rotation(Quat::from_rotation_y(1.2))];
     let models = spawn(check, &asset, &pose, &SEEDS[..1], Some(id));
@@ -1017,13 +989,13 @@ fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let bounds = bounds.profile.occupied_bounds(2).unwrap();
     let place = around([(Mat4::IDENTITY, bounds)]);
     let asset = check.add(model);
-    let id = check.app.world_mut().spawn(VoxletFarGroup {
+    let settings = VoxletFarGroup(FarGroup {
         switch_scale: f32::INFINITY,
         fade_scale: 0.,
-        ..VoxletFarGroup::new(0.02)
+        ..FarGroup::new(0.02)
     });
-    let id = id.id();
-    let usual = VoxletFarGroup::new(0.02).error_scale;
+    let id = check.app.world_mut().spawn(settings).id();
+    let usual = settings.error_scale;
     let models = spawn(check, &asset, &[Transform::IDENTITY], &SEEDS, Some(id));
     let covered = |image: &Pixels| image.iter().filter(|p| p[0] != 0).count();
 
@@ -1149,10 +1121,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
     let shot = shots().remove(0);
     let add = |check: &mut Check, place: Vec3, scale: f32, pitch: f32| {
-        let settings = VoxletFarGroup {
-            switch_scale: f32::INFINITY,
-            ..VoxletFarGroup::new(pitch)
-        };
+        let settings = far_group(pitch, f32::INFINITY);
         let id = check.app.world_mut().spawn(settings).id();
         let pose = Transform::from_translation(place).with_scale(Vec3::splat(scale));
         let models = spawn(check, &asset, &[pose], &SEEDS[..1], Some(id));
@@ -1265,11 +1234,8 @@ fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
     let shot = shots().remove(2);
     check.look(&shot);
-    let id = check.app.world_mut().spawn(VoxletFarGroup {
-        switch_scale: f32::INFINITY,
-        ..VoxletFarGroup::new(PITCH)
-    });
-    let id = id.id();
+    let settings = far_group(PITCH, f32::INFINITY);
+    let id = check.app.world_mut().spawn(settings).id();
 
     // Expected RGB values normalized by the brightest channel.
     let cases = [
@@ -1344,11 +1310,8 @@ fn temporal(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let place = around([(Mat4::IDENTITY, bounds)]);
     let shot = shots().remove(2);
     check.look(&shot);
-    let id = check.app.world_mut().spawn(VoxletFarGroup {
-        switch_scale: f32::INFINITY,
-        ..VoxletFarGroup::new(PITCH)
-    });
-    let id = id.id();
+    let settings = far_group(PITCH, f32::INFINITY);
+    let id = check.app.world_mut().spawn(settings).id();
     let models = spawn(check, &asset, &pose, &SEEDS, Some(id));
     settle(check)?;
     let mesh = view(check, &shot)?;

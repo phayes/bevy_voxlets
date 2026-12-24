@@ -6,6 +6,7 @@ use bevy::{
     prelude::*,
     render::RenderApp,
 };
+use lodlets::Material as Surface;
 use std::{
     any::TypeId,
     collections::{BTreeMap, HashMap, HashSet},
@@ -13,7 +14,6 @@ use std::{
     marker::PhantomData,
     sync::Arc,
 };
-use voxlets_model::Material as Surface;
 use wgpu as w;
 
 mod looks;

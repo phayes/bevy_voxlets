@@ -10,13 +10,14 @@ use bevy::{
     },
 };
 use bevy_voxlets::{GatheredFields, Voxlet, VoxletAsset, VoxletFields};
-use std::collections::{HashMap, hash_map::Entry};
-use voxlets::encoding::Profile;
-use voxlets_far::{
+use lodlets::far::{
     Mesh, Quality, Renderer, Resident, Target, Tile, View,
     bounds::{self, Shape},
+    capture,
     paint::{Fit, Painter, Painting, Reservation, Settings},
 };
+use std::collections::{HashMap, hash_map::Entry};
+use voxlets::encoding::Profile;
 use wgpu::{self as w, util::DeviceExt};
 
 pub const PITCH: f32 = 2. / 3.;
@@ -487,8 +488,8 @@ impl Baker {
     pub fn trim(&self) {
         self.painter.trim();
     }
-    pub fn reference(&self, d: &w::Device) -> voxlets_far::capture::Reference {
-        voxlets_far::capture::Reference::new(
+    pub fn reference(&self, d: &w::Device) -> capture::Reference {
+        capture::Reference::new(
             d,
             &self.instances,
             &self.blocks,

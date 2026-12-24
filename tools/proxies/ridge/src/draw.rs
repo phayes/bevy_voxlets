@@ -23,8 +23,9 @@ use bevy::{
     },
 };
 use bevy_voxlets::ProxyHandoff;
+use lodlets::far::Mesh;
 use std::sync::Arc;
-use voxlets_far::{DEFERRED_DRAW, Mesh};
+use voxlets_shaders::DEFERRED_DRAW;
 use wgpu::{self as w, util::DeviceExt};
 
 /// Byte stride between padded mask rows in the uniform buffer.

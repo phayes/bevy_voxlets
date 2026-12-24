@@ -312,7 +312,7 @@ runs.
 
 ```rust
 use bevy::prelude::*;
-use bevy_voxlets::{LodQuality, ViewQuality};
+use bevy_voxlets::{CameraQuality, LodQuality, ViewQuality};
 
 fn lower(mut quality: ResMut<LodQuality>) {
     *quality = LodQuality::MEDIUM;
@@ -323,14 +323,14 @@ fn lower(mut quality: ResMut<LodQuality>) {
 struct MapCamera;
 
 fn simplify_map(mut commands: Commands, map: Single<Entity, With<MapCamera>>) {
-    commands.entity(*map).insert(ViewQuality::LOW);
+    commands.entity(*map).insert(CameraQuality(ViewQuality::LOW));
 }
 ```
 
 `HIGH` is the default. `MEDIUM` and `LOW` change to voxels and far meshes sooner, draw larger
 voxels and fewer triangles, and simplify shadows more. You can also change single values.
 
-- **`view`** applies in the next frame. A camera with its own `ViewQuality` uses that instead.
+- **`view`** applies in the next frame. A camera with a `CameraQuality` uses that instead.
 - **`far`** sets the size of the cells in far meshes, which all cameras share. After a change,
   new meshes are made in the background, and the old ones stay until then. If there isn't
   enough memory for finer ones, some of the old ones stay longer.

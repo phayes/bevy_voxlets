@@ -10,8 +10,8 @@ use bevy::{
     prelude::*,
     render::renderer::{RenderDevice, RenderQueue},
 };
+use lodlets::far::{Mesh, View, capture::Capture};
 use std::{fs, io::Write, path::Path};
-use voxlets_far::{Mesh, View, capture::Capture};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 256;

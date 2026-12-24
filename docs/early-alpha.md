@@ -127,7 +127,7 @@ for approximate substitutions. The default tolerance is zero.
   The separate [height and thickness experiment](wooded-ridge.md#mesh-only-verification)
   has already been removed.
 - **[Far mesh preview](https://github.com/phayes/bevy_voxlets/issues/12).**
-  The GPU baker lives in `crates/voxlets_far`. The `far-mesh` feature
+  The GPU baker lives in `crates/lodlets/src/far.rs`. The `far-mesh` feature
   provides camera ownership only. Before including this path, separate client
   group management from the demo and test
   invalidation, cancellation, eviction and fallback during progressive

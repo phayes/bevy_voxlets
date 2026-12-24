@@ -10,8 +10,8 @@ publish = false
 [dependencies]
 pollster = "0.4"
 png = "0.18"
+lodlets = { path = "../../crates/lodlets" }
 voxlets = { path = "../../crates/voxlets", default-features = false }
-voxlets_far = { path = "../../crates/voxlets_far" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.34", features = ["bytemuck"] }

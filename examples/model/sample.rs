@@ -1,6 +1,6 @@
 //! Build a tagged glTF example with a leafy bush and a rock.
 #[allow(dead_code)]
-#[path = "../../crates/voxlets_model/tests/glb/mod.rs"]
+#[path = "../../crates/lodlets/tests/glb/mod.rs"]
 mod glb;
 
 use bevy::{

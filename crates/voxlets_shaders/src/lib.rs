@@ -1,18 +1,4 @@
 //! WESL modules linked with a pinned Nibe revision at compile time.
-/// Checks generated triangles and groups them into surfaces by material.
-pub const GATHER: &str = include_str!(concat!(env!("OUT_DIR"), "/gather.wgsl"));
-/// Separates positions from other vertex attributes before simplifying triangles.
-pub const SPLIT: &str = include_str!(concat!(env!("OUT_DIR"), "/split.wgsl"));
-/// Counts meshlets that failed to decode or contain invalid indices.
-pub const UNPACKED: &str = include_str!(concat!(env!("OUT_DIR"), "/unpacked.wgsl"));
-/// Copies a texture at full size or filters it to the next smaller mip level.
-pub const SHRINK: &str = include_str!(concat!(env!("OUT_DIR"), "/shrink.wgsl"));
-/// Combines colour and normal maps into pixels for the voxel baker.
-pub const TEXELS: &str = include_str!(concat!(env!("OUT_DIR"), "/texels.wgsl"));
-
-/// Splits pixels between meshlets and voxels. Run `decide` once per camera before
-/// `voxlets::LEVELS`. Both use the same bindings.
-pub const SHARE: &str = include_str!(concat!(env!("OUT_DIR"), "/share.wgsl"));
 /// Draws the combined model's voxels using the list from `voxlets::LEVELS`.
 pub const MODEL: &str = include_str!(concat!(env!("OUT_DIR"), "/model.wgsl"));
 
@@ -23,9 +9,12 @@ pub const MESHLETS: &str = include_str!(concat!(env!("OUT_DIR"), "/meshlets.wgsl
 #[cfg(feature = "meshlets")]
 pub const MATERIALS: &str = include_str!(concat!(env!("OUT_DIR"), "/materials.wgsl"));
 /// Draws far meshes selected by `meshlets::PICK`. Supply 28 bytes per vertex in the layout
-/// of `voxlets_far::ColoredMesh::packed`.
+/// of `lodlets::far::ColoredMesh::packed`.
 #[cfg(feature = "meshlets")]
 pub const FAR: &str = include_str!(concat!(env!("OUT_DIR"), "/far.wgsl"));
+/// Draws a far mesh before simplification in Bevy's deferred prepass.
+#[cfg(feature = "meshlets")]
+pub const DEFERRED_DRAW: &str = include_str!(concat!(env!("OUT_DIR"), "/proxy_deferred.wgsl"));
 
 #[test]
 fn shaders_validate() {
@@ -36,12 +25,8 @@ fn shaders_validate() {
         MATERIALS,
         #[cfg(feature = "meshlets")]
         FAR,
-        GATHER,
-        SHRINK,
-        TEXELS,
-        SPLIT,
-        UNPACKED,
-        SHARE,
+        #[cfg(feature = "meshlets")]
+        DEFERRED_DRAW,
         MODEL,
         BIN,
         MASKS,

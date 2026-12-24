@@ -3,12 +3,7 @@
 //! This relies on details of Bevy's renderer: its pipelines for the prepass, the order of its
 //! bind groups and the layout of its table of drawn objects. Recheck them after each update.
 use super::{FADING, FadingMaterials, MaterialSet, Own, Picture, VERTEX, title};
-use crate::meshlets::{
-    Models, Scene, State,
-    draw::{self, Pass, Pipelines},
-    meshes::DrawMesh,
-    model::{DrawModel, sampler},
-};
+use crate::meshlets::{Models, Scene, State};
 use anyhow::{Result, anyhow, ensure};
 use bevy::{
     asset::{RenderAssetUsages, UntypedAssetId},
@@ -38,6 +33,11 @@ use bevy::{
         texture::GpuImage,
     },
     shader::{ShaderCacheError, ShaderDefVal, ShaderRef},
+};
+use lodlets::draw::{DrawModel, sampler};
+use meshlets::{
+    draw::{self, Pass, Pipelines},
+    meshes::DrawMesh,
 };
 use std::{
     any::TypeId,
@@ -213,7 +213,7 @@ fn prepare(
     models.looks = vec![Status::Waiting; scene.sets.len()];
     materials.share(models, scene, &mut images, device.wgpu_device());
     let shared = models.shared.clone();
-    let (Some(pipelines), Some(prepass)) = (shared.pipelines.get(), prepass) else {
+    let (Some(pipelines), Some(prepass)) = (shared.loader.pipelines(), prepass) else {
         return;
     };
     materials.standard.get_or_insert_with(|| {

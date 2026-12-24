@@ -62,7 +62,7 @@ counters and draw publication on the GPU. CPU readback is for diagnostics.
 
 ## Why change the current bake?
 
-[The existing chart kernel](../crates/voxlets_far/shaders/proxy_bake.wesl)
+[The existing chart kernel](../crates/lodlets/shaders/proxy_bake.wesl)
 assigns one square of texels to each exposed support face. Its rays follow
 the face's grid axis until the first gap in the occupied run. The net
 moves the corners away from the grid. Two adjacent triangles that now
@@ -252,7 +252,7 @@ transfer the rear sheet's colour to the front.
 For real tiles, try a small bounded list of sorted mesh crossings per
 sample. Pair consistent entries and exits, and assign the source segments
 to disjoint intervals. Paint each interval onto its entry surface for
-that viewing direction. The [display shader](../crates/voxlets_far/shaders/proxy_draw.wesl)
+that viewing direction. The [display shader](../crates/lodlets/shaders/proxy_draw.wesl)
 already uses front-facing entries to avoid charging exits a second time.
 
 - **One interval.** A whole-line accumulation is usable if all relevant
@@ -349,7 +349,7 @@ Normalize every direction. Use matched image bases on reversal, including
 any required pixel reflection. Seven line projections do not guarantee
 that fourteen full material or visibility passes cost the same as seven.
 
-A possible extension to the existing [job stages](../crates/voxlets_far/src/lib.rs)
+A possible extension to the existing [job stages](../crates/lodlets/src/far.rs)
 is to keep the grid preview or previous generation available while
 building the following data.
 

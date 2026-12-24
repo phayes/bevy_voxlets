@@ -8,9 +8,10 @@ publish = false
 [features]
 cut-study = []
 # Enable meshlet selection and drawing with Pecania.
-meshlets = ["dep:meshlets", "dep:pecania"]
+meshlets = ["dep:lodlets", "dep:meshlets", "dep:pecania"]
 
 [build-dependencies]
+lodlets = { workspace = true, optional = true }
 lodlets_core.workspace = true
 meshlets = { workspace = true, optional = true }
 pecania = { workspace = true, optional = true }

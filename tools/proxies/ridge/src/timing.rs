@@ -15,6 +15,7 @@ use bevy::{
         renderer::{RenderAdapter, RenderDevice, RenderQueue},
     },
 };
+use lodlets::far::{BakeProbe, Mesh};
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
@@ -22,7 +23,6 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use voxlets_far::{BakeProbe, Mesh};
 use wgpu::{self as w, BufferUsages as U};
 
 const WIDTH: u32 = 1600;

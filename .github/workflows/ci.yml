@@ -28,6 +28,8 @@ jobs:
         run: cargo check --locked -p bevy_voxlets --lib --no-default-features
       - name: Check the documented demo without downloaded assets
         run: cargo check --locked --features bake --example handoff
+      - name: Check that the libraries don't depend on Bevy
+        run: python3 tools/ci/libraries.py
       - name: Check formatting and lint all targets
         run: |
           cargo fmt --all -- --check
