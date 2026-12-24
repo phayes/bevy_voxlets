@@ -2,6 +2,7 @@
 use super::{
     Shared, ViewQuality,
     atlas::{Atlas, Mesh, Stored, TRIANGLES},
+    gpu::{self, GpuError, guarded},
     ids::GroupId,
     model::DrawModel,
     plan::{ALL, Fade, Gauge, Lens, Object, Section, View, chunks, stretch},
@@ -15,7 +16,6 @@ use pecania::workgroup::{
     MeshletLodOptions, MeshletOptions,
     gpu::{MeshletInput, MeshletLodInput, Runtime, VertexAttributes},
 };
-use pollster::block_on;
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -1190,32 +1190,6 @@ fn submit(queue: &w::Queue, encoder: w::CommandEncoder) -> Result<()> {
     Ok(())
 }
 
-/// Return validation, memory and internal GPU errors through `Result`.
-pub(super) fn guarded<T>(device: &w::Device, run: impl FnOnce() -> Result<T>) -> Result<T> {
-    use w::ErrorFilter::{Internal, OutOfMemory, Validation};
-    let scopes = [Validation, OutOfMemory, Internal].map(|kind| device.push_error_scope(kind));
-    let result = run();
-    // Pop GPU error scopes in reverse order.
-    let errors = scopes.into_iter().rev();
-    let errors: Vec<_> = errors.filter_map(|scope| block_on(scope.pop())).collect();
-    match errors.first() {
-        Some(error) => Err(GpuError(error.to_string()).into()),
-        None => result,
-    }
-}
-
-/// A potentially temporary failure reported by the GPU or driver.
-#[derive(Debug)]
-struct GpuError(String);
-
-impl std::fmt::Display for GpuError {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for GpuError {}
-
 /// Coarsest voxel levels and placements for one far mesh bake.
 struct Input {
     /// Number of part placements, including repeated copies.
@@ -1289,7 +1263,7 @@ impl Input {
             size_of_val(&*levels) as u64,
         ];
         for bytes in sizes {
-            let fits = super::draw::check(device, bytes);
+            let fits = gpu::check(device, bytes);
             fits.context("use smaller groups")?;
         }
         let bytes = sizes.iter().sum();

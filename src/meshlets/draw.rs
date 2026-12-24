@@ -1,16 +1,16 @@
 //! Select and draw meshlets for a camera and its shadow maps, then recheck hidden meshlets.
 use super::{
+    gpu::{Formats, Growing, PREVIOUS, READ, VIEW, WRITE, buffer_entry, check, range, whole},
     hidden,
     materials::{MESH_FLAGS, Pass},
     model::{Batch, DrawModel, MATERIAL, NEW_DEPTH, PAINTED, SKIP_HIDDEN, TWO_SIDED},
     plan::{Item, Lengths, Pair, Plan},
-    voxels::{self, binding_limit},
+    voxels,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, UVec4};
 use std::{
-    num::NonZeroU64,
     ops::Range,
     sync::{Arc, OnceLock},
 };
@@ -28,24 +28,6 @@ const STEP: u64 = 16;
 pub(super) const ENTRIES: Lengths = [336, 8, 8];
 /// Bytes per row in Bevy's table of drawn objects.
 const TABLE_ROW: u64 = 176;
-/// Bytes to bind of a view's data for this frame and the last. Shaders read `View` and
-/// `Previous` in `bevy.wesl` from them.
-pub(super) const VIEW: u64 = 512;
-pub(super) const PREVIOUS: u64 = 192;
-
-/// Formats of the images that a camera draws to. Shadow maps use the same depth format.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Formats {
-    /// Normals, motion vectors, surface properties and lighting pass.
-    pub colors: [w::TextureFormat; 4],
-    pub depth: w::TextureFormat,
-}
-
-impl Formats {
-    pub fn targets(&self) -> [Option<w::ColorTargetState>; 4] {
-        self.colors.map(|format| Some(format.into()))
-    }
-}
 
 /// Mesh properties that select a drawing pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,27 +97,6 @@ pub(super) struct Pipelines {
     pub voxels: voxels::Pipelines,
     pub hidden: hidden::Pipelines,
 }
-
-pub(super) fn buffer_entry(
-    binding: u32,
-    visibility: w::ShaderStages,
-    ty: w::BufferBindingType,
-    offset: Option<u64>,
-) -> w::BindGroupLayoutEntry {
-    w::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: w::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: offset.is_some(),
-            min_binding_size: offset.and_then(NonZeroU64::new),
-        },
-        count: None,
-    }
-}
-
-pub(super) const READ: w::BufferBindingType = w::BufferBindingType::Storage { read_only: true };
-pub(super) const WRITE: w::BufferBindingType = w::BufferBindingType::Storage { read_only: false };
 
 impl Pipelines {
     pub fn new(device: &w::Device, formats: Formats) -> Self {
@@ -376,45 +337,6 @@ impl Pipelines {
                 cache: None,
             })
         })
-    }
-}
-
-/// Returns the largest buffer that a shader can use, or an error if `bytes` is more.
-pub(super) fn check(device: &w::Device, bytes: u64) -> Result<u64> {
-    let most = binding_limit(device);
-    ensure!(
-        bytes <= most,
-        "a list of what to draw needs {bytes} bytes, but this device allows {most}"
-    );
-    Ok(most)
-}
-
-/// A buffer that is replaced by a larger one when it's too small.
-#[derive(Default)]
-pub(super) struct Growing(Option<w::Buffer>);
-
-impl Growing {
-    /// Allocated bytes, or zero before the first allocation.
-    pub fn size(&self) -> u64 {
-        self.0.as_ref().map_or(0, w::Buffer::size)
-    }
-
-    /// Reuses or replaces the buffer to fit at least `bytes`. Keep `usage` the same
-    /// across calls. Returns an error if the requested size exceeds the binding limit.
-    pub fn fit(&mut self, device: &w::Device, bytes: u64, usage: U) -> Result<w::Buffer> {
-        if let Some(buffer) = self.0.as_ref().filter(|b| b.size() >= bytes) {
-            return Ok(buffer.clone());
-        }
-        // Round up to a power of two only if the whole buffer can still be bound.
-        let most = check(device, bytes)?;
-        let size = bytes.max(256).next_power_of_two();
-        let buffer = device.create_buffer(&w::BufferDescriptor {
-            label: Some("Voxlets meshlet lists"),
-            size: if size > most { bytes } else { size },
-            usage: usage | U::STORAGE,
-            mapped_at_creation: false,
-        });
-        Ok(self.0.insert(buffer).clone())
     }
 }
 
@@ -922,23 +844,6 @@ pub(super) fn begin<'e>(
 
 fn offset(batch: usize) -> u32 {
     (batch * size_of::<Batch>()) as u32
-}
-
-/// Binds a whole buffer to a number.
-pub(super) fn whole<'a>(&(binding, buffer): &(u32, &'a w::Buffer)) -> w::BindGroupEntry<'a> {
-    w::BindGroupEntry {
-        binding,
-        resource: buffer.as_entire_binding(),
-    }
-}
-
-/// Binds the first `size` bytes of a buffer, for use with a dynamic offset.
-pub(super) fn range(buffer: &w::Buffer, size: u64) -> w::BindingResource<'_> {
-    w::BindingResource::Buffer(w::BufferBinding {
-        buffer,
-        offset: 0,
-        size: NonZeroU64::new(size),
-    })
 }
 
 /// Binds Bevy's uniforms for the camera's current and last view.

@@ -1,9 +1,8 @@
 //! Share GPU buffers across far meshes so they can draw together in one call.
 use super::{
     draw::Pipelines,
-    far::guarded,
+    gpu::{binding_limit, guarded},
     model::{DrawModel, MeshBuffers},
-    voxels::binding_limit,
 };
 use anyhow::{Context, Result, ensure};
 use bytemuck::Pod;

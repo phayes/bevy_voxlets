@@ -1,8 +1,9 @@
 //! Prepare mesh placements, bounds and GPU bindings for drawing a model.
 use super::{
-    draw::{ENTRIES, Kind, Pipelines, whole},
+    draw::{ENTRIES, Kind, Pipelines},
+    gpu::{binding_limit, whole},
     plan::{Section, chunks},
-    voxels::{ModelVoxels, Reserved, binding_limit},
+    voxels::{ModelVoxels, Reserved},
 };
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};

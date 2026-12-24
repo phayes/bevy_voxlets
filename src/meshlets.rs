@@ -44,6 +44,7 @@ use wgpu as w;
 mod atlas;
 mod draw;
 mod far;
+mod gpu;
 mod hidden;
 mod ids;
 mod materials;
@@ -53,9 +54,10 @@ mod quality;
 mod shadow;
 mod voxels;
 
-use draw::{ENTRIES, Formats, Frame, Lists, Pipelines, Pose, Report, Uploads};
+use draw::{ENTRIES, Frame, Lists, Pipelines, Pose, Report, Uploads};
 use far::{Groups, Member};
 pub use far::{VoxletFarGroup, VoxletFarMember};
+use gpu::{Formats, binding_limit};
 use hidden::Pyramid;
 use ids::{GroupId, ObjectId, ViewId};
 use materials::{Choices, Looks, Made, MaterialSet, Status};
@@ -611,7 +613,7 @@ impl Shared {
                     }
                 });
                 let sizes: Vec<_> = sizes.collect();
-                let most = voxels::binding_limit(device);
+                let most = binding_limit(device);
                 let room = self.memory.reserve(&sizes, voxel_bytes, most);
                 let left_out: usize = room.skip.iter().sum();
                 if left_out > 0 {
@@ -984,7 +986,7 @@ fn draw_models(
     let ids: Vec<_> = ids.map(|v| view_id(&v.retained_view_entity)).collect();
 
     let device = device.wgpu_device();
-    let most = scene.settings.list_bytes.min(voxels::binding_limit(device));
+    let most = scene.settings.list_bytes.min(binding_limit(device));
     let others = models.uploads.iter().filter(|(other, _)| **other != id);
     let stored = others.map(|(_, uploads)| uploads.shadows.bytes()).sum();
     let uploads = models.uploads.entry(id).or_default();

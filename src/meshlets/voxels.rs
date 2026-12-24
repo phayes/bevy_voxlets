@@ -1,6 +1,9 @@
 //! Split each part's samples between meshlets and voxels, then draw the chosen voxel levels.
 use super::{
-    draw::{Formats, Growing, PREVIOUS, READ, VIEW, WRITE, buffer_entry, check, range, whole},
+    gpu::{
+        Formats, Growing, PREVIOUS, READ, VIEW, WRITE, binding_limit, buffer_entry, check, range,
+        whole,
+    },
     ids::{ObjectId, ViewId},
     model::{DrawModel, SURFACE},
     plan::{ALL, Lens, View},
@@ -325,14 +328,6 @@ impl ModelVoxels {
             })
         })
     }
-}
-
-/// Maximum bytes a shader can read through one storage buffer binding.
-pub(super) fn binding_limit(device: &w::Device) -> u64 {
-    let limits = device.limits();
-    limits
-        .max_storage_buffer_binding_size
-        .min(limits.max_buffer_size)
 }
 
 /// A model placed in the world.
