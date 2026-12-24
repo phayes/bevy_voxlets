@@ -1,8 +1,7 @@
-//! Draws combined models, which are triangles nearby and voxels further away.
+//! Draws a combined model as meshlets up close and voxels further away for parts with both.
 //!
-//! Without a file, this makes a small tagged model of a bush and a rock and bakes it. With
-//! `--grow`, a compute shader makes a tree instead, which is baked and drawn without ever
-//! leaving the GPU.
+//! Run without arguments to bake a tagged bush and rock, or pass `--grow` to generate
+//! a tree with a compute shader. The tree's triangles stay on the GPU throughout.
 //!
 //! ```sh
 //! cargo run --release --features models --example model
@@ -56,41 +55,39 @@ const QUALITY: [(&str, LodQuality); 3] = [
 
 #[derive(Parser, Resource, Clone)]
 struct Args {
-    /// A `.voxmodel` file. Without one, this makes a small model of its own.
+    /// Load a baked `.voxmodel` file. The default example bakes a bush and a rock.
     model: Option<PathBuf>,
-    /// Make a tree on the GPU, then bake and draw it without copying it to the CPU.
+    /// Generate, bake and draw a tree while keeping its triangles on the GPU.
     #[arg(long, conflicts_with = "model")]
     grow: bool,
-    /// Save the small model to this directory as bush.glb, with its settings, and stop. Then
-    /// try `voxlets bake` on it.
+    /// Write bush.glb and bush.bake.yaml to this directory and exit without drawing.
     #[arg(long, value_name = "DIRECTORY", conflicts_with_all = ["model", "grow"])]
     save: Option<PathBuf>,
     /// Show meshlets in orange, voxels in blue and far meshes in pink.
     #[arg(long)]
     show: bool,
-    /// Copies to place along each side of a square.
+    /// Number of copies per side of the square grid. Use 4 for 16 models.
     #[arg(long, default_value_t = 1)]
     copies: u32,
-    /// How much detail to draw: high, medium or low.
+    /// Choose high, medium or low detail.
     #[arg(long, default_value = "high", value_parser = QUALITY.map(|(name, _)| name))]
     quality: String,
-    /// How to draw parts that have both meshlets and voxels: auto, meshlets or voxels.
+    /// For parts with both, switch by distance (auto) or force meshlets or voxels.
     #[arg(long, default_value = "auto", value_parser = ["auto", "meshlets", "voxels"])]
     mode: String,
-    /// Skip meshlets that other things hide.
+    /// Skip meshlets hidden behind other surfaces.
     #[arg(long)]
     skip_hidden: bool,
-    /// Draw the voxels of nearby copies as one mesh when they are far away. This is the width
-    /// of the mesh's cells, in the model's units.
+    /// Combine nearby copies' voxels into a far mesh. Pass its cell width in world units.
     #[arg(long)]
     far: Option<f32>,
-    /// Copies along each side of the squares that share a far mesh.
+    /// Maximum copies per side of each square group sharing a far mesh. Must be at least 1.
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..))]
     block: u32,
-    /// Save images to this directory and print GPU times, without opening a window.
+    /// Save PNG images in this directory and print GPU times without opening a window.
     #[arg(long)]
     capture: Option<PathBuf>,
-    /// Distances to capture from, as multiples of the model's height.
+    /// Comma-separated capture distances in multiples of the model's longest dimension.
     #[arg(long, value_delimiter = ',', default_values_t = [0.3, 1.5, 6., 24.])]
     distances: Vec<f32>,
 }
@@ -102,7 +99,7 @@ impl Args {
     }
 }
 
-/// The box around the model.
+/// Minimum and maximum corners enclosing all model parts.
 #[derive(Resource, Clone, Copy)]
 struct Bounds(Vec3, Vec3);
 
@@ -115,7 +112,8 @@ impl Bounds {
         })
     }
 
-    /// Looks at the model from this many heights away.
+    /// Aim at the centre from `distance` times the longest dimension plus half the
+    /// larger horizontal extent.
     fn view(self, distance: f32) -> Transform {
         let size = self.1 - self.0;
         let center = 0.5 * (self.0 + self.1);
@@ -143,7 +141,7 @@ fn main() -> Result<()> {
         .add_systems(Startup, start)
         .add_systems(Update, arrive.run_if(resource_exists::<Baking>));
     if let Some(dir) = &args.capture {
-        // Make every far mesh, however many there are.
+        // Remove the far mesh memory budget for captures.
         app.insert_resource(VoxletModelSettings {
             far_bytes: u64::MAX,
             ..default()
@@ -159,12 +157,12 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// A model that is being loaded or baked.
+/// Background thread loading or baking the model.
 #[derive(Resource)]
 struct Baking(Option<JoinHandle<Result<(VoxletModelAsset, Bounds)>>>);
 
 impl Drop for Baking {
-    /// Waits for the thread when the app closes, because it is still using the GPU.
+    /// Wait for the worker to finish using the GPU before the app shuts down.
     fn drop(&mut self) {
         if let Some(thread) = self.0.take() {
             _ = thread.join();
@@ -172,8 +170,7 @@ impl Drop for Baking {
     }
 }
 
-/// Loads or bakes the model on its own thread. Baking waits for the GPU many times, so doing it
-/// here would freeze the app.
+/// Load or bake on a worker thread so waits for the GPU don't freeze the app.
 fn start(
     mut commands: Commands,
     args: Res<Args>,
@@ -217,7 +214,7 @@ fn make(
     Ok((model.into(), bounds))
 }
 
-/// Draws the model once it is ready.
+/// Spawn the finished model or exit with an error if loading or baking failed.
 fn arrive(world: &mut World) {
     let mut baking = world.resource_mut::<Baking>();
     let Some(thread) = baking.0.take_if(|thread| thread.is_finished()) else {
@@ -307,7 +304,7 @@ fn spawn(world: &mut World, model: VoxletModelAsset, bounds: Bounds) {
         bounds.view(1.5),
     ));
 
-    // Images don't need the help text.
+    // Keep the controls overlay out of captured images.
     if args.capture.is_none() {
         world.spawn((
             Text::new(
@@ -393,9 +390,9 @@ fn capture(mut app: App, args: &Args, dir: &Path) -> Result<()> {
     while !app.world().contains_resource::<Bounds>() {
         app.update();
         ensure!(app.should_exit().is_none(), "the model couldn't be made");
-        // The first bake can take minutes on some drivers, because it compiles the shaders.
+        // Allow several minutes for shader compilation on the first bake.
         if start.elapsed() > Duration::from_secs(300) {
-            // Don't wait for the thread, because it may never finish.
+            // Detach the worker so shutdown cannot block on a stalled bake.
             app.world_mut().resource_mut::<Baking>().0 = None;
             bail!("making the model took too long");
         }
@@ -449,13 +446,13 @@ fn capture(mut app: App, args: &Args, dir: &Path) -> Result<()> {
         world
             .entity_mut(camera)
             .insert(TemporalAntiAliasing::default());
-        // Far meshes are made once a camera needs them.
+        // Moving the camera can trigger new far meshes. Wait for them before measuring.
         let start = Instant::now();
         app.update();
         app.update();
         while stats(&app).far_waiting > 0 {
             app.update();
-            // Wait for each frame, or frames would pile up faster than the GPU draws them.
+            // Wait for each frame to keep queued work from building up.
             timer.time(device, period)?;
             ensure!(
                 start.elapsed() < Duration::from_secs(120),
@@ -477,7 +474,7 @@ fn capture(mut app: App, args: &Args, dir: &Path) -> Result<()> {
         }
         times.sort_by(f64::total_cmp);
         println!(
-            "{distance} heights away: {:.2} ms, {:?}",
+            "{distance} sizes away: {:.2} ms, {:?}",
             times[times.len() / 2],
             stats(&app)
         );

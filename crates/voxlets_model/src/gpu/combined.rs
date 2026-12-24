@@ -1,4 +1,4 @@
-//! Bakes meshlets and voxels together, saves them and loads them again.
+//! Bake combined models on the GPU and transfer them to and from saved model files.
 use super::*;
 use crate::{Image, ModelConfig, ModelLayout, ModelPlan, gpu::file::FileLod};
 use pecania::workgroup::gpu::{EncodedMeshlets, MeshletLists, MeshletLod};
@@ -7,22 +7,21 @@ use voxlets_bake::{GpuBaker, GpuVoxels, Settings};
 /// Meshlets for one surface, at every level of detail.
 #[derive(Clone, Debug)]
 pub struct GpuLod {
-    /// Tightly packed [`Vertex`] values. Meshlets refer to these.
+    /// Tightly packed [`Vertex`] values indexed by the meshlets.
     pub vertices: w::Buffer,
     pub vertex_count: u32,
-    /// To draw these, use the groups in [`GpuTables`] instead of the groups and nodes here.
-    /// The errors here don't allow for lost surface area.
+    /// Use [`GpuTables`] to select meshlets for drawing. The groups and nodes here ignore
+    /// the minimum surface area each part must keep.
     pub meshlets: Arc<MeshletLod>,
 }
 
-/// The tables for choosing which meshlets to draw. They never pick triangles that keep less
-/// of the surface than the settings allow.
+/// Selects meshlets for drawing while enforcing the part's `keep_area` setting.
 #[derive(Clone, Debug)]
 pub struct GpuTables {
     /// One [`MeshletGroup`](pecania::workgroup::MeshletGroup) per group.
     pub groups: w::Buffer,
-    /// The number of each group, starting with the one with the largest error. A view needs
-    /// to test only the first [`MeshletLimits::groups`].
+    /// Group indices in decreasing order of simplification error. Test only the first
+    /// [`MeshletLimits::groups`] entries for the view's error limit.
     pub order: w::Buffer,
     pub limits: Arc<MeshletLimits>,
 }
@@ -30,20 +29,19 @@ pub struct GpuTables {
 /// A combined model in GPU buffers, ready to draw.
 #[derive(Clone, Debug)]
 pub struct GpuModel {
-    /// The parts and where they go. Its numbers refer to the lists below.
+    /// Parts, placements and indices into this model's lists.
     pub layout: ModelLayout,
     /// In the order of [`ModelLayout::lods`].
     pub lods: Vec<GpuLod>,
     /// In the order of [`ModelLayout::meshes`].
     pub tables: Vec<GpuTables>,
-    /// Voxels for each part that uses them, in model space.
+    /// Model-space voxels in part order. `None` if the part has no loaded voxel levels.
     pub voxels: Vec<Option<GpuVoxels>>,
-    /// The textures that meshlets use, in the positions that materials refer to.
+    /// Texture views indexed by material texture slots. Unused slots contain `None`.
     pub textures: Vec<Option<w::TextureView>>,
 }
 
-/// Bakes, saves and loads combined models. Create one and reuse it, because it compiles
-/// shaders.
+/// Bakes and uploads combined models. Reuse the baker to avoid recompiling shaders.
 #[derive(Clone)]
 pub struct ModelBaker {
     importer: Importer,
@@ -62,7 +60,7 @@ impl ModelBaker {
         })
     }
 
-    /// Prepares models for this baker.
+    /// Use this importer to prepare the source for [`Self::bake`].
     pub fn importer(&self) -> &Importer {
         &self.importer
     }
@@ -72,9 +70,9 @@ impl ModelBaker {
         self.voxels.uses_ray_tracing()
     }
 
-    /// Builds the meshlets and voxels that the plan asks for. The plan must come from the
-    /// same settings and from the scene in `source`, which must come from
-    /// [`ModelBaker::importer`].
+    /// Builds the meshlets and voxels specified by `plan`. Prepare `source` with this
+    /// baker's [`Self::importer`] and create the plan from `source.scene` and `config`.
+    /// Invalid settings, an invalid layout or a failed GPU bake return an error.
     ///
     /// This waits for the GPU many times. Inside an app, call it on a background thread.
     pub fn bake(
@@ -123,12 +121,12 @@ impl ModelBaker {
         })
     }
 
-    /// Compresses the meshlets and copies everything back to the CPU to save it.
-    /// `fingerprint` identifies the model and settings.
+    /// Copies the model to the CPU for saving, with compressed meshlets and 8-bit
+    /// texture channels. Pass a `fingerprint` identifying both the model and its settings.
     ///
     /// This waits for the GPU. Call it on a background thread if an app is drawing.
     ///
-    /// Textures become ordinary images with 8 bits per channel.
+    /// Returns an error if images exceed file limits or GPU conversion or readback fails.
     pub fn read(&self, model: &GpuModel, fingerprint: [u8; 16]) -> Result<ModelFile> {
         let shared = &self.importer.0;
         let device = &shared.device;
@@ -256,7 +254,7 @@ impl ModelBaker {
         let report = Readback::record(device, &mut encoder, &damaged);
         let submission = shared.submit(encoder)?;
 
-        // Upload only the images that exist, then put them back in their places.
+        // Preserve empty slots so material texture indices stay valid.
         let images = file.images().iter().flatten();
         let mut views = shared.shrink.upload(shared, images)?.into_iter();
         let textures = file.images().iter();
@@ -282,7 +280,7 @@ impl ModelBaker {
     }
 }
 
-/// A saved model on its way to the GPU. Dropping it cancels the work.
+/// A saved model being uploaded to the GPU. Dropping this discards the pending result.
 pub struct ModelUpload {
     device: w::Device,
     /// The commands that unpack the meshlets.
@@ -293,17 +291,16 @@ pub struct ModelUpload {
 }
 
 impl ModelUpload {
-    /// Returns the model before it is ready, for work such as creating bind groups. Don't
-    /// draw it until [`ModelUpload::advance`] has returned it, because its meshlets may
-    /// still be missing or damaged. `None` once it has been returned.
+    /// Borrow the pending model to prepare bind groups. Meshlets may be missing or damaged,
+    /// so wait for [`Self::advance`] or [`Self::finish`] to return the model before drawing.
+    /// Returns `None` after the model is taken or rejected for damaged meshlets.
     pub fn model(&self) -> Option<&GpuModel> {
         self.model.as_ref()
     }
 
-    /// Continues without waiting for the GPU. Returns `None` until the model is ready, then
-    /// the model once.
+    /// Polls without waiting. Returns `None` while loading and `Some(model)` once ready.
     ///
-    /// Returns an error if the meshlets are damaged.
+    /// Returns an error for damaged meshlets, GPU failures or calls after completion.
     pub fn advance(&mut self) -> Result<Option<GpuModel>> {
         ensure!(
             self.model.is_some(),
@@ -318,7 +315,8 @@ impl ModelUpload {
         Ok(model)
     }
 
-    /// Waits for the model. Call this on a background thread if an app is drawing.
+    /// Waits for the model and reports the same errors as [`Self::advance`].
+    /// Call this on a background thread while drawing.
     pub fn finish(mut self) -> Result<GpuModel> {
         loop {
             if let Some(model) = self.advance()? {
@@ -330,8 +328,7 @@ impl ModelUpload {
 }
 
 impl Shared {
-    /// Uploads a table. An empty one still gets a row, because the GPU can't bind an empty
-    /// buffer.
+    /// Reserves at least one row on upload because a GPU binding cannot be empty.
     fn table<T: Pod>(&self, rows: &[T]) -> Result<w::Buffer> {
         let buffer = self.output((rows.len().max(1) * size_of::<T>()) as u64)?;
         self.queue
@@ -353,7 +350,7 @@ impl Shared {
         meshes.collect()
     }
 
-    /// Records unpacking meshlets and adding the number of broken ones to `damaged`.
+    /// Records commands to decode meshlets and add the number that fail validation to `damaged`.
     fn unpack(
         &self,
         encoder: &mut w::CommandEncoder,
@@ -400,7 +397,7 @@ impl Shared {
 }
 
 impl Image {
-    /// Removes the opacity.
+    /// Sets every pixel's alpha to 255 (fully opaque).
     fn make_opaque(&mut self) {
         let opacity = self.rgba.iter_mut().skip(3).step_by(4);
         opacity.for_each(|a| *a = 255);

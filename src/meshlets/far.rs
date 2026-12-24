@@ -1,4 +1,4 @@
-//! Draws the voxels of many models as one mesh when they are far away.
+//! Groups nearby models so their distant voxels can share one far mesh.
 use super::{
     Shared, ViewQuality,
     atlas::{Atlas, Mesh, Stored, TRIANGLES},
@@ -35,14 +35,12 @@ use voxlets_far::{
 use voxlets_model::{MeshletLimits, MeshletTables};
 use wgpu::{self as w, BufferUsages as U};
 
-/// Texels along each side of a face.
+/// Texture width and height per face, in texels.
 const SIDE: u32 = 2;
-/// The share of its surface that a simpler mesh has to keep. Without this, small trees would
-/// shrink and then vanish long before the mesh fades out.
+/// Minimum fraction of surface area to retain so small features survive simplification.
 const KEEP_AREA: f32 = 0.95;
-/// How much a change of one in each of a vertex's values matters when making the mesh
-/// simpler, compared with moving the surface by its own size: colours, then coverage, then
-/// normals.
+/// Simplification weights for colour, coverage and normals, in that order. Each weight
+/// compares a unit change in the attribute to moving the surface by its own size.
 const WEIGHTS: [f32; VALUES] = {
     let (color, covered, facing) = (0.5, 0.5, 0.25);
     [
@@ -50,67 +48,62 @@ const WEIGHTS: [f32; VALUES] = {
         facing, facing, facing, facing,
     ]
 };
-/// Sides that a mesh is painted from: three along the axes and four along the diagonals.
+/// Paint from three axis directions and four diagonals.
 const SIDES: usize = 7;
-/// The most cells in a mesh.
+/// Maximum cell count before rounding grid dimensions to multiples of four.
 const MOST_CELLS: f32 = (1 << 22) as f32;
-/// How many frames a group that keeps changing has to stay the same at most.
+/// Maximum delay in frames after repeated changes invalidate unfinished meshes.
 const MOST_PAUSE: u32 = 512;
-/// The most memory for making one mesh, not counting lists of copies and the result.
+/// Byte budget for one bake's input and temporary buffers, excluding copy lists and output.
 const SCRATCH_BYTES: u64 = 512 << 20;
-/// The most memory for those lists.
+/// Target byte budget for the lists of copies crossing each column of cells.
 const LIST_BYTES: u64 = 64 << 20;
-/// How many meshes other threads can work on at once. Each waits for the GPU more than a
-/// hundred times, usually for a whole frame, so more of them finish much sooner together.
+/// Maximum number of meshlet builds running concurrently.
 const MOST_THREADS: usize = 16;
-/// Once they need this much temporary memory together, no other one starts.
+/// Stop starting builds when their combined temporary storage reaches this many bytes.
 const WORKSPACE_BYTES: u64 = 256 << 20;
-/// How much a new mesh's share can grow in each frame.
+/// Per-frame increase in a new mesh's maximum pixel share, on a scale of zero to `ALL`.
 const EASE: u32 = 8192;
-/// How much larger than when it starts to show a mesh is made, so that it is ready in time.
+/// Start baking when cells still look this many times wider than at the start of the switch.
 const EARLY: f32 = 1.3;
 
-/// Put this on an entity to draw the voxels of nearby [`VoxletModel`](super::VoxletModel)s as
-/// one mesh when they are far away. That is much faster for many small objects, such as the
-/// trees in one part of a forest. Give each model a [`VoxletFarMember`] that names this entity.
+/// Draws the voxels of nearby models as one mesh in the distance. Put this component on
+/// a group entity and give each [`VoxletModel`](super::VoxletModel) a [`VoxletFarMember`]
+/// pointing to that entity.
 ///
-/// The mesh is made in the background, on the GPU, once a camera is almost far enough away to
-/// use it. It then takes over smoothly from the voxels, and becomes simpler with distance. Parts
-/// that are drawn only as triangles stay as they are. Shadows always come from the models.
+/// Keep groups compact, such as a small stand of trees. The whole group switches together
+/// based on the distance to the nearest point of its bounding box. As a camera approaches
+/// that distance, the GPU starts building the mesh in the background. Once ready, the mesh
+/// gradually replaces the voxels and simplifies with distance. Triangle-only parts and
+/// shadows still come from the individual models.
 ///
-/// Group things that stay where they are. If a member moves, changes or goes away, the group
-/// goes back to drawing its members until a new mesh is ready. It keeps the old mesh while a
-/// new member is added, or while the size of its cells changes.
+/// Choose stationary models. Moving, changing or removing a member makes the group draw
+/// its models separately until a replacement is ready. Adding a member or changing the
+/// cell width can leave the previous mesh visible during the rebuild.
 ///
-/// Meshes that no camera needs stay in memory until
-/// [`VoxletModelSettings::far_bytes`](super::VoxletModelSettings::far_bytes) runs short. On
-/// Windows, Direct3D 12 needs the DXC shader compiler to make them. Without it, the log says
-/// so and the models keep drawing themselves.
-///
-/// The box around a group should be small compared with the distance at which it takes over.
-/// The whole group changes at once, when the nearest corner of that box is far enough away.
+/// Unused meshes can stay in memory until space runs low. Set the budget with
+/// [`VoxletModelSettings::far_bytes`](super::VoxletModelSettings::far_bytes).
+/// Direct3D 12 requires the DXC shader compiler. If it is missing, the app logs the error
+/// and continues drawing individual models.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct VoxletFarGroup {
-    /// The width of the mesh's cells, in world units. Smaller cells keep more detail and take
-    /// over sooner, but the mesh needs more memory and takes longer to draw. About a tenth of
-    /// an object's height is a good start. [`FarQuality::pitch_scale`](super::FarQuality)
-    /// multiplies this.
+    /// Cell width in world units. Start with about a tenth of one model's height. Smaller
+    /// cells preserve more detail and switch sooner, at the cost of memory and drawing time.
+    /// The product with [`FarQuality::pitch_scale`](super::FarQuality) must be finite and positive.
     pub pitch: f32,
-    /// Multiplies [`ViewQuality::far_switch`] for this group. Defaults to 1, and larger values
-    /// take over sooner. If the models still draw triangles in place of voxels then, the mesh
-    /// waits until they don't.
+    /// Multiplies [`ViewQuality::far_switch`] for this group. Values above the default of 1
+    /// switch sooner. The mesh still waits for every included part to finish switching to voxels.
     pub switch_scale: f32,
-    /// Multiplies [`ViewQuality::triangle_error`] for this group. Defaults to 0.5, which keeps
-    /// the shape of a crown better than 1. Larger values draw fewer triangles, and zero keeps
-    /// every detail.
+    /// Multiplies [`ViewQuality::triangle_error`] for this mesh. Defaults to 0.5.
+    /// Larger values draw fewer triangles. Zero disables simplification and fading out.
     pub error_scale: f32,
-    /// Multiplies [`ViewQuality::fade_out`] for this group. Defaults to 1. Zero keeps the mesh
-    /// at any distance, and so does an `error_scale` of zero.
+    /// Multiplies [`ViewQuality::fade_out`] for this group. Defaults to 1. Set this or
+    /// `error_scale` to zero to keep the mesh visible at any distance.
     pub fade_scale: f32,
 }
 
 impl VoxletFarGroup {
-    /// Makes a group whose mesh has cells of this width in world units.
+    /// Creates a group with cell width `pitch` in world units and the default quality scales.
     pub fn new(pitch: f32) -> Self {
         Self {
             pitch,
@@ -121,54 +114,54 @@ impl VoxletFarGroup {
     }
 }
 
-/// Makes a [`VoxletModel`](super::VoxletModel) part of the [`VoxletFarGroup`] on another
-/// entity. Without that component there, this does nothing.
+/// Add this to a [`VoxletModel`](super::VoxletModel) and pass the group entity.
+/// It has no effect if that entity lacks [`VoxletFarGroup`].
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoxletFarMember(pub Entity);
 
-/// A model in a group, with everything that changes what the mesh looks like.
+/// Member properties that determine its contribution to a far mesh.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Member {
     pub key: Key,
     pub world: Mat4,
     pub seed: u32,
-    /// Whether its parts with both are drawn only as meshlets. The mesh leaves those out.
+    /// Forcing meshlets excludes parts that could otherwise switch to voxels.
     pub mode: VoxletHandoffMode,
 }
 
-/// Everything that a mesh is made from.
+/// Cell width and members used to build a particular mesh.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Recipe {
     pitch: f32,
-    /// In the order of their entities.
+    /// Keep members sorted by key so successive recipes can be compared in order.
     members: Vec<Member>,
 }
 
 impl Recipe {
-    /// Returns whether everything in a mesh made from `old` is still there and looks the same.
+    /// An old mesh can still represent its original members if all of them are unchanged.
     fn shows(&self, old: &Self) -> bool {
         let mut own = self.members.iter();
         old.members.iter().all(|m| own.any(|o| o == m))
     }
 
-    /// Returns whether a mesh made from `old` is still worth finishing.
+    /// Finish an older bake only if its pitch and all original members still match.
     fn keeps(&self, old: &Self) -> bool {
         self.pitch == old.pitch && self.shows(old)
     }
 }
 
-/// Where a group is.
+/// World bounds and switching threshold of the parts included in a group.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Place {
     low: Vec3,
     high: Vec3,
-    /// Every part is all voxels when a unit in the world covers at most this many pixels, times
-    /// [`Eye::voxel_switch`].
+    /// Multiply by [`Eye::voxel_switch`] for the maximum pixels per world unit at which
+    /// every included part has finished switching to voxels.
     pixels_per_unit: f32,
 }
 
 impl Place {
-    /// Returns `None` if the models have no voxels to draw.
+    /// Returns `None` if no member has voxels eligible for the far mesh.
     fn new<'a>(members: impl Iterator<Item = (&'a Member, &'a Arc<DrawModel>)>) -> Option<Self> {
         let mut place = Self {
             low: Vec3::INFINITY,
@@ -188,7 +181,7 @@ impl Place {
     }
 }
 
-/// Returns the box around a box after moving it.
+/// Encloses a transformed local box in a world-axis-aligned box.
 fn enclose(world: Mat4, (low, high): (Vec3, Vec3)) -> (Vec3, Vec3) {
     let m = Mat3::from_mat4(world);
     let center = world.transform_point3(0.5 * (low + high));
@@ -197,13 +190,13 @@ fn enclose(world: Mat4, (low, high): (Vec3, Vec3)) -> (Vec3, Vec3) {
     (center - reach, center + reach)
 }
 
-/// How large a cell is, in pixels, when the mesh is halfway through taking over. That is at
-/// `switch`, or later if its parts aren't all voxels until a unit covers `pixels_per_unit`.
+/// Cell width in pixels at half coverage. Delay the start of the switch until the
+/// last included part has finished switching to voxels.
 fn halfway(switch: f32, pitch: f32, pixels_per_unit: f32) -> f32 {
     switch.min(pixels_per_unit * pitch / (1. + 0.5 * WIDTH))
 }
 
-/// The mesh's share of the image, for a cell of this size in pixels.
+/// Returns the mesh share from zero to `ALL` for the current and midpoint cell widths in pixels.
 fn share(size: f32, halfway: f32) -> u32 {
     let t = (0.5 + (1. - size / halfway) / WIDTH).clamp(0., 1.);
     (ALL as f32 * t * t * (3. - 2. * t)).round() as u32
@@ -212,13 +205,13 @@ fn share(size: f32, halfway: f32) -> u32 {
 /// A mesh that is ready to draw.
 struct Ready {
     mesh: Stored,
-    /// The mesh as the only section of an object.
+    /// The single section used to draw this mesh.
     section: Section,
-    /// Where the mesh's own origin is in the world.
+    /// Mesh origin in world coordinates.
     origin: Vec3,
     recipe: Recipe,
     place: Place,
-    /// The most it can cover for now. This grows in the first few frames.
+    /// Maximum share this frame, increasing gradually as the mesh appears.
     eased: u32,
 }
 
@@ -226,39 +219,37 @@ struct Ready {
 struct Group {
     settings: Option<VoxletFarGroup>,
     recipe: Recipe,
-    /// The members' models. This doesn't keep them, so that a model that was replaced makes
-    /// room for the next one at once.
+    /// Weak references let replaced models release their buffers immediately.
     models: Vec<Weak<DrawModel>>,
     place: Option<Place>,
-    /// For how many frames nothing has changed and no member has been on its way to the GPU.
+    /// Consecutive frames with an unchanged recipe and no pending member uploads.
     calm: u32,
-    /// How many calm frames to wait for before making a mesh. This grows each time a change
-    /// makes an unfinished mesh useless.
+    /// Delay in stable frames before rebuilding. Repeated interruptions increase it.
     pause: u32,
     ready: Option<Ready>,
-    /// What couldn't be made. There is no point in trying the same again.
+    /// Failed recipe to skip until the inputs change.
     failed: Option<Recipe>,
-    /// Whether the GPU has already failed once to make this mesh.
+    /// Whether the current recipe has already failed once on the GPU.
     again: bool,
-    /// How many meshlets all others had when there was no space for this mesh.
+    /// Meshlet count in the atlas when this mesh last failed to fit.
     crowded: Option<u32>,
-    /// How much a camera in the last frame needed the mesh. Below one, it didn't.
+    /// Highest demand across cameras in the last frame. Values above one request a bake.
     wanted: f32,
-    /// Whether the group was in view of a camera in the last frame that needed the mesh.
+    /// Whether any camera requesting the mesh could see the group last frame.
     seen: bool,
 }
 
 impl Group {
-    /// Compares how urgently two groups need a mesh.
+    /// Prioritize visible groups, then the strongest camera demand.
     fn urgency(&self, other: &Self) -> Ordering {
         let wanted = self.wanted.total_cmp(&other.wanted);
         self.seen.cmp(&other.seen).then(wanted)
     }
 
-    /// Remembers that a recipe doesn't work, and says why. After the first error from the GPU, the
-    /// group tries again later instead, because memory may only have been short for a moment.
+    /// Allow one delayed retry for a GPU error on the current recipe. Record other failures
+    /// so the same recipe won't be tried every frame.
     fn fail(&mut self, recipe: Recipe, error: &anyhow::Error) {
-        // An older recipe has no say in how often the current one is tried.
+        // A stale build must not consume the current recipe's retry.
         let current = recipe == self.recipe;
         if error.is::<GpuError>() && !(current && self.again) {
             tracing::warn!("a far mesh has to be made again: {error:#}");
@@ -270,20 +261,19 @@ impl Group {
         }
     }
 
-    /// Waits after there was no space for the finished mesh, while all other meshes had `used`
-    /// meshlets together. The group's old mesh is already gone by then.
+    /// Schedule a retry after a finished mesh fails to fit. Pass the atlas meshlet count
+    /// after removing this group's previous mesh.
     fn wait_for_space(&mut self, used: u32, error: &anyhow::Error) {
         if self.crowded.is_none() {
             tracing::warn!("a far mesh has to wait: {error:#}");
         }
-        // Making the mesh again costs a lot, so wait longer each time.
+        // Double the delay on each failure up to the retry limit.
         let pause = (2 * self.pause).clamp(MOST_PAUSE, 32 * MOST_PAUSE);
         (self.crowded, self.calm, self.pause) = (Some(used), 0, pause);
         (self.again, self.ready) = (false, None);
     }
 
-    /// Whether an unfinished mesh would be out of date. The group then waits longer before the
-    /// next one, so that groups that change often don't keep others from getting their turn.
+    /// Discard stale work and increase the delay before this group can start again.
     fn has_outgrown(&mut self, recipe: &Recipe) -> bool {
         let old = !self.recipe.keeps(recipe);
         if old {
@@ -292,16 +282,15 @@ impl Group {
         old
     }
 
-    /// Whether to start on its mesh now, while all other meshes have `used` meshlets. Groups that
-    /// change all the time would only waste work.
+    /// Checks demand and stability against the current atlas meshlet count.
     fn can_start(&self, used: u32) -> bool {
-        // If others went away, there may be space for this one now.
+        // Retry sooner if the atlas holds fewer meshlets than when this group failed to fit.
         let freed = self.crowded.is_some_and(|crowded| used < crowded);
         let pause = if freed { 0 } else { self.pause };
         self.calm > pause && self.waits()
     }
 
-    /// Whether a camera needs a mesh that isn't there yet.
+    /// Whether a camera is waiting for a buildable mesh with the current recipe.
     fn waits(&self) -> bool {
         self.wanted > 1.
             && self.place.is_some()
@@ -310,17 +299,17 @@ impl Group {
     }
 }
 
-/// Shaders and memory for making meshes.
+/// Reusable GPU resources for baking and simplifying far meshes.
 struct Tools {
     renderer: Renderer,
     painter: Painter,
     colorer: Colorer,
     runtime: Runtime,
-    /// Changes each time `runtime` is replaced.
+    /// Identifies the current runtime so older failures cannot reset its replacement.
     version: u32,
 }
 
-/// A mesh on its way.
+/// One group being painted or checked on the GPU.
 struct Baking {
     group: Entity,
     recipe: Recipe,
@@ -329,32 +318,32 @@ struct Baking {
     step: Step,
 }
 
-/// How far a mesh has come.
+/// Current stage of the GPU bake.
 enum Step {
-    /// Its shape is there. Each frame adds its colours as seen from one more side.
+    /// Add colours from one more viewing direction each frame.
     Painting(Box<Painting>),
-    /// The GPU is counting its vertices, and will say whether everything worked.
+    /// Wait for the GPU to report vertex counts and any errors.
     Checking(Box<Painting>, Numbered, Readback),
 }
 
-/// A mesh that another thread divides into meshlets. The thread can't stop halfway, so this
-/// stays until it has finished, even if nothing needs the mesh any more.
+/// A worker dividing a mesh into meshlets. Keep its handle until it finishes even if
+/// the group disappears, because the build cannot stop partway through.
 struct Building {
-    /// Which of the [`Tools::version`]s it uses.
+    /// Runtime version in use when the worker started.
     version: u32,
     group: Entity,
     recipe: Recipe,
     place: Place,
     origin: Vec3,
     thread: JoinHandle<Result<Mesh>>,
-    /// Memory on the GPU, which is usually more than the finished mesh needs.
+    /// Bytes occupied by the input mesh's GPU buffers.
     bytes: u64,
-    /// Roughly how much more it needs for a moment.
+    /// Estimated additional bytes needed during simplification.
     workspace: u64,
 }
 
 impl Drop for Groups {
-    /// Waits for the other threads, which must not use the GPU while the app closes.
+    /// Wait for workers and shader compilation to finish before shutting down the GPU.
     fn drop(&mut self) {
         for build in self.building.drain(..) {
             _ = build.thread.join();
@@ -365,7 +354,7 @@ impl Drop for Groups {
     }
 }
 
-/// Numbers for the statistics.
+/// Mesh counts and estimated GPU memory use for this frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Totals {
     pub ready: usize,
@@ -374,39 +363,39 @@ pub(super) struct Totals {
     pub bytes: u64,
 }
 
-/// Every group and its mesh.
+/// Tracks far meshes and pending builds across frames.
 #[derive(Default)]
 pub(super) struct Groups {
     groups: HashMap<Entity, Group>,
-    /// Every finished mesh.
+    /// Shared storage for finished meshes.
     atlas: Atlas,
     baking: Option<Baking>,
     building: Vec<Building>,
     tools: Option<Tools>,
     starting: Option<Task<Result<Tools>>>,
-    /// Whether this device can't make any meshes.
+    /// A setup failure disables further far mesh builds on this device.
     broken: bool,
-    /// Memory for making meshes, with the unfinished one.
+    /// Bytes reserved for baking, including the mesh being painted.
     scratch: u64,
 }
 
-/// What the render world copies for each frame.
+/// Group settings and model availability for one frame.
 #[derive(Default)]
 pub(super) struct Update<'a> {
     pub settings: HashMap<Entity, VoxletFarGroup>,
-    /// Multiplies the pitch of every group.
+    /// Global multiplier for group cell widths.
     pub pitch_scale: f32,
-    /// The models that are ready, with their groups.
+    /// Group entity, member and uploaded model for each ready copy.
     pub members: Vec<(Entity, Member, &'a Arc<DrawModel>)>,
-    /// Groups with members that are on their way to the GPU.
+    /// Groups still waiting for member uploads.
     pub loading: HashSet<Entity>,
-    /// Memory to aim for with all finished meshes together.
+    /// Target byte budget for all finished meshes together.
     pub most_bytes: u64,
 }
 
 impl Groups {
-    /// Follows changes to the groups, and continues making meshes. Call this once per frame,
-    /// before any camera uses the groups.
+    /// Apply group changes and advance pending builds once per frame, before choosing
+    /// far meshes for any camera. Returns this frame's statistics.
     pub fn update(
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
@@ -423,14 +412,14 @@ impl Groups {
             self.atlas.clear();
         }
         let totals = self.totals();
-        // The cameras of this frame say again what they need.
+        // Clear last frame's requests before cameras register new ones.
         for group in self.groups.values_mut() {
             (group.wanted, group.seen) = (0., false);
         }
         totals
     }
 
-    /// Finds out what changed, and drops meshes that show something that is no longer there.
+    /// Update recipes and discard meshes that still show removed or changed members.
     fn follow(&mut self, update: Update) {
         let Update {
             settings,
@@ -452,7 +441,7 @@ impl Groups {
             let count = all.iter().take_while(|(group, ..)| *group == id).count();
             let (own, rest) = all.split_at(count);
             all = rest;
-            // Zero stands for a pitch that can't work.
+            // Represent every invalid pitch by zero so even NaNs compare consistently.
             let pitch = settings.pitch * pitch_scale;
             let right = pitch.is_finite() && pitch > 0.;
             let recipe = Recipe {
@@ -480,7 +469,7 @@ impl Groups {
                     group.pause = 0;
                 }
                 if !right && !own.is_empty() {
-                    // Say so only once, even if a member moves in every frame.
+                    // Report an invalid pitch once even for a constantly moving group.
                     let recipe = group.recipe.clone();
                     if group.failed.as_ref().is_some_and(|old| old.pitch == 0.) {
                         group.failed = Some(recipe);
@@ -493,7 +482,7 @@ impl Groups {
                     }
                 }
             }
-            // A mesh with another pitch stays until the new one is ready, if there can be one.
+            // Keep a mesh with a different pitch only while a replacement is still possible.
             let failed = group.failed.as_ref() == Some(&group.recipe);
             let old = group.ready.take();
             group.ready = old.filter(|ready| {
@@ -506,8 +495,7 @@ impl Groups {
         }
     }
 
-    /// Continues with the mesh that was started, and hands it to another thread when only
-    /// making meshlets is left.
+    /// Advance the active bake by one step and start a meshlet worker once colours are ready.
     fn advance(&mut self, (device, queue): (&w::Device, &w::Queue)) {
         let (Some(baking), Some(tools)) = (self.baking.take(), &self.tools) else {
             return;
@@ -528,7 +516,7 @@ impl Groups {
                         let mesh = tools.color((device, queue), &job, &numbered, counts)?;
                         Ok((mesh, counts))
                     });
-                    // Start the thread only once there are no errors, so that it can't get lost.
+                    // Check all errors before spawning so an early return cannot lose the handle.
                     let build =
                         mesh.and_then(|(mesh, counts)| tools.build((device, queue), mesh, counts));
                     match build {
@@ -560,7 +548,7 @@ impl Groups {
         }
     }
 
-    /// Puts meshes to use that other threads have finished.
+    /// Collect completed builds and add meshes that still match their groups to the atlas.
     fn collect(&mut self, (device, queue): (&w::Device, &w::Queue), shared: &Shared) {
         let Some(pipelines) = shared.pipelines.get() else {
             return;
@@ -569,13 +557,13 @@ impl Groups {
         let finished: Vec<_> = self.building.extract_if(.., finished).collect();
         for build in finished {
             let mesh = build.thread.join();
-            // Some calls to wgpu panic when there is no memory left.
+            // Treat a worker panic as a GPU failure. Some wgpu calls panic on memory exhaustion.
             let mesh =
                 mesh.unwrap_or_else(|_| Err(GpuError("a thread stopped early".into()).into()));
             if let (Err(_), Some(tools)) = (&mesh, &mut self.tools)
                 && tools.version == build.version
             {
-                // A shader that didn't compile would stay broken.
+                // Replace the failed runtime so a retry can compile its shaders again.
                 tools.runtime = Runtime::new(device);
                 tools.version += 1;
             }
@@ -593,12 +581,12 @@ impl Groups {
                     continue;
                 }
             };
-            // If the old mesh is still there, it carries straight on as this one.
+            // Preserve the visible share when replacing a mesh midway through a switch.
             let eased = group.ready.as_ref().map_or(0, |ready| ready.eased);
             let mut add = || self.atlas.add((device, queue), pipelines, &mesh);
             let mut added = guarded(device, &mut add);
             if added.is_err() && group.ready.take().is_some() {
-                // There may only have been no space for both.
+                // Retry after freeing the old mesh in case only one fits.
                 added = guarded(device, add);
             }
             match added {
@@ -628,8 +616,8 @@ impl Groups {
         }
     }
 
-    /// Frees the memory for making meshes. Do this after every error, because some of that
-    /// memory may not really be there. A mesh that is being painted keeps what it uses.
+    /// Release unused bake buffers after every error because an allocation may have failed.
+    /// Keep buffers still needed by the active painting job.
     fn trim(&mut self) {
         if let Some(tools) = &self.tools {
             tools.painter.trim();
@@ -639,7 +627,7 @@ impl Groups {
         }
     }
 
-    /// Starts on the mesh that is needed most, of those that there is enough memory for.
+    /// Start the highest-priority bake that fits the available memory and worker limits.
     fn start(
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
@@ -650,9 +638,8 @@ impl Groups {
         if self.baking.is_some() || threads >= MOST_THREADS || self.workspace() >= WORKSPACE_BYTES {
             return;
         }
-        // One buffer can be full long before all of them use too much memory together. While a
-        // mesh waits for space, drop those that no camera needs. One in view also comes before
-        // those that aren't.
+        // One atlas buffer can fill before the byte budget runs out. Free unused meshes
+        // first. If a visible group is waiting for space, also free offscreen meshes.
         let crowded = self.groups.values();
         let crowded = crowded.filter(|g| g.crowded.is_some() && g.waits());
         let crowded = crowded.map(|g| g.seen).max();
@@ -671,8 +658,8 @@ impl Groups {
         let mut waiting: Vec<_> = waiting.collect();
         waiting.sort_by(|(_, a), (_, b)| b.urgency(a));
         let waiting: Vec<_> = waiting.into_iter().map(|(&id, _)| id).collect();
-        // If there is no room for the first group without a mesh, there is none for the others
-        // either, because those in view come first. The rest may still replace their own mesh.
+        // Visible groups come first. Once a new mesh cannot fit, only replacements can
+        // still qualify among lower-priority groups.
         let mut full = false;
         let next = waiting.into_iter().find(|&id| {
             let new = self.groups[&id].ready.is_none();
@@ -715,7 +702,7 @@ impl Groups {
         }
     }
 
-    /// Compiles the shaders for making meshes in the background.
+    /// Start background shader compilation or check whether it has finished.
     fn prepare_tools(&mut self, device: &w::Device, shared: &Arc<Shared>) {
         if self.tools.is_some() || self.broken {
             return;
@@ -736,18 +723,17 @@ impl Groups {
         self.starting = None;
     }
 
-    /// Drops meshes that are needed less than another one until there is memory for it.
-    /// Returns whether there is. If not, all of them stay.
+    /// Free lower-priority meshes to make room for this group. Return false without
+    /// dropping any if that would still leave too little space.
     fn make_room(&mut self, id: Entity, most_bytes: u64) -> bool {
-        // A new mesh takes the place of the group's old one.
+        // Exclude this group's old mesh from the replacement budget.
         let others = self.groups.iter().filter(|(other, _)| **other != id);
         let others = others.filter_map(|(&id, g)| Some((id, g, g.ready.as_ref()?)));
         let mut used: u64 = others.clone().map(|(.., r)| r.mesh.bytes).sum();
         used += self.building.iter().map(|b| b.bytes).sum::<u64>();
 
-        // If all meshes fit now, a group can always replace its own, as in `shrink`, where the
-        // largest one doesn't count. Smaller cells make a larger mesh, which needs real room, or
-        // it could push out others in view.
+        // At the same or a coarser pitch, allow the largest mesh to exceed the budget
+        // as in `shrink`. A finer replacement needs spare room to protect other visible meshes.
         let group = &self.groups[&id];
         let old = group.ready.as_ref();
         if old.is_some_and(|old| old.recipe.pitch <= group.recipe.pitch) {
@@ -776,8 +762,7 @@ impl Groups {
         true
     }
 
-    /// Drops the meshes that are needed least until the rest fit, in case the limit became
-    /// smaller. The largest one may go over it, as when it was made.
+    /// Drop the least urgent meshes until all but the largest fit under the byte budget.
     fn shrink(&mut self, most_bytes: u64) {
         loop {
             let ready = self.groups.iter();
@@ -792,7 +777,7 @@ impl Groups {
         }
     }
 
-    /// Temporary memory that all other threads need together.
+    /// Estimated temporary bytes across active meshlet workers.
     fn workspace(&self) -> u64 {
         self.building.iter().map(|b| b.workspace).sum()
     }
@@ -809,8 +794,8 @@ impl Groups {
         }
     }
 
-    /// Decides which meshes a camera uses. `keys` names the objects that `shares` is for, and
-    /// `modes` is how each is drawn.
+    /// Choose far meshes for one camera. Pass objects in the same order as `shares`,
+    /// with each object's key, drawing mode and model.
     pub fn choose(
         &mut self,
         (camera, eye, quality): (&View, &Eye, &ViewQuality),
@@ -832,9 +817,8 @@ impl Groups {
             let (Some(settings), Some(place)) = (group.settings, &group.place) else {
                 continue;
             };
-            // The size of a cell for this camera, now and halfway through the change. An old mesh
-            // with another pitch counts as if it had this one, so that the new mesh can take its
-            // place at any distance without a visible change of share.
+            // Use the requested pitch even for the previous mesh so replacing it does
+            // not abruptly change how many pixels the mesh draws.
             let switch = settings.switch_scale * quality.far_switch;
             let pitch = group.recipe.pitch;
             let sizes = |place: &Place| {
@@ -858,7 +842,7 @@ impl Groups {
             let place = &ready.place;
             let (size, half) = sizes(place);
             let share = share(size, half).min(ready.eased);
-            // Every sample must have one owner, so each part has to be all voxels.
+            // Every sample must have one owner. Wait until all included parts are fully voxels.
             let members = ready.recipe.members.iter().map(|m| {
                 let i = *numbers.get(&m.key)?;
                 let (_, mode, model) = objects[i];
@@ -876,7 +860,7 @@ impl Groups {
             if !sees(place) {
                 continue;
             }
-            // If it is small enough to fade out, that applies to its own samples only.
+            // Fade only the mesh's own samples, preserving those assigned to members.
             let world = Mat4::from_translation(ready.origin);
             let mut left_out = tag >> 16;
             let error = (settings.error_scale * quality.triangle_error).max(0.);
@@ -908,11 +892,11 @@ impl Groups {
     }
 }
 
-/// Which samples of a camera go to far meshes.
+/// Far meshes and pixel assignments for one camera.
 pub(super) struct Choice {
-    /// For each object, a tag for the samples that it keeps, or [`NONE`].
+    /// One tag per object describing the samples it keeps, or [`NONE`] if it shares none.
     pub tags: Vec<u32>,
-    /// What all far meshes are part of. `None` if there is nothing to draw.
+    /// Shared model containing the selected meshes, or `None` if none will be drawn.
     pub model: Option<Arc<DrawModel>>,
     pub meshes: Vec<Drawn>,
 }
@@ -924,17 +908,16 @@ pub(super) struct Drawn {
     first_group: u32,
     first_vertex: u32,
     pub world: Mat4,
-    /// The largest error to accept, in pixels.
+    /// Maximum simplification error in screen pixels.
     error: f32,
-    /// The share of its samples to leave out, for the models or because it is fading out, with
-    /// the pattern of this seed.
+    /// Fraction of samples skipped for individual models or fading, scaled from zero to `ALL`.
     pub left_out: u32,
     seed: u32,
 }
 
 impl Drawn {
-    /// Describes the mesh for choosing meshlets. `model` is the number of [`Choice::model`] in
-    /// the frame. `shares` holds [`Self::left_out`], and `first_share` is where the GPU has it.
+    /// Prepare this mesh for meshlet selection. Pass the index of [`Choice::model`] in this frame,
+    /// a slice containing [`Self::left_out`] and its starting index in the GPU share buffer.
     pub fn object<'a>(
         &'a self,
         model: usize,
@@ -962,12 +945,13 @@ impl Drawn {
     }
 }
 
-/// Gives each group a pattern of its own.
+/// Derive a stable sampling pattern from the group entity.
 fn seed(group: Entity) -> u32 {
     crate::entity_seed(group)
 }
 
-/// Checks what the GPU says about a mesh. Returns its number of corners and vertices.
+/// Read corner and vertex counts from a GPU report of at least nine words. Reject missing
+/// voxels, too many faces or a grid too sparse to form a mesh.
 fn check(report: &[u32]) -> Result<(u32, u32)> {
     let (drawn, faces, errors) = (report[1], report[5], report[6]);
     ensure!(
@@ -982,12 +966,13 @@ fn check(report: &[u32]) -> Result<(u32, u32)> {
     Ok((report[0], report[8]))
 }
 
-/// Returns the first cell and the number of cells for a mesh around a box. All meshes with the
-/// same pitch use the same grid. At least one cell is free on every side.
+/// Return the first cell index and grid dimensions for a box with at least one spare cell
+/// on every side. Use a common origin so meshes with the same pitch align. Reject grids
+/// that are too large or too far from the origin for the chosen pitch.
 fn grid(pitch: f32, low: Vec3, high: Vec3) -> Result<(Vec3, UVec3)> {
     let start = (low / pitch).floor() - 1.;
     let end = (high / pitch).ceil() + 1.;
-    // Beyond this, neighbouring cells can round to the same number.
+    // Keep adjacent cell indices distinguishable at floating-point precision.
     ensure!(
         start.abs().max(end.abs()).max_element() < (1 << 23) as f32,
         "a group is too far from the world's origin for its pitch"
@@ -1005,7 +990,7 @@ fn grid(pitch: f32, low: Vec3, high: Vec3) -> Result<(Vec3, UVec3)> {
 }
 
 impl Tools {
-    /// Also compiles what draws the finished meshes, so that a failure shows here.
+    /// Compile the drawing shaders during setup so errors surface before baking starts.
     fn new(device: &w::Device, shared: &Shared) -> Result<Self> {
         let pipelines = shared.pipelines.get().context("no shaders to draw with")?;
         pipelines.warm_far(device);
@@ -1015,7 +1000,7 @@ impl Tools {
             reverse_z: true,
             samples: 1,
         };
-        // Only the library's own way of drawing uses this.
+        // Only the baker's built-in renderer uses this view.
         let view = BakeView {
             clip_from_world: Mat4::IDENTITY,
             viewport: Vec4::ONE,
@@ -1033,8 +1018,8 @@ impl Tools {
         })
     }
 
-    /// Sends a group's shape to the GPU. Its colours come later. Also returns where the mesh
-    /// starts in the world, and how much memory this uses.
+    /// Submit the group's shape before painting. Return the painting job, its world origin
+    /// and the estimated GPU memory in bytes.
     fn bake(
         &self,
         (device, queue): (&w::Device, &w::Queue),
@@ -1043,7 +1028,7 @@ impl Tools {
         place: &Place,
         seed: u32,
     ) -> Result<(Painting, Vec3, u64)> {
-        // The baker looks along the third axis of its own space, so make that point up.
+        // Align the baker's third axis with world up.
         let pitch = recipe.pitch;
         let axes = Mat3::from_cols(Vec3::X, Vec3::NEG_Z, Vec3::Y);
         let flip = |p: Vec3| Vec3::new(p.x, -p.z, p.y);
@@ -1064,8 +1049,8 @@ impl Tools {
             seed,
             fade: 0,
         };
-        // Every column of cells lists the copies that cross it. A list that is too short makes
-        // the shader test every copy instead, which is very slow in a dense group.
+        // Each column lists the copies crossing it. An overflowing list forces the shader
+        // to check every copy, which is expensive in dense groups.
         let columns = cells.x * cells.y + cells.y * cells.z + cells.z * cells.x;
         let room = (LIST_BYTES / 4 / u64::from(columns)) as u32;
         let quality = Quality {
@@ -1097,7 +1082,7 @@ impl Tools {
         Ok((job, origin, bytes))
     }
 
-    /// Adds what a mesh looks like from one more side. After the last one, counts its vertices.
+    /// Paint one more view. After the last view, request vertex counts from the GPU.
     fn paint(
         &self,
         (device, queue): (&w::Device, &w::Queue),
@@ -1117,7 +1102,7 @@ impl Tools {
         Ok(Step::Checking(job, numbered, report))
     }
 
-    /// Puts the colours on the vertices. `counts` comes from [`check`].
+    /// Apply colours to vertices using the corner and vertex counts from [`check`].
     fn color(
         &self,
         (device, queue): (&w::Device, &w::Queue),
@@ -1135,10 +1120,8 @@ impl Tools {
         Ok(mesh)
     }
 
-    /// Starts making meshlets on another thread. Also returns how much memory that needs.
-    /// `counts` comes from [`check`].
-    ///
-    /// The thread mostly waits for the GPU, so it isn't one of Bevy's, which are few.
+    /// Start a meshlet worker with the counts from [`check`]. Return its handle, the input
+    /// buffer size and the estimated temporary storage, both in bytes.
     fn build(
         &self,
         (device, queue): (&w::Device, &w::Queue),
@@ -1149,8 +1132,8 @@ impl Tools {
         let runtime = self.runtime.clone();
         let buffers = [&mesh.positions, &mesh.values, &mesh.packed, &mesh.indices];
         let bytes = buffers.map(w::Buffer::size).iter().sum();
-        // While simplifying, Pecania needs 109 words for each vertex of each meshlet and 10 for
-        // each corner. Meshlets repeat vertices at their edges, so there are more of them.
+        // Budget 109 words per meshlet vertex and 10 per corner. Allow twice the input
+        // vertex count because neighbouring meshlets duplicate vertices along shared edges.
         let workspace = 4 * (2 * 109 * u64::from(counts.1) + 10 * u64::from(counts.0));
         let build = move || guarded(&device, || simplify(&queue, &runtime, mesh, counts.0 / 3));
         let thread = std::thread::Builder::new().name("Voxlets far mesh".into());
@@ -1158,8 +1141,8 @@ impl Tools {
     }
 }
 
-/// Divides a mesh into meshlets, and makes simpler ones for larger distances. Waits for the GPU
-/// many times.
+/// Build meshlets and simpler versions for distant views. Run on a worker because this
+/// waits repeatedly for the GPU.
 fn simplify(
     queue: &w::Queue,
     runtime: &Runtime,
@@ -1199,13 +1182,12 @@ fn submit(queue: &w::Queue, encoder: w::CommandEncoder) -> Result<()> {
     Ok(())
 }
 
-/// Turns GPU errors into ordinary ones, such as running out of memory. They would close the
-/// app otherwise.
+/// Return validation, memory and internal GPU errors through `Result`.
 pub(super) fn guarded<T>(device: &w::Device, run: impl FnOnce() -> Result<T>) -> Result<T> {
     use w::ErrorFilter::{Internal, OutOfMemory, Validation};
     let scopes = [Validation, OutOfMemory, Internal].map(|kind| device.push_error_scope(kind));
     let result = run();
-    // The last scope ends first.
+    // Pop GPU error scopes in reverse order.
     let errors = scopes.into_iter().rev();
     let errors: Vec<_> = errors.filter_map(|scope| block_on(scope.pop())).collect();
     match errors.first() {
@@ -1214,7 +1196,7 @@ pub(super) fn guarded<T>(device: &w::Device, run: impl FnOnce() -> Result<T>) ->
     }
 }
 
-/// An error that the GPU or its driver reported, which may not happen again.
+/// A potentially temporary failure reported by the GPU or driver.
 #[derive(Debug)]
 struct GpuError(String);
 
@@ -1226,11 +1208,11 @@ impl std::fmt::Display for GpuError {
 
 impl std::error::Error for GpuError {}
 
-/// Voxels in the layout that the baker reads.
+/// Coarsest voxel levels and placements for one far mesh bake.
 struct Input {
-    /// Copies of the parts to include.
+    /// Number of part placements, including repeated copies.
     count: u32,
-    /// Size of all buffers together. At most [`SCRATCH_BYTES`].
+    /// Combined buffer size in bytes, limited to [`SCRATCH_BYTES`].
     bytes: u64,
     instances: w::Buffer,
     blocks: w::Buffer,
@@ -1238,7 +1220,7 @@ struct Input {
 }
 
 impl Input {
-    /// Gathers the largest voxels of each model. Records copying them.
+    /// Pass models in recipe order. Record one copy of each included part's coarsest level.
     fn new(
         device: &w::Device,
         encoder: &mut w::CommandEncoder,
@@ -1337,7 +1319,7 @@ impl Input {
     }
 }
 
-/// The same as in `scene.wesl`.
+/// The sampling seed for each part must match `scene.wesl`.
 fn part_seed(seed: u32, part: usize) -> u32 {
     seed ^ (part as u32).wrapping_mul(0x9e37_79b9)
 }
@@ -1364,7 +1346,7 @@ mod tests {
         let mesh = recipe(2., &[(2, 0.), (4, 1.)]);
         for (pitch, members, shown, kept) in [
             (2., &[(2, 0.), (4, 1.)][..], true, true),
-            // Added in front, between and behind.
+            // Insert new members before, between and after the original members.
             (
                 2.,
                 &[(1, 0.), (2, 0.), (3, 0.), (4, 1.), (5, 0.)],
@@ -1374,7 +1356,7 @@ mod tests {
             (2., &[(2, 0.)], false, false),
             (2., &[(2, 0.), (4, 1.5)], false, false),
             (2., &[(2, 0.), (5, 1.)], false, false),
-            // Another pitch isn't worth finishing, but a finished mesh can stay for now.
+            // A pitch change invalidates pending work but allows a finished mesh to stay.
             (1., &[(2, 0.), (4, 1.)], true, false),
             (1., &[(2, 0.)], false, false),
         ] {
@@ -1384,7 +1366,7 @@ mod tests {
         }
     }
 
-    /// How many calm frames it takes until a group can start, while others have `used` meshlets.
+    /// Count stable frames before a group can start with `used` meshlets already in the atlas.
     fn frames(group: &mut Group, used: u32) -> Option<u32> {
         (0..100_000).find(|_| {
             group.calm += 1;
@@ -1409,7 +1391,7 @@ mod tests {
         let mut group = needed();
         assert_eq!(frames(&mut group, 0), Some(0));
 
-        // It waits longer each time, also when no other mesh is there.
+        // Repeated failures increase the delay even when the atlas is empty.
         let full = anyhow!("full");
         let mut waits = vec![];
         for _ in 0..8 {
@@ -1435,15 +1417,15 @@ mod tests {
         group.fail(recipe.clone(), &lost);
         assert_eq!(frames(&mut group, 0), None);
 
-        // A lack of space in between shows that the GPU works again. Free space doesn't make
-        // the next try come sooner.
+        // Reaching the atlas resets the GPU retry. Freeing space cannot shorten the delay
+        // after a subsequent GPU error.
         let mut group = needed();
         group.fail(recipe.clone(), &lost);
         group.wait_for_space(100, &anyhow!("full"));
         group.fail(recipe.clone(), &lost);
         assert_eq!(frames(&mut group, 0), Some(512));
 
-        // Neither does an older recipe use up the current one's second try.
+        // A failure on an older recipe leaves the current recipe's retry available.
         let mut group = needed();
         let older = Recipe {
             pitch: 1.,
@@ -1463,7 +1445,7 @@ mod tests {
         assert_eq!(halfway(1.75, 2., f32::INFINITY), 1.75);
         assert_eq!(halfway(1.75, 2., 100.), 1.75);
 
-        // The parts finish at 0.5 pixels per unit, so the mesh can start with cells of 1 pixel.
+        // At 0.5 pixels per unit, each two-unit cell spans one pixel as the last part switches.
         let late = halfway(1.75, 2., 0.5);
         assert_eq!(share(1.001, late), 0);
         assert!(share(0.97, late) > 0);
@@ -1477,7 +1459,7 @@ mod tests {
         assert_eq!(start, Vec3::new(-3., -1., 3.));
         assert_eq!(cells, UVec3::new(8, 4, 4));
 
-        // Floats can't tell cells apart this far away.
+        // At this distance, adjacent cell coordinates can round to the same float.
         let far = Vec3::splat(1e6);
         assert!(grid(0.01, far - 0.02, far + 0.02).is_err());
         assert!(grid(0.01, Vec3::ZERO, Vec3::new(1., 1., 5.2)).is_err());

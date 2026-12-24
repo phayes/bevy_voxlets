@@ -5,7 +5,7 @@ version = "0.1.0"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# Keep the Pecania checkout and experimental renderer out of the plugin graph.
+# Build this experiment in its own workspace so its dependencies stay separate from the plugin.
 [workspace]
 
 [features]

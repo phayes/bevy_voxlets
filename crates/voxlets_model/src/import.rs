@@ -22,10 +22,10 @@ use std::{
 };
 use voxlets_bake::{Mesh, Vertex, Wrap};
 
-/// The custom property that tags an object, mesh or material.
+/// Custom property on a node, primitive, mesh or material.
 const TAG: &str = "bake_tag";
 
-/// The parts of the file that the glTF library drops or rounds.
+/// Original JSON fields needed to preserve transform precision and texture settings.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Raw {
@@ -40,7 +40,7 @@ struct Raw {
 }
 
 impl Raw {
-    /// Reads a whole `.glb` or `.gltf` file.
+    /// Extracts the JSON fields from a complete `.glb` or `.gltf` file.
     fn read(bytes: &[u8]) -> Result<Self> {
         Ok(if bytes.starts_with(b"glTF") {
             serde_json::from_slice(&gltf::Glb::from_slice(bytes)?.json)?
@@ -121,7 +121,7 @@ impl Default for RawTransform {
 }
 
 impl RawTexture {
-    /// Returns which vertex data holds the texture positions, and how to adjust them.
+    /// Selects the texture coordinates and applies any overrides from the glTF extension.
     fn placement(&self) -> TexturePlacement {
         let mut placed = TexturePlacement {
             set: self.tex_coord,
@@ -140,16 +140,18 @@ impl RawTexture {
 impl Model {
     /// Reads a `.glb` or `.gltf` file, and any files it refers to.
     ///
-    /// Stops with an error that names the object when the model uses skinning, shape
-    /// keys, blended transparency or anything else the bake can't reproduce.
+    /// Reads the default scene, or the first scene if no default is set. Missing data,
+    /// skinning, shape keys and blended transparency return errors. Check [`Model::warnings`]
+    /// for ignored features such as animations and vertex colours.
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         Self::from_gltf(&bytes, path.parent())
             .with_context(|| format!("importing {}", path.display()))
     }
 
-    /// Reads a glTF file already in memory. Pass the folder for files it refers to, or
-    /// `None` if it has none.
+    /// Pass the complete `.glb` or `.gltf` bytes and the folder containing any external
+    /// resources. Use `None` for a self-contained file. The same limits and errors as
+    /// [`Self::load`] apply.
     pub fn from_gltf(bytes: &[u8], folder: Option<&Path>) -> Result<Self> {
         let Gltf { document, blob } = Gltf::from_slice(bytes)?;
         let raw = Raw::read(bytes)?;
@@ -168,8 +170,7 @@ impl Model {
         Ok(model)
     }
 
-    /// Reads the materials that `meshes` use. Returns where each one went, keyed by its
-    /// position in the file.
+    /// Loads only the materials used by these meshes. Maps file indices to scene indices.
     fn read_materials(
         &mut self,
         document: &Document,
@@ -180,7 +181,7 @@ impl Model {
     ) -> Result<BTreeMap<usize, usize>> {
         let used = used_materials(meshes);
         let mut places = BTreeMap::new();
-        // Decode each picture once for each way of using it.
+        // Reuse images only when colour space and opacity handling agree.
         let mut loaded = BTreeMap::new();
         for (id, (material, raw)) in document.materials().zip(&raw.materials).enumerate() {
             if !used.contains(&id) {
@@ -191,7 +192,7 @@ impl Model {
             let pbr = material.pbr_metallic_roughness();
             let [color, normal] = maps(&material);
 
-            // One set of texture positions serves both maps.
+            // Colour and normal maps must share coordinates, transforms and sampling settings.
             if let (Some(a), Some(b)) = (
                 &raw.pbr_metallic_roughness.base_color_texture,
                 &raw.normal_texture,
@@ -224,7 +225,7 @@ impl Model {
                     return Ok(Some(id));
                 }
                 let folder = match source.source() {
-                    // The library decodes embedded images only when it's given a folder.
+                    // The library requires a folder even for a self-contained data URI.
                     gltf::image::Source::Uri { uri, .. } if uri.starts_with("data:") => {
                         Some(Path::new(""))
                     }
@@ -241,7 +242,7 @@ impl Model {
                 let mut data = gltf::image::Data::from_source(source.source(), folder, buffers)
                     .and_then(|data| pixels(data, srgb))
                     .with_context(|| format!("reading an image for {label}"))?;
-                // Opaque materials ignore the opacity in their picture.
+                // Force opaque pixels before shrinking so alpha cannot bias the colours.
                 if srgb && !masked {
                     data.rgba
                         .iter_mut()
@@ -374,7 +375,7 @@ impl Model {
 }
 
 impl RawMaterial {
-    /// Returns where the material's textures go, or `None` without textures.
+    /// Shared texture coordinates and transform, if either map is present.
     fn placed(&self) -> Option<TexturePlacement> {
         self.pbr_metallic_roughness
             .base_color_texture
@@ -393,8 +394,7 @@ struct Object {
     transform: Mat4,
 }
 
-/// Lists the meshes that objects place, in file order. Each comes with a description for
-/// messages, which names the first object to use it.
+/// Lists used meshes in file order. Error labels name the first object using each mesh.
 fn used_meshes<'a>(document: &'a Document, objects: &[Object]) -> Vec<(gltf::Mesh<'a>, String)> {
     let mut firsts = BTreeMap::new();
     for object in objects {
@@ -411,7 +411,7 @@ fn used_meshes<'a>(document: &'a Document, objects: &[Object]) -> Vec<(gltf::Mes
         .collect()
 }
 
-/// Returns the positions of the materials that meshes use.
+/// File indices of the materials referenced by these meshes.
 fn used_materials(meshes: &[(gltf::Mesh, String)]) -> BTreeSet<usize> {
     let primitives = meshes.iter().flat_map(|(mesh, _)| mesh.primitives());
     primitives.filter_map(|p| p.material().index()).collect()
@@ -426,8 +426,8 @@ fn maps<'a>(material: &gltf::Material<'a>) -> [Option<gltf::Texture<'a>>; 2] {
     ]
 }
 
-/// Returns the positions of the images that [`Model::from_gltf`] reads. `bytes` is the
-/// whole glTF file, and `document` is what it contains.
+/// Lists image indices needed for import. Pass the entire file and the document
+/// parsed from those same bytes.
 pub(crate) fn used_images(document: &Document, bytes: &[u8]) -> Result<BTreeSet<usize>> {
     let objects = objects(document, &Raw::read(bytes)?)?;
     let used = used_materials(&used_meshes(document, &objects));
@@ -437,7 +437,8 @@ pub(crate) fn used_images(document: &Document, bytes: &[u8]) -> Result<BTreeSet<
     Ok(textures.map(|t| t.source().index()).collect())
 }
 
-/// Lists the objects in the scene, parents before children, in file order.
+/// Visits the default scene (or the first) with parents before children and siblings
+/// in file order. Rejects repeated nodes and unsupported mesh transforms.
 fn objects(document: &Document, raw: &Raw) -> Result<Vec<Object>> {
     let scene = document
         .default_scene()
@@ -481,7 +482,7 @@ fn objects(document: &Document, raw: &Raw) -> Result<Vec<Object>> {
     Ok(found)
 }
 
-/// Reads one group of triangles.
+/// Reads one triangle list and rejects incomplete faces or missing vertex data.
 fn triangles(
     primitive: &gltf::Primitive,
     buffers: &[gltf::buffer::Data],
@@ -536,7 +537,7 @@ fn triangles(
     );
     let faces = indices.as_chunks::<3>().0.to_vec();
 
-    // Missing normals stay zero, which gives each triangle a flat one.
+    // Zero normals tell the baker to shade each triangle as a flat face.
     let count = vertices.len();
     let shaded = has(Semantic::Normals, "normals", &[Dimensions::Vec3], &floats)?;
     if shaded {
@@ -569,7 +570,7 @@ fn triangles(
         "a normal or texture position isn't a finite number"
     );
 
-    // Vertex colours are ignored, which is wrong if they also cut holes.
+    // Ignoring vertex opacity could fill holes in a masked material.
     let color = [Dimensions::Vec3, Dimensions::Vec4];
     if settings.cutoff.is_some() && has(Semantic::Colors(0), "vertex colours", &color, &fractions)?
     {
@@ -582,8 +583,8 @@ fn triangles(
         );
     }
 
-    // Normal maps need a direction for each axis of the picture. Turning the picture
-    // changes that direction, and flat normals need their own.
+    // Stored tangents describe the original texture axes. Recalculate them if the
+    // texture turns or flips, or if the surface needs flat normals.
     if settings.normal_texture.is_some() {
         let stored = has(Semantic::Tangents, "tangents", &[Dimensions::Vec4], &floats)?
             && shaded
@@ -610,8 +611,8 @@ fn triangles(
     })
 }
 
-/// Returns whether the data exists, or an error if it can't be read safely. `name`
-/// describes the data in messages.
+/// Returns false for absent data. Rejects sparse, empty, mistyped or out-of-bounds
+/// data before passing it to the glTF reader.
 fn readable(
     data: Option<gltf::Accessor>,
     name: &str,
@@ -636,7 +637,7 @@ fn readable(
         "its {name} can't be read, because they have the wrong type"
     );
 
-    // The library doesn't check for overflow when it finds the data.
+    // Check both offsets for overflow before the library adds them unchecked.
     let end = (data.count() - 1)
         .checked_mul(stride)
         .and_then(|start| start.checked_add(data.size())?.checked_add(data.offset()));
@@ -649,7 +650,7 @@ fn readable(
     Ok(true)
 }
 
-/// Reads a `bake_tag` custom property.
+/// Returns `None` for an absent `bake_tag`. A present tag must be a nonblank string.
 fn tag(extras: &gltf::json::Extras, owner: &str) -> Result<Option<String>> {
     let Some(extras) = extras else {
         return Ok(None);
@@ -670,7 +671,7 @@ pub(crate) fn label(kind: &str, index: usize, name: Option<&str>) -> String {
     }
 }
 
-/// Returns whether the texture is smooth, and how it repeats across and down.
+/// Returns the magnification filter's smoothing choice and the horizontal and vertical wrap modes.
 fn sampler(sampler: &gltf::texture::Sampler) -> (bool, [Wrap; 2]) {
     let wrap = |mode| match mode {
         WrappingMode::ClampToEdge => Wrap::Clamp,
@@ -681,7 +682,8 @@ fn sampler(sampler: &gltf::texture::Sampler) -> (bool, [Wrap; 2]) {
     (smooth, [wrap(sampler.wrap_s()), wrap(sampler.wrap_t())])
 }
 
-/// Converts decoded pixels to four bytes each. Grey images fill all three colours.
+/// Converts integer pixels to RGBA bytes, copying grey into all three colour channels.
+/// Floating-point images return an error.
 fn pixels(data: gltf::image::Data, srgb: bool) -> gltf::Result<Image> {
     // Round 16-bit values to 8 bits. The library stores them in native byte order.
     let bytes = match data.format {

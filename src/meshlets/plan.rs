@@ -1,54 +1,52 @@
-//! Decides which placements each view tests, and how long its lists must be.
+//! Group mesh placements for each view and size the GPU lists used to select meshlets.
 use bevy::math::{DMat3, DMat4, DVec3, Mat3A, Mat4, Vec2, Vec3, Vec4};
 use bytemuck::{Pod, Zeroable};
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use voxlets_model::MeshletLimits;
 
-/// Placements in one chunk. The shader handles a chunk with one workgroup.
+/// Maximum placements per chunk. One shader workgroup handles each chunk.
 pub(super) const CHUNK: usize = 64;
-/// Workgroups that can start with one call.
+/// Maximum workgroups per dispatch along one axis.
 const MOST_ITEMS: usize = 65535;
-/// Tests of a placement and a group in one batch, so that they can be counted in 32 bits
-/// and started with one call.
+/// Keep the number of placement and group pairs below this limit so the count
+/// fits in 32 bits and the GPU can test them in one dispatch.
 const MOST_TESTS: u64 = 1 << 31;
-/// Tests in one batch that no placement asked for. Every placement in a batch gets as many
-/// tests as the one that needs the most.
+/// Maximum extra tests per batch. Each placement gets as many tests as the busiest one.
 const MOST_WASTED: u64 = 1 << 18;
-/// The largest error to accept. From 1e30 on, an error means that there is nothing simpler
-/// to draw.
+/// Keep accepted errors below 1e30. Values at or above it mean no simpler mesh exists.
 const MOST_ERROR: f32 = 1e30f32.next_down();
-/// How much the width of a placement varies while it fades out, as a part of the width
-/// halfway. The same as in `pick.wesl`.
+/// Width of the fade interval as a fraction of the midpoint width. Must match `pick.wesl`.
 const FADE: f32 = 0.42;
-/// The shortest distance at which to measure a placement. The same as in `pick.wesl`.
+/// Minimum distance for estimating size on screen. Must match `pick.wesl`.
 const NEAREST: f32 = 1e-5;
-/// The voxels' share of a part that is all voxels.
+/// Voxel share when voxels draw every pixel of a part.
 pub(super) const ALL: u32 = 65535;
 
-/// Placements near each other, which are ruled out or passed on together.
+/// Nearby placements that can be skipped together when outside the view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Chunk {
-    /// The first placement in the model's list.
+    /// Index of this chunk's first placement in the model.
     pub first: u32,
     pub count: u32,
-    /// Encloses every placement, in the object's space.
+    /// Centre of the sphere enclosing all placements in object coordinates.
     pub center: Vec3,
     pub radius: f32,
-    /// The least and most any of its placements stretches a mesh.
+    /// Range of stretch estimates across placements. Each estimate uses the direction
+    /// in which that placement stretches the mesh most.
     pub stretch: [f32; 2],
-    /// The most unequally any of its placements stretches a mesh.
+    /// Upper bound on the ratio of largest to smallest stretch within any placement.
     pub uneven: f32,
 }
 
 /// The placements of one mesh in one part.
 #[derive(Clone, Debug)]
 pub(super) struct Section {
-    /// Position in the model's list of meshes.
+    /// Mesh index within the model.
     pub mesh: usize,
-    /// Position in the model's list of parts.
+    /// Part index within the model.
     pub part: usize,
-    /// How wide a placement looks in pixels when half of it has faded out, or zero if it
-    /// never fades. Must be zero if the part also has voxels.
+    /// Placement width in pixels at the midpoint of the fade. Zero disables fading
+    /// and is required for parts that also have voxels.
     pub fade_out: f32,
     pub chunks: Vec<Chunk>,
 }
@@ -64,19 +62,20 @@ pub(super) fn stretch(m: Mat3A) -> f32 {
     most.sqrt()
 }
 
-/// Returns the ratio between the most and least a matrix stretches a vector, or more.
+/// Bounds the ratio of the largest to smallest stretch of an invertible transform.
 fn uneven(m: Mat3A) -> f32 {
-    // The transpose has the same stretch, and is exact when the columns are at right angles.
+    // Transposing the inverse preserves its maximum stretch and gives an exact bound
+    // when the original matrix has perpendicular columns.
     stretch(m) * stretch(m.inverse().transpose())
 }
 
-/// Divides placements of a mesh into chunks. `placements` become the rows from `first` on.
-/// `sphere` encloses the mesh.
+/// Groups consecutive placements starting at row `first`. Pass the mesh's bounding
+/// sphere before placement, with the centre in XYZ and radius in W.
 pub(super) fn chunks(placements: &[Mat4], first: u32, sphere: Vec4) -> Vec<Chunk> {
     let starts = (first..).step_by(CHUNK);
     let chunks = starts.zip(placements.chunks(CHUNK));
     let chunk = |(first, own): (u32, &[Mat4])| {
-        // Start with the box around every centre, then reach out to each whole sphere.
+        // Centre the chunk on the box around the sphere centres, then include their radii.
         let centers = own.iter().map(|m| m.transform_point3(sphere.truncate()));
         let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
         let (low, high) = centers
@@ -86,7 +85,7 @@ pub(super) fn chunks(placements: &[Mat4], first: u32, sphere: Vec4) -> Vec<Chunk
         let linear = || own.iter().map(|m| Mat3A::from_mat4(*m));
         let reach = centers.zip(linear());
         let reach = reach.map(|(p, m)| p.distance(center) + stretch(m) * sphere.w);
-        // Leave room for rounding, which grows when the mesh is far from its own origin.
+        // Allow more rounding error for large translations and centres far from the origin.
         let far = own.iter().zip(linear()).map(|(m, turn)| {
             let away = m.w_axis.truncate().length();
             away + stretch(turn) * sphere.truncate().length()
@@ -113,74 +112,73 @@ pub(super) fn chunks(placements: &[Mat4], first: u32, sphere: Vec4) -> Vec<Chunk
 pub(super) struct View {
     pub view_from_world: DMat4,
     pub clip_from_view: Mat4,
-    /// Both matrices for the last frame, if the view has one. They help to guess what is
-    /// hidden, and nothing goes missing if they are wrong.
+    /// Previous world-to-view and view-to-clip matrices, if available. The renderer
+    /// rechecks anything they predict is hidden against the current frame.
     pub last: Option<(DMat4, Mat4)>,
-    /// In pixels.
+    /// View width and height in pixels.
     pub image: Vec2,
     pub shadow: bool,
-    /// Multiplies the error that each object accepts.
+    /// Multiplier for each object's permitted error in this view.
     pub error_scale: f32,
 }
 
 /// A model placed in the world.
 #[derive(Clone, Debug)]
 pub(super) struct Object<'a> {
-    /// Position in the frame's list of models.
+    /// Model index for this frame.
     pub model: usize,
     pub sections: &'a [Section],
-    /// For each mesh of the model.
+    /// Selection limits in mesh index order.
     pub limits: &'a [Arc<MeshletLimits>],
-    /// Encloses every section, in the object's space.
+    /// Centre of the sphere enclosing all sections in object coordinates.
     pub center: Vec3,
     pub radius: f32,
     pub world: DMat4,
-    /// Where it was in the last frame.
+    /// Object-to-world transform from the previous frame.
     pub previous: DMat4,
     pub shadows: bool,
-    /// The largest error to accept, in pixels.
+    /// Maximum simplification error in pixels before applying the view's multiplier.
     pub error: f32,
-    /// The voxels' share of each part, if it is already known. The meshlets of a part that
-    /// is all voxels are left out.
+    /// One voxel share per part. Use `u32::MAX` for an unknown share and [`ALL`]
+    /// to skip meshlets for a part drawn entirely as voxels.
     pub shares: &'a [u32],
-    /// Where the GPU keeps the first of those shares.
+    /// Index of this object's first share in the GPU buffer.
     pub first_share: u32,
-    /// Which placements are too small to draw, from [`Gauge::fades`].
+    /// One fade state per chunk in section order, from [`Gauge::fades`].
     pub fades: &'a [Fade],
     pub gauge: Gauge,
     pub seed: u32,
-    /// Where its rows start in the model's list of groups to test, and in its vertices. Zero
-    /// unless several objects share those.
+    /// Starting group and vertex indices in shared buffers. Use zero for dedicated buffers.
     pub first_group: u32,
     pub first_vertex: u32,
 }
 
-/// How much of a chunk has faded out for being too small.
+/// Whether placements in a chunk are small enough to fade out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fade {
     None,
-    /// Some placements may have started to fade.
+    /// Check individual placements because their fade states may differ.
     Some,
     All,
 }
 
-/// Measures how large the placements of an object look to a camera. Its shadow maps use the
-/// same measure, so that nothing in the image loses its shadow. Matches `Gauge` in
-/// `drawing.wesl`.
+/// Measures placement size on screen. Shadow maps must use the camera's measure so
+/// visible placements keep their shadows. The layout must match `Gauge` in `drawing.wesl`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub(super) struct Gauge {
-    /// Where the camera is, in the object's space. The last number is zero if its rays are
-    /// parallel.
+    /// Camera position in object coordinates. W is zero for parallel rays and one
+    /// for perspective views.
     eye: Vec4,
-    /// Pixels per unit, at a distance of one for a perspective camera. Less if everything
-    /// should fade out sooner.
+    /// Pixels per unit after adjusting for fade settings. For perspective views this
+    /// assumes a distance of one unit.
     scale: f32,
     pad: [f32; 3],
 }
 
 impl Gauge {
-    /// `fade_out` multiplies the width at which placements fade out. It must be above zero.
+    /// Pass the camera's lens, the object-to-world transform and a positive `fade_out`
+    /// multiplier. Larger multipliers make placements fade sooner.
     pub fn new(camera: &View, lens: &Lens, world: DMat4, fade_out: f32) -> Self {
         let object_from_view = (camera.view_from_world * world).inverse();
         let eye = object_from_view.transform_point3(lens.eye.as_dvec3());
@@ -191,9 +189,9 @@ impl Gauge {
         }
     }
 
-    /// Returns how much of a single mesh has faded out, from 0 to [`ALL`]. The object must not
-    /// be stretched. `center` and `width` are the mesh's, and it looks `halfway` pixels wide when
-    /// half of it is gone. The same as `faded` in `pick.wesl`.
+    /// Returns the fraction to hide, from zero to [`ALL`]. Pass the centre and width
+    /// of an unstretched mesh in object units. `halfway` is its width in pixels at
+    /// half visibility. A nonpositive value disables fading. Must match `faded` in `pick.wesl`.
     pub fn faded(&self, center: Vec3, width: f32, halfway: f32) -> u32 {
         if halfway <= 0. {
             return 0;
@@ -208,8 +206,8 @@ impl Gauge {
         (ALL as f32 * t * t * (3. - 2. * t)).round() as u32
     }
 
-    /// Adds how much of each chunk has faded out, for every section in turn. `limits` has a
-    /// row for every mesh.
+    /// Appends one fade state per chunk in section order. Supply a limit for every
+    /// mesh. An invalid mesh index in a fading section panics.
     pub fn fades(
         &self,
         (camera, lens): (&View, &Lens),
@@ -257,7 +255,7 @@ pub(super) struct Pair {
     view_from_object: Mat4,
     last_clip_from_object: Mat4,
     threshold: f32,
-    /// The object's place in the list that the plan was made from.
+    /// Index in the object slice passed to [`Plan::new`].
     pub object: u32,
     seed: u32,
     first_share: u32,
@@ -271,16 +269,16 @@ pub(super) struct Item {
     pub pair: u32,
     pub first: u32,
     pub count: u32,
-    /// Where the GPU keeps the voxels' share of the part.
+    /// Index of this part's voxel share in the GPU buffer.
     pub share: u32,
     pub fade_out: f32,
     pub first_group: u32,
-    /// Groups to test for each placement.
+    /// Number of groups to test per placement in this item.
     pub groups: u32,
     pub first_vertex: u32,
 }
 
-/// Lengths of the three lists: placements in view, groups to look into and meshlets to draw.
+/// Entry counts for visible placements, candidate groups and meshlets to draw, in order.
 pub(super) type Lengths = [u64; 3];
 
 /// One mesh in one view.
@@ -289,23 +287,23 @@ pub(super) struct Batch {
     pub view: usize,
     pub model: usize,
     pub mesh: usize,
-    /// Whether some of its pixels may be left out, for voxels or because it is fading out.
+    /// Whether the shader may discard pixels during a fade or a switch to voxels.
     pub fades: bool,
     pub items: Range<u32>,
-    /// The most groups that any of its placements tests.
+    /// Largest group count per placement in this batch.
     pub tests: u32,
-    /// Where its part of each list starts, and how much it can need.
+    /// Starting indices and reserved entry counts in the three selection lists.
     pub first: Lengths,
     pub most: Lengths,
 }
 
-/// How a view makes its image.
+/// Projection settings passed to the GPU for one view.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Projection {
     pub clip_from_view: Mat4,
-    /// In pixels.
+    /// Image width and height in pixels.
     pub image: Vec2,
-    /// Distance to the near plane.
+    /// Distance to the near plane in view units.
     pub near: f32,
     pub shadow: bool,
 }
@@ -313,33 +311,34 @@ pub(super) struct Projection {
 /// Everything to upload and draw for one frame.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Plan {
-    /// For each view, by its number in the frame.
+    /// Projection settings keyed by view number within the frame.
     pub views: BTreeMap<usize, Projection>,
     pub pairs: Vec<Pair>,
     pub items: Vec<Item>,
-    /// Ordered by round, then by view.
+    /// Batches in draw order, grouped by round and then by view.
     pub batches: Vec<Batch>,
-    /// Batches that share the lists. Each round uses the lists again from the start.
+    /// Batch ranges that can share the lists. Finish each round before the next
+    /// reuses the lists from index zero.
     pub rounds: Vec<Range<usize>>,
-    /// How long the lists must be.
+    /// Maximum entries needed in each list across all rounds.
     pub lengths: Lengths,
 }
 
-/// How an object's transform changes lengths inside it.
+/// Bounds on changes in length from object to view coordinates.
 struct Stretch {
-    /// The least and most it stretches a vector.
+    /// Lower and upper bounds on the scale of a vector in any direction.
     least: f32,
     most: f32,
-    /// The ratio between them, or more.
+    /// Upper bound on the ratio of largest to smallest stretch.
     ratio: f32,
-    /// Whether it only changes the size.
+    /// Whether the scale is nearly uniform across directions.
     even: bool,
-    /// How far the view is from the object's origin, which limits how exact places are.
+    /// Upper bound on the distance from the object's origin to the eye, for rounding error.
     offset: f32,
 }
 
 impl Stretch {
-    /// A plain change of size gives exact limits, and other transforms wider ones.
+    /// Allows a small rounding margin for uniform scale and wider bounds for uneven scale.
     fn new(lens: &Lens, view_from_object: DMat4) -> Self {
         let linear = Mat3A::from_mat4(view_from_object.as_mat4());
         let own = stretch(linear);
@@ -360,10 +359,9 @@ impl Stretch {
         }
     }
 
-    /// Returns how far a sphere in the object can reach from its centre in the view.
-    ///
-    /// The shader finds each copy's place with less precision. The difference matters when
-    /// an object is far away and its copies are far from its own origin, back near the view.
+    /// Bounds the radius in view units for a sphere given in object coordinates.
+    /// Allow for shader rounding when large translations nearly cancel and place a
+    /// copy close to the camera.
     fn reach(&self, center: Vec3, radius: f32) -> f32 {
         let inside = self.most * (center.length() + radius);
         self.most * radius + 1e-6 * (inside + self.offset)
@@ -372,13 +370,13 @@ impl Stretch {
 
 /// What a view can see, in its own space.
 pub(super) struct Lens {
-    /// Planes facing inwards, with their distances.
+    /// Inward unit normals and offsets for the planes bounding the view.
     planes: Vec<(Vec3, f32)>,
     pub perspective: bool,
     near: f32,
-    /// Pixels per unit, at a distance of one for a perspective view.
+    /// Pixels per view unit, measured one unit from the eye for perspective views.
     scale: f32,
-    /// Where the rays of a perspective view meet. Usually the origin of the view's space.
+    /// Origin of perspective rays in view coordinates. Zero for parallel rays.
     pub eye: Vec3,
 }
 
@@ -397,13 +395,13 @@ impl Lens {
         if !view.shadow {
             planes.push(near);
         }
-        // An infinite far plane has no direction and hides nothing.
+        // Skip a far plane at infinity. It has no usable normal and excludes nothing.
         let planes = planes.into_iter().filter_map(|p| {
             let length = p.truncate().length();
             (length > 1e-15).then(|| (p.truncate() / length, p.w / length))
         });
 
-        // Every ray passes through the point where x, y and w are all zero.
+        // Perspective rays meet where clip coordinates X, Y and W are all zero.
         let perspective = rows[3].truncate() != Vec3::ZERO;
         let mut eye = DVec3::ZERO;
         if perspective {
@@ -415,7 +413,7 @@ impl Lens {
         let distance = (near.truncate().dot(eye) + near.w) / near.truncate().length();
         let distance = distance.abs() as f32;
 
-        // The same measure that Pecania's `meshlet_view` uses.
+        // Match the pixel scale in Pecania's `meshlet_view`.
         let [mut across, mut down] = [rows[0], rows[1]].map(Vec4::truncate);
         let mut weight = rows[3].w.abs();
         if perspective {
@@ -445,7 +443,7 @@ impl Lens {
         self.planes.iter().all(inside)
     }
 
-    /// Returns whether a sphere in an object's space may be in view.
+    /// Pass a sphere in object coordinates. A false result rules out the entire sphere.
     pub fn sees_inside(&self, view_from_object: DMat4, center: Vec3, radius: f32) -> bool {
         let reach = Stretch::new(self, view_from_object).reach(center, radius);
         let center = view_from_object.transform_point3(DVec3::from(center));
@@ -454,8 +452,9 @@ impl Lens {
 }
 
 impl Plan {
-    /// Lists the work for every view, which comes with its number in the frame. `most` limits
-    /// how long the lists can be. A single placement that needs more still gets it.
+    /// Plans batches in the supplied view order. For drawing, put shadow maps first
+    /// and the camera (view zero) last. Pass list capacities in entries as `most`.
+    /// A single placement can exceed these limits because it must fit in one batch.
     pub fn new<'v>(
         views: impl IntoIterator<Item = (usize, &'v View)>,
         objects: &[Object],
@@ -473,7 +472,7 @@ impl Plan {
             };
             plan.views.insert(v, projection);
 
-            // What each mesh needs, with the pair and chunk it comes from.
+            // Collect visible chunks by model, mesh and whether they can fade.
             let mut meshes = BTreeMap::<_, Vec<Need>>::new();
             for (o, object) in objects.iter().enumerate() {
                 if view.shadow && !object.shadows {
@@ -483,7 +482,7 @@ impl Plan {
                 let threshold = (object.error * view.error_scale).min(MOST_ERROR);
                 let pair = plan.pairs.len() as u32;
                 let count = needs(&lens, view_from_object, threshold, object, |mesh, need| {
-                    // Meshes that don't fade draw faster, so keep them apart.
+                    // Keep batches that can skip the fade check separate.
                     let own = meshes.entry((object.model, mesh, need.fades));
                     let own = own.or_default();
                     need.split(pair, most, own);
@@ -512,8 +511,8 @@ impl Plan {
         plan
     }
 
-    /// Joins as many needs as fit into each batch. Those with the most tests come first, and
-    /// either all of them fade or none.
+    /// Pack chunks into batches. Pass chunks with the same fade setting, ordered by
+    /// decreasing group count so placements with similar workloads stay together.
     fn batch(
         &mut self,
         view: usize,
@@ -561,7 +560,7 @@ impl Plan {
         batches.extend(open);
     }
 
-    /// Gives every batch its place in the lists, and starts a new round when they are full.
+    /// Assigns list offsets in batch order. Start a new round at the list or dispatch limit.
     fn arrange(&mut self, batches: Vec<Batch>, most: Lengths) {
         let mut next = [0; 3];
         let mut start = 0;
@@ -592,12 +591,12 @@ fn fits(need: Lengths, most: Lengths) -> bool {
     need.iter().zip(most).all(|(&n, most)| n <= most)
 }
 
-/// What one chunk of placements needs.
+/// Work and list space required by one chunk of placements.
 #[derive(Clone, Copy)]
 struct Need {
     item: Item,
     fades: bool,
-    /// The most meshlets each placement can pick.
+    /// Maximum meshlets to reserve per placement.
     meshlets: u32,
 }
 
@@ -611,7 +610,8 @@ impl Need {
         ]
     }
 
-    /// Adds this to a list, in halves if it is too much for one batch.
+    /// Halves the chunk until each piece fits the lists or contains just one placement.
+    /// Append the pieces in their original order.
     fn split(mut self, pair: u32, most: Lengths, list: &mut Vec<Self>) {
         self.item.pair = pair;
         if fits(self.lengths(), most) || self.item.count == 1 {
@@ -628,8 +628,9 @@ impl Need {
     }
 }
 
-/// Passes on every chunk of an object that may be in view, with its mesh, and returns how
-/// many there are. `threshold` is the largest error to accept, in pixels.
+/// Calls `found` for each chunk that might need meshlets and returns the number of calls.
+/// Pass the allowed simplification error in pixels. Missing fade, share or limit entries
+/// can panic when the corresponding section is visited.
 fn needs(
     lens: &Lens,
     view_from_object: DMat4,
@@ -663,14 +664,14 @@ fn needs(
                 continue;
             }
 
-            // The nearest and farthest that Pecania could measure any group to be.
+            // Bound the distances Pecania could measure for any group in the chunk.
             let mut distances = [1., 1.];
             if lens.perspective {
                 let apart = center.distance(lens.eye);
                 distances = [0.999 * apart - radius, 1.001 * apart + radius];
-                // Past a ratio of 8, Pecania can measure much shorter distances. Its estimate
-                // of the ratio depends on the angle to the view. It is at most the square root
-                // of 3 times the real one, and 3^(1/4) times this one.
+                // Above a stretch ratio of 8, Pecania can report much shorter distances.
+                // Its estimate varies with viewing angle, up to √3 times the true ratio
+                // or 3^(1/4) times our estimate. Allow the full distance range near the cutoff.
                 let unequal = chunk.uneven * if own.even { 1.33 } else { 3. * own.ratio };
                 if unequal > 7.9 {
                     distances = [0., f32::INFINITY];
@@ -678,7 +679,7 @@ fn needs(
                 distances = distances.map(|d| d.max(lens.near));
             }
 
-            // Turn the error in pixels into one in the mesh's units.
+            // Convert the pixel tolerance to mesh units at both distance extremes.
             let error = |distance: f32, stretch: f32| {
                 let error = threshold * distance / (lens.scale * stretch);
                 if error.is_nan() { 0. } else { error }
@@ -734,7 +735,7 @@ mod tests {
     }
 
     fn view(shadow: bool) -> View {
-        // A wide view with no far plane, from 0.1 units away.
+        // A 90-degree perspective view with a near plane at 0.1 and no far limit.
         let clip = Mat4::from_cols(Vec4::X, Vec4::Y, -Vec4::W, 0.1 * Vec4::Z);
         View {
             view_from_world: DMat4::IDENTITY,
@@ -746,8 +747,7 @@ mod tests {
         }
     }
 
-    /// Looks straight ahead with parallel rays, from 0.1 to 10 units away. The near end has
-    /// a depth of one.
+    /// Orthographic projection with depth one at 0.1 units and zero at 10 units.
     fn parallel() -> Mat4 {
         let depth = Vec4::new(0., 0., 10. / 9.9, 1.);
         Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::Z / 9.9, depth)
@@ -766,7 +766,7 @@ mod tests {
             error: 1.,
             shares: &[0; 2],
             first_share: 0,
-            // Enough for every chunk in these tests.
+            // Supply one nonfading entry for every possible chunk in these cases.
             fades: &[Fade::None; 200],
             gauge: Gauge::default(),
             seed: 0,
@@ -811,14 +811,14 @@ mod tests {
 
     #[test]
     fn small_placements_fade_out_and_are_then_left_out() {
-        // Something 0.1 units wide covers 50 / z pixels, so it is 2 pixels wide at 25 units.
-        // The fade starts at 2.42 pixels, 20.7 units away, and ends at 1.58, after 31.6.
+        // The placement covers 50 / z pixels. It starts fading at 2.42 pixels (20.7 units),
+        // reaches half visibility at 2 pixels (25 units) and vanishes at 1.58 pixels (31.6 units).
         let mut limits = MeshletLimits::from_errors(vec![], [], Vec4::new(0., 0., 0., 0.1));
         limits.width = 0.1;
         let limits = [Arc::new(limits)];
         let world = DMat4::from_scale(DVec3::splat(0.5));
         let found = |z: f32, camera: View, fade_out: f32| {
-            // The object is drawn at half its size, so its placement is twice as large.
+            // Double the placement's size and distance to cancel the object's half scale.
             let placement = Mat4::from_translation(Vec3::new(0., 0., -2. * z))
                 * Mat4::from_scale(Vec3::splat(2.));
             let sections = [
@@ -842,7 +842,7 @@ mod tests {
                 ..object(&sections, &both)
             };
 
-            // A shadow map leaves out the same things, whatever size they are in it.
+            // Shadows must follow the camera's fade even at a different projection scale.
             let shadow = View {
                 clip_from_view: parallel() * Mat4::from_scale(Vec3::splat(0.001)),
                 ..view(true)
@@ -867,8 +867,7 @@ mod tests {
         ] {
             assert_eq!(found(z, view(false), 1.), fades, "{z}");
         }
-        // A camera that accepts larger errors loses small things sooner, and so does one that
-        // fades them out at a larger size.
+        // Doubling either the error scale or the fade width halves the fade distance.
         let coarse = View {
             error_scale: 2.,
             ..view(false)
@@ -878,7 +877,7 @@ mod tests {
             assert_eq!(found(12., camera, fade_out), Some(true));
             assert_eq!(found(17., camera, fade_out), None);
         }
-        // The least that a camera can ask for keeps everything.
+        // At the minimum fade width the placement remains visible even at 1,000 units.
         assert_eq!(found(1000., view(false), 1e-6), Some(false));
     }
 
@@ -908,7 +907,7 @@ mod tests {
                 }
             }
         }
-        // Some copies are stretched to three times their size one way and half another way.
+        // The largest scale ratio is 3 along X divided by 0.5 along Y.
         assert!((chunks[0].uneven - 6.).abs() < 1e-3);
         assert!((chunks[0].stretch[0] - 2.).abs() < 1e-3);
         assert!((chunks[0].stretch[1] - 3.).abs() < 1e-3);
@@ -934,7 +933,7 @@ mod tests {
             });
             assert_eq!(counts, seen.map(usize::from), "{z}");
         }
-        // Neither keeps what is beside the view.
+        // Shadow maps still reject placements outside the side planes.
         let aside = Mat4::from_translation(Vec3::new(3., 0., -5.));
         let sections = [section(0, &[aside])];
         let clip = parallel();
@@ -948,7 +947,7 @@ mod tests {
 
     #[test]
     fn small_lists_split_the_work_without_losing_any() {
-        // Five groups to test, and seven meshlets that are always picked.
+        // Each placement needs five group tests and seven meshlet entries.
         let limits = MeshletLimits::from_errors(vec![f32::MAX; 5], [[f32::MAX, 0.]; 7], Vec4::W);
         let limits = [Arc::new(limits.clone()), Arc::new(limits)];
         let sections = [section(0, &row(200, -5.)), section(1, &row(3, -5.))];
@@ -958,7 +957,7 @@ mod tests {
             let plan = plan(&views, &objects, most);
             assert_eq!(plan.pairs.len(), 4);
 
-            // Every placement of every mesh is there once for each object and view.
+            // Check that each object and view pair includes every placement exactly once.
             let mut all = vec![];
             for batch in &plan.batches {
                 let mut own = [0; 3];
@@ -977,7 +976,7 @@ mod tests {
             all.dedup();
             assert_eq!(all.len(), 2 * 2 * 203);
 
-            // Batches in a round follow each other in the lists and stay inside them.
+            // Within a round, batches must fit consecutively without gaps or overlaps.
             let batches = plan.rounds.iter().flat_map(Range::clone);
             assert!(batches.eq(0..plan.batches.len()));
             for round in &plan.rounds {
@@ -996,7 +995,7 @@ mod tests {
 
     #[test]
     fn one_near_placement_does_not_make_far_ones_test_everything() {
-        // From 1 unit away nothing can be left out. From 10,000 units, all but one can.
+        // Nearby copies need every group. At 10,000 units only the first group matters.
         let mut errors = vec![0.01; 10_000];
         errors[0] = f32::MAX;
         let limits = [Arc::new(MeshletLimits::from_errors(
@@ -1005,7 +1004,7 @@ mod tests {
             Vec4::W,
         ))];
         let mut placements = row(10_048, -1e4);
-        // Eight chunks are near, with far ones between them.
+        // Move eight evenly spaced chunks close to the camera.
         for own in placements.chunks_mut(CHUNK).skip(3).step_by(20) {
             own.iter_mut()
                 .for_each(|m| m.w_axis = Vec4::new(0., 0., -2., 1.));
@@ -1042,9 +1041,9 @@ mod tests {
         assert_eq!(plan.lengths, [65_535; 3]);
     }
 
-    /// Follows `meshlet_view` and `view_error` in Pecania's `cull.wesl`, in double precision.
-    /// The image is 1,000 pixels wide and the view spans 90 degrees from `eye`, 0.1 units in
-    /// front of the near plane.
+    /// Computes pixels per unit of mesh error using Pecania's `meshlet_view` and
+    /// `view_error` formulas in double precision. Assumes a 1,000-pixel-wide view
+    /// spanning 90 degrees with the near plane 0.1 units from `eye`.
     fn pecania_error(view_from_mesh: DMat4, eye: DVec3, sphere: (DVec3, f64)) -> f64 {
         let longest = |m: DMat3| {
             let squares = m.transpose() * m;
@@ -1067,7 +1066,7 @@ mod tests {
     fn limits_allow_for_everything_pecania_picks() {
         let mut state = 1u64;
         let mut random = || {
-            // A small xorshift generator.
+            // Use a repeatable sequence of transforms.
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
@@ -1084,7 +1083,7 @@ mod tests {
                 let size = [random(), random(), random()].map(|x| most.powf(x - 0.5));
                 DVec3::from(size)
             };
-            // Half the objects have an even size, and some placements are mirrored.
+            // Scale half the objects uniformly and mirror every third placement.
             let object_size = match case % 2 {
                 0 => DVec3::splat(sizes(4.).x),
                 _ => sizes(2.5),
@@ -1102,14 +1101,14 @@ mod tests {
                 * DMat4::from_scale(object_size)
                 * DMat4::from_quat(turns[2]);
             let camera = DMat4::from_quat(turns[3]);
-            // Some objects are far away, but their copies are back near the camera.
+            // Move the object origin far away while keeping its placement near the camera.
             if case % 5 == 0 {
                 let away = within(1e5);
                 let back = DMat3::from_mat4(world).inverse() * away;
                 world.w_axis += away.extend(0.);
                 own.w_axis -= back.extend(0.);
             }
-            // Some projections are turned, mirrored or have their eye elsewhere.
+            // Vary the projection's rotation, reflection and eye position.
             let eye = match case % 7 {
                 0 => within(60.),
                 _ => DVec3::ZERO,
@@ -1131,15 +1130,15 @@ mod tests {
             };
             let lens = Lens::new(&view);
             let view_from_object = DMat4::from_translation(eye) * camera * world;
-            // A group's sphere can be anywhere inside the mesh's.
+            // Keep the entire group sphere inside the mesh sphere.
             let radius = random();
             let direction = turns[1] * DVec3::X;
             let place = mesh.truncate().as_dvec3() + direction * (1. - radius) * random();
-            // The shader multiplies these in single precision.
+            // Match the shader's single-precision matrix product before measuring error.
             let view_from_mesh = (view_from_object.as_mat4() * own.as_mat4()).as_dmat4();
             let pixels = pecania_error(view_from_mesh, eye, (place, radius));
 
-            // One group whose error is just too large, and one that is just acceptable.
+            // Choose errors just above and below the one-pixel threshold.
             let threshold = 1.;
             let (over, under) = (1.0001 / pixels, 0.9999 / pixels);
             let make = |group: f64, meshlet: [f64; 2]| {
@@ -1155,12 +1154,12 @@ mod tests {
                 });
                 found
             };
-            // It must be tested, and its meshlets counted.
+            // Reserve a group test and a meshlet for the error above the threshold.
             if let Some(found) = need(&make(over, [over, 0.])) {
                 assert_eq!(found, (1, 1), "case {case}");
                 seen += 1;
             }
-            // Meshlets that came from an acceptable group must be counted too.
+            // Also reserve space for a meshlet simplified from a group below the threshold.
             if let Some((_, meshlets)) = need(&make(1e30, [1e30, under])) {
                 assert_eq!(meshlets, 1, "case {case}");
                 replaced += 1;
@@ -1171,8 +1170,8 @@ mod tests {
 
     #[test]
     fn a_distant_object_can_have_a_tiny_copy_near_the_camera() {
-        // The copy's place comes from subtracting two large numbers, which the shader does
-        // with less precision than the CPU.
+        // Large, opposite translations nearly cancel. The shader can lose enough
+        // precision to shift this tiny copy relative to the CPU's estimate.
         let mesh = Vec4::new(0., 0., 0., 0.002);
         for step in 0..200 {
             let camera = 0.0001 * f64::from(step);

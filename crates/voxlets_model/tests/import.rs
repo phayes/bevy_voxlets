@@ -1,4 +1,4 @@
-//! Imports small models written here, and the local tree files when present.
+//! Import checks for generated glTF models and optional local tree files.
 use glam::{Vec2, Vec3};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -11,7 +11,7 @@ use glb::Glb;
 const QUAD: [[f32; 3]; 4] = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
 const UVS: [[f32; 2]; 4] = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
 
-/// One square with two materials, `Bark` and `Leaf`. The test fills in the rest.
+/// Builds a square with one `Bark` triangle and one `Leaf` triangle. Edit the scene before saving.
 fn square(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
     let mut glb = Glb::default();
     let positions = glb.floats(&QUAD);
@@ -83,7 +83,7 @@ fn tags_follow_the_documented_order() {
         "voxlets: { edges: [0.1] }
 tags: { a: {}, b: {}, c: {}, d: {}, Stump: {}, Tree: {}, Bark: {} }",
     );
-    // Each step removes the strongest tag left. The bark triangle must fall to the next.
+    // Remove the winning tag at each step. The next match should take over for Bark.
     let steps: [(&str, Option<&str>, TagOrigin); 8] = [
         ("", Some("a"), TagOrigin::Object),
         ("/nodes/0/extras", Some("b"), TagOrigin::Primitive),
@@ -254,8 +254,8 @@ tags: { card: { use: both, fit: directional } }",
     }
 }
 
-/// Builds a square with every kind of vertex data and both kinds of texture. The test
-/// can change the data or the scene. Accessors are numbered in the order added here.
+/// Builds a square with colour and normal maps. Edit the buffers or scene before saving.
+/// Accessor indices follow insertion order.
 fn textured(edit: impl FnOnce(&mut Glb, &mut Value)) -> Vec<u8> {
     let mut glb = Glb::default();
     let positions = glb.floats(&QUAD);
@@ -296,7 +296,7 @@ fn textured(edit: impl FnOnce(&mut Glb, &mut Value)) -> Vec<u8> {
 
 #[test]
 fn unused_materials_are_left_out() {
-    // The unused material disagrees with itself, which would stop the import.
+    // Only the unused material requests different coordinates for its two maps.
     let model = Model::from_gltf(&textured(|_, _| ()), None).unwrap();
     let names: Vec<_> = model.scene.materials.iter().map(|m| &m.name).collect();
     assert_eq!(names, [&Some("Used".to_owned())]);
@@ -325,7 +325,7 @@ fn stored_tangents_need_stored_normals() {
         model.meshes[0].vertices[0].tangent.truncate()
     };
     assert_eq!(tangent(&textured(|_, _| ())), Vec3::Y);
-    // The texture runs along X, so that is the direction to work out.
+    // Without stored normals, the new tangent should follow the texture along X.
     let flat = textured(|_, s| {
         let attributes = &mut s["meshes"][0]["primitives"][0]["attributes"];
         attributes.as_object_mut().unwrap().remove("NORMAL");
@@ -342,7 +342,7 @@ fn unreadable_vertex_data_is_an_error() {
         (3, "tangents"),
         (4, "triangle list"),
     ] {
-        // More items than the file holds, none at all, then a type glTF doesn't allow here.
+        // Try an oversized count, an empty list and an invalid component type.
         for (key, value) in [
             ("count", json!(999_999)),
             ("count", json!(0)),
@@ -475,7 +475,7 @@ fn ignored_features_are_listed() {
     assert!(!warnings.contains("Leaf"), "{warnings}");
 }
 
-/// The local tree files, or `None` with a note when they aren't there.
+/// Loads a local tree or prints a skip message and returns `None` if the file is missing.
 fn tree(name: &str) -> Option<Model> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../assets/local/rami")
@@ -517,7 +517,7 @@ tags:
         2499
     );
 
-    // Every shoot is a copy of the same mesh, and none of the wood comes along.
+    // All foliage parts should share one shoot mesh and exclude the wood.
     let mut shoots = std::collections::BTreeSet::new();
     for part in foliage {
         let source = part.source(&pine, &settings).unwrap();

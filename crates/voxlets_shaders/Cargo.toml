@@ -7,7 +7,7 @@ publish = false
 
 [features]
 cut-study = []
-# Shaders that choose and draw meshlets.
+# Enable meshlet selection and drawing with Pecania.
 meshlets = ["dep:pecania"]
 
 [build-dependencies]

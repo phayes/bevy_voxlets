@@ -1,5 +1,5 @@
-// A 1D workgroup addresses one 8x8 tile. The same source is linked
-// with and without Nibe's subgroup implementation.
+// Each workgroup covers an 8×8 tile, with one thread per pixel.
+// Both the subgroup and fallback versions use this layout.
 public import workgroup::context::WORKGROUP_SIZE;
 import workgroup::context::WorkgroupContext;
 import nibe_gpu::collectives::allocate::allocate_ranges;
@@ -21,9 +21,8 @@ fn enqueue(ctx:WorkgroupContext,tile:vec3u,reduce_counts:bool){
     plane=planes[tile.z];
     let counts=pair_pixel(vec3u(pos,tile.z));
     if reduce_counts {
-        // Naga 30 rejects the arena pointer in reduce_sum_vec4u.
-        // allocate_ranges also returns the workgroup sum. Pack three
-        // 0..64 counters and one 0..1024 count in independent bit fields.
+        // Naga 30 rejects the arena pointer in reduce_sum_vec4u, so use the sum from
+        // allocate_ranges. Allow 7 bits each for three totals up to 64 and 11 for up to 1024.
         let packed=counts.x|(counts.y<<7u)|(counts.z<<14u)|(counts.w<<21u);
         let total=allocate_ranges(packed,ctx).total;
         let totals=vec4u(total&127u,(total>>7u)&127u,(total>>14u)&127u,total>>21u);
@@ -32,8 +31,8 @@ fn enqueue(ctx:WorkgroupContext,tile:vec3u,reduce_counts:bool){
         report_pairs(counts);
     }
     let local=requests(vec3u(pos,tile.z),true);
-    // Pack two independent prefix sums. The low half has at most
-    // 64*4 requests and the high half at most 64*16 intervals.
+    // The tile has at most 64×4 requests, so the low half can't carry into the
+    // high half, which counts up to 64×16 intervals.
     let slots=allocate_ranges(local.count+(local.segments<<16u),ctx);
     if ctx.index==0u {
         var base=vec2u();

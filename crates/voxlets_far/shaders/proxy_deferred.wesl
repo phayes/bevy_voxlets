@@ -1,13 +1,12 @@
-// Independently sized, unmerged projection charts in Bevy's deferred prepass.
-// The net shares a tile mask and opaque depth with individual Voxlets.
+// Draw the far mesh in Bevy's deferred prepass. Each face has its own texture patch.
+// The mesh and individual voxels share the tile mask and opaque depth buffer.
 import package::proxy_common::{Grid,axis,index_of,tangents,lattice,chart_coord,fitted_alpha};
 import package::render::{view,previous,key,draw,world};
 import package::surface::{screen,oct};
 import package::proxy_sampling::visible_normal;
 import package::fade::volume_pixel;
 
-// The voxels' tag, the phase of the sampling pattern, then the two words of the G-buffer that
-// are the same for every surface.
+// In order, the voxel tag, sampling phase and two G-buffer words shared by all surfaces.
 @group(0) @binding(2) var<uniform> mask:vec4u;
 @group(1) @binding(0) var<uniform> g:Grid;
 @group(1) @binding(1) var<storage,read> points:array<vec4f>;
@@ -43,7 +42,7 @@ struct Surface {
     if volume_pixel(px,mask.x,mask.y){discard;}
     let coord=chart_coord(in.page,clamp(in.uv,vec2f(),vec2f(0.999999)),g.side,g.width);
     let pair=textureLoad(image,coord,0);
-    // Rays are parallel in an orthographic view, so don't start from the camera's position.
+    // Use two depths at this pixel. Orthographic rays are parallel and have different origins.
     let eye=(g.local*vec4f(normalize(world(px,1.)-world(px,0.25)),0.)).xyz;
     let seed=key(px,0u,in.salt)^(mask.y*0x9e3779b9u);
     if draw(seed)>=fitted_alpha(pair,eye,true){discard;}

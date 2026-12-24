@@ -76,8 +76,8 @@ impl Probe {
             .map(|p| std::array::from_fn(|i| f32::from_bits(p[i])))
             .collect())
     }
-    /// Returns the exact bits of every pixel, but turns a motion of negative zero into zero.
-    /// NVIDIA's Vulkan driver may give either one for the same shader and input.
+    /// Reads every pixel bit for bit, normalizing −0 to +0 in motion vectors.
+    /// NVIDIA's Vulkan driver can return either sign for identical inputs.
     fn raw(&self, d: &w::Device) -> Result<Vec<[u32; 16]>> {
         let mut pixels = read_words(d, &self.read)?;
         for motion in pixels.iter_mut().flat_map(|p| &mut p[1..3]) {

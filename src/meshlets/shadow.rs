@@ -1,4 +1,4 @@
-//! Stores the shadows of models that stay the same, so that they aren't drawn every frame.
+//! Reuses model shadows while the light view and the models casting shadows stay unchanged.
 use super::{
     model::DrawModel,
     plan::{Fade, Lens, View},
@@ -11,53 +11,53 @@ use bevy::{
 use std::collections::HashMap;
 use wgpu as w;
 
-/// The most memory for stored layers, for all cameras together.
+/// Maximum bytes for cached model shadow layers across all cameras.
 const LIMIT: u64 = 64 << 20;
 
 /// A model placed in the world.
 pub(super) struct Object<'a> {
     pub model: &'a DrawModel,
     pub values: Values,
-    /// The voxels' share of each part, if it is already known.
+    /// Fraction of each part drawn as voxels, or `UNDECIDED` during a transition.
     pub shares: &'a [u32],
-    /// Which placements are too small for the camera.
+    /// Fade state for each chunk of placements as seen by the camera.
     pub fades: &'a [Fade],
     pub shadows: bool,
 }
 
-/// What else decides how an object is drawn.
+/// Placement and detail settings that can change the object's shadow.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Values {
-    /// The voxels' last size, which is remembered for each key, affects the next one.
+    /// Identifies the previous voxel size for this object, which affects the next choice.
     pub key: Key,
     pub world: Mat4,
     pub seed: u32,
     pub error: f32,
     pub voxel_size: f32,
-    /// How large placements look when half faded out, compared with the bake settings.
+    /// Multiplier for the on-screen width at half visibility.
     pub fade_out: f32,
 }
 
-/// Everything that decides what a shadow map shows of the models.
+/// Inputs that must agree across frames to reuse a shadow layer.
 #[derive(PartialEq)]
 struct Scene {
     view: View,
     eye: [u32; 64],
-    /// The camera, if any part is changing to voxels or fading out with its distance.
+    /// Include the camera when its distance affects a voxel transition or fade.
     camera: Option<(Mat4, Vec4, Vec4)>,
     objects: Vec<Values>,
     shares: Vec<u32>,
     fades: Vec<Fade>,
 }
 
-/// A stored shadow map with only the models in it.
+/// A cached depth map containing only model shadows.
 #[derive(Clone)]
 pub(super) struct Layer {
     pub depth: w::TextureView,
-    /// The part that the models can cover: its corner, then its size.
+    /// Rectangle that may contain shadows, in pixels (left, top, width, height).
     pub scissor: [u32; 4],
     pub size: UVec2,
-    /// Whether it was drawn in an earlier frame, so that this one can use it as it is.
+    /// True when an earlier frame filled the layer and it can be reused.
     pub ready: bool,
 }
 
@@ -86,7 +86,7 @@ impl Layer {
         }
     }
 
-    /// Starts drawing to the layer.
+    /// Starts a depth pass. Use `load` to clear the layer or preserve earlier draws.
     pub fn begin<'e>(
         &self,
         encoder: &'e mut w::CommandEncoder,
@@ -116,17 +116,18 @@ fn bytes(size: UVec2) -> u64 {
 pub(super) struct Shadows(HashMap<RetainedViewEntity, (Scene, Option<Layer>)>);
 
 impl Shadows {
-    /// Memory used by the layers.
+    /// Bytes occupied by this camera's cached depth textures.
     pub fn bytes(&self) -> u64 {
         let layers = self.0.values().filter_map(|(_, layer)| layer.as_ref());
         layers.map(|layer| bytes(layer.size)).sum()
     }
 
-    /// Returns a layer for each view that shows the same as in the last frame. Draw to those
-    /// that aren't ready, then call [`Self::stored`].
+    /// Returns an optional layer per view. Unchanged shadow views can get a layer if
+    /// space permits. Draw every new layer before calling [`Self::stored`].
     ///
-    /// The first of `views` is the camera, which never gets one. `ids` names the views, and
-    /// `viewports` belong to the shadow maps. `used` is the memory of other cameras' layers.
+    /// Keep `views`, `eyes` and `ids` in the same order, camera first. Supply one viewport
+    /// per shadow map, excluding the camera. Mismatched lengths can panic. Pass other
+    /// cameras' cached bytes in `used`. The camera's own entry is always `None`.
     pub fn update(
         &mut self,
         device: &w::Device,
@@ -148,11 +149,11 @@ impl Shadows {
             if scene.objects.is_empty() {
                 continue;
             }
-            // A scene that changes every frame would only waste time on storing it.
+            // Wait for two matching frames before allocating a layer.
             let last = old.remove(&id).filter(|(last, _)| *last == scene);
             let layer = last.map(|(_, layer)| {
                 layer.unwrap_or_else(|| {
-                    // An empty area isn't valid.
+                    // Both dimensions of the scissor rectangle must be positive.
                     let [x, y, width, height] = scissor;
                     Layer::new(device, size, [x, y, width.max(1), height.max(1)])
                 })
@@ -166,7 +167,7 @@ impl Shadows {
         layers
     }
 
-    /// Call this once every layer that [`Self::update`] returned is drawn.
+    /// Mark all layers ready for reuse only after drawing every new layer from [`Self::update`].
     pub fn stored(&mut self) {
         for (_, layer) in self.0.values_mut() {
             if let Some(layer) = layer {
@@ -177,7 +178,7 @@ impl Shadows {
 }
 
 impl Scene {
-    /// Lists what a shadow map of this size may show, and returns the area it covers.
+    /// Collects possible shadow casters and the pixel rectangle they can affect.
     fn new(
         (view, eye): (&View, &Eye),
         camera: &Eye,
@@ -221,7 +222,7 @@ impl Scene {
             }
         }
 
-        // From -1 to 1 upwards, to texels downwards. Leave a margin for rounding.
+        // Flip Y when converting from clip coordinates to texels. Pad by two texels for rounding.
         let texel = |p: Vec2| (0.5 * p + 0.5) * size.as_vec2();
         let limit = |p: Vec2| p.clamp(Vec2::ZERO, size.as_vec2()).as_uvec2();
         let start = limit((texel(Vec2::new(low.x, -high.y)) - 2.).floor());
@@ -232,8 +233,8 @@ impl Scene {
     }
 }
 
-/// The corners of the area that a sphere covers, from -1 to 1. A perspective view returns
-/// everything.
+/// Bounds the projected sphere in normalized device coordinates. For perspective
+/// views, conservatively use the entire image.
 fn area(clip: Mat4, center: Vec3, radius: f32, perspective: bool) -> (Vec2, Vec2) {
     if perspective {
         return (-Vec2::ONE, Vec2::ONE);

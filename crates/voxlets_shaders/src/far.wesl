@@ -1,30 +1,30 @@
-// Draws the meshlets of far meshes, which `pick.wesl` chose like all others. Their colours are
-// on their vertices. So is how much of the surface is there from each side, because a far mesh
-// stands for many small leaves with gaps between them.
+// Draw the far meshlets selected by `pick.wesl`. Each vertex stores colour and the fraction
+// covered from different directions so gaps between leaves can still show through.
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
 import package::meshlets::{Output, batch, objects, previous, relinquished, source, view, visible};
 import package::drawing::PAINTED;
 import package::surface::{FAR_PAINT, gbuffer, painted, screen};
 
-// How many times its own area each meshlet stands for.
+// Ratio of represented surface area to the meshlet's own area.
 @group(1) @binding(0) var<storage, read> areas: array<f32>;
-// Seven words each: the position, then colours, coverage and normals as bytes.
+// Seven words per vertex. Three floats give the position and four words pack colour,
+// coverage and normal data into bytes.
 @group(1) @binding(4) var<storage, read> packed: array<u32>;
 
 struct Corner {
     @builtin(position) @invariant clip: vec4f,
     @location(0) world: vec3f,
     @location(1) before: vec3f,
-    // Multiplied by the last number.
+    // RGB multiplied by average coverage, with that coverage in w.
     @location(2) color: vec4f,
-    // Two symmetric matrices: how much is covered, and the average of every normal times
-    // itself. The first three values are on the diagonal, the others are yz, zx and xy.
+    // Coverage and the average of n * transpose(n) over normals n are symmetric matrices.
+    // Each uses two vectors in the order (xx, yy, zz), (yz, zx, xy).
     @location(3) covered: vec3f,
     @location(4) covered_across: vec3f,
     @location(5) facing: vec3f,
     @location(6) facing_across: vec3f,
     @location(7) @interpolate(flat) tag: u32,
-    // Different for triangles that are behind each other.
+    // Vary the sample pattern between overlapping triangles.
     @location(8) @interpolate(flat) salt: u32,
 }
 
@@ -43,12 +43,11 @@ fn far_corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) cor
 
     let a = unpack4x8unorm(packed[at + 3u]);
     let b = unpack4x8unorm(packed[at + 4u]);
-    // Corners that cover more count for more. Nothing is known about the colour of a corner that
-    // covers nothing.
+    // Weight colours by coverage so an empty corner cannot tint its neighbours.
     let weight = (a.w + b.x + b.y) / 3.;
     out.color = vec4f(weight * a.xyz, weight);
-    // Simpler triangles have less area, so they cover more of it. This can go above one, which
-    // then covers everything.
+    // Increase coverage to compensate for area lost during simplification.
+    // Values above one keep every sample.
     let area = areas[visible[batch.first_visible + instance].y];
     out.covered = area * vec3f(a.w, b.xy);
     out.covered_across = area * unpack4x8snorm(packed[at + 5u]).xyz;
@@ -56,14 +55,13 @@ fn far_corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) cor
     out.facing_across = 0.5 * unpack4x8snorm(packed[at + 6u]).xyz;
 
     out.tag = from_.own.tag;
-    // The whole triangle uses its first corner's value. Numbers such as `instance` can differ
-    // when a mesh is made again, which would change the pattern.
-    // Its group's own number keeps two meshes with the same shape apart.
+    // Use the first corner's position for the whole triangle. Instance indices can change
+    // on rebuild. Include the group ID so identical meshes get different patterns.
     out.salt = mix(packed[at] ^ mix(packed[at + 1u] ^ mix(packed[at + 2u] ^ mix(from_.own.tag & 65534u))));
     return out;
 }
 
-// Turns any number into one that looks random.
+// Hash an integer to get a repeatable sample pattern.
 fn mix(key: u32) -> u32 {
     let state = key * 747796405u + 2891336453u;
     let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -72,9 +70,8 @@ fn mix(key: u32) -> u32 {
 
 fn unit(random: u32) -> f32 { return (f32(random >> 9u) + 0.5) / 8388608.; }
 
-// The direction from a pixel back to the camera, in the world. Rays are parallel in some views,
-// so this doesn't start from the camera's position. It is worked out relative to the camera,
-// because positions in a large world are too coarse to subtract.
+// Find the world direction back towards the viewer from two points on the pixel's ray.
+// Subtract in camera space to keep precision in large worlds. This also works for parallel rays.
 fn toward_camera(pixel: vec2f) -> vec3f {
     let xy = ((pixel - view.viewport.xy) / view.viewport.zw - 0.5) * vec2f(2., -2.);
     let near = view.unproject * vec4f(xy, 1., 1.);
@@ -83,12 +80,12 @@ fn toward_camera(pixel: vec2f) -> vec3f {
     return normalize((view.pose * vec4f(back, 0.)).xyz);
 }
 
-// Picks one of the normals that show from the direction `eye`, using two random numbers.
-// `facing` and `across` are the average of every normal times itself.
+// Sample a surface normal visible from `eye`. The two random values select a direction
+// from the distribution described by the diagonal (`facing`) and other entries (`across`).
 //
 // This follows Heitz et al., "The SGGX microflake distribution", 2015.
 fn seen_normal(facing: vec3f, across: vec3f, eye: vec3f, random: vec2f) -> vec3f {
-    // Keep a little of every direction, so that nothing below divides by zero.
+    // Add a small diagonal term to avoid division by zero for flat surfaces.
     let s = mat3x3f(
         vec3f(facing.x + 1e-4, across.z, across.y),
         vec3f(across.z, facing.y + 1e-4, across.x),
@@ -115,7 +112,7 @@ fn seen_normal(facing: vec3f, across: vec3f, eye: vec3f, random: vec2f) -> vec3f
     let length_ = 1. / sqrt(ii);
     let slope = sqrt(max(jj * ii - ji * ji, 1e-12));
 
-    // A random point on the half of a ball that faces the eye, stretched to fit.
+    // Stretch a sample on the viewer-facing hemisphere to fit the normal distribution.
     let r = sqrt(random.x);
     let turn = 6.2831853 * random.y;
     let first = vec3f(volume / slope, 0., 0.);
@@ -131,7 +128,7 @@ fn far(in: Corner) -> Output {
 
     let eye = toward_camera(in.clip.xy);
     let covered = dot(in.covered, eye * eye) + 2. * dot(in.covered_across, eye.yzx * eye.zxy);
-    // Surfaces behind each other must not leave out the same pixels.
+    // Overlapping surfaces must discard pixels independently or their gaps will line up.
     let pixel = vec2u(in.clip.xy);
     let random = mix(mix(pixel.x + 65537u * pixel.y) ^ in.salt ^ (batch.phase * 0x9e3779b9u));
     if unit(random) >= covered { discard; }

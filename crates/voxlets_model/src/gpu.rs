@@ -18,7 +18,7 @@ pub use combined::{GpuLod, GpuModel, GpuTables, ModelBaker, ModelUpload};
 pub use file::ModelFile;
 pub use meshlets::{MeshletLimits, MeshletTables};
 
-/// Part of a buffer, from `offset` to the end. The offset must be a multiple of the
+/// Start of a mesh's data in a buffer. The byte offset must be a multiple of the
 /// device's `min_storage_buffer_offset_alignment`, usually 256 bytes.
 #[derive(Clone, Debug)]
 pub struct Region {
@@ -37,13 +37,15 @@ impl From<w::Buffer> for Region {
 #[derive(Clone, Debug)]
 pub enum TriangleCount {
     Known(u32),
-    /// Only the GPU knows the number.
+    /// Read the count from a GPU buffer, for example after generating triangles in a shader.
     OnGpu {
         /// One `u32`, which may be the vertex or index count of an indirect draw.
         count: Region,
-        /// Whether that number counts triangle corners instead of whole triangles.
+        /// Set to true for a vertex or index count, which must be divisible by three.
+        /// Leave false for a triangle count.
         corners: bool,
-        /// The most triangles the mesh's buffers can hold.
+        /// Buffer capacity in whole triangles, even when `corners` is true. Must be
+        /// positive. The import fails if the mesh exceeds this limit.
         capacity: u32,
     },
 }
@@ -51,9 +53,10 @@ pub enum TriangleCount {
 /// Which material each triangle uses.
 #[derive(Clone, Debug)]
 pub enum TriangleMaterial {
-    /// Every triangle uses this position in [`GeneratedModel::materials`].
+    /// All triangles share this index into [`GeneratedModel::materials`].
     One(usize),
-    /// One `u32` per triangle, each a position in [`GeneratedModel::materials`].
+    /// One `u32` index into [`GeneratedModel::materials`] per triangle, in triangle order.
+    /// Reserve space for the full triangle capacity.
     PerTriangle(Region),
 }
 
@@ -61,13 +64,14 @@ pub enum TriangleMaterial {
 #[derive(Clone, Debug)]
 pub struct GeneratedMesh {
     pub name: Option<String>,
-    /// Vertices in the layout of [`Vertex`], 48 bytes each: position, texture position,
-    /// normal, then tangent. A triangle whose three normals are zero looks flat.
+    /// Pack each [`Vertex`] into 48 bytes. Write twelve `f32` values in order for position
+    /// (3), texture coordinates (2), normal (3) and tangent (4). Set all three vertex
+    /// normals to zero for a flat triangle.
     pub vertices: Region,
     /// How many vertices the buffer holds. Some may be unused.
     pub vertex_count: u32,
-    /// Three `u32` vertex numbers per triangle. Without these, every three vertices in
-    /// order form a triangle.
+    /// Three `u32` indices below `vertex_count` per triangle. Reserve space for the full
+    /// triangle capacity. With `None`, each consecutive triple of vertices forms a triangle.
     pub indices: Option<Region>,
     pub triangles: TriangleCount,
     pub material: TriangleMaterial,
@@ -80,7 +84,7 @@ pub struct GeneratedPlacement {
     pub mesh: usize,
     pub transform: Mat4,
     pub name: Option<String>,
-    /// Overrides the tags on materials.
+    /// A tag here overrides all material tags for this copy.
     pub tag: Option<String>,
 }
 
@@ -90,12 +94,12 @@ pub struct GeneratedPlacement {
 #[derive(Clone, Debug, Default)]
 pub struct GeneratedModel {
     pub materials: Vec<Material>,
-    /// The textures that materials refer to. Each must be a single-sampled 2D texture with
-    /// one layer, a filterable float format and `TEXTURE_BINDING` usage. Each view must be
-    /// an ordinary 2D view of the whole texture with `TEXTURE_BINDING` usage, and views of
-    /// colour textures need an sRGB format. Views aren't checked. Textures larger than
-    /// [`VoxletSettings::max_texture`](crate::VoxletSettings::max_texture) also need
-    /// smaller copies (mip levels) for baking.
+    /// Supply a 2D view of each entire texture. The importer doesn't check the views.
+    /// Use single-sampled 2D textures with one layer and a filterable float format.
+    /// Both texture and view need `TEXTURE_BINDING` usage. Use sRGB views for colour.
+    ///
+    /// For textures larger than [`max_texture`](crate::VoxletSettings::max_texture),
+    /// include smaller copies (mip levels) down to a size that fits.
     pub textures: Vec<w::TextureView>,
     pub meshes: Vec<GeneratedMesh>,
     pub placements: Vec<GeneratedPlacement>,
@@ -111,14 +115,13 @@ pub struct GpuSurface {
     pub indices: w::Buffer,
 }
 
-/// A model on the GPU that has passed every check and is ready to bake.
+/// An imported model ready for baking on the GPU.
 #[derive(Clone, Debug)]
 pub struct GpuSource {
     pub scene: Scene,
     /// Triangles for each surface, in the same order as [`Scene::surfaces`].
     pub surfaces: Vec<GpuSurface>,
-    /// The textures that materials refer to, with smaller copies for distant views when
-    /// they came from a file.
+    /// Texture views indexed by the materials. File imports include mip levels for distant views.
     pub textures: Vec<w::TextureView>,
 }
 
@@ -128,11 +131,11 @@ const SORTED: u32 = 4;
 const KEEP_UV: u32 = 8;
 const KEEP_TANGENT: u32 = 16;
 
-/// Words before the materials in the shader's report, and words for each material.
+/// Report header length in `u32` words. Each material adds `STRIDE` words.
 const HEADER: usize = 3;
 const STRIDE: usize = 7;
 
-/// What each flag in the shader's report means.
+/// Errors in order of bit position in the shader's report, lowest bit first.
 const PROBLEMS: [&str; 6] = [
     "has more triangles than its buffers can hold",
     "ends partway through a triangle",
@@ -142,7 +145,7 @@ const PROBLEMS: [&str; 6] = [
     "has too many vertices that are hard to tell apart",
 ];
 
-/// Matches `Params` in `gather.wesl`.
+/// Layout must match `Params` in `gather.wesl`.
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
 #[repr(C)]
 struct Params {
@@ -159,7 +162,7 @@ struct Params {
     pad: [u32; 2],
 }
 
-/// Triangle corners in each block that the shader counts together.
+/// Number of triangle corners the shader counts per block.
 const BLOCK: u32 = 2048;
 
 struct Pipelines {
@@ -195,8 +198,8 @@ pub struct Importer(Arc<Shared>);
 impl Importer {
     /// Uses this device and queue for every import.
     ///
-    /// Returns an error if the device was created with limits below wgpu's defaults for
-    /// storage buffers per shader, threads per workgroup or workgroups per dispatch.
+    /// Requires at least eight storage buffers per shader stage, 256 threads in a
+    /// workgroup along X and 65,535 workgroups per dimension. Lower limits return an error.
     pub fn new(device: &w::Device, queue: &w::Queue) -> Result<Self> {
         let limits = device.limits();
         ensure!(
@@ -259,8 +262,10 @@ impl Importer {
         })))
     }
 
-    /// Starts checking a generated model. Call [`Import::advance`] each frame to
-    /// continue, or [`Import::finish`] to wait for the result.
+    /// Starts checking a generated model. Supply at least one placement and use finite,
+    /// invertible affine transforms. Invalid references or buffer layouts can fail here.
+    /// Call [`Import::advance`] each frame or [`Import::finish`] to wait for the geometry
+    /// checks. Keep the input buffers unchanged until then.
     pub fn start(&self, model: GeneratedModel) -> Result<Import> {
         let shared = &self.0;
         ensure!(!model.placements.is_empty(), "the model places no meshes");
@@ -289,7 +294,7 @@ impl Importer {
             }
         }
 
-        // Check every mesh in one submission, each with its own report.
+        // Each mesh needs one report entry per possible material.
         let sizes = model.meshes.iter().map(|m| match m.material {
             TriangleMaterial::One(_) => 1,
             TriangleMaterial::PerTriangle(_) => model.materials.len(),
@@ -312,9 +317,9 @@ impl Importer {
         })
     }
 
-    /// Uploads a model read from a file, then checks it in the same way as a generated
-    /// one. Surfaces keep their order, so [`ModelPlan`](crate::ModelPlan) gives the same
-    /// parts for both.
+    /// Uploads a CPU model and starts the same checks as [`Self::start`]. Supply one
+    /// mesh per surface in scene order, with matching materials. A mismatch returns an
+    /// error. The import preserves surface order and tags.
     pub fn upload(&self, model: &Model) -> Result<Import> {
         let shared = &self.0;
         ensure!(
@@ -368,26 +373,26 @@ fn describe(index: usize, mesh: &GeneratedMesh) -> String {
     crate::import::label("mesh", index, mesh.name.as_deref())
 }
 
-/// A model on its way through the checks. Dropping it cancels the import.
+/// An import in progress. Drop it to abandon the result.
 pub struct Import {
     shared: Arc<Shared>,
     model: GeneratedModel,
-    /// Replaces the generated description when the model came from a file.
+    /// Original scene for CPU uploads, including tags absent from the GPU buffers.
     scene: Option<Scene>,
     stage: Stage,
-    /// The commands for this stage.
+    /// GPU submission to wait for before reading this stage's report.
     submission: w::SubmissionIndex,
 }
 
 enum Stage {
-    /// Checking every triangle and measuring each material's share.
+    /// Check triangles and measure counts and bounds for each material.
     Inspect(Readback, Reports),
-    /// Finding equal vertices.
+    /// Find vertices that can share an index.
     Join(Readback, Reports, Vec<Piece>),
     Done,
 }
 
-/// Triangles from one mesh that share a material, while their vertices are joined.
+/// One mesh's triangles for a single material, before merging duplicate vertices.
 struct Piece {
     mesh: usize,
     /// Settings for shaders that work on triangle corners.
@@ -402,14 +407,14 @@ struct Piece {
 struct Joined {
     /// The first corner with the same vertex, for each corner.
     firsts: w::Buffer,
-    /// Which corners come first, and how many do before each block of them.
+    /// Flags for first occurrences and counts of earlier first occurrences.
     kept: w::Buffer,
     blocks: w::Buffer,
 }
 
 impl Import {
-    /// Continues the import without waiting for the GPU. Returns `None` until it
-    /// finishes, then the result once.
+    /// Polls without waiting. Returns `None` while work remains and `Some` once on
+    /// success. Invalid geometry, GPU failures and polling after completion return errors.
     pub fn advance(&mut self) -> Result<Option<GpuSource>> {
         self.shared.device.poll(w::PollType::Poll)?;
         let words = match &mut self.stage {
@@ -429,7 +434,8 @@ impl Import {
         }
     }
 
-    /// Waits for the import to finish. Call this on a background thread if an app is drawing.
+    /// Waits for the model or an import error. Use a background thread to avoid
+    /// blocking drawing while the GPU works.
     pub fn finish(mut self) -> Result<GpuSource> {
         loop {
             if let Some(source) = self.advance()? {
@@ -485,7 +491,7 @@ impl Import {
             let mut first = 0;
             for (place, summary) in materials {
                 let count = summary[0];
-                // A mesh with one material reports on that one alone.
+                // For One, report slot zero refers to the mesh's chosen material.
                 let material = match mesh.material {
                     TriangleMaterial::One(material) => material,
                     TriangleMaterial::PerTriangle(_) => place,
@@ -527,7 +533,7 @@ impl Import {
         }
         ensure!(!pieces.is_empty(), "the model has no triangles");
 
-        // Join equal vertices in each piece, and count what's left.
+        // Count distinct vertices separately for each material in each mesh.
         let reports = shared.reports(pieces.iter().map(|_| 0))?;
         for (i, piece) in pieces.iter().enumerate() {
             let mesh = &self.model.meshes[piece.mesh];
@@ -540,7 +546,7 @@ impl Import {
         Ok((Stage::Join(read, reports, pieces), submission))
     }
 
-    /// Writes the final buffers, now that their sizes are known.
+    /// Uses the reported vertex counts to allocate and fill each surface's buffers.
     fn emit(&self, pieces: Vec<Piece>, reports: &[&[u32]]) -> Result<GpuSource> {
         let shared = &self.shared;
         let device = &shared.device;
@@ -584,7 +590,7 @@ impl Import {
                 &entries,
             );
 
-            // Surfaces of one mesh follow each other.
+            // Keep each mesh's surfaces contiguous so a placement can refer to one range.
             let range: &mut Range<usize> = &mut ranges[piece.mesh];
             if range.start == range.end {
                 range.start = found.len();
@@ -599,8 +605,8 @@ impl Import {
         }
         shared.submit(encoder)?;
 
-        // A file already describes its scene. Every mesh there has one material. Measure
-        // its surfaces again, in case the triangles have changed since they were read.
+        // CPU uploads have one surface per mesh. Preserve their tags and use the
+        // counts and bounds measured from the uploaded triangles.
         let scene = match &self.scene {
             Some(scene) => {
                 ensure!(
@@ -656,10 +662,10 @@ impl Joined {
     }
 }
 
-/// Reports from several shaders in one buffer, so they come back together.
+/// Shader reports packed into one buffer for a single readback.
 struct Reports {
     buffer: w::Buffer,
-    /// Where each report is, in bytes.
+    /// Byte range of each report, excluding alignment padding.
     places: Vec<Range<u64>>,
 }
 
@@ -673,7 +679,7 @@ impl Reports {
         })
     }
 
-    /// Divides the words of the whole buffer into reports.
+    /// Returns each report as a slice of the complete readback, skipping padding.
     fn split<'a>(&self, words: &'a [u32]) -> Vec<&'a [u32]> {
         self.places
             .iter()
@@ -682,7 +688,7 @@ impl Reports {
     }
 }
 
-/// Turns the problems in a report into an error.
+/// Combines all reported errors and includes the first affected triangle when known.
 fn check(report: &[u32]) -> Result<()> {
     let problems: Vec<_> = PROBLEMS
         .iter()
@@ -738,11 +744,10 @@ impl Shared {
         Ok(storage(&self.device, size))
     }
 
-    /// Creates empty reports. Each has room for the count and bounds of as many materials
-    /// as `sizes` says.
+    /// Pass one material count per report. Each material gets a triangle count and bounds.
     fn reports(&self, sizes: impl Iterator<Item = usize>) -> Result<Reports> {
         let align = self.device.limits().min_storage_buffer_offset_alignment as usize / 4;
-        // Work out the size first, so too many reports fail before using any memory.
+        // Include alignment padding when checking the device's buffer size limit.
         let mut end = 0;
         let places: Vec<_> = sizes
             .map(|materials| {
@@ -775,7 +780,7 @@ impl Shared {
         })
     }
 
-    /// Records finding the vertices in a piece that match exactly.
+    /// Records commands to merge matching vertices within one piece.
     fn join(
         &self,
         encoder: &mut w::CommandEncoder,
@@ -798,7 +803,7 @@ impl Shared {
         entries.extend([table, firsts.clone()]);
         self.run(encoder, &self.pipelines.find, params, corners, &entries);
 
-        // Number the corners that came first. Whole blocks keep their threads together.
+        // Number first occurrences. Dispatch whole blocks so all threads participate.
         let words = corners.div_ceil(BLOCK) * (BLOCK / 32);
         let entries = [firsts, kept, blocks.clone()];
         self.run(encoder, &self.pipelines.keep, params, words, &entries);
@@ -819,7 +824,7 @@ impl Shared {
                 corners, capacity, ..
             } => (*capacity, if *corners { 3 } else { 1 }),
         };
-        // A mesh with one material always calls it material 0.
+        // A shared material uses slot zero in this mesh's report.
         let per_triangle = match mesh.material {
             TriangleMaterial::One(_) => 0,
             TriangleMaterial::PerTriangle(_) => PER_TRIANGLE,
@@ -842,7 +847,8 @@ impl Shared {
         })
     }
 
-    /// Returns the mesh's buffers for bindings 1 to 4, after a placeholder for binding 0.
+    /// Checks buffer sizes, alignment and usage. Slot 0 is a placeholder so array indices
+    /// match shader bindings 1 through 4.
     fn inputs<'a>(&'a self, mesh: &'a GeneratedMesh) -> Result<[w::BindingResource<'a>; 5]> {
         let align = u64::from(self.device.limits().min_storage_buffer_offset_alignment);
         let bind = |region: Option<&'a Region>, bytes: u64| {
@@ -896,7 +902,7 @@ impl Shared {
         ])
     }
 
-    /// Returns the bindings that the shader needs to read a sorted corner.
+    /// Binds vertices, optional indices and the triangle order for reading corners.
     fn corners<'a>(
         &'a self,
         mesh: &'a GeneratedMesh,
@@ -936,7 +942,7 @@ impl Shared {
         Ok(())
     }
 
-    /// Records one shader over `items` threads, spread across rows if there are many.
+    /// Records a shader dispatch for `items`, using extra rows when one would be too wide.
     fn run(
         &self,
         encoder: &mut w::CommandEncoder,
@@ -949,14 +955,14 @@ impl Shared {
         self.dispatch(encoder, pipeline, &params, items, entries);
     }
 
-    /// Returns how many threads to put in each row to run `items` of them.
+    /// Threads per row, rounded up to whole workgroups within the device limit.
     fn width(&self, items: u32) -> u32 {
         let most = self.device.limits().max_compute_workgroups_per_dimension;
         items.div_ceil(64).min(most) * 64
     }
 
-    /// Records one shader over `items` threads in rows of [`Shared::width`]. The parameters
-    /// go in binding 0 and must include that width.
+    /// Dispatches rows of threads. Parameters at binding 0 must include the row width
+    /// returned by [`Shared::width`] for this item count.
     fn dispatch(
         &self,
         encoder: &mut w::CommandEncoder,
@@ -994,7 +1000,7 @@ impl Shared {
 mod tests {
     use super::*;
 
-    // Bevy keeps resources and components where any thread can reach them.
+    // Bevy resources must be safe to move and share across threads.
     const _: fn() = || {
         fn shared<T: Send + Sync>() {}
         shared::<Import>();
@@ -1002,7 +1008,7 @@ mod tests {
 
     #[test]
     fn sortable_numbers_keep_their_order_and_value() {
-        // The same mapping as `ordered` in the shader.
+        // Must match `ordered` in the shader.
         let ordered = |v: f32| {
             let bits = v.to_bits();
             if bits >> 31 != 0 {

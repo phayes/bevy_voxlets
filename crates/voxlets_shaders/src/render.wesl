@@ -14,9 +14,9 @@ import package::surface::{gbuffer, painted, screen, VOXEL_PAINT};
 @group(0) @binding(1) var<uniform> previous:Previous;
 @group(0) @binding(2) var<storage,read> items:array<Instance>;
 @if(!voxlet_model) @group(0) @binding(3) var<storage,read> blocks:array<u32>;
-// The fields of a combined model stay bound from frame to frame, so they have their own group.
+// Group 1 keeps a combined model's voxel data bound across frames.
 @if(voxlet_model) @group(1) @binding(0) var<storage,read> blocks:array<u32>;
-// The GPU lists which of `items` each draw call uses. The first word is where its list starts.
+// Each draw uses a list of indices into `items`. The first word gives the list offset.
 @if(voxlet_model) @group(0) @binding(18) var<storage,read> lists:array<u32>;
 @if(voxlet_model) @group(0) @binding(19) var<uniform> list_start:vec4u;
 
@@ -355,9 +355,9 @@ fn key(pixel:vec2f,shift:u32,seed:u32)->u32 {
 fn sample_key(item:Instance,p:vec2f,light:bool)->u32 {
     return key(p,item.shift,item.seed)^select(item.phase*0x9e3779b9u,0x81798ba7u,light);
 }
-// Bits 16..31 select near vs volume. Bits 1..14 encode an independent
-// cross-level threshold and bit 15 selects its complement. Bit 0 is the fit.
-// Combined models never blend levels, and use bit 1 for PAINTED_VOXELS.
+// Bits 16–31 divide pixels between triangles and voxels. Bit 0 selects the coverage fit.
+// For standalone voxels, bits 1–14 set the blend between voxel sizes and bit 15 reverses
+// the selection. Combined models use one size at a time and reserve bit 1 for PAINTED_VOXELS.
 fn owns(item:Instance, p:vec2f, phase:u32)->bool {
     let salt=((item.seed ^ (item.seed>>16u))<<1u)&65534u;
     let tag=(item.flags & 0xffff0000u) | salt;
@@ -427,7 +427,7 @@ fn light_depth(item:Instance,hit:Hit)->f32 {
     if clip.z<0. || clip.z>clip.w {discard;}
     return clip.z/clip.w;
 }
-// Voxels between a light and its near plane still cast a shadow, just as meshlets do.
+// Include shadow casters between the light and its near plane, as for meshlets.
 @if(voxlet_model) @fragment
 fn model_shadow(v:Vertex)->@builtin(frag_depth) f32 {
     let item=items[v.id];

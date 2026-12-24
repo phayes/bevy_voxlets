@@ -112,8 +112,8 @@ fn tlas(dev: &w::Device, cube: &w::Blas, old: Option<w::Tlas>, items: &[GpuInsta
                     .next_power_of_two()
                     .min(dev.limits().max_tlas_instance_count),
                 flags: w::AccelerationStructureFlags::PREFER_FAST_BUILD,
-                // wgpu-core 31 rebuilds even in PreferUpdate mode. Reuse the
-                // allocation, but charge the full build to every moving view.
+                // Reuse the allocation but budget for a full rebuild in each moving view.
+                // wgpu-core 31 also rebuilds when PreferUpdate is requested.
                 update_mode: w::AccelerationStructureUpdateMode::Build,
             })
         });

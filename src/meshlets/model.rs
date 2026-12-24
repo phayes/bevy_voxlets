@@ -1,4 +1,4 @@
-//! Prepares a loaded model for drawing.
+//! Prepare mesh placements, bounds and GPU bindings for drawing a model.
 use super::{
     draw::{ENTRIES, Kind, Pipelines, whole},
     plan::{Section, chunks},
@@ -18,18 +18,17 @@ use wgpu::{self as w, util::DeviceExt};
 const TWO_SIDED: u32 = 1;
 const COLOR_MAP: u32 = 2;
 const NORMAL_MAP: u32 = 4;
-/// Leaves meshlets that other things hide for later.
+/// Defer potentially hidden meshlets until the second visibility check.
 pub(super) const SKIP_HIDDEN: u32 = 8;
-/// The camera's depth already shows this frame when the batch starts.
+/// The depth buffer already includes draws from this frame.
 pub(super) const NEW_DEPTH: u32 = 16;
-/// Shows what draws each surface instead of its own colour.
+/// Use debug colours to distinguish meshlets, voxels and far meshes.
 pub(super) const PAINTED: u32 = 32;
-/// Two words of Bevy's G-buffer that are the same for every surface: no glow, then
-/// reflectance, metal, occlusion and coat.
+/// Shared Bevy G-buffer words. The first disables glow. The second packs reflectance,
+/// metallic strength, occlusion and coat.
 pub(super) const SURFACE: [u32; 2] = [0, 0x00ff004d];
 
-/// Matches `Batch` in `drawing.wesl`. The space at the end makes it as large as the
-/// alignment that devices ask of a uniform.
+/// Must match `Batch` in `drawing.wesl`. Keep the padding for 256-byte uniform alignment.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub(super) struct Batch {
@@ -65,27 +64,27 @@ const _: () = assert!(size_of::<Batch>() == 256);
 
 /// One mesh of a model.
 pub(super) struct DrawMesh {
-    /// The values that are the same in every frame.
+    /// Starting values shared by all batches of this mesh.
     pub batch: Batch,
     pub kind: Kind,
-    /// Bindings for the stages of choosing meshlets.
+    /// Bindings in selection order for placements, groups, meshlets and hidden meshlets.
     pub pick: [w::BindGroup; 4],
     pub draw: w::BindGroup,
 }
 
 /// A model that is ready to draw.
 pub(super) struct DrawModel {
-    /// No other model gets the same number, even after this one is gone.
+    /// Unique model ID that survives changes to the frame's model list.
     pub id: u64,
     pub sections: Vec<Section>,
     pub meshes: Vec<DrawMesh>,
-    /// For each mesh, how many meshlets a view could pick.
+    /// Per-mesh bounds on the number of groups and meshlets a view may select.
     pub limits: Vec<Arc<MeshletLimits>>,
-    /// Encloses every meshlet.
+    /// Centre of the sphere enclosing all meshlet placements in model coordinates.
     pub center: Vec3,
     pub radius: f32,
     pub voxels: ModelVoxels,
-    /// Memory for the voxels, which becomes free along with them.
+    /// Holds the voxel memory reservation until the model is dropped.
     _memory: Option<Reserved>,
 }
 
@@ -96,24 +95,24 @@ pub(super) struct MeshBuffers<'a> {
     pub order: &'a w::Buffer,
     pub meshlets: &'a w::Buffer,
     pub bounds: &'a w::Buffer,
-    /// The vertex list of every meshlet.
+    /// Vertex indices grouped by meshlet.
     pub lists: &'a w::Buffer,
     pub triangles: &'a w::Buffer,
     pub vertices: &'a w::Buffer,
-    /// For far meshes, how many times its own area each meshlet stands for.
+    /// For far meshes, the ratio of represented surface area to meshlet area.
     pub areas: Option<&'a w::Buffer>,
 }
 
 impl DrawModel {
-    /// Prepares buffers that hold many far meshes. Each is an object of its own, with its own
-    /// sections and limits, so this has none. Meshlets have at most `triangles` triangles.
+    /// Binds shared far mesh buffers. Pass the maximum triangle count per meshlet.
+    /// Each far mesh supplies its own sections and limits when planning the frame.
     pub fn far(
         device: &w::Device,
         pipelines: &Pipelines,
         buffers: MeshBuffers,
         triangles: u32,
     ) -> Self {
-        // The plan leaves out those that aren't in view, so the shader needs no bounds.
+        // The planner checks each far mesh separately. Avoid clipping the shared batch.
         const EVERYWHERE: f32 = 1e15;
         let batch = Batch {
             color: Vec4::ONE,
@@ -140,8 +139,8 @@ impl DrawModel {
         }
     }
 
-    /// Returns an error if the model has more placements than the device can bind.
-    /// `memory` is what its voxels use.
+    /// Pass the model's voxel memory reservation. Returns an error if placement or
+    /// meshlet lists exceed device limits, a mesh is empty or a required texture is missing.
     pub fn new(
         device: &w::Device,
         pipelines: &Pipelines,
@@ -151,12 +150,12 @@ impl DrawModel {
         let layout = &model.layout;
         let voxels = ModelVoxels::new(device, &pipelines.voxels, model);
 
-        // List the placements of each mesh in each part together, with neighbours close.
+        // Group each part's placements by mesh, then sort each group by position.
         let mut rows = vec![];
         let mut sections = vec![];
         let mut fades = vec![false; layout.meshes.len()];
         for (p, (part, meshes)) in layout.parts.iter().zip(&layout.part_meshes).enumerate() {
-            // Parts with voxels turn into those instead of fading out.
+            // Disable size-based fading for parts that switch to voxels.
             let fade_out = if voxels.fades(p) {
                 0.
             } else {
@@ -228,7 +227,7 @@ impl DrawModel {
     }
 }
 
-/// Returns a new [`DrawModel::id`].
+/// Assigns a fresh [`DrawModel::id`] even when models load concurrently.
 fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -250,7 +249,7 @@ impl DrawMesh {
         let hierarchy = &buffers.hierarchy;
         let triangles = hierarchy.meshlets.iter().map(|m| m.triangle_count).max();
 
-        // One placement must fit in the lists that the GPU fills.
+        // The GPU lists must accommodate at least one complete placement.
         let longest = hierarchy.meshlets.len().max(hierarchy.groups.len()) as u64;
         ensure!(
             longest * ENTRIES[2] <= device.limits().max_storage_buffer_binding_size,
@@ -299,7 +298,7 @@ impl DrawMesh {
         ))
     }
 
-    /// Binds a mesh's buffers and its textures, which are for colours and for normals.
+    /// Binds the mesh buffers and sampler. Pass the colour map first and the normal map second.
     fn bind(
         device: &w::Device,
         pipelines: &Pipelines,
@@ -329,7 +328,7 @@ impl DrawMesh {
 
         let textures = [(5, colors), (6, normals)];
         let buffers = [
-            // Far meshes are drawn without placements.
+            // Far meshes use binding zero for area ratios in place of placement transforms.
             (0, buffers.areas.unwrap_or(buffers.placements)),
             (1, buffers.meshlets),
             (2, buffers.lists),
@@ -358,14 +357,14 @@ impl DrawMesh {
     }
 }
 
-/// Orders placements along a curve that visits nearby places one after another.
+/// Sorts placements by position so chunks tend to contain nearby copies.
 fn sort(placements: &mut [Mat4]) {
     let points = placements.iter().map(|m| m.w_axis.truncate());
     let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
     let (low, high) = points.fold(start, |(low, high), p| (low.min(p), high.max(p)));
     let scale = 1023. / (high - low).max_element().max(1e-30);
     placements.sort_by_cached_key(|m| {
-        // Weave the bits of the three coordinates together.
+        // Interleave ten bits per axis to form a Morton key.
         let cell = ((m.w_axis.truncate() - low) * scale).as_uvec3();
         (0..10).fold(0u32, |key, bit| {
             let [x, y, z] = cell.to_array().map(|c| (c >> bit) & 1);

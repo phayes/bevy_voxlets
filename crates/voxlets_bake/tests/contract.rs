@@ -81,8 +81,8 @@ fn masked_holes_pass_through_to_a_second_surface() {
     assert_ne!(accepted.record(UVec3::ZERO).unwrap()[0], 0xff00);
 }
 
-/// A flat card showing four pixels in a row: a hole, then red, green and blue.
-/// `tiles` is how many copies fit across the card.
+/// Maps a transparent, red, green and blue strip onto a card. The left edge starts at
+/// `start` and the card spans `tiles` texture widths.
 fn strip(wrap: Wrap, start: f32, tiles: f32) -> Source {
     let mut card = quad(0.5, 0);
     for v in &mut card.vertices {
@@ -110,7 +110,7 @@ fn strip(wrap: Wrap, start: f32, tiles: f32) -> Source {
     )
 }
 
-/// Reads the colour of each eighth of a card, or `None` where there is a hole.
+/// Reads eight colours from left to right, with `None` for holes.
 fn colors(level: &Level) -> [Option<u32>; 8] {
     std::array::from_fn(|x| {
         let cell = UVec3::new(x as u32, 4, 3);
@@ -118,7 +118,7 @@ fn colors(level: &Level) -> [Option<u32>; 8] {
     })
 }
 
-/// Cells whose sides line up with the pixels of two copies of the strip.
+/// Aligns one cell with each pixel when the strip repeats twice.
 fn eighths() -> Grid {
     Grid {
         lower: Vec3::Z * 0.03,
@@ -132,7 +132,7 @@ const RED: Option<u32> = Some(0xff);
 const GREEN: Option<u32> = Some(0xff00);
 const BLUE: Option<u32> = Some(0xff0000);
 
-/// Each wrap mode, where the card starts in the texture, and what it should show.
+/// Wrap mode, starting texture coordinate and expected colours across the card.
 const WRAPPED: [(Wrap, f32, [Option<u32>; 8]); 5] = [
     (
         Wrap::Repeat,
@@ -180,7 +180,7 @@ fn gpu_textures_repeat_mirror_and_clamp() {
             let level = gpu.level(&source, eighths(), Settings::default()).unwrap();
             assert_eq!(colors(&level), expected, "{wrap:?} from {start}");
         }
-        // Blending across the join must read the first copy's far side.
+        // At the seam, repeat blends opposite ends and mirror samples the same end twice.
         for (wrap, expected) in [(Wrap::Repeat, 0x7f007f), (Wrap::Mirror, 0xff)] {
             let mut source = strip(wrap, 1., 0.);
             source.materials[0].bilinear = true;
@@ -205,8 +205,8 @@ fn gpu_textures_repeat_mirror_and_clamp() {
     }
 }
 
-/// A red card that shows only its +Z side, under a green card that hides it from +Z.
-/// Red appears only when `transform` turns the red card over.
+/// A green card hides the red card from +Z. From below, red should only appear
+/// when `transform` turns its front face down.
 fn covered(transform: Mat4) -> Source {
     let mut red = Material::opaque(Vec3::X);
     red.double_sided = false;
@@ -221,7 +221,7 @@ fn covered(transform: Mat4) -> Source {
     }
 }
 
-/// Each placement of the red card and whether it turns over.
+/// Pairs each transform with whether the red face points down.
 fn turned() -> [(Mat4, bool); 3] {
     let mirrored = Mat4::from_translation(Vec3::X) * Mat4::from_scale(Vec3::new(-1., 1., 1.));
     [
@@ -261,7 +261,7 @@ fn unusable_voxel_widths_say_what_is_wrong() {
     let source = cards(false, false).prepare().unwrap();
     let error = |edge| source.grid(edge).unwrap_err().to_string();
 
-    // The card is one unit wide and high, and flat.
+    // A unit square needs 10,000 cells along each side before padding.
     let large = error(0.0001);
     assert!(large.contains("10004 × 10004 × 4"), "{large}");
     for edge in [0., -1., f32::NAN] {
@@ -329,7 +329,7 @@ fn open_gpu() -> Vec<GpuBaker> {
     devices.into_iter().map(|(_, _, gpu)| gpu).collect()
 }
 
-/// Like [`open_gpu`], but also returns the devices. They have no more than these limits.
+/// Opens bakers with the requested device limits and returns their devices and queues.
 #[cfg(feature = "gpu")]
 fn open_devices(limits: &wgpu::Limits) -> Vec<(wgpu::Device, wgpu::Queue, GpuBaker)> {
     let options = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
@@ -693,13 +693,13 @@ fn dense_overflow_and_partial_blocks(gpu: &GpuBaker) {
 }
 
 /// Places a small card first so the sheet's tree starts at a nonzero index.
-/// The sheet has 80,000 triangles. Splitting it into several meshes gives it different trees
-/// without changing the geometry.
+/// Split the 80,000-triangle sheet across meshes to change the trees without changing its shape.
 fn sheet(pieces: usize) -> Source {
     waves(200, pieces)
 }
 
-/// Like [`sheet`], with this many squares along each side.
+/// Builds a wavy sheet with `side` squares per edge. It needs at least 1,300 triangles
+/// and a positive `pieces` count no larger than the triangle count.
 fn waves(side: u32, pieces: usize) -> Source {
     let vertices: Vec<_> = (0..=side)
         .flat_map(|y| (0..=side).map(move |x| Vec2::new(x as f32, y as f32) / side as f32))
@@ -774,7 +774,8 @@ fn gpu_builds_trees_for_large_meshes() {
     }
 }
 
-/// Returns the largest difference in the light that passes through any cell.
+/// Compares matching grids along all three axes and returns the largest difference
+/// in the fraction of light transmitted through one cell. Panics if the grids differ.
 #[cfg(feature = "gpu")]
 fn most_different(a: &Level, b: &Level) -> f32 {
     assert_eq!(a.grid(), b.grid());
@@ -788,13 +789,12 @@ fn most_different(a: &Level, b: &Level) -> f32 {
         .fold(0., f32::max)
 }
 
-/// Checks the smallest search trees, and many trees built together. A tree over one item
-/// has no branches, so it's laid out differently.
+/// Checks batches of search trees, including single-item trees with no branches.
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn gpu_builds_trees_of_every_size() {
-    // Each mesh is a row of separate triangles, each at its own height.
+    // Stagger the triangles in each row so their heights are distinct.
     let row = |count: u32| {
         let vertices = (0..count).flat_map(|i| {
             let low = Vec3::new(0.11 * i as f32, 0.02 * i as f32, 0.013 * i as f32);
@@ -841,7 +841,7 @@ fn gpu_builds_trees_of_every_size() {
     }
 }
 
-/// Checks each compact format against the one that the CPU writes from the same voxels.
+/// Compares GPU and CPU encodings of the same voxels in each compact format.
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "uses a native wgpu adapter"]
@@ -852,8 +852,8 @@ fn gpu_stores_the_same_formats_as_the_cpu() {
         source.materials[0].cutoff = 1.1;
         source
     };
-    // Tilted cards, so every shading value is large enough to fit in a byte. The low cutoff
-    // shows both colours of the texture.
+    // Tilt the cards to exercise byte-sized shading values. Lower the opacity cutoff
+    // so both texture colours survive.
     let tilted = |scale: f32| {
         let mut source = cards(false, false);
         source.materials[0].cutoff = 0.4;
@@ -871,7 +871,7 @@ fn gpu_stores_the_same_formats_as_the_cpu() {
         tilted(1e6),
     ];
 
-    // How often each choice was made, so that none goes untested.
+    // Track which formats appear so a missing case fails the test.
     let mut seen = std::collections::HashSet::new();
     for (device, queue, gpu) in open_devices(&wgpu::Limits::default()) {
         for ((source, edges), fit) in models
@@ -928,8 +928,7 @@ fn gpu_stores_the_same_formats_as_the_cpu() {
     for fit in [Fit::Scalar, Fit::Directional] {
         for (choice, name) in ["grouped", "coloured", "half", "bytes"].iter().enumerate() {
             for on in [false, true] {
-                // Only scalar voxels use half precision, and the baker never makes shading
-                // values that don't fit in a byte.
+                // Half precision requires scalar density. The baked shading values fit in bytes.
                 let possible = match *name {
                     "half" => fit == Fit::Scalar || !on,
                     "bytes" => on,
@@ -942,8 +941,7 @@ fn gpu_stores_the_same_formats_as_the_cpu() {
     }
 }
 
-/// Checks that a job can be dropped at any point, even while the GPU is working on it, without
-/// harming other bakes of the same model.
+/// Cancelling one bake mid-flight must leave other bakes of the same model usable.
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "uses a native wgpu adapter"]
@@ -952,15 +950,14 @@ fn gpu_bakes_can_be_cancelled() {
     let edges = [0.05, 0.1];
     let expected = source.bake(&edges, settings()).unwrap();
     for (device, _, gpu) in open_devices(&wgpu::Limits::default()) {
-        // Cancel after every number of steps, up to a whole bake. Use a new model each time,
-        // so that the first steps prepare it.
+        // Try every cancellation point on a fresh scene to include preparation.
         let whole = (0..100).find(|&steps| {
             let scene = gpu.upload(&source).unwrap();
             let start = || gpu.start(&scene, &edges, settings()).unwrap();
             let (mut job, other) = (start(), start());
             let mut done = false;
             for _ in 0..steps {
-                // Let the GPU catch up before each step, so that every step does something.
+                // Wait before advancing so each call can make progress.
                 device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                 done = job.advance().unwrap().is_some();
             }
@@ -971,19 +968,17 @@ fn gpu_bakes_can_be_cancelled() {
             }
             done
         });
-        // It prepares the model, marks both levels, then counts, lists, traces both, keeps,
-        // packs and scores.
+        // Both levels need separate marking and tracing steps in addition to shared work.
         assert!(whole.unwrap() > 9, "{whole:?} steps");
     }
 }
 
-/// Checks two bakes that share a model while it is still being prepared. This model has
-/// 720,000 triangles, so preparing it takes several submissions.
+/// Two bakes share the work of preparing a 720,000-triangle model across submissions.
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn gpu_bakes_can_share_an_unprepared_model() {
-    // Four meshes, so that ray tracing hardware can prepare them in several submissions too.
+    // Four meshes allow separate ray tracing builds on backends that support them.
     let source = waves(600, 4).prepare().unwrap();
     let edges = [[0.04, 0.08], [0.06, 0.12]];
     let expected = edges.map(|edges| source.bake(&edges, settings()).unwrap());
@@ -992,7 +987,7 @@ fn gpu_bakes_can_share_an_unprepared_model() {
         let mut jobs = edges.map(|edges| gpu.start(&scene, &edges, settings()).unwrap());
         let mut fields = [None, None];
         for _ in 0..1000 {
-            // Take turns, so that each job submits part of the preparation.
+            // Alternate jobs so both contribute to preparation.
             for (job, field) in jobs.iter_mut().zip(&mut fields) {
                 if field.is_none() {
                     *field = job.advance().unwrap();
@@ -1012,8 +1007,7 @@ fn gpu_bakes_can_share_an_unprepared_model() {
     }
 }
 
-/// Checks that a bake can advance in a callback that runs while another bake of the same
-/// model submits work.
+/// A callback must be able to advance a second bake while the first submits shared work.
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "uses a native wgpu adapter"]
@@ -1030,7 +1024,7 @@ fn gpu_bakes_can_advance_in_callbacks() {
         let first = start();
         let second = Arc::new(Mutex::new(start()));
 
-        // Once the GPU has nothing left to do, a new callback runs inside the next submission.
+        // Empty the queue first so the callback runs during the next submission.
         queue.submit([]);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let (called, result) = mpsc::channel();
@@ -1042,7 +1036,7 @@ fn gpu_bakes_can_advance_in_callbacks() {
         });
         assert!(result.try_recv().is_err(), "the callback ran too early");
 
-        // A deadlock would never end, so wait for another thread instead.
+        // Finish on another thread so the timeout can detect a deadlock.
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || done.send(first.finish()));
         let first = finished.recv_timeout(Duration::from_secs(20));
@@ -1060,12 +1054,12 @@ fn gpu_bakes_can_advance_in_callbacks() {
     }
 }
 
-/// Checks grids with too many blocks for one dispatch of each shader.
+/// Checks that batches cover the whole grid when one shader dispatch cannot.
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn gpu_bakes_grids_with_many_blocks() {
-    // Spread the triangles out, so that every part of the grid has some.
+    // Spread triangles across the grid to catch skipped batches.
     let triangle = [
         Vec3::ZERO,
         Vec3::new(0.09, 0.02, 0.),
@@ -1083,7 +1077,7 @@ fn gpu_bakes_grids_with_many_blocks() {
     let source = source.prepare().unwrap();
     let edges = [0.005, 0.01];
     let expected = source.bake(&edges, settings()).unwrap();
-    // More than the most blocks in one dispatch, and more than the most to compare at once.
+    // The fine level exceeds the dispatch limit and the coarse level exceeds the scoring limit.
     assert!(expected.levels()[0].grid().cells() / 64 > 65_535);
     assert!(expected.levels()[1].grid().cells() / 64 > 8_192);
     for gpu in open_gpu() {
@@ -1099,8 +1093,7 @@ fn gpu_bakes_grids_with_many_blocks() {
     }
 }
 
-/// Checks that a model or a grid too large for the device is an error rather than a crash
-/// or a slower bake.
+/// Oversized models and grids must return errors when they exceed device limits.
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "uses a native wgpu adapter"]
@@ -1120,7 +1113,7 @@ fn gpu_refuses_bakes_that_do_not_fit() {
         assert!(error.contains("for its vertices"), "{error}");
         // A small bake fits.
         gpu.bake(&small, &[0.1], settings()).unwrap();
-        // The settings allow this many cells, but their directory takes over 1 MB.
+        // The grid meets the cell limit but its block directory exceeds 1 MiB.
         let error = gpu
             .bake(&small, &[0.004], settings())
             .unwrap_err()
@@ -1128,7 +1121,7 @@ fn gpu_refuses_bakes_that_do_not_fit() {
         assert!(error.contains("for its voxels"), "{error}");
     }
 
-    // Here the grid fits, but the voxels found in it don't.
+    // With 2 MiB the directory fits, but the occupied cells still need more space.
     let limits = wgpu::Limits {
         max_storage_buffer_binding_size: 2 << 20,
         ..Default::default()

@@ -1,17 +1,17 @@
-//! Tells whether a saved bake is still up to date.
+//! Compare fingerprints to decide whether a saved model needs baking again.
 use crate::{ModelConfig, import::used_images};
 use anyhow::{Context, Result};
 use gltf::{Gltf, buffer, image};
 use std::{fs, path::Path};
 use twox_hash::XxHash3_128;
 
-/// Change this whenever the same model and settings can bake to a different file.
+/// Bump this whenever a baker change can alter the output for unchanged inputs.
 const REVISION: u32 = 2;
 
 impl ModelConfig {
-    /// Identifies a model baked with these settings. `identity` must change whenever the
-    /// model does, such as a recipe and seed for a generated one. For a model from a file,
-    /// use [`file_identity`].
+    /// Identifies a bake by its source and settings. Pass [`file_identity`] for a glTF
+    /// file or bytes that change whenever your generated model changes, such as its
+    /// recipe and seed. Returns an error if the settings can't be serialized.
     pub fn fingerprint(&self, identity: &[u8]) -> Result<[u8; 16]> {
         let mut hash = XxHash3_128::new();
         add(&mut hash, &REVISION.to_le_bytes());
@@ -21,9 +21,9 @@ impl ModelConfig {
     }
 }
 
-/// Identifies the contents of a glTF file and the files that affect its bake. Changing the
-/// name or folder of the model makes no difference. Neither do separate image files that the
-/// bake ignores, such as roughness maps.
+/// Identifies a glTF file by its contents, external buffers and images used for baking.
+/// Renaming the file or editing an unused external image leaves the identity unchanged.
+/// Returns an error if the model can't be parsed or a required file can't be read.
 pub fn file_identity(path: &Path) -> Result<[u8; 16]> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let context = || format!("reading the files that {} uses", path.display());
@@ -31,7 +31,7 @@ pub fn file_identity(path: &Path) -> Result<[u8; 16]> {
     let mut hash = XxHash3_128::new();
     add(&mut hash, &bytes);
 
-    // Embedded data is already part of the file.
+    // Only follow external references. The file bytes already include embedded data.
     let buffers = document.buffers().filter_map(|b| match b.source() {
         buffer::Source::Uri(uri) => Some(uri),
         buffer::Source::Bin => None,
@@ -52,8 +52,7 @@ pub fn file_identity(path: &Path) -> Result<[u8; 16]> {
     Ok(hash.finish_128().to_le_bytes())
 }
 
-/// Adds bytes with their length, so that moving bytes from one input to the next changes
-/// the result.
+/// Prefix each input with its length so the hash distinguishes input boundaries.
 fn add(hash: &mut XxHash3_128, bytes: &[u8]) {
     hash.write(&(bytes.len() as u64).to_le_bytes());
     hash.write(bytes);

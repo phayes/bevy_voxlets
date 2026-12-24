@@ -1,15 +1,15 @@
-//! Checks how combined models share pixels between meshlets and voxels.
+//! Checks the switch from meshlets to voxels in camera images and shadow maps.
 use super::*;
 use bevy::camera::Viewport;
 use bevy_voxlets::{LodQuality, ViewQuality};
 use std::ops::Range;
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
-/// The size of the finest voxel, in pixels, halfway through the change.
+/// Width of the finest voxel in pixels when voxels take half the samples in these views.
 const SWITCH: f32 = 2.;
 const SEED: u32 = 0x5a17_93c1;
 
-/// Settings for a model whose parts are all used the same way.
+/// Applies the same `use` and `switch` settings to every part.
 fn settings(uses: &str) -> String {
     format!("{EDGES}\ndefaults: {{ use: {uses}, switch: {SWITCH} }}")
 }
@@ -29,15 +29,15 @@ fn film(
     })
 }
 
-/// Looks at the middle from a distance.
+/// Moves the camera along its current radial line to `distance` world units from the origin.
 fn away(mut shot: Shot, distance: f32) -> Shot {
     let direction = shot.camera.translation.normalize();
     shot.camera.translation = direction * distance;
     shot
 }
 
-/// Works out the voxels' share, from 0 to 65,535, without the shader's help. `bounds` holds
-/// every voxel, and `edge` is the size of the finest.
+/// Predicts the voxel share on a scale from 0 to 65,535. Pass the occupied bounds and
+/// finest voxel width in model units and a uniformly scaled pose.
 fn share(shot: &Shot, pose: Transform, (low, high): (Vec3, Vec3), edge: f32) -> f64 {
     let world = (step().to_matrix() * pose.to_matrix()).as_dmat4();
     let eye = world
@@ -50,18 +50,18 @@ fn share(shot: &Shot, pose: Transform, (low, high): (Vec3, Vec3), edge: f32) -> 
             let apart = world.transform_vector3(eye - nearest).length();
             half / (f64::from(p.fov) / 2.).tan() / apart
         }
-        // The view is one unit wide.
+        // The orthographic view spans one world unit.
         _ => 2. * half,
     };
     let size = f64::from(edge) * f64::from(pose.scale.x) * pixels;
-    // The change starts 21% above that size and ends 21% below it.
+    // As the camera recedes, the switch runs from 121% to 79% of the midpoint width.
     let [start, end] = [1.21, 0.79].map(|k| k * f64::from(SWITCH));
     let t = ((start - size) / (start - end)).clamp(0., 1.);
     65535. * t * t * (3. - 2. * t)
 }
 
-/// Compares each pixel of a part-way image with the images of only meshlets and only voxels.
-/// Returns how many covered pixels came from each. `words` are the ones to compare.
+/// Compare the selected pixel words against the meshlet and voxel reference images.
+/// Return the covered pixel counts in that order, excluding ambiguous pixels.
 fn owners(
     [mesh, voxels, image]: [&Pixels; 3],
     share: f64,
@@ -70,7 +70,7 @@ fn owners(
     name: &str,
 ) -> Result<[usize; 2]> {
     let salt = ((SEED ^ (SEED >> 16)) << 1) & 65534;
-    // Rounding may change the share by a few steps.
+    // Ignore pixels whose owner could change if the share rounded differently.
     let owner = |i: usize, change: f64| {
         let share = (share + change).clamp(0., 65535.) as u32;
         owns(i as u32, share << 16 | salt, phase) || share == 65535
@@ -114,7 +114,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Every pixel has exactly one owner at each step of a change, in the camera and in shadows.
+/// Each camera or shadow sample must come from exactly one representation during the switch.
 fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let subjects = [("rock", rock(12, false)), ("card", card(&mut images))];
@@ -130,11 +130,12 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let mut seen = [[0; 2]; 2];
         let (mut partial, mut hidden) = (0, 0);
         for shot in &shots()[..3] {
-            // Zoom out through the whole change.
+            // Move from all meshlets to all voxels.
             for step_ in 0..24 {
                 let shot = away(shot.clone(), 1.2 * 1.086f32.powi(step_));
                 check.look(&shot);
-                // The last pose is far in front of the light's near plane, out of sight.
+                // The last pose lies outside the camera view but must still cast a shadow
+                // from in front of the light's near plane.
                 let end = Mat4::from_translation(light * 9.);
                 let outside = Transform::from_matrix(step().to_matrix().inverse() * end);
                 for pose in [Transform::IDENTITY, turned, outside] {
@@ -155,7 +156,7 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                     }
                     let share = share(&shot, pose, bounds, edge);
                     partial += usize::from(share > 0. && share < 65535.);
-                    // Depth and motion, then the shadow map, then the surface.
+                    // Compare depth and motion, then surface data, then shadow depth.
                     for (words, shadow) in [(0..4, false), (8..16, false), (4..5, true)] {
                         let counts = owners(all, share, 0, words, &title)?;
                         let seen = &mut seen[usize::from(shadow)];
@@ -174,8 +175,7 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// The voxels of a combined model look exactly like an ordinary `Voxlet`, and change level at
-/// the same distances.
+/// Compare a combined model's voxels with a standalone `Voxlet` across changes of level.
 fn same_as_voxlets(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = trunk(&mut check.app.world_mut().resource_mut::<Assets<Image>>())?;
     let model = subject.bake_with(baker, &settings("both"))?;
@@ -201,7 +201,7 @@ fn same_as_voxlets(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         scale: vector(0.3, 0.9),
     }));
 
-    // Zoom out and back in without removing anything, so that each step remembers the last.
+    // Keep objects alive on both passes so level selection retains its history.
     let steps = (0..14).chain((0..14).rev());
     let path: Vec<_> = steps.map(|s| 0.9 * 1.16f32.powi(s)).collect();
     let mut levels = 0;
@@ -254,7 +254,7 @@ fn same_as_voxlets(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                 shot.name
             );
         }
-        // The way back uses other levels in places, because the last choice has a margin.
+        // Near a threshold, keeping the previous level can change the image on the return trip.
         let pairs = newer.iter().zip(newer.iter().rev());
         levels += pairs.filter(|(a, b)| a != b).count();
     }
@@ -263,8 +263,7 @@ fn same_as_voxlets(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// An upscaler makes Bevy draw to a smaller part of the image. That looks the same as a
-/// smaller viewport.
+/// An upscaler's internal resolution should give the same detail as a viewport of that size.
 fn resolution(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     const SMALL: UVec2 = UVec2::new(88, 88);
     let subject = rock(12, false);
@@ -319,7 +318,7 @@ fn resolution(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     viewport(check, None);
     let full = images(check)?;
 
-    // Upscalers set this in the render world.
+    // Apply the resolution override in the render world, as an upscaler would.
     let render = check.app.sub_app_mut(RenderApp).world_mut();
     let mut cameras =
         render.query_filtered::<Entity, With<bevy::render::camera::ExtractedCamera>>();
@@ -349,7 +348,7 @@ fn resolution(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Parts with one representation use it at every distance.
+/// Forcing a drawing mode must leave parts with only one representation unchanged.
 fn single(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(8, false);
     let mut add = |uses| -> Result<_> {
@@ -366,7 +365,7 @@ fn single(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             (&voxlets, VoxletHandoffMode::Voxels),
         ] {
             let expected = film(check, &both, &pose, mode)?;
-            // The shadow map ends before the furthest place.
+            // The farthest camera position puts the model beyond shadow range.
             let shadowed = expected.iter().any(|p| p[4] != 0);
             ensure!(expected.iter().any(|p| p[0] != 0) && (shadowed || distance > 3.));
             for mode in [
@@ -386,7 +385,7 @@ fn single(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Voxels that don't fit in memory make way for meshlets.
+/// Check which levels survive a tight memory budget and when meshlets take over.
 fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(8, false);
     let model = subject.bake_with(baker, &settings("both"))?;
@@ -405,11 +404,11 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         });
         check.app.update();
     };
-    // Without a finer level, the next one doesn't need the errors of replacing it.
+    // Subtract the error values for the discarded level from the required bytes.
     let (_, errors) = both.voxels()[0].as_ref().unwrap().cluster(0).unwrap();
     let coarse = sizes[1] + sizes[2] - 4 * errors.len() as u64;
 
-    // Without its finest level, the model changes over as if that level never existed.
+    // Compare with a model baked using only the two remaining voxel sizes.
     let pose = [Transform::IDENTITY];
     let auto = VoxletHandoffMode::Auto;
     let coarser =
@@ -441,7 +440,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         );
     }
 
-    // With no room at all, only meshlets are left, and voxels on their own are missing.
+    // With no voxel memory, meshlets remain visible and voxel-only parts disappear.
     check.look(&away(shots().remove(1), 9.));
     limit(check, u64::MAX);
     let asset = check.add(both.clone());
@@ -472,7 +471,7 @@ fn remove(check: &mut Check, asset: &Handle<VoxletModelAsset>) {
     check.app.update();
 }
 
-/// Each camera decides for itself and for its own shadow maps.
+/// One camera's choice of detail must leave the other camera and its shadows unchanged.
 fn cameras(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(12, false);
     let asset = check.add(subject.bake_with(baker, &settings("both"))?);
@@ -482,7 +481,7 @@ fn cameras(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let pose = [Transform::IDENTITY];
         let auto = VoxletHandoffMode::Auto;
         let alone = film(check, &asset, &pose, auto)?;
-        // The other camera draws first and sees everything at another size.
+        // Render the second camera first at a different distance.
         for other in [1.2, 2.2, 9.] {
             let second = {
                 let world = check.app.world_mut();
@@ -505,9 +504,9 @@ fn cameras(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Near parts of one object can be meshlets while far ones are voxels, next to a solid part.
+/// Nearby and distant parts can switch independently beside a solid part of the same object.
 fn parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    // A row of cards along a pole. Every card can change over by itself.
+    // Split the placements so each card along the pole can switch independently.
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let mut cards = card(&mut images);
     cards.placements = (0..12)
@@ -553,7 +552,7 @@ fn parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let pose = [Transform::IDENTITY];
     let mut image = |mode| -> Result<_> {
         let image = film(check, &asset, &pose, mode)?;
-        // The counts arrive a few frames later.
+        // Allow several frames for the GPU counts to arrive.
         let stats = check.stats();
         Ok((image, stats))
     };
@@ -570,7 +569,7 @@ fn parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         stats.camera_voxels > 0 && stats.camera_voxels < 12 && stats.camera_meshlets > pole,
         "{stats:?}"
     );
-    // The nearest card is still meshlets, and the furthest is all voxels.
+    // Expect meshlets on the nearest card and only voxels on the farthest.
     let matches = |a: &Pixels| {
         mixed
             .iter()
@@ -587,18 +586,18 @@ fn parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Every part of an object with many of them shares its pixels.
+/// Check that every part in a large grid draws both meshlet and voxel pixels at mid-switch.
 fn many_parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     const ACROSS: usize = 10;
     let mut subject = rock(4, false);
     let place = |i: usize| {
         let at = |k: usize| (k as f32 + 0.5) / ACROSS as f32 - 0.5;
         let place = Vec3::new(at(i % ACROSS), at(i / ACROSS), 0.);
-        // Small enough to stay apart.
+        // Keep each rock inside its own grid square.
         Mat4::from_scale_rotation_translation(Vec3::splat(0.06), Quat::IDENTITY, place)
     };
     subject.placements = (0..ACROSS * ACROSS).map(place).collect();
-    // The view is one unit wide, so this is halfway through the change.
+    // In a one-unit view, a voxel spans 0.025 times the image width at this midpoint.
     let config = format!(
         "{EDGES}\ndefaults: {{ use: both, split: 1, switch: {} }}",
         0.025 * SIDE as f32
@@ -618,7 +617,7 @@ fn many_parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mixed = image(VoxletHandoffMode::Auto)?;
     let mut counts = vec![[0; 2]; ACROSS * ACROSS];
     let side = SIDE as usize;
-    // Leave out the shadow map, which shows other parts at the same pixels.
+    // Ignore shadow depth because the light sees different parts at these pixel coordinates.
     let camera = |pixel: &[u32; 16]| {
         let mut pixel = *pixel;
         pixel[4] = 0;
@@ -641,11 +640,11 @@ fn many_parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Shadows are stored while nothing in them changes, and look the same as when drawn again.
+/// Cached shadows must match freshly drawn shadows after each scene or quality change.
 fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     type Change = (
         &'static str,
-        // Whether it changes a shadow, or only what is outside every shadow map.
+        // True if the change should alter a visible shadow.
         bool,
         fn(&mut World, [Entity; 4]),
     );
@@ -700,7 +699,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         ("later voxels", true, |world, _| {
             quality(world).voxel_switch = 1.;
         }),
-        // The light's view stays the same, but the rocks turn into voxels a little sooner.
+        // A smaller viewport switches the rocks to voxels sooner even with the light fixed.
         ("smaller image", true, |world, [.., camera]| {
             let size = UVec2::splat(120);
             world.get_mut::<Camera>(camera).unwrap().viewport = Some(Viewport {
@@ -728,7 +727,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(12, false);
     let asset = check.add(subject.bake_with(baker, &settings("both"))?);
     let other = check.add(rock(6, false).bake_with(baker, &settings("both"))?);
-    // Half as large, the rocks change over at half the distance.
+    // Halving a rock's size halves its switch distance.
     let shot = away(shots().remove(1), 1.5);
     check.look(&shot);
     let cache = |check: &mut Check, cache| {
@@ -738,8 +737,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let before = check.app.world().resource::<VoxletSettings>().shadow_cache;
     cache(check, ShadowCache::Auto);
 
-    // Two rocks partway through the change, one out of sight of everything, and one of
-    // Bevy's own meshes that covers some of their shadows.
+    // Two rocks are switching, a third is out of view and a Bevy mesh covers some shadows.
     let world = check.app.world_mut();
     let mut rock = |x: f32, scale: f32| {
         let mut own = VoxletModel::new(asset.clone());
@@ -768,7 +766,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         ensure!(check.stats().shadow_cache_bytes == u64::from(4 * SIDE * SIDE));
         check.read()
     };
-    // Compares everything but motion, which is only there in the first frame.
+    // Ignore motion because only the first frame records the movement.
     let same = |a: &Pixels, b: &Pixels| {
         let mut pairs = a.iter().zip(b);
         pairs.all(|(a, b)| a[0] == b[0] && a[3..] == b[3..])
@@ -777,11 +775,11 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut last = settle(check)?;
     let shadow = last.iter().filter(|p| p[4] != 0).count();
     ensure!(shadow > 300, "the shadows cover {shadow} pixels");
-    // `again` tells whether the shadow must be drawn again, `visible` whether it looks
-    // different, and `drawn` how many frames have shown the change already.
+    // `again` expects a redraw, `visible` expects changed shadow pixels and `drawn` counts
+    // frames already rendered since the change.
     let mut try_change =
         |check: &mut Check, name, again: bool, visible: bool, drawn| -> Result<()> {
-            // The first frame draws the shadow as usual, and the second stores it.
+            // Draw on the first frame, store on the second and reuse on the third.
             let mut images = vec![];
             for frame in 0..3 {
                 check.app.update();
@@ -805,8 +803,8 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         change(check.app.world_mut(), entities);
         try_change(check, name, visible, visible, 0)?;
     }
-    // Voxels start without a last size on a new object, and on every object when there are
-    // too many for the memory that remembers it. A stored shadow would keep the old size.
+    // New objects lack a previous voxel size. Exceeding the history capacity resets all
+    // objects. In either case, redraw shadows to avoid reusing the previous size.
     let world = check.app.world_mut();
     let parts = (
         world.get::<VoxletModel>(a).unwrap().clone(),
@@ -825,7 +823,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     for entity in crowd {
         check.app.world_mut().despawn(entity);
     }
-    // Another model under the same handle.
+    // Replace the model while keeping its asset handle.
     let world = check.app.world_mut();
     let mut assets = world.resource_mut::<Assets<VoxletModelAsset>>();
     let other = assets.remove(other.id()).unwrap();
@@ -833,7 +831,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     check.wait()?;
     try_change(check, "replaced", true, true, 1)?;
 
-    // Of two lights at right angles, only the first sees a rock that is far away towards it.
+    // Move a rock towards the first light so only its shadow map needs a redraw.
     let world = check.app.world_mut();
     let light = DirectionalLight {
         shadow_maps_enabled: true,
@@ -841,7 +839,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     };
     let cascades = world.query::<&CascadeShadowConfig>().single(world)?.clone();
     let place = Transform::from_xyz(1., -1., 0.).looking_at(Vec3::ZERO, Vec3::Y);
-    // Bevy puts lights that show in fog last, and the pictures are of the first light's map.
+    // Bevy sorts volumetric lights last. Keep the first light's map first for capture.
     let second = world.spawn((light, cascades, place, VolumetricLight)).id();
     let bytes = |check: &Check| check.stats().shadow_cache_bytes;
     for stored in [1, 1, 2] {
@@ -871,7 +869,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     }
     ensure!(bytes(check) == u64::from(8 * SIDE * SIDE));
 
-    // Without anything to draw, nothing stays stored.
+    // Removing the remaining casters should free the shadow cache.
 
     for entity in [a, c, cube, second] {
         check.app.world_mut().despawn(entity);
@@ -884,7 +882,7 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// With temporal sampling, the pattern of both sides moves together.
+/// Meshlets and voxels must use complementary pixel patterns as sampling changes each frame.
 fn temporal(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(12, false);
     let model = subject.bake_with(baker, &settings("both"))?;
@@ -902,7 +900,7 @@ fn temporal(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut last = None;
     for _ in 0..4 {
         let image = film(check, &asset, &[pose], VoxletHandoffMode::Auto)?;
-        // One more update removed the objects after the picture.
+        // The frame count includes the update that removed the objects after capture.
         let frames = check
             .app
             .world()
@@ -913,14 +911,14 @@ fn temporal(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             for (i, (a, b)) in image.iter().zip(&mesh).enumerate() {
                 if b[0] != 0 {
                     let own = owns(i as u32, (share as u32) << 16 | salt, phase);
-                    // Shadows, in between, keep a pattern of their own.
+                    // Skip the shadow data because shadows use a separate pattern.
                     let same = a[..4] == b[..4] && a[8..] == b[8..];
                     counts[usize::from(own)][usize::from(same)] += 1;
                 }
             }
             counts
         };
-        // Meshlet pixels are the same as without voxels, and voxel pixels aren't.
+        // Almost all meshlet pixels should match the reference and few voxel pixels should.
         let right = |[[a, b], [c, d]]: [[usize; 2]; 2]| a <= 2 && b > 300 && c > 300 && d <= c / 50;
         let phases: Vec<_> = (frames - 4..=frames)
             .filter(|&p| right(matches(p)))

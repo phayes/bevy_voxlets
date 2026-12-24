@@ -1,4 +1,4 @@
-//! Turns painted meshes into ordinary indexed ones with colours on their vertices.
+//! Convert a painted far mesh to indexed triangles with a colour at each vertex.
 use crate::{Kernel, paint::Painting, uniform};
 use anyhow::{Result, ensure};
 use wgpu::{self as w, BufferUsages as U};
@@ -12,48 +12,48 @@ const KERNELS: [(&str, &[u32]); 4] = [
     ("finish", &[0, 17, 36, 37, 38, 39]),
     ("connect", &[0, 18, 34, 40, 41]),
 ];
-/// Bytes for each vertex while adding up its corners.
+/// Temporary storage in bytes per vertex for the sums of corner samples.
 const SUMS: u64 = 72;
 /// Values in each row of [`ColoredMesh::values`].
 pub const VALUES: usize = 15;
 /// Bytes in each row of [`ColoredMesh::packed`].
 pub const PACKED: u64 = 28;
 
-/// Shaders that put a painted mesh's colours on its vertices.
+/// Converts painted faces to vertices shared by neighbouring triangles.
 pub struct Colorer {
     kernels: Vec<Kernel>,
 }
 
-/// A mesh whose vertices are numbered but not made yet.
+/// Vertex indices and counts needed to build a [`ColoredMesh`].
 pub struct Numbered {
     slots: w::Buffer,
-    /// Nine `u32`. The first eight are those of [`Mesh::commands`](crate::Mesh::commands), so
-    /// the first is the number of corners of all triangles. The last is the number of vertices.
+    /// Nine `u32` values. The first eight copy [`Mesh::commands`](crate::Mesh::commands).
+    /// Read element 0 for the triangle index count and element 8 for the shared vertex count.
     pub report: w::Buffer,
 }
 
-/// A mesh that keeps its colours on its vertices. It is turned like
-/// [`Tile::world_from_tile`](crate::Tile::world_from_tile) says, but not moved. The order of its
-/// vertices and triangles can change from one run to the next.
+/// Indexed triangles with vertex colours. Positions include the linear part of
+/// [`Tile::world_from_tile`](crate::Tile::world_from_tile). Apply the translation separately.
+/// Vertex and triangle order can change between runs.
 ///
 /// Every buffer has the usages `STORAGE` and `COPY_SRC`.
 pub struct ColoredMesh {
-    /// Four `f32` for each vertex, the last of which is one.
+    /// Four `f32` values per vertex in the order x, y, z, 1.
     pub positions: w::Buffer,
-    /// [`VALUES`] `f32` for each vertex:
+    /// Each vertex has [`VALUES`] `f32` values in this order.
     ///
-    /// - The linear colour, multiplied by the average of xx, yy and zz below.
-    /// - How much of the surface is covered, seen along a direction `d`. This is a symmetric
-    ///   matrix `A` for `dot(d, A * d)`, as xx, yy, zz, yz, zx and xy.
-    /// - The average of `n * n^T` over all normals `n`, in the same order.
+    /// - Linear RGB multiplied by the mean of the three diagonal entries of `A`.
+    /// - Coverage matrix `A` in the order xx, yy, zz, yz, zx, xy. For a unit viewing
+    ///   direction `d`, `dot(d, A * d)` estimates the fraction covered.
+    /// - Normal matrix `N` in the same order, averaging `n * n^T` over surface normals `n`.
     pub values: w::Buffer,
-    /// The same for drawing, in [`PACKED`] bytes for each vertex: the position in three `f32`,
-    /// the colour, then `A` and `N`, the two matrices. The rest takes a byte per number, as
-    /// `unorm` for the colour, `A.xx`, `A.yy`, `A.zz`, `N.xx` and `N.yy`, and as `snorm` for
-    /// `A.yz`, `A.zx`, `A.xy`, zero, `2 * N.yz`, `2 * N.zx`, `2 * N.xy` and zero. `N.zz` is
-    /// what `N.xx` and `N.yy` leave of one.
+    /// Drawing data in [`PACKED`] bytes per vertex. The first three `f32` values give the
+    /// position. The next eight unsigned normalized bytes store linear RGB without coverage
+    /// weighting, then `A.xx, A.yy, A.zz, N.xx, N.yy` from [`Self::values`]. The last eight
+    /// signed normalized bytes store `A.yz, A.zx, A.xy, 0, 2*N.yz, 2*N.zx, 2*N.xy, 0`.
+    /// Recover `N.zz` as `1 - N.xx - N.yy`.
     pub packed: w::Buffer,
-    /// Three `u32` for each triangle. They go counterclockwise seen from outside.
+    /// Three `u32` vertex indices per triangle, counterclockwise when viewed from outside.
     pub indices: w::Buffer,
 }
 
@@ -80,11 +80,11 @@ impl Colorer {
         }
     }
 
-    /// Records numbering the vertices of a mesh. Read [`Numbered::report`] back, then call
-    /// [`Colorer::build`].
+    /// Records commands to assign vertex indices. Submit them, read [`Numbered::report`]
+    /// and pass the counts to [`Colorer::build`].
     ///
-    /// Returns an error unless the mesh is painted from all sides, has two texels along each
-    /// side of a face and comes from a tile that isn't mirrored.
+    /// Requires a fully painted mesh with 2×2 texels per face and a tile transform with
+    /// positive determinant. Returns an error for invalid input or oversized buffers.
     pub fn number(
         &self,
         d: &w::Device,
@@ -112,8 +112,9 @@ impl Colorer {
         Ok(numbered)
     }
 
-    /// Records making the vertices. `corners` and `vertices` are the first and the last number
-    /// of the report. Neither can be zero.
+    /// Records commands to build the mesh. Pass the first and last values of
+    /// [`Numbered::report`] as `(corners, vertices)` for the same painting.
+    /// Returns an error if either count is zero or a buffer exceeds device limits.
     ///
     /// Call this before the painter starts on another mesh.
     pub fn build(
@@ -148,7 +149,7 @@ impl Colorer {
         Ok(mesh)
     }
 
-    /// Records one shader, over this many threads or over the corners of every face.
+    /// Dispatches the requested thread count, or one thread per face corner for `None`.
     fn run(
         &self,
         d: &w::Device,

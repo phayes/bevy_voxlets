@@ -1,5 +1,4 @@
-//! Offscreen, orthographic quality checks on individual fields or a list of
-//! unsimplified nets. Readbacks here are separate from the interactive path.
+//! Compare orthographic views of far meshes with the original voxel fields offscreen.
 use super::{Mesh, Renderer, View};
 use anyhow::{Result, ensure};
 use wgpu as w;
@@ -10,7 +9,8 @@ const N: u32 = 4;
 pub struct Frame {
     pub rgb: Vec<u8>,
     pub coverage: Vec<u8>,
-    /// Mean depth sum relative to the midplane and mean coverage.
+    /// Per pixel, the average depth sum relative to the midpoint between the clip planes
+    /// and the average fraction covered.
     pub moment: Vec<[f32; 2]>,
 }
 fn display(x: f32) -> u8 {
@@ -129,8 +129,10 @@ pub struct Capture<'a> {
 }
 
 impl Capture<'_> {
-    /// An empty slice draws the reference. Depth is linear in these
-    /// orthographic fixtures. Span is the distance between clip planes.
+    /// Average `frames` orthographic views. Pass an empty slice to draw the reference voxels.
+    /// Set `span` to the distance between the near and far clip planes in world units.
+    /// The dimensions, frame count and span must be positive. The width in pixels must
+    /// be a multiple of 64. Invalid values return an error.
     #[allow(non_snake_case)]
     pub fn render(&self, meshes: &[Mesh], mut v: View, frames: usize, span: f32) -> Result<Frame> {
         let Self {

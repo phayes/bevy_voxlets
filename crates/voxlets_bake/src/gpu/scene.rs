@@ -1,4 +1,4 @@
-//! Collects a model's triangles, textures and placements into buffers for the bake shaders.
+//! Prepares triangles, textures and mesh placements for repeated bakes on the GPU.
 use super::*;
 use crate::accel::{Bounds, Placed, Shape, Surface};
 use std::{
@@ -9,27 +9,25 @@ use std::{
 /// Triangles in GPU buffers that all use one material.
 #[derive(Clone, Debug)]
 pub struct GpuMesh {
-    /// Tightly packed [`Vertex`] values. Every value must be a finite number. Needs
-    /// `COPY_SRC` usage.
+    /// Contiguous [`Vertex`] values with finite components. Requires `COPY_SRC` usage.
     pub vertices: w::Buffer,
     pub vertex_count: u32,
-    /// Three `u32` vertex numbers per triangle, all less than `vertex_count`. Needs
-    /// `COPY_SRC` usage.
+    /// Three zero-based `u32` indices per triangle. Each must be less than `vertex_count`.
+    /// Requires `COPY_SRC` usage.
     pub indices: w::Buffer,
-    /// How many triangles there are. At least one.
+    /// Triangle count, at least one.
     pub triangles: u32,
-    /// Position in [`GpuInput::materials`].
+    /// Zero-based index into [`GpuInput::materials`].
     pub material: usize,
-    /// Lowest and highest corners of a box around every triangle. Triangles outside it can
-    /// be missing from the bake.
+    /// Minimum and maximum corners of a box enclosing the mesh before placement.
+    /// The bake can miss triangles outside this box.
     pub bounds: (Vec3, Vec3),
 }
 
-/// A material whose texture is in [`GpuInput::texels`]. The other settings are the same as
-/// in [`Material`].
+/// Uses a texture in [`GpuInput::texels`] and the same surface settings as [`Material`].
 #[derive(Clone, Copy, Debug)]
 pub struct GpuMaterial {
-    /// Position of the texture's first [`Texel`]. The rest follow in rows from the top.
+    /// Offset in [`Texel`] values from the start of the buffer. Rows run from top to bottom.
     pub first_texel: u32,
     pub width: u32,
     pub height: u32,
@@ -41,32 +39,32 @@ pub struct GpuMaterial {
 
 /// A model in GPU buffers.
 ///
-/// The baker trusts what the buffers hold. Wrong values give a wrong bake, and with ray
-/// tracing hardware a vertex number that is too large can crash the GPU driver. Use the
-/// importer in `voxlets_model` for triangles that need checking first.
+/// Check the buffer contents before baking. The baker trusts them, so invalid values can
+/// produce incorrect voxels. With hardware ray tracing, an out-of-range vertex index can
+/// crash the GPU driver. The `voxlets_model` importer can check triangles for you.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuInput<'a> {
     pub meshes: &'a [GpuMesh],
     pub materials: &'a [GpuMaterial],
-    /// [`Texel`] values for every material. Needs `STORAGE` usage.
+    /// All materials' [`Texel`] values. Requires `STORAGE` usage and a byte size divisible by four.
     pub texels: &'a w::Buffer,
     pub placements: &'a [Placement],
 }
 
-/// A model that is ready to bake, as often as needed. Clones share the same buffers.
+/// A reusable model for GPU baking. Clones share its buffers.
 ///
 /// The first bake finishes preparing the model on the GPU. Until then, the model also holds
 /// temporary buffers, which can take more memory than the model itself.
 ///
-/// With ray tracing hardware, preparing millions of triangles can keep the GPU busy for a few
-/// hundred milliseconds. On Metal that depends on the whole model. Elsewhere only a very large
-/// mesh does it, so splitting it helps.
+/// With hardware ray tracing, preparing millions of triangles can delay drawing by hundreds
+/// of milliseconds. Splitting large meshes reduces these pauses except on Metal, where the
+/// GPU prepares the whole model at once.
 #[derive(Clone)]
 pub struct GpuScene(pub(super) Arc<Scene>);
 
 pub(super) struct Scene {
-    /// Search trees, placements, vertices, triangles, materials and texels, for bindings
-    /// 1 to 6 of the bake shader.
+    /// Must match bake shader bindings 1 through 6 in order. These hold search trees,
+    /// placements, vertices, triangles, materials and texels.
     pub buffers: [w::Buffer; 6],
     /// Lets the GPU trace rays in hardware.
     pub rays: Option<w::Tlas>,
@@ -74,7 +72,7 @@ pub(super) struct Scene {
     pub root: u32,
     pub placements: u32,
     pub bounds: Bounds,
-    /// The device that holds all of this.
+    /// Device that owns the scene buffers.
     pub device: w::Device,
     pending: Mutex<Pending>,
 }
@@ -83,9 +81,9 @@ pub(super) struct Scene {
 pub(super) type Part = Box<dyn FnOnce(&Scene, &mut w::CommandEncoder) + Send>;
 
 struct Pending {
-    /// Builds the trees. Bakes submit these in order before anything else.
+    /// Submit these tree builds in order before any bake tasks.
     parts: VecDeque<Part>,
-    /// Whether the GPU refused a part, which leaves the trees unfinished.
+    /// A failed submission leaves the trees incomplete for every bake sharing this scene.
     failed: bool,
 }
 
@@ -98,8 +96,8 @@ pub(super) enum Preparation {
 }
 
 impl Scene {
-    /// Submits the next part of the preparation, if there is one. Calls `ended` once the GPU
-    /// has finished that part.
+    /// Tries to submit one preparation step. Only a submitted step calls `ended` when
+    /// the GPU finishes. Retry later if another bake holds the lock.
     ///
     /// Returns an error if the GPU refused this part or an earlier one.
     pub fn prepare(
@@ -107,8 +105,8 @@ impl Scene {
         shared: &Shared,
         ended: impl FnOnce() + Send + 'static,
     ) -> Result<Preparation> {
-        // Hold the lock while submitting, to keep the parts in order. Never wait for it:
-        // submitting can run the app's callbacks, and those may advance another bake.
+        // Hold the lock through submission to preserve order. Never block on it because
+        // submission can invoke a callback that advances another bake of this scene.
         let mut pending = match self.pending.try_lock() {
             Ok(pending) => pending,
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
@@ -137,15 +135,15 @@ pub(super) struct Finish {
 }
 
 impl GpuScene {
-    /// Returns a grid of cells with this edge length that covers the model. Fails if that
-    /// takes too many cells.
+    /// Covers the model with cells of width `edge` in model units. Returns an error if
+    /// the width is invalid or the grid would need too many cells.
     pub fn grid(&self, edge: f32) -> Result<Grid> {
         crate::grid_over(self.0.bounds, edge)
     }
 }
 
 impl GpuBaker {
-    /// Uploads a model from the CPU.
+    /// Uploads a prepared CPU model for repeated GPU bakes.
     ///
     /// Returns an error if a buffer would be larger than the device allows.
     pub fn upload(&self, source: &Prepared) -> Result<GpuScene> {
@@ -157,7 +155,7 @@ impl GpuBaker {
         let vertices = shared.filled("vertices", &source.vertices, usage)?;
         let texels = shared.filled("textures", &source.texels, U::STORAGE)?;
 
-        // Count vertices from the start of each mesh, as models on the GPU do.
+        // GPU indices start at zero for each mesh.
         let mut indices = Vec::with_capacity(source.faces.len());
         for shape in &source.shapes {
             let first = shape.vertices.start;
@@ -183,11 +181,11 @@ impl GpuBaker {
         )
     }
 
-    /// Prepares a model that is already on the GPU. The result keeps its own copy of the
-    /// triangles, and shares the texels.
+    /// Copies the triangles and shares the texture buffer. You can reuse the vertex and
+    /// index buffers in later submissions. Check the contents as described in [`GpuInput`].
     ///
-    /// Returns an error if the parts of `input` don't fit together, a placement can't be
-    /// undone, or a buffer would be larger than the device allows.
+    /// Returns an error for inconsistent mesh or material descriptions, noninvertible
+    /// placements, missing buffer usages or buffers that exceed device limits.
     pub fn scene(&self, input: &GpuInput) -> Result<GpuScene> {
         let shared = &self.0;
         let finishes = input
@@ -197,7 +195,7 @@ impl GpuBaker {
             .map(|(i, m)| finish(m, input.texels).with_context(|| format!("material {i}")))
             .collect::<Result<Vec<_>>>()?;
 
-        // Give each mesh a share of the buffers.
+        // Assign each mesh a range in the combined vertex and index buffers.
         let mut shapes: Vec<Shape> = vec![];
         for (i, mesh) in input.meshes.iter().enumerate() {
             check(mesh, input.materials.len()).with_context(|| format!("mesh {i}"))?;
@@ -221,7 +219,7 @@ impl GpuBaker {
         let copies = input.placements.iter();
         let placed = Placed::new(&shapes, copies.map(|p| (p.mesh as u32, p.transform, false)))?;
 
-        // Copy the triangles together.
+        // Copy each mesh into its assigned range.
         let mut usage = U::STORAGE | U::COPY_DST;
         if shared.rays.is_some() {
             usage |= U::BLAS_INPUT;
@@ -253,13 +251,13 @@ impl GpuBaker {
         }
         let buffers = [vertices, indices, input.texels.clone()];
         let scene = shared.scene(&shapes, &placed, &finishes, buffers)?;
-        // Copy now, so the app can reuse its own buffers for something else.
+        // Submit before returning so later writes can safely reuse the input buffers.
         shared.submit(encoder)?;
         Ok(scene)
     }
 }
 
-/// Converts a material for the shader, after checking that its texture exists.
+/// Checks the texture range and alpha cutoff before creating the shader material.
 fn finish(m: &GpuMaterial, texels: &w::Buffer) -> Result<Finish> {
     let end = u64::from(m.width) * u64::from(m.height) + u64::from(m.first_texel);
     ensure!(
@@ -311,8 +309,8 @@ fn check(mesh: &GpuMesh, materials: usize) -> Result<()> {
 }
 
 impl Shared {
-    /// Plans everything that depends on the triangles, for the first bake to submit. The
-    /// buffers hold vertices, vertex numbers counted from each mesh's first, and texels.
+    /// Plans the first bake's tree builds. Pass vertices, mesh-local indices and texels
+    /// in that order.
     fn scene(
         &self,
         shapes: &[Shape],

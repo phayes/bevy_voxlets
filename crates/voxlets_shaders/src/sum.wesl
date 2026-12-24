@@ -1,9 +1,9 @@
-// Adds up a list in one workgroup of 256 threads.
+// Compute running totals in a single workgroup of 256 threads.
 var<workgroup> sums: array<u32, 256>;
 var<workgroup> whole: u32;
 
-// Replaces each value with the sum of those before it, and returns the sum of them all.
-// Value `i` is at `stride * i + offset`. Every thread must call this together.
+// Replace each value with the sum of earlier values and return the overall total.
+// Read and write element `i` at `stride * i + offset`. All threads must call this together.
 fn running_sum(values: ptr<storage, array<u32>, read_write>, count: u32, stride: u32, offset: u32, lane: u32) -> u32 {
     let share = (count + 255u) / 256u;
     let first = min(count, lane * share);

@@ -27,12 +27,12 @@ use std::sync::Arc;
 use voxlets_far::{DEFERRED_DRAW, Mesh};
 use wgpu::{self as w, util::DeviceExt};
 
-/// Bytes between uniform rows.
+/// Byte stride between padded mask rows in the uniform buffer.
 const ROW: u32 = 256;
 
 #[derive(Resource, Default)]
 struct List {
-    /// Each mesh with its row in `masks`.
+    /// Pairs of mask row index and the mesh that uses it.
     meshes: Vec<(u32, Arc<Mesh>)>,
     masks: Vec<[u32; 4]>,
 }

@@ -1,6 +1,6 @@
-// Packs baked cells into the layout that the renderer reads. A field has a header of three
-// words for each block of 4x4x4 cells: which cells are filled, as 64 bits, then how many
-// are filled in earlier blocks. The filled cells follow in the same order.
+// Pack baked cells for drawing. Each 4×4×4 block has a three-word header containing a
+// 64-bit occupancy mask and the number of filled cells in preceding blocks. All headers
+// come first, followed by the filled cells in block order.
 //
 // Run `rank` on the marked cells, then `list` them for baking. After baking, run `keep` to
 // drop the cells that turned out empty, `rank` again, and `pack`.
@@ -13,15 +13,16 @@ struct Params {
     stride: u32,
     // The first block for this dispatch. Each workgroup takes one.
     start: u32,
-    // Where this field's part of the report begins.
+    // Word offset of this field's report.
     slot: u32,
 }
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read_write> headers: array<u32>;
 
-// For each field: how many cells, whether any are invalid (bit 0), too dense or thin for
-// half precision (bit 1), or have shading that doesn't fit in bytes (bit 2), how many
-// blocks have cells, the lowest and highest colour, then the lowest and highest cell.
+// Each report stores the cell count, flags, nonempty block count, minimum and maximum
+// packed colours, then lower and upper cell coordinates. Bit 0 flags invalid cells,
+// bit 1 flags densities outside the normal half-precision range and bit 2 flags shading
+// values that cannot be packed into bytes.
 @group(0) @binding(2) var<storage, read_write> report: array<atomic<u32>>;
 const INVALID: u32 = 1u;
 const NOT_HALF: u32 = 2u;
@@ -29,7 +30,7 @@ const NOT_BYTES: u32 = 4u;
 
 fn block_count() -> u32 { return params.dims.x * params.dims.y * params.dims.z; }
 
-// Turns the number of cells in each block into how many come before it.
+// Replace each block's cell count with the number of filled cells in earlier blocks.
 @compute @workgroup_size(256)
 fn rank(@builtin(local_invocation_index) lane: u32) {
     let total = running_sum(&headers, block_count(), 3u, 2u, lane);
@@ -37,7 +38,7 @@ fn rank(@builtin(local_invocation_index) lane: u32) {
 }
 
 struct Place { filled: bool, index: u32 }
-// Finds a cell among the filled ones, given its block's header.
+// Check the occupancy bit and count preceding cells to find the packed index.
 fn place(header: vec3u, cell: u32) -> Place {
     let low = cell < 32u;
     let word = select(header.y, header.x, low);
@@ -52,7 +53,7 @@ fn marked_header(block: u32) -> vec3u {
     return vec3u(marked[3u * block], marked[3u * block + 1u], marked[3u * block + 2u]);
 }
 
-// Writes the number of every marked cell.
+// List marked cells by their original grid indices.
 @compute @workgroup_size(64)
 fn list(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
     let block = params.start + group.x;
@@ -83,7 +84,7 @@ fn check(cell: Cell) -> u32 {
     if params.stride == 5u {
         let k = bitcast<f32>(cell.k);
         valid = valid && (cell.k & 0x7f800000u) != 0x7f800000u && k > 0.;
-        // Both ends of the range that half precision stores exactly enough.
+        // Accept positive normal half-precision values from the smallest to the largest.
         if !(k >= 0.00006103515625 && k <= 65504.) { result |= NOT_HALF; }
     } else {
         let k = vec3f(unpack2x16float(cell.k), unpack2x16float(cell.z).x);
@@ -97,7 +98,7 @@ fn check(cell: Cell) -> u32 {
     return result;
 }
 
-// Marks the cells that aren't empty, and checks and measures them.
+// Mark nonempty baked cells and collect validation flags, colour ranges and bounds.
 @compute @workgroup_size(64)
 fn keep(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
     let block = params.start + group.x;
@@ -142,7 +143,7 @@ fn keep(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
 @group(0) @binding(6) var<storage, read> kept: array<u32>;
 @group(0) @binding(7) var<storage, read_write> field: array<u32>;
 
-// Writes the finished field.
+// Write the final headers and copy only the cells that survived baking.
 @compute @workgroup_size(64)
 fn pack(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
     let block = params.start + group.x;

@@ -1,8 +1,8 @@
-//! Prepares tagged models for baking into meshlets and voxlets.
+//! Bake a tagged model into triangles for close views and voxels for greater distances.
 //!
-//! [`Model`] reads a glTF file. [`ModelConfig`] holds the bake settings, usually from a
-//! YAML file beside the model. [`ModelPlan`] combines the two, deciding which parts are
-//! drawn as triangles, as voxels, or as both.
+//! Load a glTF file with [`Model`] and its YAML settings with [`ModelConfig`].
+//! Inspect the [`ModelPlan`] before baking to check which parts use meshlets
+//! (small groups of triangles), voxels or both.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -16,9 +16,8 @@
 //! # anyhow::Ok(())
 //! ```
 //!
-//! `ModelBaker` then bakes the plan into a `GpuModel`, which is ready to draw. To keep the
-//! result, turn it into a `ModelFile` and save that. These need the `gpu` feature, which is
-//! on by default.
+//! With the default `gpu` feature, use `ModelBaker` to bake the plan into a `GpuModel`
+//! ready to draw. To save it, call `ModelBaker::read` and then `ModelFile::save`.
 mod config;
 mod fingerprint;
 #[cfg(feature = "gpu")]

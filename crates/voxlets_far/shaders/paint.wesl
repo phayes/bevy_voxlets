@@ -1,11 +1,11 @@
-// Isolated projection experiment. One reusable layer stack per sample.
-// The same sorted mesh crossings delimit all source producers.
+// Paint the far mesh from several views. Each projection method uses the same
+// sorted entry and exit points to decide which parts of a ray to sample.
 import package::proxy_bake::{g,fields,present,child,coarse,probe,encode,bins,Sample,finish_probe,bounds_record,box_at,occupied_box,bin_pad};
 import package::proxy_common::{axis,index_of,lattice,tangents};
 import package::render::{EMPTY,word,PACKED,GROUPED,directory,descriptor,rate,compact_rate,factor,Events,Ray,RayBounds,walk,transfer,Transfer};
 
 struct Plane {
-    u:vec4f, v:vec4f, eye:vec4f, origin:vec4f, // origin.w = physical sample spacing
+    u:vec4f, v:vec4f, eye:vec4f, origin:vec4f, // origin.w is sample spacing in tile units
     size:vec2u, view:u32, capacity:u32,
     apron:f32, use_prior:u32, base:u32, bin_offset:u32,
     layers:u32, pixels:u32, padding:vec2u,
@@ -50,9 +50,8 @@ struct Corner {
     let p=point(lattice(q)+(id&1u)*axis(t.x)+((id>>1u)&1u)*axis(t.y));
     return Corner(clip(pixel(p)),id/4u,depth(p));
 }
-// Raster writes touch disjoint scalar fields. The pairing pass sorts
-// those crossings in place and adds the remaining span data only after
-// sorting. No second per-pixel array needs to survive rasterization.
+// Each fragment writes separate scalar fields. The pairing pass must finish
+// sorting crossings in place before writing the remaining interval data.
 fn put_hit(p:u32,i:u32,hit:Crossing){
     let k=16u*p+i/2u;
     if (i&1u)==0u {spans[k].entry=hit.z;spans[k].front=hit.face;}
@@ -67,12 +66,12 @@ fn get_hit(p:u32,i:u32)->Crossing{
     plane=planes[0];
     let p=address(vec2u(in.pos.xy));
     let i=atomicAdd(&lines[p],1u);
-    // Flipping clip Y reverses winding. Capture both sides exactly once.
+    // Flipping clip-space Y swaps front and back. Record each side exactly once.
     if i<32u {put_hit(p,i,Crossing(in.z,in.face|select(0u,BACK,reversed)));}
     return 0.;
 }
-// Unit-length direction. A ray parallel to a shared plane belongs to
-// just the cell on the positive side, as in render::walk.
+// Pass a unit direction. A ray along a shared face belongs only to the cell
+// on the positive side, matching render::walk.
 fn slab(o:vec3f,d:vec3f,extent:vec3f)->vec2f {
     let parallel=abs(d)<vec3f(1e-8);
     if any(parallel&((o<vec3f())|(o>=extent))) {return vec2f(1.,0.);}
@@ -118,8 +117,8 @@ fn pair_pixel(id:vec3u)->vec4u{
         if (a.face&BACK)!=0u || (b.face&BACK)==0u || a.z>=b.z || bounds.x>=bounds.y {
             return vec4u(1u,0u,1u,0u);
         }
-        // Keep the wisps just outside the inward net. Adjacent spans
-        // stop at their shared midpoint so no optical depth is charged twice.
+        // Include thin features just outside the mesh. Stop adjacent intervals at
+        // their midpoint so the same material never blocks light twice.
         var lo=max(bounds.x,a.z-plane.apron);
         var hi=min(bounds.y,b.z+plane.apron);
         if i>0u {lo=max(lo,0.5*(get_hit(p,i-1u).z+a.z));}
@@ -133,8 +132,8 @@ fn pair_pixel(id:vec3u)->vec4u{
 fn placement_bin(tile:vec2u)->u32 {
     return (plane.bin_offset+bin_id(tile))*(1u+min(256u,g.count));
 }
-// Conservative instance lists for traced projections. Every verification
-// ray bypasses this index, so a missing contributor is detectable.
+// List all placements a ray in each tile might hit. Verification rays skip these
+// lists so they can detect missing placements.
 @compute @workgroup_size(64)
 fn bin_instances(@builtin(global_invocation_id) id:vec3u){
     plane=planes[id.z];
@@ -183,9 +182,9 @@ fn trace_source(@builtin(global_invocation_id) id:vec3u){
     if all(id.xy<plane.size){trace_line(id.xy,4u);}
 }
 
-// The two unordered producers share the bit layout, footprint, slab
-// intersection and optical model. The brick variant has one writer per
-// image sample. Cell splats need additive reduction across fragments.
+// Both methods use the same cell layout, projected area, intersection and light
+// calculation. Tracing blocks gives each sample one writer. Projecting individual
+// cells requires adding contributions from all overlapping fragments.
 struct Cell { owner:u32, packed_xyz:u32, offset:u32, rank:u32 }
 @group(0) @binding(22) var<storage,read_write> cell_list:array<Cell>;
 @group(0) @binding(23) var<storage,read> splats:array<Cell>;
@@ -403,7 +402,7 @@ const SCALE:f32=65536.;
         let w=round(min(tau,16384.)*SCALE);
         if w==0. {continue;}
         let before=atomicAdd(&acc[j].tau,u32(w));
-        // Leave signed headroom. Reject the entire projection on overflow.
+        // Leave room for signed sums. Overflow invalidates the entire projection.
         if tau>16384. || before>=0x40000000u {atomicStore(&stats[6],1u);}
         for(var k=0u;k<3u;k++){
             atomicAdd(&acc[j].color[k],u32(round(w*m.rgb[k])));
@@ -443,8 +442,8 @@ fn repair_bins(@builtin(global_invocation_id) id:vec3u){
     if all(id.xy<plane.size) && atomicLoad(&counts[bin_id(id.xy/8u)])>plane.capacity {trace_line(id.xy,3u);}
 }
 
-// Four owner-checked taps per texel. Keep the weight separate from the
-// observed alpha. An observed zero is useful evidence, a miss is not.
+// Check which face owns each of four nearby samples. Store the weight separately
+// so a transparent sample remains distinct from a missing observation.
 struct Evidence {
     values:array<u32,7>, unused:u32,
     rgb:vec3f, weight:f32, diag:vec3f, off:vec3f,
@@ -509,7 +508,7 @@ fn gather_layer(idx:u32) {
             if owner!=i {
                 let other=faces[owner];
                 if any(abs(vec3i(q.xyz)-vec3i(other.xyz))>vec3i(1)) || dz>=tolerance {continue;}
-                // A common lattice vertex is required for cross-chart filtering.
+                // Blend across texture patches only if the faces share a grid vertex.
                 let axis_a=(q.w>>1u)&3u;
                 let axis_b=(other.w>>1u)&3u;
                 let l=lattice(other);
@@ -542,7 +541,7 @@ fn gather_layer(idx:u32) {
     if !seen {atomicAdd(&stats[counter(7u)],1u);}
 }
 fn coord(i:u32)->vec2i{return vec2i(i32(i%g.width),i32(i/g.width));}
-// How much light the views met on average, and how much of the texel they saw.
+// Return weighted mean coverage and total sample weight across views.
 fn mean_coverage(e:Evidence)->vec2f {
     var sum=vec2f();
     for(var j=0u;j<=plane.view;j++){
@@ -551,8 +550,8 @@ fn mean_coverage(e:Evidence)->vec2f {
     }
     return vec2f(sum.x/max(sum.y,1e-9),sum.y);
 }
-// Coverage as a quadratic form in the direction toward the eye: its diagonal, then its
-// yz, zx and xy terms.
+// Coverage varies with viewing direction. Store the squared-axis coefficients
+// first, followed by the mixed terms in yz, zx, xy order.
 struct Coverage { a:vec3f, off:vec3f }
 fn fit(idx:u32,rich:bool)->vec4u {
     let e=evidence[idx];
@@ -591,9 +590,8 @@ fn fit_coverage(e:Evidence,rich:bool,prior:vec3f)->Coverage {
             signs[k]=(2./3.)*v.yzx*v.zxy;
         }
     }
-    // Axial terms have a diagonal normal matrix. Each oblique sample
-    // adds one rank-one update. Bounded gradient steps with a ridge on
-    // unseen directions and stronger shrinkage on the signed cross terms.
+    // Start with coverage along the three axes, using the prior where observations
+    // are sparse. Angled views refine the fit. Pull mixed terms more strongly toward zero.
     let ridge=0.08;
     var a=(weight*prob+ridge*prior)/(weight+ridge);
     var off=vec3f();
@@ -625,9 +623,8 @@ fn fit_full(@builtin(global_invocation_id) id:vec3u){
     if in_range(id.x){textureStore(full_map,coord(id.x),fit(id.x,true));}
 }
 
-// Diagnostics only. Integrate the entire bounded line, including empty
-// silhouette and gaps, then check every retained interval independently.
-// No validation rays or readbacks are part of normal painting.
+// For diagnostics only, trace the whole line including gaps and empty areas
+// outside the silhouette. Then check each retained interval separately.
 @group(0) @binding(31) var<storage,read_write> audit:array<vec4f>;
 @compute @workgroup_size(8,8)
 fn validate_source(@builtin(global_invocation_id) id:vec3u){
@@ -656,9 +653,8 @@ fn validate_source(@builtin(global_invocation_id) id:vec3u){
     audit[p-plane.base]=vec4f(full,1.-transmit,err,peak);
 }
 
-// Assign one lane to each (line interval, candidate) intersection. Long
-// lines through several separated surfaces no longer serialize their whole
-// pixel tile. The two counters precede per-span links and a compact merge list.
+// Each thread traces one candidate placement over one ray interval. The two
+// counters come first, followed by interval links and the list of intervals to merge.
 struct Piece { hits:Events, tau:f32, near:f32, first:u32, padding:u32 }
 struct Work { span:u32, owner:u32, next:u32, layer:u32, front:Piece, back:Piece }
 @group(0) @binding(32) var<storage,read_write> heads:array<atomic<u32>>;
@@ -678,16 +674,16 @@ fn emit_merge(px:u32,segments:u32,first:u32) {
     let ids=2u+16u*plane.pixels;
     for(var k=0u;k<segments;k++){atomicStore(&heads[ids+first+k],16u*px+k);}
 }
-// Each record stores slab and box counts, the overall box, one (low, high)
-// pair per slab, then the smaller boxes. These slab directions are not
-// unit vectors. Keep their order identical to NORMALS in bounds.rs.
+// Read slab and box counts, the overall box, each slab's lower and upper limits,
+// then the smaller boxes. These directions are unnormalized and their order
+// must match NORMALS in bounds.rs.
 const NORMALS=array<vec3f,10>(
     vec3f(1.,0.,1.),vec3f(1.,0.,-1.),
     vec3f(1.,1.,0.),vec3f(1.,-1.,0.),vec3f(0.,1.,1.),vec3f(0.,1.,-1.),
     vec3f(1.,1.,1.),vec3f(1.,-1.,1.),vec3f(1.,1.,-1.),vec3f(1.,-1.,-1.),
 );
-// Keep the part of the ray inside every pair of diagonal planes.
-// Expand each limit by the rounding margin from pad along each axis.
+// Clip the ray to the region between all pairs of diagonal planes. Expand each
+// limit by the rounding margin projected from the three axes.
 fn clip_slabs(at:u32,count:u32,o:vec3f,d:vec3f,pad:vec3f,interval:vec2f)->vec2f {
     var span=interval;
     for(var k=0u;k<count;k++){
@@ -737,14 +733,14 @@ fn requests(id:vec3u,batched:bool)->Requests {
         else if !present(i){continue;}
         let item=child(i);
         let o=(item.inv*origin).xyz-item.lower;
-        // Use a unit direction so this check and the tracer agree on rays
-        // parallel to a face. Divide local distances by speed to get tile units.
+        // Normalize here and in the tracer so both identify the same parallel rays.
+        // Divide local distances by speed to convert them to tile units.
         let local=(item.inv*direction).xyz;
         let speed=length(local);
         let d=local/speed;
         let extent=item.edge*vec3f(item.dims);
-        // Conservative roundoff guard. The shared walker owns the exact
-        // half-open slab at each transformed span endpoint.
+        // Allow for rounding here. The tracer decides which cell owns each
+        // transformed endpoint using the exact half-open interval.
         let pad=0.00001*(abs(o)+extent+abs(mat3x3f(item.inv[0].xyz,item.inv[1].xyz,item.inv[2].xyz)*origin.xyz)+abs(item.inv[3].xyz));
         let box=occupied_box(i,item);
         var interval=slab(o-box.lo+pad,d,box.hi-box.lo+2.*pad);
@@ -772,8 +768,8 @@ fn requests(id:vec3u,batched:bool)->Requests {
             let k=firstTrailingBit(hits);
             hits&=hits-1u;
             let jx=16u*px+k;
-            // The tail is unbounded. Reserve individual slots when the
-            // four keys in registers fill, without leaving the collective.
+            // Any number of requests can follow the first four. Reserve each extra
+            // slot separately and keep participating in the group operation.
             if batched && result.count<4u {
                 result.keys[result.count]=((i-g.first)<<4u)|k;
                 result.count++;
@@ -822,9 +818,8 @@ fn trace_jobs(@builtin(global_invocation_id) id:vec3u) {
     }
 }
 
-// For diagnostics, use two spare counters. Add queued rays to word 0
-// and rays that hit material to word 1. Skip both counts for a batch
-// that overflowed the queue.
+// Diagnostic counts use word 0 for queued rays and word 1 for rays that hit
+// material. Skip both counts if the batch overflowed the queue.
 @compute @workgroup_size(64)
 fn count_jobs(@builtin(global_invocation_id) id:vec3u) {
     let count=atomicLoad(&heads[0]);
@@ -870,8 +865,8 @@ fn resolve_side(head:u32,end:f32,back:bool)->Sample {
 fn merge_jobs(@builtin(global_invocation_id) id:vec3u) {
     let pixels=planes[0].pixels;
     if id.x>=pixels {return;}
-    // A full queue invalidates every partial result in this batch.
-    // Retry each pixel against the original bins, preserving the seed.
+    // Queue overflow invalidates the entire batch. Retry every pixel with the
+    // original bins and the same seed.
     if atomicLoad(&heads[0])>arrayLength(&work) {
         for(var layer=0u;layer<planes[0].layers;layer++){
             plane=planes[layer];

@@ -1,4 +1,4 @@
-// Draws a picture at half its size, to fill the next smaller copy of a texture.
+// Halve the texture dimensions for the next mip level.
 @group(0) @binding(0) var picture: texture_2d<f32>;
 
 @vertex
@@ -7,8 +7,8 @@ fn cover(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return vec4f(2. * corner - 1., 0., 1.);
 }
 
-// How much each of three neighbouring pixels counts towards pixel `at` of the smaller
-// picture. An odd side has one pixel too many, so its pixels are shared out evenly.
+// Weights for up to three source pixels along one axis. When the size is odd,
+// share boundary pixels between neighbours so the last row or column still contributes.
 fn shares(at: i32, size: i32) -> vec3f {
     if size == 1 { return vec3f(1., 0., 0.); }
     if size % 2 == 0 { return vec3f(0.5, 0.5, 0.); }
@@ -33,7 +33,7 @@ fn average(place: vec4f) -> Average {
     return sum;
 }
 
-// Average by opacity, so holes don't darken the edges around them.
+// Weight colours by opacity so transparent pixels don't darken cutout edges.
 @fragment
 fn colors(@builtin(position) place: vec4f) -> @location(0) vec4f {
     let sum = average(place);
@@ -46,7 +46,7 @@ fn values(@builtin(position) place: vec4f) -> @location(0) vec4f {
     return average(place).plain;
 }
 
-// Copies the picture at its own size, to change its format.
+// Convert the texture format without resizing.
 @fragment
 fn same(@builtin(position) place: vec4f) -> @location(0) vec4f {
     return textureLoad(picture, vec2i(place.xy), 0);

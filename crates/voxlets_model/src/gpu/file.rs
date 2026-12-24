@@ -1,4 +1,4 @@
-//! The `.voxmodel` file: a combined model in one checked file.
+//! Read and write combined models as `.voxmodel` files.
 use super::{meshlets::validate, *};
 use crate::{Image, ModelLayout, Part};
 use image::ImageDecoder;
@@ -12,19 +12,19 @@ use std::{
 use twox_hash::XxHash3_128;
 use voxlets_bake::Voxels;
 
-/// The format's name and version.
+/// File signature ending in the format version.
 const MAGIC: &[u8; 8] = b"VOXMODL1";
-/// Bytes before the list of sections: the name, the fingerprint and the section count.
+/// Header size in bytes, including the signature, fingerprint and section count.
 const FRONT: usize = 8 + 16 + 4;
-/// Bytes to describe a section: its kind, position, length and checksum.
+/// Bytes per table entry for the section kind, index, length and checksum.
 const ENTRY: usize = 4 + 4 + 8 + 16;
-/// The widest or tallest image to accept, so that a small file can't ask for huge ones.
+/// Maximum width or height in pixels, checked before decoding.
 const LARGEST_IMAGE: u32 = 16384;
-/// The most memory for all the images in a model once unpacked, in bytes.
+/// Maximum total bytes of decoded RGBA pixels per model.
 const MOST_PIXELS: u64 = 4 << 30;
 const TOO_MANY_PIXELS: &str = "the images need more than 4 GiB of memory";
 
-/// Returns an error if images of these widths and heights are too large to save.
+/// Pass width and height in pixels. Rejects oversized images or a total over 4 GiB.
 pub(super) fn check_images(sizes: impl Iterator<Item = [u32; 2]>) -> Result<()> {
     let mut total = 0;
     for [width, height] in sizes {
@@ -38,7 +38,7 @@ pub(super) fn check_images(sizes: impl Iterator<Item = [u32; 2]>) -> Result<()> 
     Ok(())
 }
 
-/// What a section holds.
+/// Numeric section identifiers stored in the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Kind {
@@ -54,17 +54,17 @@ enum Kind {
     Image,
 }
 
-/// One surface's meshlets as they are saved.
+/// Meshlets and compressed triangle data for one surface.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FileLod {
     pub hierarchy: MeshletHierarchy,
-    /// Where each meshlet's compressed lists are.
+    /// Location and size of each meshlet's lists in `stream`.
     pub table: Vec<EncodedMeshlet>,
     pub stream: Vec<u32>,
 }
 
 impl FileLod {
-    /// Returns how many vertex entries and triangles there are after unpacking.
+    /// Total vertex references and triangles, in that order, across all meshlets.
     pub fn lengths(&self) -> [u64; 2] {
         let meshlets = self.hierarchy.meshlets.iter();
         meshlets.fold([0; 2], |[v, t], m| {
@@ -75,12 +75,12 @@ impl FileLod {
         })
     }
 
-    /// Checks everything that doesn't need unpacking. `triangles` is how many the surface has.
+    /// Checks the hierarchy and table against the original surface triangle count.
     fn check(&self, triangles: u32) -> Result<()> {
         validate(&self.hierarchy)?;
         let meshlets = &self.hierarchy.meshlets;
 
-        // Meshlets that weren't made from others hold the original triangles.
+        // Only the finest meshlets have no source group. Count their triangles once.
         let original = meshlets.iter().filter(|m| m.source == u32::MAX);
         let total: u64 = original.map(|m| u64::from(m.triangle_count)).sum();
         ensure!(
@@ -88,7 +88,7 @@ impl FileLod {
             "the most detailed meshlets have {total} triangles instead of {triangles}"
         );
 
-        // The compressed lists follow each other with nothing in between.
+        // Each list must start at the next word after the previous list.
         ensure!(
             self.table.len() == meshlets.len(),
             "there is compressed data for the wrong number of meshlets"
@@ -111,7 +111,7 @@ impl FileLod {
     }
 }
 
-/// The scene and its parts. Everything else in [`ModelLayout`] follows from these.
+/// Saved inputs for rebuilding the [`ModelLayout`] on load.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Description {
@@ -119,10 +119,10 @@ struct Description {
     parts: Vec<Part>,
 }
 
-/// A combined model in ordinary memory, for saving and loading `.voxmodel` files.
+/// A combined model in CPU memory, ready to save as a `.voxmodel` file.
 ///
-/// Get one from [`ModelBaker::read`] or [`ModelFile::from_bytes`], and turn it into a model
-/// to draw with [`ModelBaker::upload`].
+/// Read a bake from the GPU with [`ModelBaker::read`] or load file contents with
+/// [`ModelFile::from_bytes`]. Use [`ModelBaker::upload`] to draw the model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelFile {
     fingerprint: [u8; 16],
@@ -134,8 +134,8 @@ pub struct ModelFile {
 }
 
 impl ModelFile {
-    /// Returns an error if the lists don't match the layout, or hold something that can't be
-    /// drawn.
+    /// Rejects mismatched lists, invalid meshlet tables, missing or nonfinite vertices,
+    /// oversized images and voxels from a different bake.
     pub(super) fn new(
         fingerprint: [u8; 16],
         layout: ModelLayout,
@@ -190,22 +190,22 @@ impl ModelFile {
         })
     }
 
-    /// Identifies the model and settings that this came from.
+    /// Compare this with a fresh fingerprint of the source and settings to detect changes.
     pub fn fingerprint(&self) -> [u8; 16] {
         self.fingerprint
     }
 
-    /// The parts and where they go.
+    /// The scene, its parts and their placements.
     pub fn layout(&self) -> &ModelLayout {
         &self.layout
     }
 
-    /// Voxels for each part that uses them, in the order of [`ModelLayout::parts`].
+    /// One entry per [`ModelLayout::parts`] item, with `None` for triangle-only parts.
     pub fn voxels(&self) -> &[Option<Voxels>] {
         &self.voxels
     }
 
-    /// The images that meshlets use, in the positions that materials refer to.
+    /// Images by material texture index. Unused slots contain `None`.
     pub fn images(&self) -> &[Option<Image>] {
         &self.images
     }
@@ -219,7 +219,7 @@ impl ModelFile {
         &self.lods
     }
 
-    /// Lists what the file must contain for this layout, in order.
+    /// Required section kinds and indices in file order.
     fn sections(layout: &ModelLayout) -> Vec<(Kind, u32)> {
         let mut surfaces: Vec<_> = layout.lods.iter().map(|l| l.surface as u32).collect();
         surfaces.sort_unstable();
@@ -239,7 +239,8 @@ impl ModelFile {
         sections
     }
 
-    /// Returns the whole `.voxmodel` file.
+    /// Encodes a complete `.voxmodel` file in memory. Returns an error if a section
+    /// can't be encoded.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let sections = Self::sections(&self.layout);
         let contents = sections
@@ -302,10 +303,10 @@ impl ModelFile {
         })
     }
 
-    /// Reads a `.voxmodel` file.
+    /// Pass the complete contents of one `.voxmodel` file.
     ///
-    /// Returns an error if any part of it is missing, damaged or left over. Compressed
-    /// meshlets are checked further when they are unpacked.
+    /// Rejects unsupported versions, checksum failures, missing or unexpected sections
+    /// and trailing bytes. Unpacking the meshlets can reveal additional errors.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let (fingerprint, sections) = split(bytes)?;
         let mut sections = sections.into_iter();
@@ -316,7 +317,7 @@ impl ModelFile {
             Ok(found.bytes)
         };
 
-        // The description says which other sections there must be.
+        // Read the description first to determine the exact order of the remaining sections.
         let description = next(Kind::Description, 0)?;
         let Description { scene, parts } = serde_json::from_slice(description)?;
         let layout = ModelLayout::new(scene, parts)?;
@@ -367,9 +368,10 @@ impl ModelFile {
         )
     }
 
-    /// Saves the model. An existing file is replaced only once the new one is complete.
+    /// Writes a `.voxmodel` file in an existing directory. Replaces the destination
+    /// only after writing the whole model. Returns encoding and file system errors.
     pub fn save(&self, path: &std::path::Path) -> Result<()> {
-        // Saves that run at the same time need different temporary files.
+        // Distinguish concurrent saves by process ID and a counter within each process.
         static SAVES: AtomicU64 = AtomicU64::new(0);
         let save = SAVES.fetch_add(1, Ordering::Relaxed);
         let name = path.file_name().context("the output has no file name")?;
@@ -397,7 +399,7 @@ struct Section<'a> {
     bytes: &'a [u8],
 }
 
-/// Splits a file into its fingerprint and sections, after comparing every checksum.
+/// Verifies the header and section checksums before returning the fingerprint and sections.
 fn split(bytes: &[u8]) -> Result<([u8; 16], Vec<Section<'_>>)> {
     ensure!(
         bytes.starts_with(MAGIC),
@@ -437,7 +439,7 @@ fn split(bytes: &[u8]) -> Result<([u8; 16], Vec<Section<'_>>)> {
     Ok((bytes[8..24].try_into()?, sections))
 }
 
-/// Reads a list of plain values.
+/// Copies complete rows into a typed vector. Rejects a partial final row.
 fn rows<T: Pod>(bytes: &[u8]) -> Result<Vec<T>> {
     ensure!(
         bytes.len().is_multiple_of(size_of::<T>()),
@@ -446,10 +448,9 @@ fn rows<T: Pod>(bytes: &[u8]) -> Result<Vec<T>> {
     Ok(bytemuck::pod_collect_to_vec(bytes))
 }
 
-/// Unpacks an image. `memory` is how many bytes of pixels are still allowed, and goes down by
-/// the size of this image.
+/// Decodes an RGBA8 PNG and deducts its uncompressed size from the remaining byte budget.
 fn picture(bytes: &[u8], srgb: bool, memory: &mut u64) -> Result<Image> {
-    // The decoder accepts a picture whose last few bytes are missing.
+    // Check the final PNG chunk explicitly because the decoder accepts a truncated ending.
     const END: &[u8] = b"\0\0\0\0IEND\xae\x42\x60\x82";
     ensure!(bytes.ends_with(END), "an image is cut short");
 
@@ -457,11 +458,11 @@ fn picture(bytes: &[u8], srgb: bool, memory: &mut u64) -> Result<Image> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(LARGEST_IMAGE);
     limits.max_image_height = Some(LARGEST_IMAGE);
-    // Four bytes per pixel, and as much again to work in.
+    // Allow four bytes per pixel for RGBA and another four for temporary storage.
     limits.max_alloc = Some(8 * u64::from(LARGEST_IMAGE).pow(2));
     reader.limits(limits);
 
-    // Check the format and size before unpacking any pixels.
+    // Verify the format and remaining budget before allocating pixel storage.
     let decoder = reader.into_decoder()?;
     ensure!(
         decoder.color_type() == image::ColorType::Rgba8,

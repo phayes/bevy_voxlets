@@ -52,8 +52,8 @@ pub use quality::{FarQuality, LodQuality, ViewQuality};
 use shadow::Layer;
 use voxels::{Eye, Memory, Shares, Sizes, Targets};
 
-/// A combined model, loaded from a `.voxmodel` file or made from a [`ModelFile`] or
-/// [`GpuModel`].
+/// A combined model shared by any number of [`VoxletModel`] entities. Load a
+/// `.voxmodel` file or convert a [`ModelFile`] or [`GpuModel`] with `.into()`.
 ///
 /// A [`GpuModel`] must come from the same GPU device that Bevy uses.
 #[derive(Asset, TypePath, Clone)]
@@ -100,27 +100,29 @@ impl AssetLoader for Loader {
     }
 }
 
-/// Draws a combined model. It appears once its asset has loaded and reached the GPU.
+/// Spawn this component with a [`VoxletModelAsset`] handle. The model appears once
+/// its asset is ready on the GPU.
 ///
-/// Cameras need the same setup as for [`Voxlet`](crate::Voxlet). Every such camera draws it,
-/// whatever its `RenderLayers`. [`LodQuality`] sets how much detail they show.
+/// Every camera set up for [`Voxlet`](crate::Voxlet) can see the model regardless of
+/// `RenderLayers`. Set detail with [`LodQuality`] or override it per camera with [`ViewQuality`].
 #[derive(Component, Clone, Debug)]
 #[require(Transform, Visibility)]
 pub struct VoxletModel {
     pub asset: Handle<VoxletModelAsset>,
-    /// Whether directional lights cast its shadow. On by default.
+    /// Whether the model casts shadows from directional lights. Defaults to true.
     pub cast_shadows: bool,
-    /// Multiplies [`ViewQuality::triangle_error`] for this model. Defaults to 1. Larger values
-    /// draw fewer triangles, and zero keeps every detail.
+    /// Multiplies [`ViewQuality::triangle_error`]. Increase it to draw fewer triangles.
+    /// Zero disables triangle simplification and fading of tiny placements. Defaults to 1.
     pub error_scale: f32,
-    /// Multiplies [`ViewQuality::voxel_size`] for this model. Defaults to 1. Smaller values
-    /// draw finer voxels, as far as the model has them.
+    /// Multiplies [`ViewQuality::voxel_size`]. Lower values favour finer voxels down
+    /// to the smallest loaded size. Defaults to 1.
     pub voxel_scale: f32,
-    /// How to draw parts that have both meshlets and voxels. By default, they change from
-    /// meshlets to voxels with distance. [`ViewQuality::voxel_switch`] and the model's bake
-    /// settings decide where.
+    /// Affects only parts baked with both triangles and voxels. By default they switch
+    /// to voxels with distance, according to [`ViewQuality::voxel_switch`] and the tag's
+    /// `switch` setting.
     pub mode: VoxletHandoffMode,
-    /// Chooses the random pattern of the voxels. `None` gives every entity its own.
+    /// Seed for voxel sampling and fades. Set it for repeatable patterns across runs.
+    /// The default, `None`, derives a seed from the entity ID.
     pub seed: Option<u32>,
 }
 
@@ -137,13 +139,11 @@ impl VoxletModel {
     }
 }
 
-/// Add this to a camera to skip meshlets that are hidden behind other things. The image stays
-/// the same.
+/// Add this to a camera to skip hidden meshlets without changing the image.
 ///
-/// This helps where solid things such as hills, buildings or rocks hide many models. Finding
-/// what is hidden takes a little time in every frame, about 0.3 ms at 1920×1080 on an Apple M1
-/// Max. Trees hide very little of each other, because of the gaps between their leaves, so a
-/// view of only trees is often faster without this.
+/// This helps when hills, buildings or rocks hide many models. The check costs time
+/// each frame (about 0.3 ms at 1920×1080 on an Apple M1 Max). Gaps between leaves
+/// make it less effective in forests, where disabling it can be faster.
 ///
 /// Bevy's opaque meshes in the prepass and other [`VoxletModel`]s can hide meshlets. A plain
 /// [`Voxlet`](crate::Voxlet) can't.
@@ -151,41 +151,37 @@ impl VoxletModel {
 #[extract_app(RenderApp)]
 pub struct SkipHiddenMeshlets;
 
-/// Add this to a camera to see how each part of every [`VoxletModel`] is drawn: meshlets in
-/// orange, voxels in blue and the meshes of a [`VoxletFarGroup`] in pink. Use it to check
-/// where a model changes from one to the next. It doesn't affect speed noticeably.
+/// Add this to a camera to check when each [`VoxletModel`] changes detail. Meshlets
+/// appear orange, voxels blue and the far meshes of a [`VoxletFarGroup`] pink.
 #[derive(Component, ExtractComponent, Clone, Copy, Debug, Default)]
 #[extract_app(RenderApp)]
 pub struct ShowRepresentations;
 
-/// Memory limits for every [`VoxletModel`]. For detail and speed, see [`LodQuality`].
+/// GPU memory budgets shared by all [`VoxletModel`] entities. Set detail with [`LodQuality`].
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct VoxletModelSettings {
-    /// How much memory to aim for in each of the three lists that the GPU fills while
-    /// choosing meshlets. A frame that needs more is drawn in several rounds, which is
-    /// slower but looks the same. Defaults to 64 MiB.
+    /// Target bytes per meshlet selection list. Each of the three lists defaults to
+    /// 64 MiB. Larger scenes draw in multiple rounds, which costs time but preserves
+    /// the image.
     ///
-    /// Lists grow as needed and keep their size. One can be up to twice this size, or
-    /// larger if a single copy of a mesh needs it. The lists of voxels aren't limited. They
-    /// take about 256 bytes for each part of each model, for a camera and for every shadow
-    /// map that it is in.
+    /// Lists grow as needed and keep their allocations. Each can reach twice the target
+    /// or more if a single mesh placement requires it. Voxel lists are separate and
+    /// uncapped. Allow about 256 bytes per model part for each camera and shadow map
+    /// containing it.
     pub list_bytes: u64,
-    /// How much memory the voxels of all models can use. Defaults to 256 MiB.
+    /// Budget in bytes for model voxels. Defaults to 256 MiB.
     ///
-    /// A `.voxmodel` file that needs more than what is left loads without its finest
-    /// voxels, and stays meshlets for longer. If even its coarsest voxels don't fit, it
-    /// keeps only its meshlets, and parts with nothing but voxels are missing. This is
-    /// decided when a model loads. Models made from a [`GpuModel`] are counted, but always
-    /// keep all their voxels.
+    /// At load time, a `.voxmodel` file may drop its finest voxel sizes to fit the
+    /// remaining budget. Affected parts keep drawing triangles farther away. If even
+    /// the coarsest size cannot fit, only triangles remain and voxel-only parts disappear.
+    /// Models made from a [`GpuModel`] count toward the budget and keep all their voxels.
     pub voxel_bytes: u64,
-    /// How much memory to aim for with the meshes of every [`VoxletFarGroup`]. Defaults to
-    /// 512 MiB.
+    /// Target bytes for all [`VoxletFarGroup`] meshes together. Defaults to 512 MiB.
     ///
-    /// When it runs out, a group gets no mesh until those of groups that need theirs less
-    /// have made room, and its models draw themselves. The last mesh can go over this. The
-    /// buffers can take up to about twice as much, because they leave space for more meshes,
-    /// and only get smaller once no group has a mesh. Making meshes takes up to about 1.1 GiB
-    /// more for a moment.
+    /// Groups without room for a mesh draw their members separately until lower-priority
+    /// groups free space. The last mesh can exceed the target. Buffers reserve room for
+    /// growth and can take about twice the target. They shrink only when no meshes remain.
+    /// Building meshes can temporarily use up to about 1.1 GiB more.
     pub far_bytes: u64,
 }
 
@@ -199,62 +195,62 @@ impl Default for VoxletModelSettings {
     }
 }
 
-/// Counts for [`VoxletModel`]s, in the render world.
+/// Model loading, drawing and GPU memory statistics in Bevy's render world.
+/// Asset counts include a shared model once, regardless of how many entities use it.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub struct VoxletModelStats {
-    /// Models on their way to the GPU.
+    /// Assets being prepared or uploaded to the GPU.
     pub loading: usize,
-    /// Models ready to draw.
+    /// Assets ready to draw.
     pub ready: usize,
-    /// Models that couldn't be drawn. The log says why.
+    /// Assets that failed to prepare or upload. Check the log for the cause.
     pub failed: usize,
-    /// Visible entities that aren't drawn because their model isn't ready.
+    /// Visible entities without a ready asset, including missing and failed assets.
     pub waiting: usize,
     /// Draw calls in this frame, for cameras and shadows.
     pub draws: usize,
-    /// Times that the lists were filled in this frame. More than one per camera means that
-    /// [`VoxletModelSettings::list_bytes`] was too small to do everything at once.
+    /// Meshlet selection rounds across cameras this frame. Multiple rounds for one
+    /// camera suggest increasing [`VoxletModelSettings::list_bytes`].
     pub rounds: usize,
-    /// Memory used by the lists of meshlets and voxels to draw.
+    /// Bytes allocated for meshlet and voxel draw lists.
     pub list_bytes: u64,
-    /// Memory used by the voxels of every model.
+    /// Bytes reserved for voxels across all models.
     pub voxel_bytes: u64,
-    /// Parts of ready models that aren't drawn, because they have only voxels and those
-    /// didn't fit in [`VoxletModelSettings::voxel_bytes`].
+    /// Voxel-only parts missing from ready models because their voxels exceeded
+    /// [`VoxletModelSettings::voxel_bytes`].
     pub missing_parts: usize,
-    /// Shadow maps that used stored shadows in this frame, because nothing in them changed.
-    /// [`VoxletSettings::shadow_cache`] turns this off.
+    /// Shadow views that reused cached layers this frame. Set [`VoxletSettings::shadow_cache`]
+    /// to [`ShadowCache::Off`] to disable reuse.
     pub cached_shadow_views: usize,
-    /// Memory used by stored shadows.
+    /// Bytes used by cached model shadows across cameras.
     pub shadow_cache_bytes: u64,
-    /// Meshlets drawn by a camera and by its shadows, from a few frames ago. Stored shadows
-    /// don't count. With several cameras, these are for the one that reported last.
+    /// Meshlets drawn for the last camera to report. The paired `shadow_meshlets` count
+    /// covers its shadows, excluding reused layers. GPU reports arrive a few frames late.
     pub camera_meshlets: u64,
     pub shadow_meshlets: u64,
-    /// Meshlets that the same camera skipped because something hides them.
+    /// Meshlets the reporting camera skipped because other surfaces hid them.
     /// Always zero without [`SkipHiddenMeshlets`].
     pub hidden_meshlets: u64,
-    /// Those of `camera_meshlets` that seemed hidden at first and were drawn last. Many of
-    /// these mean that the view changes too fast for [`SkipHiddenMeshlets`] to save much.
+    /// Meshlets included in `camera_meshlets` only after a second visibility check.
+    /// High counts can mean rapid camera motion limits the benefit of [`SkipHiddenMeshlets`].
     pub late_meshlets: u64,
-    /// Memory used for finding hidden meshlets.
+    /// Bytes used by depth pyramids for hidden meshlet checks.
     pub hidden_bytes: u64,
-    /// Parts drawn as voxels by the same camera and by its shadows. A part that is changing
-    /// counts as well.
+    /// Parts drawn as voxels by the reporting camera, including parts mid-transition.
+    /// The paired `shadow_voxels` count covers its shadow views.
     pub camera_voxels: u64,
     pub shadow_voxels: u64,
-    /// Groups with a mesh to draw when they are far away. See [`VoxletFarGroup`].
+    /// Groups with a far mesh ready to draw. See [`VoxletFarGroup`].
     pub far_ready: usize,
-    /// Groups that a camera needs a new mesh for. Meanwhile an old mesh or the models are drawn.
+    /// Groups waiting for a new far mesh. They keep drawing the old mesh or individual models.
     pub far_waiting: usize,
-    /// Groups that no mesh can be made for. The log says why.
+    /// Groups whose far mesh failed to build. Check the log for the cause.
     pub far_failed: usize,
     /// Far meshes drawn in this frame, for all cameras.
     pub far_draws: usize,
-    /// Memory used by far meshes, and for making them.
+    /// Bytes used to store and build far meshes.
     pub far_bytes: u64,
-    /// Meshlets that didn't fit in the lists since the app started, and so weren't drawn.
-    /// Anything but zero is a bug in Voxlets.
+    /// Entries lost to list overflow since startup. Report any nonzero count as a Voxlets bug.
     pub missed: u64,
 }
 
@@ -271,11 +267,11 @@ struct Placed {
     voxel_scale: f32,
     mode: VoxletHandoffMode,
     seed: u32,
-    /// The entity of its far group.
+    /// Entity holding this model's optional far group.
     group: Option<Entity>,
 }
 
-/// What the render world copies from the main world.
+/// Models, transforms, groups and settings copied into the render world each frame.
 #[derive(Resource, Default)]
 struct Scene {
     objects: Vec<Placed>,
@@ -286,7 +282,7 @@ struct Scene {
     voxlets: VoxletSettings,
 }
 
-/// How far a model has come.
+/// Preparation and upload status for one model asset.
 enum State {
     Starting(Task<anyhow::Result<Started>>),
     Loading(Started),
@@ -296,16 +292,16 @@ enum State {
 
 struct Started {
     model: Arc<DrawModel>,
-    /// What the GPU still has to finish before the model can be drawn.
+    /// File uploads must finish before drawing. Models already on the GPU skip this step.
     upload: Option<Box<ModelUpload>>,
 }
 
-/// Shaders, which take a while to compile.
+/// Pipelines, baker and voxel budget shared by model loading tasks and drawing.
 #[derive(Default)]
 struct Shared {
     pipelines: OnceLock<Pipelines>,
     baker: OnceLock<Result<ModelBaker, String>>,
-    /// Memory for voxels.
+    /// Tracks voxel memory reservations across assets.
     memory: Memory,
     composite: Composite,
 }
@@ -318,7 +314,7 @@ struct Models {
     lists: Lists,
     uploads: HashMap<Entity, Uploads>,
     reports: Vec<Report>,
-    /// Cameras whose last frame needed too much memory. The log says so once.
+    /// Cameras with a preparation error. Log once until preparation succeeds again.
     too_large: HashSet<Entity>,
 }
 
@@ -388,7 +384,7 @@ fn extract(
     scene.groups.clear();
     scene.groups.extend(groups.iter().map(|(id, g)| (id, *g)));
 
-    // Forget models that were removed or replaced.
+    // A replacement can reuse the asset ID. Discard the old state if the asset changed.
     let current = |id: &Id, old: &VoxletModelAsset| {
         assets
             .get(*id)
@@ -422,8 +418,7 @@ fn extract(
 }
 
 impl Models {
-    /// Starts loading a model in the background, unless it has already started. The voxels
-    /// of all models can use `voxel_bytes`.
+    /// Starts one background load per asset. All assets share the `voxel_bytes` budget.
     fn start(
         &mut self,
         id: Id,
@@ -450,7 +445,7 @@ impl Models {
         }
     }
 
-    /// Memory used by the stored shadows of every camera.
+    /// Total bytes in cached shadow layers across cameras.
     fn shadow_bytes(&self) -> u64 {
         self.uploads.values().map(|u| u.shadows.bytes()).sum()
     }
@@ -484,7 +479,7 @@ impl Shared {
                 let sizes = parts.map(|(part, voxels)| {
                     let levels = voxels.iter().flat_map(|v| v.levels());
                     let size = |level: &crate::Level| {
-                        // After a finer level, it comes with a number for each 64 cells.
+                        // A level following a finer one needs an extra four bytes per 64 cells.
                         let own = level.byte_len() as u64;
                         [own, own + u64::from(level.grid().cells() / 16)]
                     };
@@ -520,7 +515,7 @@ impl Shared {
 }
 
 impl State {
-    /// Moves on if the next step is ready.
+    /// Polls preparation and upload without waiting. Propagates errors from either stage.
     fn advance(&mut self) -> anyhow::Result<()> {
         if let Self::Starting(task) = self {
             match block_on(future::poll_once(task)).transpose()? {
@@ -541,7 +536,7 @@ impl State {
     }
 }
 
-/// Continues loading, and collects the numbers that earlier frames reported.
+/// Advances model loads and far mesh builds, then collects GPU reports from earlier frames.
 fn load(
     scene: Res<Scene>,
     mut models: ResMut<Models>,
@@ -578,7 +573,7 @@ fn load(
     let waiting = scene.objects.iter();
     next.waiting = waiting.filter(|o| models.ready(o.id).is_none()).count();
 
-    // Continue making far meshes, now that it's known which models are ready.
+    // Update far groups only after checking which members finished loading.
     if models.shared.pipelines.get().is_some() {
         let mut update = far::Update {
             settings: scene.groups.clone(),
@@ -603,7 +598,7 @@ fn load(
                 Some((_, State::Starting(_) | State::Loading(_))) => {
                     update.loading.insert(group);
                 }
-                // Don't wait for a file, which may never come.
+                // Missing or failed assets must not stall the whole group.
                 Some((_, State::Failed)) | None => {}
             }
         }
@@ -625,7 +620,7 @@ fn load(
             next.missed += totals.missed;
             false
         }
-        // The frame was never drawn, so there is nothing to count.
+        // Discard unavailable reports without changing the previous counts.
         Err(_) => false,
     });
     if next.missed > stats.missed {
@@ -669,8 +664,8 @@ type CameraData = (
     ),
 );
 
-/// Describes a view for choosing meshlets and voxels. `viewport` is the part of the image to
-/// draw to, and `frame` is the number of the frame.
+/// Builds the view used to choose detail. Pass the viewport origin and size in pixels
+/// and the frame number used for sampling.
 fn describe(
     view: &ExtractedView,
     viewport: UVec4,
@@ -710,12 +705,12 @@ struct Canvas<'a> {
     depth: &'a ViewDepthStencilTexture,
     viewport: UVec4,
     lights: &'a [(&'a ShadowView, &'a ExtractedView, &'a ViewUniformOffset)],
-    /// For each view, where to draw instead if that is stored.
+    /// Optional shadow layer per view, with the camera's empty entry first.
     layers: &'a [Option<Layer>],
 }
 
 impl Canvas<'_> {
-    /// Starts drawing to the camera, which is view 0, or to one of its shadow maps.
+    /// View 0 draws to the camera. Later views draw to their cached layer or shadow map.
     fn begin<'e>(&self, encoder: &'e mut w::CommandEncoder, view: usize) -> w::RenderPass<'e> {
         if let Some(light) = view.checked_sub(1) {
             if let Some(layer) = &self.layers[view] {
@@ -794,7 +789,7 @@ fn draw_models(
         return;
     };
 
-    // Number the models in use, and place every object that is ready.
+    // Assign one index per ready asset and keep a separate pose for each copy.
     let mut numbers = HashMap::new();
     let mut ready: Vec<Arc<DrawModel>> = vec![];
     let mut placed = vec![];
@@ -848,7 +843,7 @@ fn draw_models(
     let uploads = models.uploads.entry(id).or_default();
     let lists = &mut models.lists;
 
-    // Find out what the camera saw in the last frame.
+    // Reuse previous depth only if the camera still uses the same viewport.
     let last = &mut uploads.last;
     let skip = skip && viewport.z > 0 && viewport.w > 0;
     if last.pyramid.as_ref().map(Pyramid::viewport) != skip.then_some(viewport) {
@@ -859,7 +854,7 @@ fn draw_models(
     let now_seen = (all[0].view_from_world, all[0].clip_from_view);
 
     let prepared = (|| {
-        // Share the pixels first, because meshlets that are all voxels can be left out.
+        // Assign pixels first so parts drawn entirely as voxels can skip meshlet selection.
         let objects = placed.iter().map(|&(model, object)| voxels::Object {
             model,
             voxels: &ready[model].voxels,
@@ -874,7 +869,7 @@ fn draw_models(
         let objects: Vec<_> = objects.collect();
         let mut shares = Shares::new(&objects, &eyes[0]);
 
-        // Far meshes take over voxels that have replaced their meshlets already.
+        // Only switch to a far mesh after voxels have fully replaced the triangles.
         let members = placed
             .iter()
             .zip(&objects)
@@ -903,7 +898,7 @@ fn draw_models(
         let far_model = ready.len();
         ready.extend(choice.model.clone());
 
-        // Find what is too small to draw. An object that keeps every detail keeps this too.
+        // Fade tiny triangle placements unless the model requests full detail.
         let lens = Lens::new(&all[0]);
         let mut fades = vec![];
         let gauges = placed.iter().map(|&(model, object)| {
@@ -945,7 +940,7 @@ fn draw_models(
         });
         let mut objects: Vec<_> = objects.collect();
 
-        // Leave out shadow maps that show the same as before.
+        // Skip redraws for shadow views with a reusable layer.
         let casters = placed.iter().zip(&objects);
         let casters = casters.map(|(&(model, object), own)| shadow::Object {
             model: &ready[model],
@@ -977,7 +972,7 @@ fn draw_models(
         };
         let drawn = |view: usize| !layers[view].as_ref().is_some_and(|l| l.ready);
 
-        // Far meshes are ordinary objects that only the camera sees.
+        // Draw far meshes only for the camera. Their members still cast the shadows.
         let first_far = placed.len();
         for (i, mesh) in (first_far..).zip(&choice.meshes) {
             objects.push(mesh.object(far_model, voxels.shares(i)));
@@ -987,7 +982,7 @@ fn draw_models(
 
         let most = ENTRIES.map(|bytes| (most / bytes).max(1));
         let mut views: Vec<_> = all.iter().enumerate().filter(|(v, _)| drawn(*v)).collect();
-        // The camera goes last, so that its lists stay until the voxels are drawn.
+        // Process the camera last so its lists survive until the voxel pass.
         views.rotate_left(1);
         let plan = Plan::new(views, &objects, most);
         let meshlets = Frame::new(
@@ -1050,7 +1045,7 @@ fn draw_models(
     for layer in layers.iter().flatten().filter(|l| !l.ready) {
         drop(layer.begin(encoder, w::LoadOp::Clear(0.)));
     }
-    // Remember what hides things, for this frame and the next. This reads the copy.
+    // Refresh the depth copy before building the pyramid for this frame and the next.
     let see = |encoder: &mut w::CommandEncoder| {
         if let Some(pyramid) = &uploads.last.pyramid {
             pyramid.update(device, &pipelines.hidden, encoder, textures_depth);
@@ -1073,7 +1068,7 @@ fn draw_models(
         }
     }
 
-    // Voxels go after meshlets, so that they can stop at them.
+    // Draw meshlets first so voxel rays can stop at their depth.
     let clip = scene.voxlets.opaque_depth_clipping;
     for view in 0..all.len() {
         if voxels.draws(view) == 0 {
@@ -1091,7 +1086,7 @@ fn draw_models(
         }
     }
 
-    // Now that everything else is there, draw the meshlets that turn out to show.
+    // Recheck hidden meshlets against this frame's depth after drawing everything else.
     if let Some(meshlets) = meshlets.as_ref().filter(|m| m.skips()) {
         see(encoder);
         meshlets.record_hidden(
@@ -1103,11 +1098,11 @@ fn draw_models(
         copy_depth(encoder);
         uploads.last.view = Some(now_seen);
     } else {
-        // Without a new copy of the depth, there is nothing to compare with.
+        // Without fresh depth the previous view is no longer valid for visibility checks.
         uploads.last.view = None;
     }
 
-    // Add the stored shadows to Bevy's.
+    // Merge cached model depths into Bevy's shadow maps.
     for ((shadow, _, _), layer) in lights.iter().zip(&layers[1..]) {
         let Some(layer) = layer else {
             continue;

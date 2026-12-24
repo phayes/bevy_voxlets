@@ -36,7 +36,7 @@ pub(crate) struct Surface {
     pub pad: [u32; 3],
 }
 impl Surface {
-    /// Describes a material whose texture starts at `base` in the shared texels.
+    /// Pass the first texel index, texture dimensions in pixels and wrap modes in U, V order.
     pub fn new(
         base: u32,
         [width, height]: [u32; 2],
@@ -258,24 +258,24 @@ pub(crate) fn tree(nodes: &mut [Node], items: &mut [(Bounds, u32)], sah: bool) {
     emit(nodes, 0, items, 0, if sah { MAX_DEPTH } else { 0 });
 }
 
-/// One mesh's share of the buffers that hold every mesh.
+/// The ranges and material for one mesh in the shared buffers.
 #[derive(Clone)]
 pub(crate) struct Shape {
     #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
     pub vertices: Range<u32>,
-    /// Its triangles. The mesh's search tree starts at the node with the first one's number.
+    /// Triangle indices. The search tree starts at node `faces.start`.
     pub faces: Range<u32>,
     #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
     pub surface: u32,
-    /// Box enclosing all triangles in mesh coordinates.
+    /// Box around the triangles before placement.
     pub bounds: Bounds,
 }
 
-/// Copies of meshes in the scene. The three lists have the same order.
+/// Mesh placements in the scene. Keep all three lists in the same order.
 pub(crate) struct Placed {
     pub instances: Vec<Instance>,
-    /// Which shape each placement copies, and where it goes. Working the transform out
-    /// from its inverse can shift nearly flat meshes.
+    /// Shape index and original transform. Reconstructing it from the inverse can shift
+    /// nearly flat meshes.
     pub copies: Vec<(u32, Mat4)>,
     pub boxes: Vec<Bounds>,
     /// Box enclosing every placement.
@@ -283,10 +283,11 @@ pub(crate) struct Placed {
 }
 
 impl Placed {
-    /// Places shapes by number. The last value of each copy says whether to give its
-    /// voxels the same density in every direction.
+    /// Pass a shape index, a transform and a flag for each copy. Set the flag to give
+    /// its voxels the same density in every direction.
     ///
-    /// Returns an error if there are no copies or one can't be undone.
+    /// Returns an error for no copies or a transform without a finite affine inverse.
+    /// Panics if a shape index is out of range.
     pub fn new(shapes: &[Shape], copies: impl Iterator<Item = (u32, Mat4, bool)>) -> Result<Self> {
         let mut instances = vec![];
         let mut boxes = vec![];
@@ -321,7 +322,7 @@ impl Placed {
     }
 }
 
-/// Checked triangles, textures and placements, shared across all bake levels.
+/// Validated triangles, textures and placements. Reuse these for different voxel sizes.
 pub struct Prepared {
     pub(crate) vertices: Vec<Vertex>,
     pub(crate) faces: Vec<[u32; 4]>,
@@ -330,15 +331,15 @@ pub struct Prepared {
     pub(crate) surfaces: Vec<Surface>,
     pub(crate) texels: Vec<Texel>,
     pub(crate) hash: [u8; 16],
-    /// Built when the CPU first bakes. The GPU builds its own.
+    /// Search trees for CPU baking, built on first use.
     trees: OnceLock<Trees>,
 }
 
 /// What the CPU baker uses to find triangles near a cell or ray.
 pub(crate) struct Trees {
-    /// A tree for each shape, then one for the placements.
+    /// Store shape trees in mesh order, followed by the placement tree.
     pub nodes: Vec<Node>,
-    /// Boxes that together contain every triangle in the scene.
+    /// Boxes around triangles or whole placements that flag cells worth checking.
     candidates: Vec<Bounds>,
 }
 
@@ -357,8 +358,8 @@ impl Prepared {
     pub(crate) fn build(src: &Source, selection: Option<(&[Option<Fit>], Fit)>) -> Result<Self> {
         ensure!(!src.placements.is_empty(), "no placements");
         let included = |i: usize| selection.is_none_or(|(fits, _)| fits[i].is_some());
-        // Drop unused materials before validation, upload and cache hashing.
-        // Preserve original ordering among the included meshes and surfaces.
+        // For a selection, validate and hash only the materials its meshes use.
+        // Keep the original order of both meshes and materials.
         let mut used = vec![selection.is_none(); src.materials.len()];
         for (i, mesh) in src.meshes.iter().enumerate().filter(|(i, _)| included(*i)) {
             ensure!(mesh.material < used.len(), "missing material on mesh {i}");
@@ -377,7 +378,7 @@ impl Prepared {
             ensure!(
                 m.width > 0
                     && m.height > 0
-                    && m.width.checked_mul(m.height) == u32::try_from(m.texels.len()).ok()
+                    && u64::from(m.width) * u64::from(m.height) == m.texels.len() as u64
                     && m.cutoff.is_finite()
                     && m.cutoff >= 0.
                     && m.texels.iter().all(|t| t.rgba.is_finite()
@@ -419,12 +420,13 @@ impl Prepared {
             let first = u32::try_from(faces.len())?;
             let surface = remap[mesh.material];
             append(&mut vertices, &mesh.vertices, |_, v| *v);
+            let end = u32::try_from(vertices.len())?;
             append(&mut faces, &mesh.faces, |_, &[a, b, c]| {
                 [base + a, base + b, base + c, surface]
             });
             numbers[idx] = Some(shapes.len() as u32);
             shapes.push(Shape {
-                vertices: base..vertices.len().try_into()?,
+                vertices: base..end,
                 faces: first..faces.len().try_into()?,
                 surface,
                 bounds: enclose(&triangle_items(&vertices, &faces[first as usize..], first)),
@@ -473,8 +475,8 @@ impl Prepared {
     /// Returns the search trees, building them on the first call. Call this once before
     /// parallel searches to avoid duplicate builds.
     pub(crate) fn trees(&self) -> &Trees {
-        // Build before taking the lock. Otherwise Rayon could run a second task
-        // on this thread that waits forever for the lock held by the first.
+        // Build before locking. Rayon may run another task on this thread during the
+        // build. If it asks for the same lock, neither task can finish.
         match self.trees.get() {
             Some(trees) => trees,
             None => {
@@ -499,7 +501,7 @@ impl Prepared {
             })
             .collect();
 
-        // Large instanced shoots stay instanced through both traversal and culling.
+        // For large scenes, use one box per copy to avoid storing a box per triangle.
         let mut candidates = vec![];
         for (&(shape, transform), &whole) in self.placed.copies.iter().zip(&self.placed.boxes) {
             let triangles = &items[shape as usize];
@@ -512,8 +514,7 @@ impl Prepared {
             }
         }
 
-        // Spend more time choosing splits for the placements and for meshes used more than
-        // once. A mesh placed once keeps the cheap median build.
+        // Optimize splits for placements and repeated meshes. Split other meshes in half.
         items.push(self.placed.boxes.iter().copied().zip(0..).collect());
         uses.push(usize::MAX);
 

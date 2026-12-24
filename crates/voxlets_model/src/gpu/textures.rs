@@ -1,4 +1,4 @@
-//! Uploads images and makes their smaller copies.
+//! Upload textures, generate smaller versions for distant views and read images back for saving.
 use super::Shared;
 use crate::Image;
 use anyhow::{Result, ensure};
@@ -8,8 +8,7 @@ use wgpu as w;
 const COLORS: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const VALUES: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 
-/// Draws each texture at half its size until it is one pixel wide, and copies textures to
-/// save them.
+/// Pipelines for generating texture levels down to 1×1 and converting images for saving.
 pub(super) struct Shrink {
     colors: w::RenderPipeline,
     values: w::RenderPipeline,
@@ -17,17 +16,17 @@ pub(super) struct Shrink {
     same_values: w::RenderPipeline,
 }
 
-/// The pixels of a texture on their way back to the CPU.
+/// Pending copy of a texture from the GPU to the CPU.
 pub(super) struct Picture {
     size: w::Extent3d,
     srgb: bool,
-    /// Bytes in each row, including unused ones at the end.
+    /// Bytes per row, including padding.
     stride: u32,
     read: Readback,
 }
 
 impl Picture {
-    /// Waits for the pixels. The copy must have been submitted and finished.
+    /// Returns tightly packed RGBA pixels. Submit the copy and wait for it to finish first.
     pub fn wait(self) -> Result<Image> {
         let bytes: Vec<u8> = self.read.wait()?;
         let rows = bytes.chunks(self.stride as usize);
@@ -78,8 +77,8 @@ impl Shrink {
         }
     }
 
-    /// Records copying a texture to the CPU at its full size, with four bytes per pixel.
-    /// `srgb` says whether it holds colours.
+    /// Records a full-resolution copy to the CPU with four bytes per pixel.
+    /// Set `srgb` for colour textures and leave it false for normal maps.
     ///
     /// Returns an error if the texture doesn't fit in one of the device's buffers.
     pub fn read(
@@ -97,7 +96,7 @@ impl Shrink {
             ..texture.size()
         };
 
-        // Copy the pixels as they are if possible. Otherwise draw them in the right format.
+        // Render to a temporary texture if the source format or usage prevents a direct copy.
         if texture.format() != format || !texture.usage().contains(w::TextureUsages::COPY_SRC) {
             texture = device.create_texture(&w::TextureDescriptor {
                 label: Some("Voxlets model texture"),
@@ -144,7 +143,8 @@ impl Shrink {
         })
     }
 
-    /// Uploads every image with a full set of smaller copies.
+    /// Uploads images in input order and generates all smaller texture levels.
+    /// Rejects empty or oversized images and data lengths other than four bytes per pixel.
     pub fn upload<'a>(
         &self,
         shared: &Shared,
@@ -200,7 +200,7 @@ impl Shrink {
         Ok(views)
     }
 
-    /// Records drawing each smaller copy from the one before.
+    /// Generate levels in order because each reads the previous level.
     fn fill(
         &self,
         device: &w::Device,
@@ -228,7 +228,7 @@ impl Shrink {
     }
 }
 
-/// Records filling `target` from `source`.
+/// Records a full-screen draw from `source` into `target`.
 fn draw(
     device: &w::Device,
     encoder: &mut w::CommandEncoder,

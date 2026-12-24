@@ -22,7 +22,7 @@ pub(crate) const NORMALS: u32 = 2;
 pub(crate) const HALF: u32 = 4;
 pub(crate) const GROUPS: u32 = 8;
 
-/// What a field's voxels have in common, which decides how compactly they can be stored.
+/// Occupied bounds at each voxel size and the storage options common to all levels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     color: Option<u32>,
@@ -98,12 +98,12 @@ impl Profile {
         }
     }
 
-    /// Describes a field that was measured somewhere else, such as on the GPU.
+    /// Builds a profile from measurements, for example from a GPU bake.
     ///
-    /// `color` is the colour word that every voxel shares, if they do. `half` says whether
-    /// every density fits in half precision, and `normals` whether every shading value
-    /// fits in a byte. For each level, finest first, `levels` gives the number of blocks
-    /// that aren't empty and the box around the occupied cells.
+    /// Pass the shared colour word or `None` if colours vary. Set `half` only if all densities
+    /// fit in half precision and `normals` only if every shading value fits in a byte.
+    /// For each level, finest first, give the number of nonempty blocks and the minimum and
+    /// maximum corners of the occupied cells in bake coordinates. Use `None` for an empty level.
     pub fn from_parts(
         color: Option<u32>,
         half: bool,
@@ -120,8 +120,8 @@ impl Profile {
         }
     }
 
-    /// Forgets the finest levels, for a field stored without them. Pass how many to leave out.
-    /// Level 0 is then the finest one that is left.
+    /// Drops the first `levels` entries and renumbers the rest from zero.
+    /// Panics if you request more levels than the profile contains.
     pub fn without_finest(mut self, levels: usize) -> Self {
         self.nonempty.drain(..levels);
         self.occupied.drain(..levels);
@@ -145,7 +145,9 @@ impl Profile {
         self.plan_size(l.grid, l.fit, l.occupied(), k, encoding, sparse)
     }
 
-    /// Plans storage for level `k` from its size alone, given the number of occupied cells.
+    /// Pass the grid, fit and occupied cell count for level `k` (zero is finest).
+    /// With `sparse`, the plan omits empty blocks only if that saves space.
+    /// Panics if `k` is outside this profile.
     pub fn plan_size(
         &self,
         grid: Grid,
@@ -217,9 +219,9 @@ impl Plan {
     pub fn byte_len(self) -> usize {
         self.words * 4
     }
-    /// The four words that come first, or `None` if the level is stored as it is:
-    /// the flags with the words per voxel in the second byte, the shared colour, where the
-    /// voxels start, and where the block directory ends.
+    /// Returns `None` for an unchanged layout. Otherwise the four header words give the flags
+    /// (with words per voxel in the second byte), shared colour, start of voxel data and end
+    /// of the block directory. Both offsets count 32-bit words.
     pub fn prefix(self) -> Option<[u32; 4]> {
         (self.prefix > 0).then_some([
             self.flags | ((self.stride as u32) << 8),

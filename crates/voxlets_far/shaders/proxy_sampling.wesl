@@ -1,12 +1,12 @@
-// Camera and stochastic material sampling for diagnostic and deferred nets.
+// Camera rays and random material samples for far mesh previews and deferred rendering.
 import package::render::{key,draw};
 import nibe_gpu::rand::sample::cosine_hemisphere_direction;
 import nibe_gpu::transforms::frame::orthonormal_basis;
 
 struct Params {
     clip_from_field:mat4x4f, field_from_clip:mat4x4f,
-    viewport:vec4f, // physical pixel offset and extent
-    grid:vec4f, // edge, depth, near and far NDC values
+    viewport:vec4f, // x, y, width and height in physical pixels
+    grid:vec4f, // edge, depth, then near and far depths in normalized device coordinates
     sun:vec4f, // toward the sun in field space, ambient fraction
     sampling:vec4u, // phase, pixel shift, reserved
 }
@@ -18,7 +18,7 @@ fn eye_ray(pixel:vec2f)->EyeRay {
     let a=params.field_from_clip*vec4f(ndc,params.grid.z,1.);
     let b=params.field_from_clip*vec4f(ndc,params.grid.w,1.);
     let start=a.xyz/a.w;
-    // Infinite reverse-Z gives a direction at the far endpoint.
+    // With an infinite far plane and reversed depth, b.w is zero and b.xyz is a direction.
     let span=b.xyz-start*b.w;
     var stop=1e30;
     if b.w>0. {stop=length(span)/b.w;}
@@ -31,8 +31,9 @@ fn threshold(seed:u32,lane:u32)->f32 {
     return fract(draw(seed)+0.25*f32(lane));
 }
 
-// Symmetric square root of the axially approximated SGGX moment.
-// Spread one is isotropic. Regularize the planar limit for grazing rays.
+// Sample a visible normal around the packed axis. At full spread all orientations are
+// equally likely before accounting for the view. Keep some spread even for flat surfaces
+// so a ray parallel to the surface still gives a valid direction.
 fn visible_normal(packed:u32, toward_eye:vec3f, seed:u32, lane:u32)->vec3f {
     let a=f32(packed&63u)/63.-0.5;
     let b=f32((packed>>6u)&63u)/63.-0.5;

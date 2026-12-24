@@ -1,14 +1,13 @@
-//! Builds the trees that rays and cells search to skip groups of triangles.
+//! Groups nearby triangles and placements so a search can skip whole groups at once.
 use super::*;
 use crate::accel::{Bounds, Node, Placed, Shape};
 use nibe_gpu::plan::{Limits, SortKey, SortOptions, SortPlan};
 
-/// The most triangles and placements that one submission visits, counting each again for
-/// every shader. An Apple M1 Max visits about four million in a millisecond.
+/// Target visits per submission. Count each triangle and placement once per shader pass.
 const MOST_VISITS: u32 = 32_000_000;
-/// Threads per workgroup in `tree.wesl`.
+/// Must match the workgroup size in `tree.wesl`.
 const GROUP: u32 = 64;
-/// Bytes of settings for one step of the sort.
+/// Size in bytes of one sort step's parameters.
 const SORT_STEP: u64 = 48;
 /// The key and its index together give up to 64 levels, including ties.
 const LEVELS: u32 = 64;
@@ -76,12 +75,12 @@ impl Builder {
         }
     }
 
-    /// Plans building a tree for each shape and one for the placements. Every shape
-    /// needs a triangle, and there must be a placement.
+    /// Pass at least one placement and at least one triangle per shape. Returns an error
+    /// if the model exceeds the index or GPU buffer limits.
     ///
-    /// Returns the triangles as the bake shader reads them, then the nodes. The tree of
-    /// each shape starts at the node with the number of its first triangle, and the tree
-    /// of placements follows the last shape. The parts to submit in order come last.
+    /// Returns the triangle and node buffers plus the commands to fill them. Submit the
+    /// parts in order. Each shape's root is at its first triangle index. The placement
+    /// tree follows all the shape trees.
     pub fn plan(
         &self,
         shared: &Shared,
@@ -96,7 +95,7 @@ impl Builder {
             .checked_add(copies)
             .context("the model has too many triangles. Split it into parts")?;
 
-        // Describe each tree's share of the items.
+        // Store triangle ranges first and the placement range last.
         let mut ranges: Vec<_> = shapes
             .iter()
             .map(|s| Items {
@@ -155,7 +154,7 @@ impl Builder {
         let steps = shared.filled("search trees", sort.parameters(), U::UNIFORM)?;
         let faces = shared.empty("triangles", u64::from(triangles) * 16, U::STORAGE)?;
 
-        // The CPU measures the placements, because it also uses their boxes for the grid.
+        // Reuse the placement boxes that define the grid.
         let boxes: Vec<_> = placed
             .boxes
             .iter()
@@ -227,7 +226,7 @@ impl Builder {
         ];
         run(&self.boxes, settings(0), &buffers, all);
 
-        // Put the items of each tree together, with neighbours close to each other.
+        // Apply the sort order so nearby items in each tree are neighbours in memory.
         for step in sort.dispatches() {
             let settings = w::BufferBinding {
                 buffer: &steps,
@@ -240,8 +239,8 @@ impl Builder {
         let buffers = [(3, &sorted), (7, &order), (10, &unsorted)];
         run(&self.arrange, settings(0), &buffers, all);
 
-        // Link the trees first so each parent can combine its children's bounds. The keys
-        // start with the number of each item's tree.
+        // The first key identifies the tree. Link children before combining their boxes
+        // into parent boxes, one level at a time.
         let [leaves, ranges, owners] = [(10, &sorted), (14, &ranges), (16, &keys)];
         let buffers = [leaves, (11, &plan), ranges, owners];
         run(&self.link, settings(0), &buffers, all);

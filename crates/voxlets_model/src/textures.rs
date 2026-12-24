@@ -1,10 +1,10 @@
-//! Converts images to the form the voxel baker reads.
+//! Combines a material's colour and normal maps for voxel baking.
 use crate::{Image, Material, Model};
 use anyhow::{Context, Result, ensure};
 use glam::{IVec2, UVec2, Vec2, Vec3, Vec4};
 use voxlets_bake::{Texel, Wrap};
 
-/// Pixels as linear values, from the top row down.
+/// Linear pixel values in rows from top to bottom.
 struct Pixels {
     size: UVec2,
     values: Vec<Vec4>,
@@ -41,8 +41,8 @@ impl Pixels {
         self.values[(y * size.x + x) as usize]
     }
 
-    /// Halves the size. With `holes`, colours are averaged by opacity, so holes don't
-    /// darken the edges around them.
+    /// Halves each dimension down to a minimum of one pixel. Set `holes` to weight colours
+    /// by opacity so transparent pixels don't darken cut-out edges.
     fn halve(self, holes: bool) -> Self {
         let size = (self.size / 2).max(UVec2::ONE);
         let values = (0..size.y)
@@ -77,8 +77,8 @@ impl Pixels {
         self
     }
 
-    /// Reads the pixel at the same place in a picture of a different size, blending
-    /// neighbouring pixels if `smooth`.
+    /// Samples the centre of output pixel `at` in an image of `size` pixels.
+    /// With `smooth`, blend the four nearest source pixels.
     fn resample(&self, at: UVec2, size: UVec2, wrap: [Wrap; 2], smooth: bool) -> Vec4 {
         if size == self.size {
             return self.values[(at.y * size.x + at.x) as usize];
@@ -98,11 +98,11 @@ impl Pixels {
     }
 }
 
-/// How much each of three neighbouring pixels counts, in whole numbers, and their total.
+/// Integer weights for three neighbouring pixels and the sum of those weights.
 struct Shares([u32; 3], u32);
 
-/// Returns the shares for pixel `at` when a side of `size` pixels is halved. An odd side
-/// has one pixel too many, so its pixels are shared out evenly.
+/// Weights for output pixel `at` after halving a row or column of `size` pixels.
+/// For odd lengths, adjacent outputs share source pixels so neither end gets cropped.
 fn shares(at: u32, size: u32) -> Shares {
     let half = size / 2;
     match size {
@@ -113,8 +113,7 @@ fn shares(at: u32, size: u32) -> Shares {
 }
 
 impl Shares {
-    /// Averages three values. Whole shares keep an even picture exactly even, which
-    /// matters where opacity meets a cutoff of one.
+    /// Divide after summing so fully opaque pixels still pass an opacity cutoff of one.
     fn average(&self, values: [Vec4; 3]) -> Vec4 {
         let parts = self.0.iter().zip(values);
         parts.map(|(&n, v)| n as f32 * v).sum::<Vec4>() / self.1 as f32
@@ -122,9 +121,11 @@ impl Shares {
 }
 
 impl Model {
-    /// Converts a material for the voxel baker. Textures wider or taller than `limit`
-    /// are halved until they fit. If the colour and normal maps have different sizes,
-    /// the smaller one is stretched to match.
+    /// Converts the material at index `material` for voxel baking. Pass a positive limit
+    /// in pixels per side. Each map is halved until it fits, then both maps are stretched
+    /// as needed to match the greater width and height.
+    ///
+    /// Returns an error for a zero limit or a missing or invalid material or image.
     pub fn bake_material(&self, material: usize, limit: u32) -> Result<voxlets_bake::Material> {
         let materials = &self.scene.materials;
         let material = materials.get(material).context("missing material")?;
@@ -142,7 +143,7 @@ impl Model {
         ensure!(limit > 0, "the texture size limit must be positive");
         material.check()?;
 
-        // Decode both maps, keeping zero for a missing normal map.
+        // Decode colour in linear space and normals as signed vectors.
         let image = |id: &Option<usize>| -> Result<Option<&Image>> {
             id.map(|i| self.images.get(i).context("missing image"))
                 .transpose()
@@ -165,7 +166,7 @@ impl Model {
             .transpose()?
             .map(|p| p.shrink(limit, false));
 
-        // Combine them at the larger size.
+        // A material without maps needs just one texel.
         let size = [&colors, &normals]
             .into_iter()
             .flatten()
@@ -179,7 +180,7 @@ impl Model {
                 let normal = normals
                     .as_ref()
                     .map_or(Vec4::ZERO, |p| p.resample(at, size, *wrap, *smooth));
-                // Averaging can round white to slightly more than one.
+                // Clamp white to one in case averaging rounded it up.
                 Texel::new(rgba.min(Vec4::ONE) * *color, normal.truncate())
             })
             .collect();
@@ -208,7 +209,7 @@ mod tests {
         }
     }
 
-    /// Converts a material that uses the first image for colour and the second for bumps.
+    /// Uses the first image for colour and the second, if present, for normals.
     fn convert(images: Vec<Image>, material: Material, limit: u32) -> voxlets_bake::Material {
         let mut model = Model {
             images,
@@ -232,7 +233,7 @@ mod tests {
         };
         let m = convert(images, material, 64);
         assert_eq!((m.width, m.height, m.cutoff), (2, 1, 0.25));
-        // sRGB 188 is just above half brightness.
+        // An sRGB value of 188 converts to just over 0.5 in linear space.
         let expected = Vec4::new(0.5, 0., 0.5029, 0.251);
         assert!((m.texels[0].rgba - expected).abs().max_element() < 1e-4);
         assert_eq!(m.texels[0].normal, Vec3::ZERO);
@@ -255,7 +256,7 @@ mod tests {
     #[test]
     fn shrinking_counts_every_pixel_of_an_odd_side() {
         let [r, g, b] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
-        // One row of three, then five rows of one, where the middle row is shared.
+        // Shrink a 3×1 row, then a 1×5 column whose middle pixel contributes to both outputs.
         let row = convert(vec![image(3, &[r, g, b])], Material::default(), 1);
         let third = Vec4::new(1., 1., 1., 3.) / 3.;
         assert!((row.texels[0].rgba - third).abs().max_element() < 1e-6);

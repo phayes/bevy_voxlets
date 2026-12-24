@@ -1,8 +1,8 @@
-//! Packs baked cells, and holds the finished voxels.
+//! Stores baked voxels on the GPU and copies them to and from the CPU.
 use super::*;
 use voxlets_core::encoding::{Encoding, Plan, Profile};
 
-/// Words in each level's part of the report. `field.wesl` describes them.
+/// Number of 32-bit words per level. Must match the report layout in `field.wesl`.
 pub(super) const REPORT: usize = 11;
 const INVALID: u32 = 1;
 const NOT_HALF: u32 = 2;
@@ -43,13 +43,13 @@ impl Pipelines {
 /// Returns the starting report for one level.
 pub(super) fn blank_report() -> [u32; REPORT] {
     let mut words = [0; REPORT];
-    // These hold minimums.
+    // Start each minimum above every value the shader might find.
     words[3] = u32::MAX;
     words[5..8].fill(u32::MAX);
     words
 }
 
-/// Describes a whole field from the shaders' report on each level and that level's grid.
+/// Pair each report with its grid in level order to find bounds and usable storage formats.
 /// Returns an error if a voxel holds a value that can't be stored.
 pub(super) fn profile(
     reports: &[[u32; REPORT]],
@@ -79,17 +79,16 @@ pub(super) fn profile(
     ))
 }
 
-/// One size of voxels in a GPU buffer.
+/// All voxels of one size in a GPU buffer.
 #[derive(Clone, Debug)]
 pub struct GpuLevel {
     pub grid: Grid,
-    /// The same words as [`Level::words`]. On every level but the finest, they are
-    /// followed by one `f32` for each block of 4×4×4 cells: the error from drawing that
-    /// block in place of the finer cells it covers.
+    /// Starts with [`Level::words`]. Each level except the finest then has one `f32` per
+    /// 4×4×4 block measuring the error from drawing it in place of the next finer cells.
     pub buffer: w::Buffer,
-    /// Words before the errors.
+    /// Number of 32-bit words before the error values.
     pub words: u32,
-    /// Cells that hold something.
+    /// Number of occupied cells.
     pub cells: u32,
 }
 
@@ -98,7 +97,7 @@ pub struct GpuLevel {
 pub struct GpuVoxels {
     pub fit: Fit,
     pub levels: Vec<GpuLevel>,
-    /// The box around the voxels on each level, and which compact formats suit them.
+    /// Bounds of the occupied cells at each size and the compact formats the voxels support.
     pub profile: Profile,
 }
 
@@ -141,13 +140,14 @@ impl Encoder {
 }
 
 impl GpuVoxels {
-    /// Stores every level in a format for drawing. Returns the buffers, with a description
-    /// of each. A level that the format leaves unchanged shares its buffer with this field,
-    /// so it may be followed by errors that [`Plan::byte_len`] doesn't count.
+    /// Returns a GPU buffer and its layout for each level, finest first. Use [`Plan::byte_len`]
+    /// for the size of the drawing data. Unchanged levels reuse their original buffers, which
+    /// may contain extra error values at the end.
     ///
     /// `sparse` leaves empty blocks out of the block directory where that saves space.
     ///
-    /// The first call for a baker takes longer, because it compiles shaders.
+    /// The first conversion with a baker compiles shaders. Returns an error if an output
+    /// buffer exceeds the device limit or the GPU rejects the submission.
     pub fn encode(
         &self,
         baker: &GpuBaker,
@@ -203,7 +203,7 @@ impl GpuVoxels {
             (1, level.buffer.as_entire_binding()),
             (2, output.as_entire_binding()),
         ];
-        // Runs a shader for every item, with a number of items in each workgroup.
+        // Split large levels into batches that fit the workgroup limit.
         let mut run = |pipeline, entries: &[Entry], items: u32, per_group: u32| {
             for range in ranges(items.div_ceil(per_group), MOST_GROUPS) {
                 let params = EncodeParams {
@@ -225,8 +225,8 @@ impl GpuVoxels {
         Ok((output, plan))
     }
 
-    /// Uploads voxels that were baked earlier, such as from a file. `skip` is how many of
-    /// the finest levels to leave out to save memory.
+    /// Uploads baked voxels. Set `skip` to the number of finest levels to omit to save
+    /// GPU memory. Pass zero to keep every level.
     ///
     /// Returns an error if that leaves nothing, or if a buffer would be larger than the
     /// device allows.
@@ -237,7 +237,7 @@ impl GpuVoxels {
         let usage = U::STORAGE | U::COPY_SRC | U::COPY_DST;
         let levels = voxels.levels().iter().enumerate().skip(skip);
         let levels = levels.map(|(k, level)| {
-            // Each level but the finest is followed by the errors of drawing it early.
+            // The finest retained level has no finer neighbour to compare against.
             let finer = (k > skip).then(|| k - 1);
             let errors = finer.and_then(|finer| voxels.cluster(finer));
             let errors: &[u32] = errors.map_or(&[], |(_, e)| bytemuck::cast_slice(e));
@@ -264,8 +264,8 @@ impl GpuVoxels {
         })
     }
 
-    /// Copies the voxels back to the CPU to save them. `source` identifies the model and
-    /// settings, and is stored with the voxels.
+    /// Copies the voxels to the CPU with the model and settings fingerprint in `source`.
+    /// Returns an error if the GPU copy fails or the voxel data is invalid.
     ///
     /// This waits for the GPU. Call it on a background thread if an app is drawing.
     pub fn read(&self, baker: &GpuBaker, source: [u8; 16]) -> Result<Voxels> {
@@ -276,9 +276,8 @@ impl GpuVoxels {
         copy.wait(source)
     }
 
-    /// Records copying the voxels back to the CPU. Use this to copy several sets of voxels
-    /// in one submission. Submit the encoder and wait for it with [`wait_for`], then call
-    /// [`VoxelCopy::wait`].
+    /// Records a copy to the CPU. You can record several copies on the same encoder.
+    /// Submit it, call [`wait_for`] on the submission, then call [`VoxelCopy::wait`] for each copy.
     pub fn record_copy(&self, device: &w::Device, encoder: &mut w::CommandEncoder) -> VoxelCopy {
         let copy = |level: &GpuLevel| VoxelLevelCopy {
             grid: level.grid,
@@ -292,7 +291,7 @@ impl GpuVoxels {
     }
 }
 
-/// Voxels on their way back to the CPU, from [`GpuVoxels::record_copy`].
+/// A pending copy to the CPU recorded by [`GpuVoxels::record_copy`].
 pub struct VoxelCopy {
     fit: Fit,
     levels: Vec<VoxelLevelCopy>,
@@ -300,15 +299,15 @@ pub struct VoxelCopy {
 
 struct VoxelLevelCopy {
     grid: Grid,
-    /// Words that describe voxels. The errors of drawing the level early come after them.
+    /// Number of voxel words before the per-block error values.
     words: usize,
     read: Readback,
 }
 
 impl VoxelCopy {
-    /// Waits for the voxels. The copy must have been submitted and finished, or another
-    /// thread must be polling the device. `source` identifies the model and settings, and
-    /// is stored with the voxels.
+    /// Stores the model and settings fingerprint `source` with the returned voxels.
+    /// Submit the copy first. Unless it has finished, another thread must poll the device
+    /// or this call can block indefinitely. Returns an error for lost or invalid data.
     pub fn wait(self, source: [u8; 16]) -> Result<Voxels> {
         let mut levels = vec![];
         let mut errors = vec![];

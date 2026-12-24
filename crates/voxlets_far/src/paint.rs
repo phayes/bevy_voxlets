@@ -1,4 +1,5 @@
-//! Progressive orthographic painting for the isolated surface-net experiment.
+//! Paint a far mesh from up to seven directions. Take a snapshot between views
+//! to draw a preview while the remaining views bake.
 pub(crate) const PAINT: &str = include_str!(concat!(env!("OUT_DIR"), "/paint.wgsl"));
 
 use super::*;
@@ -10,44 +11,45 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// Projected instance bins, then a field walk in both directions.
+    /// Trace through nearby voxel placements from both ends of each ray.
     Trace,
-    /// Batch views and distribute intersecting instance-span pairs across GPU lanes.
+    /// Queue rays from several views together so the GPU can share the work.
     Queue,
-    /// Compact occupied cells and rasterize their conservative rectangles.
+    /// Draw a rectangle covering each occupied cell in the view.
     Cells,
-    /// Compute-only projected 4³ brick lists with a single writer per ray.
+    /// Trace each ray through a list of 4×4×4 blocks of cells.
     Bricks,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit {
-    /// RGB, three directional coverage bytes and an axial moment in RG32Uint.
+    /// Store colour and coverage along the three main axes in an `RG32Uint` texture.
     Axes,
-    /// Adds three signed coverage terms in a wider RGBA32Uint texture.
+    /// Use all seven views to refine diagonal coverage in an `RGBA32Uint` texture.
     Quadratic,
-    /// Regularized cross terms for an incomplete set of oblique views.
+    /// Estimate diagonal coverage as soon as the first diagonal view is ready.
     Partial,
 }
 
-/// Experimental limits per tile. Cells are compacted once per generation.
-/// Brick capacity applies to one 8x8 projection tile. Either overflow
-/// retries tracing on the GPU, independently of the quality diagnostics.
+/// Sampling and memory limits for one tile. Use positive, finite spacing in tile
+/// units and nonzero ray, cell and brick budgets. The brick limit applies to each
+/// 8×8 pixel region. If a cell or brick list overflows, the GPU retries by tracing.
 #[derive(Clone, Copy)]
 pub struct Settings {
     pub spacing: f32,
-    /// Maximum views in one dispatch. Large batches shrink to device limits.
+    /// Views per batch for [`Source::Queue`], clamped to 1–7 and device limits.
+    /// Other sources process one view at a time.
     pub batch: usize,
-    /// Upper bound across the whole batch. Excess demand retries on the GPU.
+    /// Maximum queued rays per batch. The GPU retries batches that exceed the limit.
     pub ray_budget: u32,
-    /// An optional separate spacing for the last four projections.
+    /// Distance between rays in tile units for diagonal views. Defaults to `spacing`.
     pub diagonal_spacing: Option<f32>,
     pub cell_budget: u32,
     pub bricks_per_bin: u32,
-    /// Count queued rays and rays that hit material in [`Painting::counters`].
-    /// Disable this when timing because it adds a GPU pass to each batch.
+    /// Report queued rays and hits in [`Painting::counters`]. Leave this off when
+    /// timing a bake because it adds one GPU pass per queued batch.
     pub count_jobs: bool,
-    /// The most temporary memory to use, in bytes. Starting a job that needs more is an
-    /// error. This leaves out what [`Source::Cells`] and [`Source::Bricks`] need on top.
+    /// Reject jobs whose estimated temporary storage exceeds this many bytes.
+    /// Extra cell and brick buffers and spare capacity in reused buffers are excluded.
     pub most_scratch: u64,
 }
 impl Default for Settings {
@@ -108,7 +110,7 @@ impl Plane {
             settings.diagonal_spacing.unwrap_or(settings.spacing)
         };
         let half = tile.extent * 0.5;
-        // Anchor to a common world grid across rigid translations.
+        // Align samples to the world origin so translated tiles use the same grid.
         let offset = tile.world_from_tile.inverse().transform_point3(Vec3::ZERO);
         let start = |axis: Vec3| {
             let radius = half.dot(axis.abs());
@@ -167,7 +169,8 @@ struct Workspace {
     target: Option<(UVec2, w::TextureView)>,
 }
 
-/// Research controls for compaction and diagnostic reductions.
+/// How threads reserve queue space and combine counters. Subgroup modes require
+/// the device's `SUBGROUP` feature or painter creation panics.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reservation {
     #[default]
@@ -187,7 +190,7 @@ struct Steps {
     splats: w::RenderPipeline,
 }
 const ATTACHMENT: w::TextureFormat = w::TextureFormat::R8Unorm;
-/// Bytes for counting what happens in a job.
+/// Bytes reserved for job and per-view counters.
 const STATS: u64 = 256;
 impl Painter {
     pub fn new(d: &w::Device, packed: bool) -> Self {
@@ -291,23 +294,22 @@ impl Painter {
             }),
         }
     }
-    /// Opt into one ordered stream of painting jobs. Submit every command
-    /// for a job before starting the next. Only transient buffers alias.
-    /// Independent or overlapping jobs must use separate painters.
+    /// Reuse temporary buffers between jobs. Submit all commands and drop the current
+    /// painting before starting another. Use separate painters for overlapping jobs.
     pub fn serial(mut self) -> Self {
         self.workspace = Some(Mutex::default());
         self
     }
-    /// Drop the high-water cache once the stream has no more jobs.
-    /// Live meshes and pending commands own all of their bindings.
+    /// Releases cached temporary buffers. Live meshes and pending commands keep
+    /// their resources.
     pub fn trim(&self) {
         if let Some(pool) = &self.workspace {
             *pool.lock().unwrap() = Workspace::default();
         }
     }
 
-    /// Build the same inward net without executing any direct chart probes.
-    /// The same support probes determine geometry for all paint sources.
+    /// Builds the mesh and starts painting without an initial texture.
+    /// Pass `false` for `prior` in [`Painting::snapshot`].
     #[allow(clippy::too_many_arguments)]
     pub fn unpainted(
         &self,
@@ -328,7 +330,9 @@ impl Painter {
         painting.has_prior = false;
         Ok(painting)
     }
-    /// Reuse an existing inward net to compare different sources and fits.
+    /// Starts painting a mesh built with [`Renderer::start_inward`]. Supply the
+    /// same voxel buffers. Invalid settings, an active serial job or a tile too
+    /// large for the device or memory budget return an error.
     pub fn start(
         &self,
         d: &w::Device,
@@ -365,8 +369,7 @@ impl Painter {
                     .all(|p| p.size.min_element() > 0 && p.origin.is_finite()),
             "split this projection"
         );
-        // Each direction owns disjoint rows in the same storage buffers.
-        // An arbitrary contiguous subset may be resumed after a preview.
+        // Each view uses separate rows. Allow a batch to start after any preview.
         let mut batch = if source == Source::Queue {
             settings.batch.clamp(1, 7)
         } else {
@@ -389,8 +392,8 @@ impl Painter {
         let max = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size);
-        // 16 intervals x 40 bytes is the largest per-pixel binding.
-        // Changing the batch size never changes the client tile or grid.
+        // Budget 16 intervals of 40 bytes per pixel. Shrink the batch to fit
+        // while preserving the tile and sampling grid.
         while batch > 1
             && (peak(batch, false) * 640 > max
                 || peak(batch, false).div_ceil(64)
@@ -407,7 +410,7 @@ impl Painter {
         let texels =
             u64::from(mesh.quality.quad_budget) * u64::from(mesh.quality.chart_side).pow(2);
 
-        // Refuse jobs that need too much memory before allocating anything.
+        // Check the common and queue buffers against the budget before allocating.
         let bin_size = if matches!(source, Source::Trace | Source::Queue) {
             4 * bins * (1 + u64::from(mesh.tile.count.min(256)))
         } else {
@@ -430,8 +433,8 @@ impl Painter {
             settings.most_scratch >> 20
         );
 
-        // Only a serial stream may recycle these buffers. The painting
-        // owns a reference to the pipelines until the next frame arrives.
+        // Only serial jobs may share buffers. A live painting holds a reference
+        // to the pipelines, so check for that before reusing its storage.
         let mut pool = self.workspace.as_ref().map(|w| w.lock().unwrap());
         if pool.is_some() {
             ensure!(
@@ -579,8 +582,7 @@ fn texture(
     .create_view(&Default::default())
 }
 
-/// Own references to the GPU resources so a job can survive a frame
-/// boundary. Only the small handles are cloned.
+/// A painting job you can advance over several frames. It keeps the GPU resources alive.
 pub struct Painting {
     d: w::Device,
     camera: w::Buffer,
@@ -596,7 +598,7 @@ pub struct Painting {
     has_prior: bool,
     stats: w::Buffer,
     placements: w::Buffer,
-    // Tests read the interval counts and spans to compare individual ray hits.
+    // Counts and intervals for inspecting individual ray hits.
     pub(crate) lines: w::Buffer,
     pub(crate) spans: w::Buffer,
     evidence: w::Buffer,
@@ -604,7 +606,8 @@ pub struct Painting {
     cells: Option<(w::Buffer, w::Buffer, w::Buffer)>,
     bricks: Option<(w::Buffer, w::Buffer)>,
     target: w::TextureView,
-    /// Allocated buffer and attachment bytes, excluding uniform bindings and diagnostic copies.
+    /// Bytes in temporary buffers and attachments, including reused capacity.
+    /// Excludes uniforms and diagnostic copies.
     pub scratch: u64,
     next: usize,
 }
@@ -613,14 +616,14 @@ impl Painting {
     pub fn completed_views(&self) -> usize {
         self.next
     }
-    /// The mesh that is being painted.
+    /// The original mesh. Use [`Self::snapshot`] to see the painted texture.
     pub fn mesh(&self) -> &Mesh {
         &self.mesh
     }
     pub(crate) fn evidence(&self) -> &w::Buffer {
         &self.evidence
     }
-    /// What the shaders need to know to combine all views so far.
+    /// Settings for combining views without the original texture. Advance at least once first.
     pub(crate) fn last_planes(&self) -> impl Pod + use<> {
         let mut last = self.planes[self.next - 1];
         last.use_prior = 0;
@@ -739,13 +742,13 @@ impl Painting {
         }
     }
 
-    /// Append a single projection, first Z, X, Y and then the four body diagonals.
-    /// Scratch is reused in queue order. All publication choices stay on the GPU.
+    /// Records one view and returns the total recorded so far. Submit in order because
+    /// views reuse temporary storage. After Z, X, Y and four diagonals, further calls fail.
     pub fn advance(&mut self, e: &mut w::CommandEncoder) -> Result<u32> {
         self.advance_batch(e, 1)
     }
-    /// Process at most the requested number of consecutive directions.
-    /// Clamp the batch to the workspace and remaining views.
+    /// Records up to `limit` consecutive views that fit in the workspace. Returns the
+    /// cumulative view count. A zero limit or no remaining views returns an error.
     pub fn advance_batch(&mut self, e: &mut w::CommandEncoder, limit: usize) -> Result<u32> {
         ensure!(self.next < 7 && limit > 0, "no projection to paint");
         self.layers = limit.min(self.batch).min(7 - self.next);
@@ -826,8 +829,8 @@ impl Painting {
         self.next += self.layers;
         Ok(self.next as u32)
     }
-    /// The first eight `u32` words hold the indirect cell draw command,
-    /// face count, cell overflow, numeric overflow and padding.
+    /// GPU counters in groups of eight `u32` words. The first group holds the cell
+    /// draw command, face count, cell overflow, numeric overflow and padding.
     ///
     /// With [`Source::Queue`], word 2 counts queue retries. When
     /// [`Settings::count_jobs`] is enabled, word 0 counts queued rays and
@@ -840,8 +843,9 @@ impl Painting {
     pub fn counters(&self) -> &w::Buffer {
         &self.stats
     }
-    /// Optional verification only. Four floats per sample (full coverage,
-    /// owned coverage, L1 interval error, peak interval error).
+    /// Records a coverage check after at least one view, otherwise returns an error.
+    /// Each sample yields four floats in order, full coverage, owned coverage,
+    /// summed absolute interval error and peak interval error.
     pub fn audit(&self, e: &mut w::CommandEncoder) -> Result<w::Buffer> {
         ensure!(self.next > 0, "nothing painted");
         let info = self.planes[self.next - 1];
@@ -862,8 +866,10 @@ impl Painting {
         Ok(b)
     }
 
-    /// Publish a separate immutable texture. Already submitted draws keep
-    /// their earlier texture while later projections reuse the same scratch.
+    /// Returns a mesh with its own texture that later views leave unchanged.
+    /// Requires at least one view for [`Fit::Axes`], four for [`Fit::Partial`] or
+    /// seven for [`Fit::Quadratic`]. Requesting more views than recorded or setting
+    /// `prior` without an initial texture returns an error.
     pub fn snapshot(&self, e: &mut w::CommandEncoder, fit: Fit, prior: bool) -> Result<Mesh> {
         ensure!(self.next > 0, "nothing painted");
         let rich = fit != Fit::Axes;

@@ -13,12 +13,12 @@ import bevy_pbr::{
 @if(!DEFERRED_PREPASS)
 import bevy_pbr::render::pbr_prepass_functions::prepass_sample_color_and_alpha_discard;
 
-// Bevy binds the globals at slot 1 in the prepass.
+// Keep binding 1 in sync with Bevy's prepass globals.
 @if(DEFERRED_PREPASS)
 @group(0) @binding(1) var<uniform> globals: bevy_render::globals::Globals;
 
-// One choice for every surface of the same instance in this pixel. Discard
-// before writing depth even when the complementary volume ray will miss.
+// All surfaces of this instance must agree on who draws this pixel. If voxels own it,
+// discard the triangle before writing depth, even if the ray misses every voxel.
 fn relinquish(in: VertexOutput) {
     let tag = mesh[in.instance_index].tag;
     var phase = 0u;

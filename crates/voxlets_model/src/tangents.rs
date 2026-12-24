@@ -1,16 +1,16 @@
-//! Texture positions, and the directions that normal maps need.
+//! Texture coordinates and the surface directions used for normal maps.
 use anyhow::Result;
 use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
 use glam::{Vec2, Vec4};
 use std::collections::HashMap;
 use voxlets_bake::{Mesh, Vertex};
 
-/// Which texture positions a material uses, and how it moves them.
+/// A material's texture coordinate set and transform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TexturePlacement {
     pub set: u32,
     pub offset: Vec2,
-    /// Anticlockwise, in radians.
+    /// Rotation in radians, anticlockwise with the texture's vertical axis pointing down.
     pub rotation: f32,
     pub scale: Vec2,
 }
@@ -34,13 +34,13 @@ impl TexturePlacement {
         self.offset + Vec2::new(cos * p.x + sin * p.y, cos * p.y - sin * p.x)
     }
 
-    /// Returns whether the picture still faces the same way on the surface.
+    /// Whether the transform leaves both texture axes pointing in their original directions.
     pub fn keeps_direction(&self) -> bool {
         self.rotation == 0. && self.scale.x > 0. && self.scale.y > 0.
     }
 }
 
-/// Every triangle corner on its own, so corners sharing a vertex can differ.
+/// Corners sharing a vertex can have different normals and tangents at a seam.
 struct Corners<'a> {
     vertices: &'a [Vertex],
     faces: &'a [[u32; 3]],
@@ -69,20 +69,20 @@ impl Geometry for Corners<'_> {
             .to_array()
     }
     fn set_tangent(&mut self, space: Option<TangentSpace>, face: usize, corner: usize) {
-        // The library measures downwards texture positions the other way up from glTF.
+        // Flip the sign because glTF and the tangent generator use opposite vertical axes.
         let [x, y, z, side] = space.unwrap_or_default().tangent_encoded();
         self.tangents[3 * face + corner] = Vec4::new(x, y, z, -side);
     }
 }
 
-/// Fills in tangents with the method that glTF asks for. Vertices are copied where
-/// neighbouring triangles need different ones.
+/// Generates glTF tangents with MikkTSpace. Splits shared vertices where adjacent
+/// triangles need different tangents.
 pub(crate) fn generate(
     vertices: Vec<Vertex>,
     faces: Vec<[u32; 3]>,
     material: usize,
 ) -> Result<Mesh> {
-    // Use the triangle's own direction where the file gives no normal.
+    // Fall back to the face normal when a vertex normal has zero length.
     let normals = faces
         .iter()
         .flat_map(|face| {
@@ -101,7 +101,7 @@ pub(crate) fn generate(
     };
     generate_tangents(&mut corners)?;
 
-    // Give each different vertex and tangent pair one place in the new list.
+    // Share a vertex only where its tangent also matches.
     let mut ids = HashMap::new();
     let mut joined = Vec::with_capacity(vertices.len());
     let tangents = corners.tangents;

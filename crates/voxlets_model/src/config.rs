@@ -22,11 +22,11 @@ pub enum Use {
 }
 
 impl Use {
-    /// Returns whether the part needs triangles to draw.
+    /// Whether to bake meshlets for this part.
     pub fn meshlets(self) -> bool {
         self != Self::Voxlets
     }
-    /// Returns whether the part needs a voxel bake.
+    /// Whether to bake voxels for this part.
     pub fn voxlets(self) -> bool {
         self != Self::Meshlets
     }
@@ -36,20 +36,21 @@ impl Use {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VoxletSettings {
-    /// Voxel widths in model units, finest first. Each must be twice the one before.
+    /// Up to 32 positive voxel widths in model units, finest first. Double each width
+    /// to get the next one, for example `[0.05, 0.10, 0.20]`.
     /// Required if any part uses voxels.
     ///
-    /// The finest width decides how near the camera a part can turn into voxels. With the
-    /// default [`Policy::switch`] and the app's quality on high, that happens about 1,300
-    /// widths away in a 1080-pixel-high image with a 45° view: 65 m for 5 cm voxels. If a model
-    /// with many small triangles is slow to draw at middle distances, add a finer width. Each
-    /// one roughly takes four times the space of the last.
+    /// Smaller voxels let triangles turn into voxels closer to the camera. With 5 cm voxels,
+    /// high quality and the default [`Policy::switch`], the change is halfway at about 65 m
+    /// in a 1080-pixel-high image with a 45° view. Adding a finer size can speed up drawing
+    /// at middle distances. It takes about four times the space of the previous finest size.
     pub edges: Vec<f32>,
-    /// Rays per voxel are three times the square of this number, which can be 1 to 32.
+    /// Samples along each side of a voxel face, from 1 to 32. Doubling this number
+    /// quadruples the number of rays per voxel.
     pub samples_per_axis: u32,
     /// Changes the random sample positions. The same seed gives the same bake.
     pub seed: u32,
-    /// The largest texture width or height to read while baking. Larger textures are
+    /// Maximum texture width and height in pixels. Must be positive. Larger textures are
     /// halved until they fit, which saves memory but can blur fine cutouts.
     pub max_texture: u32,
 }
@@ -69,12 +70,12 @@ impl Default for VoxletSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MeshletSettings {
-    /// Most vertices in a meshlet, from 3 to 256.
+    /// Maximum vertices per meshlet, from 3 to 256.
     pub max_vertices: u32,
-    /// Most triangles in a meshlet, from 1 to 256.
+    /// Maximum triangles per meshlet, from 1 to 256.
     pub max_triangles: u32,
-    /// Meshlets simplified together, from 2 to 64. Larger groups simplify better but
-    /// change detail in bigger steps.
+    /// Number of meshlets to simplify together, from 2 to 64. Larger groups can remove
+    /// more triangles but change detail in bigger steps.
     pub group_size: u32,
 }
 
@@ -111,30 +112,29 @@ pub struct TagPolicy {
 pub struct Policy {
     /// How to draw the part. Meshlets by default.
     pub uses: Use,
-    /// How soon a part using both changes from triangles to voxels, compared with others. The
-    /// app's quality settings say how wide the finest voxel is on screen halfway through the
-    /// change, and this multiplies that width. The default is 1. A larger number changes
-    /// sooner, which is often faster but softer.
+    /// For [`Use::Both`], multiplies the on-screen voxel width at which the change to
+    /// voxels is halfway complete. Use 2 to switch at about half the usual distance.
+    /// Must be positive. Defaults to 1.
     pub switch: f32,
     /// The share of surface area that simpler triangles must keep, from 0 to 1.
     /// Zero sets no limit. The default is 0.8 for parts using both and 0 for others.
     pub keep_area: f32,
-    /// How soon something drawn only as triangles fades out, so that distant twigs cost
-    /// nothing. The app's quality settings give a width in pixels, and this multiplies it.
-    /// Each placement fades by itself when it covers about as much of the image as a square
-    /// that wide. A long thin twig can be much longer than that. Zero never fades anything.
-    /// The default is 1.
+    /// For [`Use::Meshlets`], multiplies the width in pixels at which each placement fades.
+    /// The width is that of a square covering the same area, so a long, thin twig can
+    /// fade while it still looks long. Use 2 to fade sooner or 0 to disable fading.
+    /// Must be nonnegative. Defaults to 1.
     pub fade_out: f32,
-    /// Most placements in one part. A tag with more is divided into nearby groups that
-    /// change detail separately. `None`, the default, never divides.
+    /// Maximum placements per part, at least 1. Larger groups split by position so
+    /// nearby placements change detail together. Defaults to `None` (no splitting).
     pub split: Option<u32>,
-    /// How voxels store coverage. Scalar by default. Use directional for flat cards.
+    /// How much of a voxel looks solid. The default, scalar, uses one value for all
+    /// views. Use directional for flat sheets that look thin edge-on.
     pub fit: Fit,
-    /// How strongly simplification protects shading. The default is 0.5.
+    /// Weight for preserving shading as triangles simplify. Must be nonnegative. Defaults to 0.5.
     pub normal_weight: f32,
-    /// How strongly simplification protects texture positions. The default is 1.
+    /// Weight for preserving texture coordinates. Must be nonnegative. Defaults to 1.
     pub uv_weight: f32,
-    /// Whether voxels from this part join the distant mesh. True by default.
+    /// Whether this part's voxels join the group's far mesh. Defaults to true.
     pub far: bool,
 }
 
@@ -152,16 +152,15 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    /// Reads and checks YAML settings. Unknown names are errors, so typing mistakes
-    /// don't silently change a bake.
+    /// Parses YAML and rejects unknown settings, invalid values and blank tag names.
     pub fn from_yaml(text: &str) -> Result<Self> {
         let config: Self = yaml_serde::from_str(text)?;
         config.validate()?;
         Ok(config)
     }
 
-    /// Finds the settings file for a model. Looks for `<model>.bake.yaml` beside the
-    /// model, then `bake.yaml` in the same folder.
+    /// For `pine.glb`, looks beside the model for `pine.bake.yaml`, then `bake.yaml`.
+    /// Returns `None` if neither file is found.
     pub fn find(model: &Path) -> Option<PathBuf> {
         [
             model.with_extension("bake.yaml"),
@@ -171,8 +170,8 @@ impl ModelConfig {
         .find(|path| path.is_file())
     }
 
-    /// Loads the settings found by [`ModelConfig::find`], or the defaults if there
-    /// are none. Also returns the path of the file used.
+    /// Returns the settings and their path, or the defaults and `None` if no file is found.
+    /// Returns an error if the selected file is unreadable or invalid.
     pub fn for_model(model: &Path) -> Result<(Self, Option<PathBuf>)> {
         let Some(path) = Self::find(model) else {
             return Ok((Self::default(), None));
@@ -184,7 +183,7 @@ impl ModelConfig {
         Ok((config, Some(path)))
     }
 
-    /// Returns the complete settings for a tag, or for untagged parts if `None`.
+    /// Fills in missing settings for a tag. Both `None` and unknown names use the defaults.
     pub fn policy(&self, tag: Option<&str>) -> Policy {
         let own = tag
             .and_then(|name| self.tags.get(name))
@@ -206,8 +205,8 @@ impl ModelConfig {
         }
     }
 
-    /// Checks that every value is in range. Missing voxel sizes are allowed here,
-    /// because a model may not use voxels.
+    /// Rejects invalid settings and blank tag names. An empty list of voxel sizes is
+    /// allowed until a model plan calls for voxels.
     pub fn validate(&self) -> Result<()> {
         let v = &self.voxlets;
         ensure!(

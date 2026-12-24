@@ -1,18 +1,17 @@
-// Shares each pixel between the meshlets and voxels of a combined model. Run `decide` once
-// for a camera. Then run `fill` for the camera and each of its shadow maps to list the
-// voxels to draw.
+// Split samples between meshlets and voxels. Run `decide` once per camera before running
+// `fill` for that camera and each shadow map. They share the split but choose levels separately.
 import package::scene::{Instance, far_seed, part_seed};
 
 const NONE: u32 = 0xffffffffu;
-// A share that the CPU left for `decide` to work out.
+// The CPU left this part's voxel share for `decide` to calculate.
 const UNDECIDED: u32 = 0xffffffffu;
 const THREADS: u32 = 64u;
 // Workgroups in one row of a dispatch.
 const ROW: u32 = 32768u;
 // The share that covers every sample.
 const ALL: f32 = 65535.;
-// How much the size of the finest voxel varies during the change, as a part of the size
-// halfway. Both meshlets and voxels are drawn until it ends.
+// Width of the transition as a fraction of the finest voxel's pixel size at the midpoint.
+// Both meshlets and voxels draw during the transition.
 const WIDTH: f32 = 0.42;
 
 // Voxels of one size.
@@ -21,7 +20,7 @@ struct Level {
     edge: f32,
     dims: vec3u,
     empty: u32,
-    // The box around the voxels that hold something.
+    // Bounds of occupied voxels only.
     low: vec3f,
     high: vec3f,
 }
@@ -30,7 +29,7 @@ struct Part {
     // Finest first.
     first_level: u32,
     levels: u32,
-    // How voxels store coverage, and whether far meshes include the part.
+    // DIRECTIONAL selects per-axis coverage. FAR includes this part in far meshes.
     flags: u32,
     // The size in pixels of the finest voxel halfway through the change to voxels.
     switch_size: f32,
@@ -39,20 +38,20 @@ struct Part {
 struct Object {
     world: mat4x4f,
     inverse: mat4x4f,
-    // Three rows.
+    // Three rows of the previous frame's transform.
     previous: mat3x4f,
     seed: u32,
     first_part: u32,
     parts: u32,
-    // The most levels of any part.
+    // Maximum level count across parts, used as the draw list stride.
     levels: u32,
-    // The object's first row among the shares, and among the choices of the last frame.
+    // Offsets of the object's first part this frame and last frame.
     first_share: u32,
     old_share: u32,
     // The largest voxel to draw, in pixels.
     voxel_size: f32,
-    // Which samples a far mesh leaves to the voxels in the camera, as a tag for
-    // `volume_pixel`. NONE if there is no far mesh.
+    // Tag for `volume_pixel` identifying camera samples left to voxels during the change
+    // to a far mesh. NONE when no far mesh participates.
     far: u32,
 }
 
@@ -62,9 +61,9 @@ const FAR: u32 = 2u;
 struct Eye {
     clip_from_world: mat4x4f,
     viewport: vec4f,
-    // Where the view's rays meet. The last number is zero if they are parallel instead.
+    // Ray origin in world space. A zero w indicates parallel rays.
     origin: vec4f,
-    // The two words of the G-buffer that are the same for every surface.
+    // Two G-buffer words shared by all surfaces.
     surface: vec2u,
     phase: u32,
     // Keeps the pattern of samples fixed to the object instead of the screen.
@@ -72,7 +71,7 @@ struct Eye {
     // Multiplies the size of voxels when choosing a level.
     bias: f32,
     shadow: u32,
-    // Where this view's choices start in `state`, now and in the last frame, or NONE.
+    // Offsets into `state` for this view's current and previous choices, or NONE if absent.
     choices: u32,
     old_choices: u32,
     // The rows to work through, in `objects` for `decide` and in `sights` for `fill`.
@@ -88,8 +87,8 @@ struct Eye {
 struct Sight {
     object: u32,
     first_item: u32,
-    // The first of the lists for this view and model, one for each part and level. Each has
-    // `room` entries.
+    // First list offset for this view and model. Each combination of part and level
+    // has a list with space for `room` indices into `items`.
     first_list: u32,
     room: u32,
     first_count: u32,
@@ -100,15 +99,15 @@ struct Sight {
 @group(0) @binding(2) var<storage, read> parts: array<Part>;
 @group(0) @binding(3) var<storage, read> levels: array<Level>;
 @group(0) @binding(4) var<storage, read> sights: array<Sight>;
-// First the voxels' share of every part, from 0 to ALL. Then each view's choices: the level
-// it uses for every part, plus one, or zero for none.
+// Store each part's voxel share (0 to ALL) first, then each view's level choices.
+// Store the level index plus one so zero can mean no choice.
 @group(0) @binding(5) var<storage, read_write> state: array<u32>;
 @group(0) @binding(6) var<storage, read_write> items: array<Instance>;
 // Four words for each draw call. The second is how many boxes of voxels to draw.
 @group(0) @binding(7) var<storage, read_write> counts: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read_write> lists: array<u32>;
 
-// Pixels per unit at a distance, for a matrix from the object's space to the image.
+// Pixels per object-space unit at projection scale w. Use w = 1 for parallel rays.
 fn pixel_scale(m: mat4x4f, w: f32) -> f32 {
     let rows = transpose(m);
     let most = max(length(rows[0].xyz) * eye.viewport.z, length(rows[1].xyz) * eye.viewport.w);
@@ -116,8 +115,8 @@ fn pixel_scale(m: mat4x4f, w: f32) -> f32 {
 }
 
 fn share(object: Object, part: Part) -> u32 {
-    // Measure the finest voxel where the part is nearest to the eye. Distance, unlike depth,
-    // stays the same when the camera turns. `Object::decide` in `voxels.rs` does the same.
+    // Match `Object::decide` in `voxels.rs`. Measure the finest voxel at the nearest point
+    // of the occupied box. Use distance so turning the camera does not change the split.
     let finest = levels[part.first_level];
     var apart = 1.;
     if eye.origin.w != 0. {
@@ -130,8 +129,7 @@ fn share(object: Object, part: Part) -> u32 {
     return u32(round(ALL * t * t * (3. - 2. * t)));
 }
 
-// Works out how much of each part is drawn as voxels, where the CPU didn't. One workgroup
-// per object.
+// One workgroup per object fills in only the shares the CPU left undecided.
 @compute @workgroup_size(THREADS)
 fn decide(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
     let i = id.y * ROW + id.x;
@@ -143,7 +141,7 @@ fn decide(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     }
 }
 
-// The part of the image that a box covers, and its nearest depth.
+// Projected rectangle, nearest depth and visibility of a box.
 struct Bounds { rect: vec4f, nearest: f32, seen: bool }
 
 fn project(m: mat4x4f, low: vec3f, high: vec3f) -> Bounds {
@@ -171,11 +169,11 @@ fn project(m: mat4x4f, low: vec3f, high: vec3f) -> Bounds {
     let pad = 4. / eye.viewport.zw;
     least = max(least - pad, vec2f(-1.));
     most = min(most + pad, vec2f(1.));
-    // Leave room for rounding at a face.
+    // Bias the nearest depth towards the viewer to allow for rounding at a face.
     return Bounds(vec4f(least, most), nearest + 0.00002, !behind && !beyond && all(least < most));
 }
 
-// Where the object's corner is on the screen, as one number that wraps.
+// Combine the projected corner's pixel coordinates into a wrapping sample offset.
 fn anchor(m: mat4x4f, lower: vec3f) -> u32 {
     let a = m * vec4f(lower, 1.);
     if a.w <= 1e-5 { return 0u; }
@@ -184,7 +182,7 @@ fn anchor(m: mat4x4f, lower: vec3f) -> u32 {
     return bitcast<u32>(cell.x) + 65537u * bitcast<u32>(cell.y);
 }
 
-// Lists the voxels of every part that has a share. One workgroup per sight.
+// Use one workgroup per object in this view to list visible parts with a nonzero voxel share.
 @compute @workgroup_size(THREADS)
 fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
     let i = id.y * ROW + id.x;
@@ -197,7 +195,8 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         var own = state[object.first_share + p];
         if own == 0u || part.levels == 0u { continue; }
 
-        // A far mesh only takes over from parts that are all voxels already.
+        // A far mesh may take over only after the part has switched fully to voxels.
+        // Shadow maps keep using the individual parts.
         var seed = part_seed(object.seed, p);
         if eye.shadow == 0u && object.far != NONE && (part.flags & FAR) != 0u {
             own = object.far >> 16u;
@@ -205,7 +204,8 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
             seed = far_seed(seed, object.far);
         }
 
-        // Use the coarsest level that is fine enough. Changing the last choice needs a margin.
+        // Pick the coarsest level within the pixel limit. A 10% margin around the previous
+        // choice prevents repeated switches near a threshold.
         var last = 0u;
         if eye.old_choices != NONE && object.old_share != NONE {
             last = state[eye.old_choices + object.old_share + p];

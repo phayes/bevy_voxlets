@@ -1,9 +1,9 @@
 struct Grid {
-    world:mat4x4f, local:mat4x4f, // rigid tile-to-world and its inverse
-    dims:vec3u, pad:u32, // 3D support
+    world:mat4x4f, local:mat4x4f, // Rigid transform from tile to world and its inverse.
+    dims:vec3u, pad:u32, // Cell counts along X, Y and Z.
     span:vec3f, threshold:f32,
-    first:u32, count:u32, capacity:u32, budget:u32, // instances, bin and quad caps
-    side:u32, width:u32, seed:u32, fade:u32, // chart side, atlas row stride
+    first:u32, count:u32, capacity:u32, budget:u32, // Instance range, bin limit and quad limit.
+    side:u32, width:u32, seed:u32, fade:u32, // Patch side and atlas row width in texels.
     pixels:f32, error:f32, reserved:vec2f,
 }
 fn axis(k:u32)->vec3u {return vec3u(vec3u(0u,1u,2u)==vec3u(k));}

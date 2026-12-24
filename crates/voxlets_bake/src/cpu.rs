@@ -128,7 +128,7 @@ impl Prepared {
                 let cross = local.d.cross(v);
                 let det = u.dot(cross);
                 let m = self.surfaces[mat as usize];
-                // Mirroring a placement doesn't change which side of its surfaces shows.
+                // Check the front face in mesh coordinates so mirrored copies show the same side.
                 if det == 0. || (m.flags & 1 == 0 && det < 0.) {
                     return;
                 }

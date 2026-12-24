@@ -74,7 +74,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 debug = 0
 opt-level = 1
 
-# Bevy is very slow without this.
+# Optimize dependencies so Bevy runs faster in development builds.
 [profile.dev.package."*"]
 opt-level = 2
 

@@ -1,4 +1,4 @@
-//! Keeps all far meshes in the same buffers, so that one draw call can show them all.
+//! Share GPU buffers across far meshes so they can draw together in one call.
 use super::{
     draw::Pipelines,
     far::guarded,
@@ -18,10 +18,10 @@ use voxlets_far::PACKED;
 use voxlets_model::{MeshletLimits, MeshletTables};
 use wgpu::{self as w, BufferUsages as U};
 
-/// The most triangles in each meshlet of a far mesh.
+/// Maximum triangles per far meshlet.
 pub(super) const TRIANGLES: u32 = 128;
 
-/// What each buffer holds, in the order of [`Mesh::counts`].
+/// Buffer indices must match the order of [`Mesh::counts`] and [`STRIDES`].
 const MESHLETS: usize = 0;
 const BOUNDS: usize = 1;
 const GROUPS: usize = 2;
@@ -42,16 +42,16 @@ const STRIDES: [u64; 8] = [
     4,
 ];
 
-/// Rows of a buffer that are in use or free.
+/// Tracks buffer capacity and ranges of reusable rows.
 #[derive(Debug, Default)]
 struct Ranges {
     length: u32,
-    /// In order. None of them touch.
+    /// Sorted by start row. Ranges must neither overlap nor touch.
     free: Vec<Range<u32>>,
 }
 
 impl Ranges {
-    /// Takes rows from the first gap that is large enough.
+    /// Takes consecutive rows from the first suitable gap, or returns `None` if none fits.
     fn take(&mut self, count: u32) -> Option<Range<u32>> {
         let i = self.free.iter().position(|r| r.end - r.start >= count)?;
         let gap = &mut self.free[i];
@@ -63,7 +63,8 @@ impl Ranges {
         Some(own)
     }
 
-    /// Makes rows free again. They must have come from [`Self::take`].
+    /// Merge returned rows with adjacent gaps. Apart from new rows added by `grow`,
+    /// the range must come from [`Self::take`] and must still be in use.
     fn give(&mut self, own: Range<u32>) {
         if own.is_empty() {
             return;
@@ -83,7 +84,8 @@ impl Ranges {
         self.give(new);
     }
 
-    /// How many rows the buffer needs for `count` more in one piece.
+    /// Required length for `count` consecutive rows at the end, reusing any trailing gap.
+    /// Returns `None` if the length exceeds `u32`.
     fn needs(&self, count: u32) -> Option<u32> {
         let last = self.free.last().filter(|r| r.end == self.length);
         let end = last.map_or(self.length, |r| r.start);
@@ -93,7 +95,7 @@ impl Ranges {
 
 type Tables = Arc<Mutex<[Ranges; 8]>>;
 
-/// Rows that one mesh uses. Dropping this makes them free for others.
+/// One mesh's row ranges. Dropping this returns them to the shared pool.
 struct Rows {
     own: [Range<u32>; 8],
     tables: Tables,
@@ -108,16 +110,16 @@ impl Drop for Rows {
     }
 }
 
-/// A finished far mesh in buffers of its own.
+/// A finished far mesh before copying it into shared buffers.
 pub(super) struct Mesh {
     pub meshlets: MeshletLod,
     pub tables: MeshletTables,
-    /// Vertices as [`ColoredMesh::packed`](voxlets_far::ColoredMesh::packed) has them.
+    /// Vertex data in [`ColoredMesh::packed`](voxlets_far::ColoredMesh::packed) format.
     pub vertices: w::Buffer,
 }
 
 impl Mesh {
-    /// Rows that it needs in each buffer.
+    /// Rows required per buffer, in [`STRIDES`] order.
     fn counts(&self) -> [u64; 8] {
         let hierarchy = &self.meshlets.hierarchy;
         [
@@ -133,12 +135,12 @@ impl Mesh {
     }
 }
 
-/// For each meshlet, how many times its own area it stands for. Simpler triangles have less
-/// area than those they replace, so they must be less transparent to look as dense.
+/// Coverage multiplier per meshlet. Increasing coverage as triangles lose area keeps
+/// distant foliage from looking thinner.
 fn areas(hierarchy: &MeshletHierarchy) -> Vec<f32> {
     let areas = hierarchy.meshlets.iter().map(|m| {
         let source = hierarchy.groups.get(m.source as usize);
-        // Those that lost more than half are never drawn.
+        // Cap the multiplier at two. Groups that lose over half their area never draw.
         source.map_or(1., |group| 1. / group.area_left.max(0.5))
     });
     areas.collect()
@@ -147,59 +149,60 @@ fn areas(hierarchy: &MeshletHierarchy) -> Vec<f32> {
 /// A far mesh in the shared buffers.
 pub(super) struct Stored {
     pub limits: Arc<MeshletLimits>,
-    /// Where its rows start in the list of groups to test, and in the vertices.
+    /// First index in the shared list of groups to test.
     pub first_group: u32,
     pub first_vertex: u32,
-    /// Memory that it uses.
+    /// Bytes occupied by this mesh's rows, excluding spare capacity.
     pub bytes: u64,
     _rows: Rows,
 }
 
-/// The shared buffers. They grow as needed, and go away with the last mesh.
+/// Shared buffers that grow on demand. Clear them after releasing the last mesh.
 #[derive(Default)]
 pub(super) struct Atlas {
     tables: Tables,
     buffers: Vec<w::Buffer>,
     model: Option<Arc<DrawModel>>,
-    /// What the model uses. These are older than `buffers` if replacing the model failed, but
-    /// hold the same meshes.
+    /// Buffers bound to the current draw model. If rebinding fails, these older buffers
+    /// still hold all previously stored meshes.
     bound: Vec<w::Buffer>,
 }
 
 impl Atlas {
-    /// Everything that is needed to draw the meshes. `None` if there are none.
+    /// Shared draw model, or `None` before the first successful binding or after a clear.
     pub fn model(&self) -> Option<&Arc<DrawModel>> {
         self.model.as_ref()
     }
 
-    /// Memory for all meshes, with the space for more.
+    /// Allocated bytes, including spare capacity and any older buffers still bound.
     pub fn bytes(&self) -> u64 {
         let older = self.bound.iter().filter(|b| !self.buffers.contains(b));
         self.buffers.iter().chain(older).map(w::Buffer::size).sum()
     }
 
-    /// How many meshlets all meshes have together.
+    /// Number of meshlet rows currently in use.
     pub fn meshlets(&self) -> u32 {
         let tables = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
         let table = &tables[MESHLETS];
         table.length - table.free.iter().map(ExactSizeIterator::len).sum::<usize>() as u32
     }
 
-    /// Frees the buffers. No mesh may be left in them.
+    /// Release the buffers only after all stored meshes have been dropped.
     pub fn clear(&mut self) {
         *self = Self::default();
     }
 
-    /// Copies a mesh into the shared buffers. It can be drawn in every frame from now on.
+    /// Copy a mesh into shared buffers. Keep the returned [`Stored`] alive while drawing it.
     ///
-    /// Returns an error if a buffer would become too large for the device.
+    /// Returns an error if the buffers exceed device limits, row indices disagree or
+    /// the GPU rejects the upload.
     pub fn add(
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
         pipelines: &Pipelines,
         mesh: &Mesh,
     ) -> Result<Stored> {
-        // If there is an error, the rows become free again.
+        // Keep reservations together so an error releases every range acquired so far.
         let mut rows = Rows {
             own: Default::default(),
             tables: self.tables.clone(),
@@ -210,7 +213,7 @@ impl Atlas {
             anyhow::Ok(())
         });
         reserved?;
-        // Until this works, the meshes that are already here stay in the old buffers.
+        // Keep drawing from the old buffers until the new bindings succeed.
         if self.bound != self.buffers {
             let model = guarded(device, || Ok(self.bind((device, queue), pipelines)))?;
             self.model = Some(model.into());
@@ -218,8 +221,8 @@ impl Atlas {
         }
         let own = &rows.own;
 
-        // Rows that refer to each other must do so by their new numbers. The shaders use a
-        // meshlet's number for its bounds and area as well.
+        // Update references to use shared row indices. Each meshlet must have the same
+        // index in the meshlet, bounds and area buffers.
         let [meshlets, bounds, groups, _, lists, corners, _, first_area] =
             own.each_ref().map(|r| r.start);
         ensure!(
@@ -255,7 +258,7 @@ impl Atlas {
         self.write(queue, ORDER, own, &order);
         self.write(queue, AREAS, own, &areas(hierarchy));
 
-        // The rest never came to the CPU.
+        // Copy indices and packed vertices directly between GPU buffers.
         let mut encoder = device.create_command_encoder(&w::CommandEncoderDescriptor {
             label: Some("Voxlets far meshes"),
         });
@@ -280,8 +283,8 @@ impl Atlas {
         })
     }
 
-    /// Takes rows of a buffer, and makes it larger first if it's full. If that doesn't work, the
-    /// old buffer stays as it is.
+    /// Reserve consecutive rows, growing the buffer if necessary. If growth fails,
+    /// the original buffer remains usable.
     fn reserve(
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
@@ -294,7 +297,7 @@ impl Atlas {
             return Ok(own);
         }
 
-        // Leave space for more, unless the device doesn't allow it.
+        // Round up for future allocations without exceeding the device's binding limit.
         let most = (binding_limit(device) / STRIDES[k]).min(u64::from(u32::MAX));
         let needed = table.needs(count).map(u64::from);
         let needed = needed.filter(|&n| n <= most);
@@ -307,7 +310,8 @@ impl Atlas {
                 usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
                 mapped_at_creation: false,
             });
-            // Finish this now, because uploads come before any commands that are sent later.
+            // Submit the copy now. Later submissions run queued uploads first, so delaying
+            // this copy could overwrite newly uploaded rows.
             if let Some(old) = self.buffers.get(k) {
                 let mut encoder = device.create_command_encoder(&Default::default());
                 encoder.copy_buffer_to_buffer(old, 0, &buffer, 0, old.size());
@@ -330,7 +334,7 @@ impl Atlas {
     }
 
     fn bind(&self, (device, queue): (&w::Device, &w::Queue), pipelines: &Pipelines) -> DrawModel {
-        // `create_buffer_init` would panic if there is no memory left.
+        // Allocate separately because `create_buffer_init` panics on allocation failure.
         let placements = device.create_buffer(&w::BufferDescriptor {
             label: Some("Voxlets placements"),
             size: size_of::<Mat4>() as u64,
@@ -387,7 +391,7 @@ mod tests {
         assert_eq!(ranges.take(2), None);
         assert_eq!(ranges.needs(2), Some(11));
 
-        // Gaps join when nothing is between them, in any order.
+        // Adjacent gaps must merge regardless of release order.
         ranges.give(own[0].clone());
         ranges.give(own[2].clone());
         assert_eq!(ranges.free, [0..3, 5..10]);

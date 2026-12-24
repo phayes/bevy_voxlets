@@ -1,4 +1,4 @@
-//! The `voxlets` command: bakes tagged models into `.voxmodel` files.
+//! Use `voxlets bake` to turn tagged glTF models into `.voxmodel` files.
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use std::{
@@ -14,38 +14,38 @@ use voxlets_model::{Model, ModelBaker, ModelConfig, ModelFile, ModelPlan, file_i
 #[derive(Parser)]
 #[command(name = "voxlets", about = "Prepare models for Voxlets")]
 enum Command {
-    /// Bake glTF models into .voxmodel files that hold both meshlets and voxels.
+    /// Bake glTF models into .voxmodel files with meshlets, voxels or both for each part.
     ///
-    /// Settings for pine.glb come from pine.bake.yaml beside it, or from bake.yaml in the
-    /// same folder. A model is skipped if its output is already up to date.
+    /// For pine.glb, look for pine.bake.yaml first, then bake.yaml in the same folder.
+    /// Use defaults if neither exists. Skip models whose output is up to date.
     Bake(Bake),
 }
 
 #[derive(clap::Args)]
 struct Bake {
-    /// Models (.glb or .gltf), or folders of them. Folders inside those aren't searched.
+    /// Pass .glb or .gltf files or folders containing them. Subfolders are skipped.
     #[arg(required = true)]
     models: Vec<PathBuf>,
-    /// A .voxmodel file for a single model, or a folder to put every output in. By default,
-    /// each output goes beside its model.
+    /// Choose a .voxmodel path for one model or an output folder for all models.
+    /// By default each file goes beside its source.
     #[arg(short, long)]
     output: Option<PathBuf>,
-    /// Use this YAML file for every model instead of the settings beside it.
+    /// Override per-model settings with one YAML file for all inputs.
     #[arg(short, long)]
     config: Option<PathBuf>,
-    /// Show each model's parts, tags and settings without baking anything.
+    /// Show parts, tags, settings and output paths without baking or writing files.
     #[arg(long)]
     dry_run: bool,
-    /// Bake even if the output is up to date.
+    /// Rebuild even up-to-date models.
     #[arg(long)]
     force: bool,
-    /// Trace rays with compute shaders instead of ray tracing hardware. This doesn't make an
-    /// output out of date, so add --force to bake it again.
+    /// Use compute shaders for ray tracing. Add --force to rebuild up-to-date files
+    /// because changing this option alone leaves them current.
     #[arg(long)]
     no_ray_tracing: bool,
 }
 
-/// One model and where its result goes.
+/// Source model and destination file for one bake.
 #[derive(Debug, PartialEq)]
 struct Job {
     model: PathBuf,
@@ -63,8 +63,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Bakes every model. One that fails doesn't stop the others, but still makes this return
-/// an error.
+/// After setup, continue past individual failures and return an error if any model failed.
 fn run(args: &Bake) -> Result<()> {
     let jobs = jobs(&args.models, args.output.as_deref())?;
     let shared = args.config.as_deref().map(settings).transpose()?;
@@ -81,7 +80,7 @@ fn run(args: &Bake) -> Result<()> {
     Ok(())
 }
 
-/// Lists the models to bake, in a stable order, and checks that their outputs differ.
+/// Expand each folder in sorted order and reject jobs that share an output path.
 fn jobs(inputs: &[PathBuf], output: Option<&Path>) -> Result<Vec<Job>> {
     let mut models = vec![];
     for input in inputs {
@@ -163,8 +162,7 @@ fn bake(
         None => println!("  settings: defaults"),
     }
 
-    // Read this before the model. If the model changes in between, the output then counts
-    // as out of date.
+    // Fingerprint before loading so a change during loading makes the output stale.
     let fingerprint = config.fingerprint(&file_identity(&job.model)?)?;
     let current = job.output.exists() && is_current(&job.output, fingerprint);
     if current && !args.force && !args.dry_run {
@@ -184,7 +182,7 @@ fn bake(
         return Ok(());
     }
 
-    // Start the GPU only once there is something to bake.
+    // Open the GPU on the first actual bake and reuse it for later models.
     if baker.is_none() {
         *baker = Some(open(!args.no_ray_tracing)?);
     }
@@ -211,7 +209,7 @@ fn bake(
     Ok(())
 }
 
-/// Returns whether a complete, undamaged file came from the same model and settings.
+/// Only a readable, valid model file with a matching fingerprint counts as current.
 fn is_current(output: &Path, fingerprint: [u8; 16]) -> bool {
     let file = fs::read(output)
         .context("it can't be read")
@@ -248,7 +246,7 @@ fn open(ray_tracing: bool) -> Result<ModelBaker> {
 mod tests {
     use super::*;
 
-    /// Makes an empty folder that is removed again afterwards.
+    /// Temporary folder containing the requested empty files. Dropping it removes the folder.
     struct Folder(PathBuf);
 
     impl Folder {

@@ -1,4 +1,4 @@
-//! Attachment formats, schedule and view layouts match the Bevy revision in `Cargo.toml`.
+//! Render target formats, pass order and view layouts must match the Bevy revision in `Cargo.toml`.
 use crate::prepare::{Batch, Cache, Layout};
 use bevy::{
     app::SubApp,
@@ -29,10 +29,10 @@ use bevy::{
 use std::sync::OnceLock;
 use wgpu::{self as w, TextureFormat as F};
 
-/// Bytes to bind of Bevy's view, which covers everything that the shaders read.
+/// Number of bytes to bind from Bevy's view uniform to cover all fields the shaders read.
 pub(crate) const VIEW: u64 = 512;
 
-/// Draws voxels. Meshlets go first, so that voxels can stop at them.
+/// Draw meshlets before this set so voxel rays can stop at their depth.
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DrawVoxels;
 
@@ -304,7 +304,7 @@ struct Draw<'a> {
 pub(crate) struct Composite(OnceLock<w::RenderPipeline>);
 
 impl Composite {
-    /// Compiles the pipeline if it isn't ready. Otherwise the first `draw` compiles it.
+    /// Compiles the pipeline once. Call before the first draw to avoid compiling during it.
     pub fn warm(&self, dev: &w::Device) -> &w::RenderPipeline {
         self.0.get_or_init(|| {
             let shader = dev.create_shader_module(w::ShaderModuleDescriptor {
@@ -341,8 +341,8 @@ impl Composite {
         })
     }
 
-    /// `layer` is as large as the shadow map, whose `size` is in pixels. Texels that hold
-    /// nothing leave the map as it was.
+    /// Pass a layer the same size as the shadow map and give its dimensions in pixels.
+    /// Empty texels leave the existing shadow depth unchanged.
     pub fn draw(
         &self,
         dev: &w::Device,

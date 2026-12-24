@@ -184,9 +184,8 @@ impl Level {
         }
         Ok(Self { grid, fit, words })
     }
-    /// Builds a level from the same words that [`Level::words`] returns.
-    ///
-    /// Returns an error if they don't form a valid level.
+    /// Rebuilds a level from [`Level::words`] and its original grid and fit.
+    /// Returns an error if the grid or the resulting level is invalid.
     pub fn from_words(grid: Grid, fit: Fit, words: Vec<u32>) -> Result<Self> {
         grid.validate()?;
         let level = Self { grid, fit, words };

@@ -17,7 +17,7 @@ pub(super) fn check_passes(
     select(app, VoxletTraversal::TileLists, clip);
     app.update();
     app.update();
-    // Some drivers give a still pixel's motion as -0 in one pass and 0 in another.
+    // Treat both signs of zero as identical motion when comparing passes bit for bit.
     let read = || -> Result<Vec<[u32; 16]>> {
         let mut pixels = probe.raw(d.wgpu_device())?;
         for motion in pixels.iter_mut().flat_map(|p| &mut p[1..3]) {

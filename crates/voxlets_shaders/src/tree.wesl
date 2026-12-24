@@ -1,6 +1,5 @@
-// Builds a search tree for every mesh and one more over their placements, all at once.
-// An item is a triangle or a placement. Each tree has a range of items, and its nodes use
-// the same range of node numbers.
+// Build one search tree for each mesh's triangles and one for all mesh placements.
+// Each tree uses the same index range for its items and nodes.
 //
 // Run `number_faces` and `boxes` once, then sort the items by tree and by key. Run
 // `arrange` and `link` once each, then `fit` for levels 0 through 63 in order.
@@ -18,8 +17,8 @@ struct Params {
     // Threads in one row of the dispatch.
     width: u32,
 }
-// The box around all of a tree's items, and which items they are. A mesh also has the
-// position of its first vertex and its material.
+// Bounds, first item and count for one tree. Mesh trees also store the first vertex
+// index and the surface ID.
 struct Range { low: vec3f, first: u32, high: vec3f, count: u32, vertex: u32, surface: u32 }
 struct Vertex { p: vec3f, u: f32, v_n: vec4f, t: vec4f }
 
@@ -27,13 +26,13 @@ struct Vertex { p: vec3f, u: f32, v_n: vec4f, t: vec4f }
 @group(0) @binding(1) var<storage, read> vertices: array<Vertex>;
 @group(0) @binding(2) var<storage, read> faces: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> output_items: array<BvhItem>;
-// The range of each item, then the key of each item.
+// All tree indices followed by all spatial sort keys, both in item order.
 @group(0) @binding(4) var<storage, read_write> output_keys: array<u32>;
 @group(0) @binding(14) var<storage, read> ranges: array<Range>;
 
 fn item(id: vec3u) -> u32 { return id.y * params.width + id.x; }
 
-// Finds the range that contains an item. Ranges are in order and none are empty.
+// Find the tree containing this item. Ranges must be nonempty and sorted by first item.
 fn owner_of(at: u32) -> u32 {
     var low = 0u;
     var high = params.ranges;
@@ -44,11 +43,11 @@ fn owner_of(at: u32) -> u32 {
     return low;
 }
 
-// Vertex numbers for each triangle, counted from its mesh's first vertex.
+// Triangle indices relative to the mesh's first vertex.
 @group(0) @binding(17) var<storage, read> indices: array<u32>;
 @group(0) @binding(18) var<storage, read_write> output_faces: array<vec4u>;
 
-// Writes each triangle's position in the shared vertex list, then its material.
+// Write three indices into the shared vertex list followed by the surface ID.
 @compute @workgroup_size(64)
 fn number_faces(@builtin(global_invocation_id) id: vec3u) {
     let at = item(id);
@@ -58,8 +57,8 @@ fn number_faces(@builtin(global_invocation_id) id: vec3u) {
     output_faces[at] = vec4u(corners + range.vertex, range.surface);
 }
 
-// Finds each triangle's box and gives every item a key that is similar for neighbours.
-// The boxes of placements are already in `output_items`.
+// Compute triangle bounds and assign sort keys that group nearby items.
+// Placement bounds must already be in `output_items`.
 @compute @workgroup_size(64)
 fn boxes(@builtin(global_invocation_id) id: vec3u) {
     let at = item(id);
@@ -84,7 +83,7 @@ fn boxes(@builtin(global_invocation_id) id: vec3u) {
     output_keys[params.items + at] = result.key;
 }
 
-// Puts the items in the order that the sort found.
+// Copy items into sorted order.
 @group(0) @binding(7) var<storage, read> order: array<u32>;
 @group(0) @binding(10) var<storage, read> items: array<BvhItem>;
 @compute @workgroup_size(64)
@@ -93,15 +92,14 @@ fn arrange(@builtin(global_invocation_id) id: vec3u) {
     if at < params.items { output_items[at] = items[order[at]]; }
 }
 
-// The range of each item. Sorting keeps every item inside its range, so this is right for
-// sorted items too.
+// Sorting must keep items within their tree's range so the original owner indices stay valid.
 @group(0) @binding(16) var<storage, read> owners: array<u32>;
 fn tree_of(at: u32) -> Bvh {
     let range = ranges[owners[at]];
     return bvh_view(range.first, range.count);
 }
 
-// Decides which nodes each node splits into.
+// Identify the children of each branch.
 @group(0) @binding(11) var<storage, read_write> output_plan: array<BvhBranch>;
 @compute @workgroup_size(64)
 fn link(@builtin(global_invocation_id) id: vec3u) {
@@ -111,7 +109,7 @@ fn link(@builtin(global_invocation_id) id: vec3u) {
     bvh_build_plan(tree, at - tree.offset, tree.offset, &items, &output_plan);
 }
 
-// Combines child boxes into larger boxes, working up to the roots.
+// Combine child bounds one level at a time, from leaves to roots.
 @group(0) @binding(12) var<storage, read> plan: array<BvhBranch>;
 @group(0) @binding(13) var<storage, read_write> nodes: array<BvhNode>;
 @compute @workgroup_size(64)

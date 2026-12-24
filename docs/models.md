@@ -251,8 +251,8 @@ through taking over at about 750 times that width.
 - **Group things that don't move.** The mesh is made again when a member moves or changes.
   Until it is ready, the group draws its members separately. Apps that shift the whole world to
   keep the camera near the origin move every member at once.
-- **Keep groups compact.** A group changes as a whole, once its nearest corner is far enough
-  away.
+- **Keep groups compact.** A group changes as a whole, once the nearest point of the box
+  around it is far enough away.
 - **Meshes take time to appear.** They are made in the background once a camera gets almost
   far enough away. With 1,024 pines in 16 groups, the last mesh was ready after 8 seconds on an
   M1 Max. The models draw themselves until then.

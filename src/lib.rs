@@ -1,13 +1,15 @@
-//! Volumetric level of detail for Bevy's desktop deferred renderer.
+//! Draw triangles near the camera and voxels farther away with Bevy's desktop deferred renderer.
 //!
-//! A [`VoxletAsset`] stores a mesh's baked extinction, albedo and normal
-//! distribution. Instances share the same field, with independent transforms
-//! and seeds. Add [`VoxletsPlugin`] after Bevy's default plugins. Use a
-//! deferred camera with depth, normal, motion vector and deferred prepasses,
-//! and disable MSAA. Voxel shadows support directional cascades.
+//! A [`VoxletAsset`] stores how much light a mesh blocks, its colours and the directions
+//! its surfaces face. Copies share the baked voxels and can have their own transforms
+//! and sampling patterns.
 //!
-//! Pair either an opaque rock or an alpha-masked leaf with the same API.
-//! The `handoff` example creates both without external assets.
+//! Add [`VoxletsPlugin`] after Bevy's default plugins. Use a deferred camera with depth,
+//! normal, motion vector and deferred prepasses. Disable MSAA. Voxels can cast shadows
+//! in directional light cascades.
+//!
+//! Pair a near mesh with its baked voxels using [`VoxletHandoff`]. The `handoff` example
+//! creates an opaque rock and a leaf with transparent cutouts without external assets.
 //!
 //! ```
 //! use bevy::prelude::*;
@@ -38,15 +40,13 @@
 //! }
 //! ```
 //!
-//! Give each near mesh a [`VoxletFadeMaterial`] for complementary fades.
-//! Ordinary materials use a hard switch with hysteresis. The optional
-//! `bake` feature adds Bevy mesh and image adapters, and `gpu-bake`
-//! enables the WESL baker.
+//! Use [`VoxletFadeMaterial`] to fade between the mesh and its voxels. Ordinary materials
+//! switch abruptly, with a margin to prevent flicker near the switch distance.
+//! Enable `bake` to convert Bevy meshes and images, and `gpu-bake` to bake on the GPU.
 //!
-//! The `models` feature adds `VoxletModel`, which draws a whole tagged model from
-//! one `.voxmodel` file, or from a bake that never leaves the GPU. Nearby it draws
-//! triangles, and further away it can change to voxels. `VoxletFarGroup` then draws the
-//! voxels of many models as one mesh.
+//! Enable `models` to draw a combined model from a `.voxmodel` file or GPU buffers.
+//! Tags decide which parts of a `VoxletModel` change from triangles to voxels.
+//! A `VoxletFarGroup` can draw the voxels of many distant models as one mesh.
 #[cfg(feature = "bake")]
 pub mod bake;
 #[cfg(feature = "far-mesh")]
@@ -60,7 +60,7 @@ pub use meshlets::{
     FarQuality, LodQuality, ShowRepresentations, SkipHiddenMeshlets, ViewQuality, VoxletFarGroup,
     VoxletFarMember, VoxletModel, VoxletModelAsset, VoxletModelSettings, VoxletModelStats,
 };
-/// Bakes, saves and loads the models that [`VoxletModel`] draws.
+/// Tools to bake, save and load combined models for [`VoxletModel`].
 #[cfg(feature = "models")]
 pub use voxlets_model as models;
 mod near;
@@ -165,13 +165,14 @@ impl Voxlet {
     }
 }
 
-/// Returns a pattern of samples for an entity that didn't ask for one.
+/// Derives the default sampling seed from the entity ID.
 fn entity_seed(entity: Entity) -> u32 {
     let bits = entity.to_bits();
     (bits ^ (bits >> 32)) as u32
 }
 
-/// How a [`VoxletHandoff`] or `VoxletModel` chooses between triangles and voxels.
+/// Chooses between triangles and voxels for a [`VoxletHandoff`] or for parts of a
+/// `VoxletModel` baked with both.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoxletHandoffMode {
     /// Change from triangles to voxels as the object gets smaller on screen.
@@ -179,8 +180,8 @@ pub enum VoxletHandoffMode {
     Auto,
     /// Always draw triangles.
     Mesh,
-    /// Draw voxels at every distance. Triangles stay if the voxels can't be drawn: the
-    /// camera isn't set up for them, they haven't loaded, or they don't fit in memory.
+    /// Prefer voxels at every distance. Triangles can still appear while voxels load,
+    /// when they don't fit in memory or when a handoff camera lacks voxel support.
     Voxels,
 }
 
@@ -240,9 +241,9 @@ pub struct VoxletHandoff {
     pub near: Entity,
     /// Select the projected size used for the switch and fade.
     pub metric: HandoffMetric,
-    /// Transition midpoint in the selected metric, in physical pixels of the final image.
-    /// With an upscaler, those are smaller than the pixels that Bevy draws, so the switch
-    /// happens farther away than for a `VoxletModel`.
+    /// On-screen size halfway through the change, measured by [`HandoffMetric`] in
+    /// physical pixels of the final image. With upscaling, the same threshold switches
+    /// farther away than for a `VoxletModel`, which measures pixels before upscaling.
     pub switch_pixels: f32,
     /// Fractional margin on either side of a hard switch. Defaults to 0.1.
     pub hysteresis: f32,
@@ -364,11 +365,12 @@ pub enum VoxletSampling {
     Screen,
 }
 
-/// Whether to store the shadows of voxlets and models that stay the same.
+/// Whether to reuse unchanged shadows across frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShadowCache {
-    /// Stores a shadow map once it looks the same for two frames in a row, and uses it until
-    /// something in it changes. Voxlets and models each use up to 64 MiB of GPU memory.
+    /// Cache shadows after two consecutive frames with the same inputs. Reuse them
+    /// until those inputs change. Standalone voxlets and combined models each have
+    /// a 64 MiB GPU memory budget shared across cameras.
     #[default]
     Auto,
     /// Draws all shadows every frame.

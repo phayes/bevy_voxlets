@@ -1,5 +1,5 @@
-// Direct integration from the same resident instance, field and word
-// buffers as the renderer. Never read a parent voxel field or CPU mesh.
+// Bake a far mesh from the renderer's GPU buffers. Always sample the children directly.
+// Never read a parent voxel field or a CPU mesh.
 import package::scene::Instance;
 import package::render::{items,word,PACKED,EMPTY,Events,Ray,RayBounds,walk,factor,transfer,Transfer};
 import package::proxy_common::{Grid,axis,index_of,chart_coord,tangents,lattice};
@@ -7,15 +7,15 @@ import pecania::field::binary_nets::binary_net;
 
 @group(0) @binding(0) var<uniform> g:Grid;
 @group(0) @binding(1) var<storage,read> fields:array<vec2u>;
-// One (first, count) pair per placement, pointing into the same buffer
-// at the sorted list of (field word offset, mip shift from item) pairs.
-// The coarsest entry packs the mip shift into the low five bits.
+// Each placement gives the start and count of its voxel levels in this buffer.
+// Levels run from finest to coarsest. Each stores a word offset and a shift relative to the
+// placement's voxel size. Only the low five bits of the last entry hold the shift.
 fn present(i:u32)->bool {
     let list=fields[i];
     if list.y==0u || list.x>=arrayLength(&fields) || list.y>arrayLength(&fields)-list.x {return false;}
     return (fields[list.x+list.y-1u].y>>5u)<arrayLength(&fields);
 }
-// Read the coarsest level's word offset and relative mip shift.
+// Return the word offset and number of voxel size doublings for the coarsest level.
 fn coarse(i:u32)->vec2u {
     let list=fields[i];
     let entry=fields[list.x+list.y-1u];
@@ -61,8 +61,9 @@ fn child(i:u32)->Instance {
 @group(0) @binding(5) var<storage,read_write> mask:array<u32>;
 @group(0) @binding(6) var<storage,read_write> points:array<vec4f>;
 @group(0) @binding(7) var<storage,read_write> quads:array<vec4u>;
-// Words 0..4 indexed draw, 5 chart count, 6 errors, 7 accepted patches,
-// 8..10 indirect dispatch XYZ. Only publish enables the indexed draw.
+// Words 0 through 4 hold the indexed draw command. Only publish may enable it.
+// Words 5 through 7 count charts, flag errors and count simplified patches, respectively.
+// Words 8 through 10 give the workgroup counts along X, Y and Z.
 @group(0) @binding(8) var<storage,read_write> control:array<atomic<u32>>;
 @group(0) @binding(9) var<storage,read_write> indices:array<u32>;
 @group(0) @binding(10) var output_map:texture_storage_2d<rg32uint,write>;
@@ -84,8 +85,7 @@ fn slot_at(b:u32,j:u32)->u32 {
 fn bin_children(@builtin(global_invocation_id) id:vec3u) {
     if id.x>=g.count {return;}
     let i=g.first+id.x;
-    // No partially populated tile. The host can keep its previous mesh
-    // while a new generation waits for the complete resident list.
+    // Reject the whole tile if any placement is missing so the previous mesh can stay visible.
     if !present(i) {atomicOr(&control[6],2u);return;}
     let item=child(i);
     let m=g.local*item.model;
@@ -126,12 +126,11 @@ fn encode(m:mat3x3f)->u32 {
 struct Sample {
     coverage:f32, near:f32, rgba:u32, shape:u32,
 }
-// Compute exact attenuation per axis ray. Four competing optical samples
-// approximate the conditional first-hit colour and transformed SGGX moment.
-// A rare event still has a valid first material if all four samples miss.
+// Measure how much light the voxels block along a ray. Estimate the visible colour and
+// distribution of surface normals from four samples. If all miss, use the first voxel hit.
 fn probe(k:u32,p:vec3u,o:vec3f,d:vec3f,end:f32,seed:u32,material:bool)->Sample {
-    // Axis charts use the support bins, verification and overflow retry
-    // scan every child (3), projected rays have a separate 8x8 list (4).
+    // Axes 0 to 2 use bins. Mode 3 and overflowing bins scan every child.
+    // Mode 4 uses a separate list for each projected 8×8 region.
     let projected=k==4u;
     let b=select(bin(min(k,2u),p),p.x,projected);
     var n=0u;
@@ -154,8 +153,8 @@ fn probe(k:u32,p:vec3u,o:vec3f,d:vec3f,end:f32,seed:u32,material:bool)->Sample {
         let item=child(i);
         let local=(item.inv*direction).xyz;
         let speed=length(local);
-        // The shared walker expects unit directions in specimen space.
-        // Convert both the opaque stop and all competing distances.
+        // The ray direction must have unit length in model space. Convert the stopping
+        // distance to model units and convert hits back before comparing placements.
         let ray=Ray((item.inv*origin).xyz,local/speed);
         let bound=RayBounds(vec3f(),item.edge*vec3f(item.dims),end*speed);
         var events=Events(vec4u(EMPTY),vec4f(end*speed));
@@ -209,8 +208,7 @@ fn tri(at:u32,a:u32,b:u32,c:u32,positive:bool) {
     indices[at+2u]=select(b,c,positive);
 }
 
-// Independent scratch for proposals. The original lattice is kept until
-// every incident face has had a chance to veto an unsafe displacement.
+// Keep proposed positions separate until every face sharing a point has checked the move.
 @group(0) @binding(13) var<storage,read_write> distance_codes:array<u32>;
 @group(0) @binding(14) var<storage,read_write> trial:array<vec4f>;
 @group(0) @binding(15) var<storage,read_write> locked:array<atomic<u32>>;
@@ -231,7 +229,7 @@ fn support(@builtin(global_invocation_id) p:vec3u){
         let a=probe(k,p,o,d,pitch[k],0u,false).coverage;
         mass+=a;
         if inward(){
-            // Ten bits of sqrt(blocked fraction) per axis, plus occupancy.
+            // Bit zero marks occupied cells. Each axis gets ten bits for sqrt(coverage).
             code|=u32(round(1023.*sqrt(saturate(a))))<<(1u+10u*k);
         }else if mass>3.*g.threshold {break;}
     }
@@ -242,7 +240,7 @@ fn tau(p:vec3u,k:u32)->f32{
     return -log(max(1e-7,1.-a*a));
 }
 fn quantile(p:vec3u,k:u32,step:vec3u)->u32{
-    // Thin runs and entirely transparent directions do not contribute.
+    // Leave the surface in place for runs shorter than three cells or with little opacity.
     if !occupied(p+step) || !occupied(p+2u*step) {return 0u;}
     var total=0.;
     var count=0u;
@@ -253,8 +251,8 @@ fn quantile(p:vec3u,k:u32,step:vec3u)->u32{
     }
     if total<0.08 {return 0u;}
     let wanted=-log(1.-0.2*(1.-exp(-total)));
-    // Clamp to 0.35 cells and 10% of the run, so the second scan can
-    // never leave the first cell. Assume uniform extinction in that cell.
+    // Limit the shift to 0.35 cells and 10% of the run. This keeps it inside the first
+    // cell, where we assume the material is evenly distributed.
     let shift=min(min(0.35,0.10*f32(count)),wanted/max(1e-8,tau(p,k)));
     return min(31u,u32(round(shift*(31./0.35))));
 }
@@ -315,8 +313,8 @@ fn net_points(@builtin(global_invocation_id) p:vec3u){
 fn safe(a:u32,b:u32,c:u32,axis_id:u32)->bool {
     let p=points[a].xyz; let q=points[b].xyz; let r=points[c].xyz;
     let old=cross(q-p,r-p);
-    // A neighboring veto may restore any subset of a triangle's points.
-    // Test every subset to avoid needing an iterative repair loop.
+    // Neighbouring faces can block any combination of moves. Every remaining combination
+    // must keep the triangle facing the same way and preserve enough of its area.
     for(var i=1u;i<8u;i++){
         let x=select(p,trial[a].xyz,(i&1u)!=0u);
         let y=select(q,trial[b].xyz,(i&2u)!=0u);
@@ -350,8 +348,8 @@ fn apply_points(@builtin(global_invocation_id) p:vec3u){
     let ix=index_of(p,g.dims+1u);
     if atomicLoad(&locked[ix])==0u {points[ix]=trial[ix];}
 }
-// One aligned 4x4 patch per invocation. Compact only exposed faces.
-// Aligning patches and preserving their perimeters permits independent edits.
+// Each thread collects exposed faces in one aligned 4×4 patch.
+// Keep the perimeter fixed so neighbouring patches can simplify independently.
 fn page_id(id:vec3u)->u32 {
     return id.x+id.y*(g.dims.x*g.dims.y*g.dims.z/16u);
 }
@@ -393,7 +391,7 @@ fn allocate(@builtin(global_invocation_id) id:vec3u) {
 @compute @workgroup_size(1)
 fn prepare_maps(){
     let count=atomicLoad(&control[5]);
-    // Skip all work on overflow. The caller keeps the individual fields.
+    // On overflow, skip chart generation and keep drawing the individual voxel fields.
     mask[g.dims.x*g.dims.y*g.dims.z]=count;
     let groups=select(count,(count*g.side*g.side+63u)/64u,inward());
     atomicStore(&control[8],select(groups,0u,atomicLoad(&control[6])!=0u));
@@ -401,9 +399,8 @@ fn prepare_maps(){
     atomicStore(&control[10],1u);
 }
 
-// At the actual chart position, select the contiguous support interval
-// intersected by the axial line. A position just outside the support
-// can still be on the smoothed surface. Look one cell either way.
+// Trace the run of occupied cells along this axis. Smoothing can move the surface
+// outside the run, so check one cell on either side of the sample.
 fn through(at:vec3f, k:u32, normal:vec3f, seed:u32) -> Sample {
     let pitch=g.span/vec3f(g.dims);
     let col=vec3u(clamp(floor(at/pitch),vec3f(),vec3f(g.dims)-1.));
@@ -441,7 +438,7 @@ fn charts(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) la
     for(var j=lane;j<g.side*g.side;j+=16u){
         let st=(vec2f(f32(j%g.side),f32(j/g.side))+0.5)/f32(g.side);
         let o=(vec3f(lattice(q))+vec3f(axis(t.x))*st.x+vec3f(axis(t.y))*st.y)*pitch;
-        // Seed comes from the logical face. Allocation order is arbitrary.
+        // Seed by cell, face and texel because allocation order can change between bakes.
         let key=g.seed+index_of(q.xyz,g.dims)*31337u+(q.w&7u)*61u+j;
         let s=probe(k,q.xyz,o,d,length,key,true);
         let depth=u32(round(65535.*clamp(s.near/g.span[k],0.,1.)));
@@ -465,8 +462,7 @@ fn directional_chart(i:u32,j:u32){
     var best=Sample(0.,0.,0u,0u);
     var rgb=vec3f();
     for(var h=0u;h<3u;h++){
-        // Tangent lines on an exact support plane must resolve on
-        // the interior side of the half-open cell boundary.
+        // A ray along a cell boundary must sample the cell on the inside of the surface.
         let push=(g.span/vec3f(g.dims))*0.001*n/max(length(n),1e-10);
         let start=clamp(at-push,vec3f(),g.span-1e-5);
         let s=through(start,h,n,key);
@@ -502,8 +498,7 @@ fn ring(i:u32)->vec2u{
 }
 fn vertex(p:vec3u)->vec3f{return points[index_of(p,g.dims+1u)].xyz;}
 
-// Candidate is a 16-triangle fan in the original chart coordinate system.
-// Sample the piecewise-linear fan at an arbitrary chart address.
+// Find the position at chart coordinates st if 16 triangles sharing the centre replace the patch.
 fn fan(p:vec3u,u:vec3u,v:vec3u,st:vec2f)->vec3f{
     let centre=vertex(p+2u*(u+v));
     let d=st-2.;
@@ -521,9 +516,8 @@ fn screen_error(delta:vec3f,eye:vec3f)->f32{
     let z=dot(delta,eye);
     return length(delta-eye*z)+0.25*abs(z);
 }
-// Compare projected movement of covered material against its original
-// first occupied depth in five directions. The material map itself stays
-// fixed. This local surrogate is checked independently by the CPU study.
+// Compare both surfaces with the first voxel hit. Measure the extra error in pixels
+// from five directions, keeping the material map fixed.
 fn accept(first:u32)->bool{
     let q=quads[first];
     let k=(q.w>>1u)&3u;
@@ -534,8 +528,8 @@ fn accept(first:u32)->bool{
     let pitch=g.span/vec3f(g.dims);
     let a=vec3f(axis(k))*select(-1.,1.,(q.w&1u)!=0u);
     let f=(f32(g.side/2u)+0.5)/f32(g.side);
-    // Reject a fold in the dominant projection. The block perimeter
-    // never moves, so adjacent independently chosen patches still match.
+    // Reject triangles that fold over when viewed along the face axis.
+    // The perimeter must stay fixed so neighbouring patches still meet.
     let centre=vertex(p+2u*(u+v));
     for(var j=0u;j<16u;j++){
         let lo=ring(j);
@@ -560,7 +554,7 @@ fn accept(first:u32)->bool{
         let ref_pos=(vec3f(cell)+f*vec3f(u+v))*pitch-a*(f32(pair.y&65535u)/65535.*g.span[k]);
         let old=mix(vertex(cell),vertex(cell+u+v),f);
         let candidate=fan(p,u,v,st);
-        // Reject large silhouette displacement even for a transparent centre.
+        // Limit movement to half a pixel even if the centre is transparent.
         if length(old-candidate)*g.pixels>0.5 {return false;}
         for(var l=0u;l<5u;l++){
             let tangent=select(vec3f(u),vec3f(v),l>2u);

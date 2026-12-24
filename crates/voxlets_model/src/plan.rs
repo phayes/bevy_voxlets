@@ -10,7 +10,7 @@ use voxlets_bake::Source;
 pub enum TagOrigin {
     /// `bake_tag` on the scene object.
     Object,
-    /// `bake_tag` on one group of triangles in the mesh.
+    /// `bake_tag` on a primitive, the triangles in a mesh that share a material.
     Primitive,
     /// `bake_tag` on the mesh.
     Mesh,
@@ -52,7 +52,7 @@ pub struct Part {
     pub placements: Vec<usize>,
 }
 
-/// How to bake a model: every placement belongs to exactly one part.
+/// Groups the model's placements into parts. Each placement belongs to exactly one part.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelPlan {
     pub parts: Vec<Part>,
@@ -61,11 +61,11 @@ pub struct ModelPlan {
 }
 
 impl ModelPlan {
-    /// Finds the settings for every placement. A `bake_tag` property wins over names,
-    /// and objects win over meshes, which win over materials.
+    /// Looks for `bake_tag` on the node, primitive, mesh and material, in that order.
+    /// If none has a tag, tries the node, mesh and material names in order.
     ///
-    /// Returns an error for a `bake_tag` that the settings don't list, and for parts
-    /// that need voxels when the settings give no voxel sizes.
+    /// Returns an error for invalid settings, an unknown explicit tag or missing voxel
+    /// sizes when a part needs voxels. Invalid surface or material indices panic.
     pub fn new(scene: &Scene, config: &ModelConfig) -> Result<Self> {
         config.validate()?;
 
@@ -78,7 +78,7 @@ impl ModelPlan {
             origins.push(origin);
         }
 
-        // Divide the large groups by position.
+        // Split groups that exceed their placement limit, keeping nearby copies together.
         let mut parts = vec![];
         for (tag, placements) in groups {
             let policy = config.policy(tag.as_deref());
@@ -114,7 +114,8 @@ impl ModelPlan {
         Ok(Self { parts, origins })
     }
 
-    /// Describes each part in plain text, for checking tags before a long bake.
+    /// Lists each part's tag, its source, placement and triangle counts, and how it draws.
+    /// Pass the scene used to make this plan. Mismatched indices can panic.
     pub fn describe(&self, scene: &Scene) -> String {
         let mut text = String::new();
         for (i, part) in self.parts.iter().enumerate() {
@@ -147,8 +148,8 @@ impl Part {
         }
     }
 
-    /// Copies only this part's geometry and materials, ready for the voxel baker.
-    /// Placements keep their order.
+    /// Copies this part for voxel baking, preserving placement order. Pass the original
+    /// model and settings. Invalid indices can panic and material conversion can fail.
     pub fn source(&self, model: &Model, config: &ModelConfig) -> Result<Source> {
         let contents = self.contents(&model.scene);
         let limit = config.voxlets.max_texture;
@@ -169,7 +170,7 @@ impl Part {
         })
     }
 
-    /// Lists what this part uses, numbered in the order its placements use it.
+    /// Numbers surfaces and materials in order of first use by this part.
     pub(crate) fn contents(&self, scene: &Scene) -> Contents {
         let mut contents = Contents::default();
         let mut surfaces = BTreeMap::new();
@@ -199,9 +200,9 @@ impl Part {
 pub(crate) struct Contents {
     /// Positions in [`Scene::materials`].
     pub materials: Vec<usize>,
-    /// Positions in [`Scene::surfaces`], each with a position in `materials`.
+    /// Each pair gives the scene surface index and the part's local material index.
     pub surfaces: Vec<(usize, usize)>,
-    /// Placements of `surfaces`.
+    /// Placements with mesh indices into this part's `surfaces`.
     pub placements: Vec<voxlets_bake::Placement>,
 }
 
@@ -215,7 +216,7 @@ fn find_tag<'a>(
     let surface = &scene.surfaces[placement.surface];
     let material = &scene.materials[surface.material];
 
-    // A property is an explicit request, so a tag missing from the settings is a mistake.
+    // An unknown explicit tag is an error even if a name would match.
     let properties = [
         (&placement.node_tag, TagOrigin::Object),
         (&surface.tag, TagOrigin::Primitive),
@@ -247,8 +248,9 @@ fn find_tag<'a>(
         }))
 }
 
-/// Divides points into nearby sets of at most `limit`. Each set lists positions in
-/// `points` in increasing order. The same points always give the same sets.
+/// Groups nearby points into sets of at most `limit` points. Each set contains sorted
+/// indices into `points`. The same input always gives the same groups. Empty input
+/// gives one empty group. Panics if `limit` is zero.
 pub fn divide(points: &[Vec3], limit: usize) -> Vec<Vec<usize>> {
     assert!(limit > 0, "a set must hold at least one point");
     let mut done = vec![];
@@ -259,8 +261,7 @@ pub fn divide(points: &[Vec3], limit: usize) -> Vec<Vec<usize>> {
             done.push(set);
             continue;
         }
-        // Cut across the longest side, leaving whole multiples of the limit on the
-        // left so the sets stay as full as possible.
+        // Split along the longest axis so the left half fills whole groups.
         let (low, high) = set
             .iter()
             .fold((Vec3A::INFINITY, Vec3A::NEG_INFINITY), |(l, h), &i| {
@@ -293,7 +294,7 @@ mod tests {
 
     #[test]
     fn division_uses_few_sets_and_loses_nothing() {
-        // Repeated positions check that ties are settled the same way each time.
+        // Even points at identical positions must get separate entries.
         let points: Vec<_> = (0..2499)
             .map(|i| Vec3::new((i * 37 % 101) as f32, (i % 7) as f32, (i * 11 % 53) as f32))
             .collect();

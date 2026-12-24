@@ -14,7 +14,7 @@ struct Params {
     lower: vec3f, edge: f32,
     dims: vec3u, root: u32,
     count: u32, samples: u32, seed: u32, directional: u32,
-    // The first cell or block for this dispatch, and how many it covers.
+    // Starting index and count, both in cells or both in blocks for this dispatch.
     start: u32, batch: u32,
 }
 struct Instance { inv: mat4x4f, base: u32, count: u32, pad: u32, force_scalar: u32 }
@@ -32,8 +32,8 @@ struct Cell { rgb: u32, ab: u32, ce: u32, fg: u32, k: u32, z: u32 }
 @group(0) @binding(7) var<storage,read> active_cells: array<u32>;
 @group(0) @binding(8) var<storage,read_write> cells: array<Cell>;
 
-// Texture edges clamp (0), repeat (1) or mirror (2). Flags store the choice
-// across from bit 2 and down from bit 4.
+// Bits 2–3 control horizontal wrapping and bits 4–5 control vertical wrapping.
+// Each pair selects clamp (0), repeat (1) or mirror (2).
 fn edges(m:Surface)->vec2u {return (vec2u(m.flags)>>vec2u(2u,4u))&vec2u(3u);}
 fn wrap(i:i32,size:i32,edge:u32)->i32 {
     if edge==1u {return ((i%size)+size)%size;}
@@ -43,7 +43,7 @@ fn wrap(i:i32,size:i32,edge:u32)->i32 {
     }
     return clamp(i,0,size-1);
 }
-// Move a position to the first copy of the texture. Mirroring repeats every two.
+// Reduce the coordinate to one repeating pattern. A mirrored pattern spans two copies.
 fn place(uv:f32,edge:u32)->f32 {
     if edge==1u {return uv-floor(uv);}
     if edge==2u {return uv-2.*floor(0.5*uv);}
@@ -75,10 +75,9 @@ fn unit_or(n:vec3f,fallback:vec3f)->vec3f {
     return fallback;
 }
 
-// One conservative BVH overlap per cell. Reuse short face lists for all
-// 3*N*N rays. Overflow falls back to the original per-ray BVH, so storage
-// and per-ray work stay bounded even on heavily instanced geometry.
-// The host specializes both passes with the same scratch capacity.
+// All rays in a cell share a list of triangles that might touch it. If the list
+// overflows, each ray searches the bounding boxes directly. Both passes must use
+// the same list capacity.
 @id(0) override CAP:u32=32u;
 fn bin_width()->u32 {return 2u+2u*CAP;}
 @group(0) @binding(9) var<storage,read_write> bins: array<u32>;
@@ -90,8 +89,8 @@ fn cell_lower(id:u32)->vec3f {
     return cfg.lower+vec3f(coords)*cfg.edge;
 }
 
-// Include both faces of a cube. Account for the origin + edge evaluation and
-// the affine transformation in the intersection path.
+// Pad both faces on each axis so rounding the far corner or transforming the ray
+// cannot exclude a triangle on the boundary.
 fn cube_pad(low:vec3f,edge:f32)->vec3f {return (abs(low)+edge+1.)*0.000002;}
 fn cube(low:vec3f,edge:f32)->Box_3d_f32 {
     let pad=cube_pad(low,edge);
@@ -119,12 +118,11 @@ fn touches(low:vec3f,edge:f32)->bool {
     return false;
 }
 
-// Three words for each block: a bit for each cell that may hold something, then
-// how many bits are set. Start with all zeros.
+// Zero all three words per block before marking. The first two store one bit per
+// potentially occupied cell. The third holds the count once marking finishes.
 @group(0) @binding(13) var<storage,read_write> marked:array<u32>;
 
-// Most blocks are empty, so test whole blocks first. Sets the third word of the
-// blocks that `mark` should look at.
+// Test whole blocks first. A nonzero third word tells `mark` to check individual cells.
 @compute @workgroup_size(64)
 fn mark_blocks(@builtin(global_invocation_id) id:vec3u) {
     if id.x>=cfg.batch {return;}
@@ -193,7 +191,7 @@ fn consider(best:ptr<function,Closest>,origin:vec3f,dir:vec3f,reversed:bool,leng
     let w=hit.weights;
     let v_n=a.v_n*w.x+b.v_n*w.y+c.v_n*w.z;
     let sample=texel(m,vec2f(dot(vec3f(a.u,b.u,c.u),w),v_n.x));
-    // A rejected texel must not shorten the intersection interval.
+    // A hole in the texture must leave the ray free to hit a surface farther away.
     if sample.rgba.a<m.cutoff {return false;}
     let geometric=normalize(cross(b.p-a.p,c.p-a.p));
     var n=unit_or(v_n.yzw,geometric);

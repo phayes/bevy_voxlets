@@ -56,7 +56,7 @@ impl Texel {
         }
     }
 }
-/// What a texture shows at positions outside 0 to 1.
+/// How to sample a texture outside the range 0 to 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serde",
@@ -65,17 +65,18 @@ impl Texel {
 )]
 #[repr(u32)]
 pub enum Wrap {
-    /// The nearest edge pixel.
+    /// Extend the nearest edge pixel.
     #[default]
     Clamp = 0,
-    /// The same picture again.
+    /// Tile the image.
     Repeat = 1,
-    /// The picture again, with every other copy reversed.
+    /// Tile the image, flipping every other copy.
     Mirror = 2,
 }
 impl Wrap {
-    /// Returns the pixel shown at `index` along a side that is `size` pixels long.
-    /// `size` must be positive.
+    /// Maps a pixel index, including a negative one, into `0..size`.
+    /// Pass a positive side length in pixels. For [`Wrap::Mirror`], twice that length
+    /// must fit in an `i32`. A zero size panics in every mode.
     pub fn index(self, index: i32, size: i32) -> i32 {
         match self {
             Self::Clamp => index.clamp(0, size - 1),
@@ -86,7 +87,8 @@ impl Wrap {
             }
         }
     }
-    /// Moves a texture position to the first copy of the picture.
+    /// Clamps a texture coordinate or wraps it to one repeat period. A mirrored
+    /// period spans two copies so [`Self::index`] can tell which half to flip.
     pub(crate) fn place(self, uv: f32) -> f32 {
         match self {
             Self::Clamp => uv.clamp(0., 1.),
@@ -102,13 +104,14 @@ pub struct Material {
     pub height: u32,
     /// Provide the mip appropriate for this specimen or bake scale.
     pub texels: Vec<Texel>,
-    /// Texels with less alpha than this are holes. Values above 1 hide everything.
+    /// Pixels with alpha below this value leave holes. Use a finite, nonnegative value.
+    /// Zero keeps every pixel and values above 1 hide everything.
     pub cutoff: f32,
     pub bilinear: bool,
-    /// Show the back of each triangle too. The front is the side where its corners
-    /// run anticlockwise, and mirroring a placement doesn't swap the two.
+    /// Show both sides of each triangle. The front has anticlockwise corners before
+    /// placement and stays the front even if you mirror the mesh.
     pub double_sided: bool,
-    /// What texture positions outside 0 to 1 show, across and down.
+    /// Horizontal and vertical wrap modes, in that order.
     pub wrap: [Wrap; 2],
 }
 impl Material {
@@ -206,14 +209,15 @@ fn validate_edges(edges: &[f32]) -> Result<()> {
     Ok(())
 }
 
-/// Returns a grid of cells with this edge length that covers the bounds.
+/// Covers the model with voxels of width `edge` in model units. Invalid widths and
+/// grids with too many cells return an error.
 fn grid_over(accel::Bounds(low, high): accel::Bounds, edge: f32) -> Result<Grid> {
     ensure!(
         edge.is_finite() && edge > 0.,
         "a voxel must have a positive width, not {edge}"
     );
 
-    // Whole blocks of four cells, with half a cell of space below the lowest corner.
+    // Allow half a cell below the lowest corner and round up to blocks of four cells.
     let cells = 4. * (((high - low) / edge + 0.5) / 4.).floor() + 4.;
     let [x, y, z] = cells.to_array();
     ensure!(
@@ -226,7 +230,8 @@ fn grid_over(accel::Bounds(low, high): accel::Bounds, edge: f32) -> Result<Grid>
     Ok(Grid::covering(low, high, edge)?)
 }
 
-/// Returns a grid for each edge, finest first, that lines up with the one before it.
+/// Builds aligned grids from finest to coarsest. Rejects an empty list, too many levels
+/// or widths that fail to double at each step.
 fn aligned_grids(bounds: accel::Bounds, edges: &[f32]) -> Result<Vec<Grid>> {
     validate_edges(edges)?;
     let finest = grid_over(bounds, edges[0])?;
@@ -239,8 +244,7 @@ impl Prepared {
         grid_over(self.placed.bounds, edge)
     }
     pub fn bake(&self, edges: &[f32], settings: Settings) -> Result<Voxels> {
-        // Trace every resolution against the source. Only the grid
-        // layout comes from the preceding level.
+        // Sample the original triangles at every size. Only the grids depend on each other.
         let levels = aligned_grids(self.placed.bounds, edges)?
             .into_iter()
             .map(|grid| self.cpu_level(grid, settings))

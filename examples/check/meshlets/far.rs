@@ -1,13 +1,13 @@
-//! Checks the meshes that replace the voxels of whole groups of models.
+//! Check how a group of models switches from individual voxels to a shared far mesh.
 use super::*;
 use bevy_voxlets::{ShowRepresentations, ViewQuality, VoxletFarGroup, VoxletFarMember};
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
-/// The width of a far mesh's cells.
+/// Far mesh cell width in world units.
 const PITCH: f32 = 0.05;
 const SEEDS: [u32; 3] = [0x5a17_93c1, 0x0bad_cafe, 0x7777_1234];
 
-/// Adds models to a group. Each seed gives a model its pattern of samples.
+/// Spawn one model per paired transform and sample seed, optionally in a far group.
 fn spawn(
     check: &mut Check,
     asset: &Handle<VoxletModelAsset>,
@@ -40,7 +40,7 @@ fn group(check: &mut Check, group: Entity, change: impl FnOnce(&mut VoxletFarGro
     change(&mut own);
 }
 
-/// Draws without moving anything but the camera, which moves a little to test motion.
+/// Move only the camera slightly before capturing the shot to check motion vectors.
 pub(super) fn view(check: &mut Check, shot: &Shot) -> Result<Pixels> {
     let mut before = shot.clone();
     before.camera.translation += Vec3::new(0.01, 0.02, -0.01);
@@ -52,7 +52,7 @@ pub(super) fn view(check: &mut Check, shot: &Shot) -> Result<Pixels> {
     check.read()
 }
 
-/// Updates until no camera needs another mesh, and new ones have taken over.
+/// Wait for 12 consecutive updates without a pending far mesh. Time out after 60 seconds.
 pub(super) fn settle(check: &mut Check) -> Result<VoxletModelStats> {
     check.wait()?;
     let start = Instant::now();
@@ -71,7 +71,7 @@ pub(super) fn settle(check: &mut Check) -> Result<VoxletModelStats> {
     Ok(check.stats())
 }
 
-/// Returns the box around boxes that were moved.
+/// Enclose all transformed boxes in one world-space box.
 fn around(boxes: impl IntoIterator<Item = (Mat4, (Vec3, Vec3))>) -> (Vec3, Vec3) {
     let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
     boxes.into_iter().fold(start, |all, (world, (low, high))| {
@@ -83,7 +83,7 @@ fn around(boxes: impl IntoIterator<Item = (Mat4, (Vec3, Vec3))>) -> (Vec3, Vec3)
     })
 }
 
-/// How large a cell looks in pixels, where the box is nearest.
+/// Projected cell width in pixels at the point of the box nearest the camera.
 pub(super) fn cell_size(shot: &Shot, (low, high): (Vec3, Vec3)) -> f32 {
     let eye = shot.camera.translation;
     let half = SIDE as f32 / 2.;
@@ -92,31 +92,31 @@ pub(super) fn cell_size(shot: &Shot, (low, high): (Vec3, Vec3)) -> f32 {
             Projection::Perspective(p) => {
                 half / (0.5 * p.fov).tan() / eye.distance(eye.clamp(low, high))
             }
-            // The view is one unit wide.
+            // The orthographic shot spans one world unit.
             _ => 2. * half,
         }
 }
 
-/// The setting for a mesh that is halfway through taking over when its cells have this many
-/// pixels.
+/// Choose a switch scale that puts the midpoint at this cell width in pixels on high quality.
 fn switch(pixels: f32) -> f32 {
     pixels / ViewQuality::HIGH.far_switch
 }
 
-/// The mesh's share, from 0 to 65,535, for how large a cell is compared with halfway.
+/// Far mesh share from 0 to 65,535. Divide the cell's pixel width by its midpoint width
+/// to get `size`.
 fn share(size: f32) -> f64 {
     let t = ((1.21 - f64::from(size)) / 0.42).clamp(0., 1.);
     65535. * t * t * (3. - 2. * t)
 }
 
-/// The pattern that a group shares its samples with.
+/// Derive the group's sample pattern from its entity ID.
 fn salt(group: Entity) -> u32 {
     let bits = group.to_bits();
     let seed = (bits ^ (bits >> 32)) as u32;
     (seed.wrapping_mul(31337).wrapping_add(1) & 32767) << 1
 }
 
-/// The seed with which an ordinary model samples like one with this seed in a group.
+/// Adjust an ungrouped model's seed to reproduce the group's sample pattern.
 fn grouped(seed: u32, salt: u32) -> u32 {
     let high = seed.wrapping_mul(0x9e37_79b9) >> 16;
     high << 16 | (high ^ salt >> 1)
@@ -159,7 +159,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// What a set of pixels looks like on the whole.
+/// Covered pixel count and mean position, depth, colour and normal.
 #[derive(Debug, Default)]
 pub(super) struct Look {
     pub pixels: f32,
@@ -188,7 +188,7 @@ impl Look {
     }
 }
 
-/// The mesh looks like the voxels, and each pixel has exactly one owner while it takes over.
+/// Check that the far mesh resembles the voxels and each pixel has one owner during the switch.
 fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
     let model = rock(12, false).bake_with(baker, &settings)?;
@@ -203,7 +203,7 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let alike = SEEDS.map(|seed| grouped(seed, salt));
     let mut seen = [0; 2];
     for shot in &shots()[..3] {
-        // Without the group, sampled as usual and then as in the group.
+        // Capture ungrouped voxels with both the original and group-adjusted seeds.
         let mut alone = |seeds: &[u32]| {
             let models = spawn(check, &asset, &poses, seeds, None);
             check.look(shot);
@@ -214,7 +214,7 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         };
         let (plain, voxels) = (alone(&SEEDS)?, alone(&alike)?);
 
-        // Then only the mesh.
+        // Capture the far mesh alone for comparison.
         let settings = VoxletFarGroup {
             switch_scale: f32::INFINITY,
             ..VoxletFarGroup::new(PITCH)
@@ -245,8 +245,8 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                 && a.color.distance(b.color) < 6.,
             "{name}: the mesh looks different, {a:?} {b:?}"
         );
-        // The mesh encloses the largest voxels, which are 0.08 wide in these poses, and up to
-        // a cell more.
+        // Allow the mesh to sit closer by one coarse voxel (0.08 world units at this scale)
+        // plus one far mesh cell.
         let far = |depth: f32| match &shot.projection {
             Projection::Perspective(p) => p.near / depth,
             _ => 12. - 11.99 * depth,
@@ -257,7 +257,7 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             "{name}: the mesh is {closer} closer than the voxels"
         );
 
-        // Then every step in between. The last few are before and after the change.
+        // Sample the whole transition and both sides of its endpoints.
         for step in 0..=14 {
             let ratio = 0.72 + 0.04 * step as f32;
             let title = format!("{name}, step {step}");
@@ -277,7 +277,7 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             for (i, pixel) in mixed.iter().enumerate() {
                 // Shadows always come from the voxels, sampled as usual.
                 ensure!(pixel[4] == plain[i][4], "{title}: another shadow at {i}");
-                // Rounding may change the share by a few steps.
+                // Skip pixels whose owner could change after rounding the share.
                 if owner(i, -40.) != owner(i, 40.) {
                     continue;
                 }
@@ -305,7 +305,7 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Makes sure that the image is the same as without the group.
+/// Compare the current image with the same models drawn outside the group.
 fn ungrouped(check: &mut Check, id: Entity, shot: &Shot, name: &str) -> Result<()> {
     let own = view(check, shot)?;
     let stats = check.stats();
@@ -322,7 +322,7 @@ fn ungrouped(check: &mut Check, id: Entity, shot: &Shot, name: &str) -> Result<(
     Ok(())
 }
 
-/// A mesh never shows something that has moved, changed or gone.
+/// Check that a stale far mesh never shows a model in its previous state.
 fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: both, switch: 1000 }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
@@ -337,7 +337,7 @@ fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let extra = models.pop().unwrap();
     check.app.world_mut().despawn(extra);
 
-    // Shows the members in the first frame after a change, before a new mesh can be ready.
+    // Inspect the first frame after each change, before a replacement mesh is ready.
     type Change = fn(&mut World, Entity, Entity);
     let cases: [(&str, Change); 9] = [
         ("moved", |world, model, _| {
@@ -379,12 +379,12 @@ fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let (own, stats) = (check.read()?, check.stats());
         let stays = ["shown", "automatic", "joined the group", "another pitch"].contains(&name);
         if stays {
-            // The old mesh still shows the others, or the same with other cells.
+            // The old mesh still represents unchanged members or the same group at another pitch.
             ensure!(stats.far_draws == 1, "{name}: the mesh is gone {stats:?}");
         } else {
             ensure!(stats.far_draws == 0, "{name}: an old mesh {stats:?}");
         }
-        // Neither case leaves out a model or draws one twice.
+        // Compare with individual draws to catch missing or duplicated models.
         let taken = check.app.world_mut().entity_mut(id).take();
         let settings: VoxletFarGroup = taken.unwrap();
         check.app.update();
@@ -397,7 +397,7 @@ fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                 "{name}: {a:?} {b:?}"
             );
         } else {
-            // Something that moved has motion in only one of the two.
+            // Ignore motion vectors because the move appears only in the first frame.
             let same = |(a, b): (&[u32; 16], &[u32; 16])| {
                 a[0] == b[0] && a[4] == b[4] && (a[8], a[11]) == (b[8], b[11])
             };
@@ -406,8 +406,8 @@ fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         }
     }
 
-    // A group that needs too many cells says so, and comes back with a larger pitch.
-    // Only the GPU can tell how many faces there are.
+    // Invalid or overly fine cell widths must report failure and allow a later retry.
+    // Only the GPU knows whether the face count exceeds the limit.
     for (pitch, name) in [
         (-1., "a negative pitch"),
         (0.001, "too many cells"),
@@ -429,7 +429,7 @@ fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         "the group didn't recover {stats:?}"
     );
 
-    // Without its group, everything draws itself.
+    // Removing the group must restore individual draws.
     check.app.world_mut().despawn(id);
     check.app.update();
     let stats = check.stats();
@@ -444,7 +444,7 @@ fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Some parts and models never become part of a mesh, and keep drawing themselves.
+/// Parts excluded from the far mesh must keep drawing individually.
 fn kept(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let shot = shots().remove(1);
     check.look(&shot);
@@ -463,7 +463,7 @@ fn kept(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let included = bake("use: voxlets")?;
     let poses = poses();
 
-    // A group of only those has no mesh.
+    // A group with no eligible parts should never build a mesh.
     let mut models = spawn(check, &solid, &poses[..1], &SEEDS[..1], Some(id));
     models.extend(spawn(
         check,
@@ -476,7 +476,7 @@ fn kept(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     ensure!(stats.far_ready == 0 && stats.far_failed == 0, "{stats:?}");
     ungrouped(check, id, &shot, "nothing to replace")?;
 
-    // Beside another model that has one, they look the same as before.
+    // Adding an eligible model must leave the excluded parts visible.
     let before = view(check, &shot)?;
     models.extend(spawn(check, &included, &poses[2..], &SEEDS[2..], Some(id)));
     let stats = settle(check)?;
@@ -484,7 +484,7 @@ fn kept(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let after = view(check, &shot)?;
     let (mut same, mut covered) = (0, 0);
     for (i, (a, b)) in before.iter().zip(&after).enumerate() {
-        // The new one can only add pixels, or cover others. Depth is reversed.
+        // The new model can add pixels or hide existing ones. Closer pixels have larger depth.
         let [old, new] = [a[0], b[0]].map(f32::from_bits);
         ensure!(new >= old, "pixel {i} lost a model outside the mesh");
         same += usize::from(a[0] != 0 && a[..4] == b[..4] && a[8..] == b[8..]);
@@ -497,7 +497,8 @@ fn kept(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// A mesh waits until every part that it replaces is all voxels, for each camera by itself.
+/// Each camera waits for every eligible part to finish switching to voxels before drawing
+/// the far mesh.
 fn waits(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: both, switch: 2 }}");
     let model = rock(12, false).bake_with(baker, &settings)?;
@@ -522,7 +523,7 @@ fn waits(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     };
     let models = spawn(check, &asset, &poses, &SEEDS, Some(id));
 
-    // The finest voxel of the largest copy is all voxels at 1.58 pixels. The mesh starts then.
+    // The largest copy finishes switching when its finest voxel falls below 1.58 pixels.
     let starts = |shot: &Shot| {
         let size = cell_size(shot, place) / PITCH * 0.025 * 0.8;
         size < 2. * 0.79
@@ -549,7 +550,7 @@ fn waits(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     }
     ensure!(drawn.iter().all(|&n| n > 3), "{drawn:?}");
 
-    // Coming closer again changes back. A second camera elsewhere makes no difference.
+    // Retrace the camera path with a second camera at two different distances.
     for other in [1.2, 5.] {
         let world = check.app.world_mut();
         let second = world.entity_mut(check.camera).clone_and_spawn();
@@ -559,7 +560,7 @@ fn waits(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             check.look(shot);
             settle(check)?;
             let image = view(check, shot)?;
-            // The last choice of level has a margin, which may show where voxels are drawn.
+            // The margin for keeping the previous voxel level can change a few pixels.
             let apart = image.iter().zip(expected).filter(|(a, b)| a != b).count();
             ensure!(
                 apart < 200,
@@ -575,7 +576,7 @@ fn waits(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Groups don't affect each other, and one that never stands still doesn't hold up the rest.
+/// Check that groups draw independently and moving groups cannot delay stationary ones.
 fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
     let model = rock(12, false).bake_with(baker, &settings)?;
@@ -596,7 +597,7 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     });
     let sizes =
         poses.map(|poses| cell_size(&shot, around(poses.iter().map(|p| (p.to_matrix(), bounds)))));
-    // Changes how a group looks, so that its mesh is out of date.
+    // Changing a member's seed invalidates the group's mesh.
     let renew = |check: &mut Check, models: &[Entity], seed| {
         let mut model = check.app.world_mut().get_mut::<VoxletModel>(models[0]);
         model.as_mut().unwrap().seed = Some(seed);
@@ -615,8 +616,8 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         ensure!(stats.far_ready == 2, "{a}, {b}: {stats:?}");
         let shown = shares.iter().filter(|&&s| s < 1.21).count();
         for (i, &id) in ids.iter().enumerate() {
-            // Without the other group, this side of the image stays the same. Both meshes are
-            // new each time, so they can differ slightly from the last ones.
+            // Removing one group must leave the other side unchanged. Capture a fresh
+            // reference each time because rebuilt meshes can differ slightly.
             let both = view(check, &shot)?;
             ensure!(check.stats().far_draws == shown, "{a}, {b}");
             let other = take(check, ids[1 - i]);
@@ -640,13 +641,13 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         }
     }
 
-    // The first group needs its mesh more, but one of its models moves in every frame.
+    // Give the first group higher priority while moving one member every frame.
     for (i, ratio) in [0.5, 0.9].into_iter().enumerate() {
         group(check, ids[i], |g| {
             (g.switch_scale, g.pitch) = (switch(0.04 / PITCH * sizes[i] / ratio), 0.04);
         });
     }
-    // Drop the other group's old mesh, to see when the new one comes.
+    // Invalidate the stationary group's mesh so we can time its replacement.
     renew(check, &models[1], 77);
     let start = Instant::now();
     loop {
@@ -666,7 +667,7 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         );
     }
 
-    // Two such groups take turns to move, so there is always one that has just stood still.
+    // Alternate movement between two groups so one always appears to have just stopped.
     let third = check
         .app
         .world_mut()
@@ -708,7 +709,7 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Meshes make room for others that a camera needs more.
+/// Check which far meshes stay loaded when the memory budget shrinks.
 fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
@@ -747,7 +748,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         stats.far_ready == 0 && stats.far_waiting == 3 && stats.far_bytes == 0,
         "{stats:?}"
     );
-    // Enough for one, wherever the camera looks.
+    // A one-byte budget still allows one mesh. It should follow the camera's view.
     limit(check, 1);
     for x in [0., 20., -20., 0.] {
         let start = Instant::now();
@@ -767,7 +768,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let stats = settle(check)?;
     ensure!(stats.far_ready == 3 && stats.far_draws == 1, "{stats:?}");
 
-    // A smaller limit applies to meshes that are already there. The one in view stays.
+    // Lowering the budget must also evict loaded meshes outside the view.
     limit(check, 1);
     check.app.update();
     check.app.update();
@@ -777,8 +778,8 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         "{stats:?}"
     );
 
-    // Another group in view needs a mesh more, but can't have one. The first group can still
-    // replace its own.
+    // A higher-priority visible group must wait for space while the first group replaces
+    // its own mesh.
     let settings = VoxletFarGroup {
         switch_scale: 2000.,
         ..VoxletFarGroup::new(PITCH)
@@ -812,7 +813,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Next to a larger mesh that takes up all the memory, a group can still replace its own.
+/// A group can replace its mesh even when a larger mesh consumes the remaining budget.
 fn replaced(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
@@ -837,7 +838,7 @@ fn replaced(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     };
     let usual = VoxletModelSettings::default().far_bytes;
 
-    // Find the least that keeps both. The larger one may go over it.
+    // Halve the budget until only one mesh fits. The larger mesh may exceed the limit.
     ensure!(settle(check)?.far_ready == 2, "{:?}", check.stats());
     let mut least = usual;
     while limit(check, least / 2) == 2 {
@@ -854,8 +855,8 @@ fn replaced(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         ensure!(stats.far_ready == 2, "{pitch}: {stats:?}");
     }
 
-    // With much smaller cells, not even the smaller mesh fits. It keeps its old one then, and
-    // only the larger group may go over the limit.
+    // Finer cells make even the smaller replacement too large. That group must keep its
+    // old mesh because only the larger group may exceed the budget.
     for id in ids {
         group(check, id, |g| g.pitch = 0.5 * PITCH);
     }
@@ -883,7 +884,7 @@ fn replaced(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// A model that is replaced doesn't take memory from the next one.
+/// Replacing a model must free its memory for the next model.
 fn reload(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
     let file = rock(12, false).bake_with(baker, &settings)?;
@@ -959,12 +960,12 @@ fn parallel(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Draws only far meshes. Also returns how many meshlets the camera drew and left out.
+/// Capture a far mesh view and return the drawn and hidden meshlet counts, in that order.
 fn far_view(check: &mut Check, shot: &Shot) -> Result<(Pixels, [u64; 2])> {
     check.look(shot);
     settle(check)?;
     let image = view(check, shot)?;
-    // The GPU's numbers can come a frame late.
+    // Allow an extra frame for the GPU counts to arrive.
     check.app.update();
     check.read()?;
     let stats = check.stats();
@@ -972,7 +973,7 @@ fn far_view(check: &mut Check, shot: &Shot) -> Result<(Pixels, [u64; 2])> {
     Ok((image, [stats.camera_meshlets, stats.hidden_meshlets]))
 }
 
-/// A mesh gets simpler with distance without covering less, and fades out once it is tiny.
+/// Check that simplification preserves coverage until the far mesh starts fading out.
 fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
     let model = rock(12, false).bake_with(baker, &settings)?;
@@ -992,7 +993,7 @@ fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
     let mut drawn = vec![];
     for distance in [1., 2., 4., 8.] {
-        // Chance decides about each pixel, so count them in many views from all around.
+        // Count pixels across many directions to average out random coverage samples.
         let mut look = |error: f32| {
             group(check, id, |g| g.error_scale = error);
             let (mut pixels, mut meshlets) = (0, 0);
@@ -1023,7 +1024,7 @@ fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let ((_, first), (all, last)) = (drawn[0], drawn[3]);
     ensure!(4 * last < first && 4 * last < all, "{drawn:?}");
 
-    // It counts as wider than a square with as many pixels, because its surface has steps.
+    // The stepped surface makes the estimated width larger than this equal-area square.
     let mut shot = shots().remove(1);
     shot.camera.translation *= 1.5;
     let (whole, _) = far_view(check, &shot)?;
@@ -1035,25 +1036,25 @@ fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let (own, _) = far_view(check, &shot)?;
         let left = covered(&own) as f32 / covered(&whole) as f32;
         lefts.push(left);
-        // What is left looks the same, or shows something behind what is gone.
+        // Fading may reveal a deeper surface. All other pixels must stay unchanged.
         let pairs = own.iter().zip(&whole);
         let right = pairs.filter(|(a, b)| a == b || f32::from_bits(a[0]) < f32::from_bits(b[0]));
         ensure!(right.count() == own.len(), "{size}: other pixels changed");
         let draws = check.stats().far_draws;
-        // Just before it is gone, chance can leave no pixels at all.
+        // Random sampling can discard every pixel before the last draw.
         ensure!(
             draws == 1 || (draws == 0 && left == 0.),
             "{size}: {draws} draws for {left}"
         );
         ensure!(step < 13 || draws == 0, "it is still drawn at the end");
     }
-    // From start to end, the size changes by half.
+    // Coverage must decrease gradually from full to zero.
     let partly = lefts.iter().filter(|l| (0.01..0.99).contains(*l)).count();
     ensure!(
         lefts[0] == 1. && lefts[13] == 0. && lefts.is_sorted_by(|a, b| a >= b) && partly >= 3,
         "{lefts:?}"
     );
-    // Something that keeps every detail doesn't fade out.
+    // Disabling simplification must also disable fading.
     let gone = 4. * width;
     group(check, id, |g| {
         (g.error_scale, g.fade_scale) = (0., gone);
@@ -1061,7 +1062,7 @@ fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let (own, _) = far_view(check, &shot)?;
     ensure!(covered(&own) > 0, "a mesh without simpler ones faded out");
 
-    // Halfway through taking over, its half can be gone already. The voxels keep theirs.
+    // At the switch midpoint, voxels keep half the samples even if the mesh has faded out.
     let half = cell_size(&shot, place) * 0.02 / PITCH;
     group(check, id, |g| {
         (g.error_scale, g.switch_scale) = (usual, switch(half));
@@ -1077,7 +1078,7 @@ fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let left = covered(&own) as f32 / covered(&whole) as f32;
     ensure!((0.35..0.6).contains(&left), "{left} of the pixels are left");
 
-    // If the mesh is only half gone, it keeps half of its half.
+    // A half-faded mesh should retain about half of its assigned samples.
     let nearest = (0..lefts.len()).min_by(|&a, &b| {
         let off = |i: usize| (lefts[i] - 0.5).abs();
         off(a).total_cmp(&off(b))
@@ -1106,7 +1107,7 @@ fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Many meshes share their buffers. None of them changes when others come and go.
+/// Adding or replacing meshes in shared buffers must leave neighbouring meshes unchanged.
 fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
@@ -1126,7 +1127,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         check.app.world_mut().despawn(model);
     };
 
-    // Meshes of different sizes appear side by side, one after another.
+    // Fill a 4×4 grid with meshes of different sizes.
     let place = |i: usize| Vec3::new(i as f32 % 4. - 1.5, (i / 4) as f32 - 1.5, 0.) * 0.25;
     let tile = |p: usize| {
         let (x, y) = (p % SIDE as usize, p / SIDE as usize);
@@ -1136,7 +1137,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut meshes: Vec<Option<(Entity, Entity)>> = vec![None; 16];
     let mut last: Option<Pixels> = None;
     let mut bytes = vec![];
-    // Then each is replaced twice by one like it.
+    // After filling the grid, replace each mesh twice in a different order.
     for step in 0..48 {
         let i = if step < 16 { step } else { 5 * step % 16 };
         if let Some(old) = meshes[i].take() {
@@ -1156,7 +1157,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             if tile(p) == i {
                 own += usize::from(pixel[0] != 0);
             } else if let Some(last) = &last {
-                // The shadow map has another view, where the new model can be anywhere.
+                // Ignore shadow depth because the light can see the new model in any tile.
                 let mut before = last[p];
                 before[4] = pixel[4];
                 ensure!(*pixel == before, "{step}: pixel {p} of another changed");
@@ -1167,13 +1168,13 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         bytes.push(stats.far_bytes);
     }
     ensure!(bytes[15] > bytes[0], "the buffers never grew: {bytes:?}");
-    // Without using free space again, they would need three times as much.
+    // Without reuse, three rounds of allocation would triple the storage.
     ensure!(
         2 * bytes[47] < 3 * bytes[15],
         "free space wasn't used: {bytes:?}"
     );
 
-    // A rock in front of them hides most. Leaving those out doesn't change the image.
+    // Skipping meshlets hidden by the foreground rock must preserve the image.
     let door = Transform::from_xyz(0., 0., 0.6).with_scale(Vec3::new(1.2, 1.2, 0.1));
     let solid = check.add(rock(12, false).bake_with(baker, "defaults: { use: meshlets }")?);
     let mut model = VoxletModel::new(solid);
@@ -1213,7 +1214,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Showing what draws each part gives it the right colour and changes nothing else.
+/// Verify that highlighting meshlets, voxels and far meshes changes only their colours.
 fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: both }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
@@ -1225,7 +1226,7 @@ fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     });
     let id = id.id();
 
-    // Each colour relative to its brightest channel, as stored.
+    // Expected RGB values normalized by the brightest channel.
     let cases = [
         ("meshlets", VoxletHandoffMode::Mesh, None, [1., 0.61, 0.18]),
         ("voxels", VoxletHandoffMode::Voxels, None, [0.22, 0.57, 1.]),
@@ -1236,7 +1237,7 @@ fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             [1., 0.41, 0.79],
         ),
     ];
-    // Pixels that go missing can be rare, so look at the voxels with many patterns.
+    // Try several voxel sample patterns to catch occasional missing pixels.
     let voxels = (0..32).map(|seed| (cases[1], seed));
     let all = cases.iter().map(|&case| (case, SEEDS[0])).chain(voxels);
     for ((name, mode, group, color), seed) in all {
@@ -1255,7 +1256,7 @@ fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
         let mut covered = 0;
         for (i, (a, b)) in plain.iter().zip(&painted).enumerate() {
-            // Words 6 to 8 hold the colour, next to the roughness in the last byte.
+            // Only colour in words 6 to 8 may change. Preserve roughness in word 8's high byte.
             ensure!(
                 a[..6] == b[..6] && a[9..] == b[9..] && a[8] >> 24 == b[8] >> 24,
                 "{name}: more than the colour of pixel {i} changed"
@@ -1279,7 +1280,7 @@ fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// With temporal sampling, the pattern of the mesh moves together with the voxels'.
+/// Check that the far mesh and voxels use the same sampling phase as it changes each frame.
 fn temporal(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
     let model = rock(12, false).bake_with(baker, &settings)?;
@@ -1311,14 +1312,14 @@ fn temporal(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             for (i, (a, b)) in image.iter().zip(&mesh).enumerate() {
                 if b[0] != 0 {
                     let own = owns(i as u32, 32767 << 16 | salt(id), phase);
-                    // The mesh has other normals and edges in each frame, but the same depth.
+                    // Compare depth and motion because edge coverage and normals vary by frame.
                     let same = a[..4] == b[..4];
                     counts[usize::from(own)][usize::from(same)] += 1;
                 }
             }
             counts
         };
-        // Many mesh pixels are the same as without voxels, and voxel pixels aren't.
+        // Many mesh samples should match the mesh-only reference. Few voxel samples should.
         let right = |[[_, b], [c, d]]: [[usize; 2]; 2]| b > 300 && c > 300 && d <= c / 100;
         let phases: Vec<_> = (frames - 4..=frames)
             .filter(|&p| right(matches(p)))

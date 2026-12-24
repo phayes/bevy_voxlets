@@ -151,7 +151,7 @@ pub fn pair(
     let mut pair = VoxletHandoff::for_camera(camera, near);
     pair.switch_pixels = kind.switch();
     pair.fade_pixels = kind.switch() * 0.42;
-    // Seed by placement order so captures match whatever else is in the world.
+    // Count only placed scenery so unrelated entities cannot change the fade pattern.
     let placed = w.query::<&Item>().iter(w).count() as u32;
     vox.seed = Some(placed + 17);
     w.spawn((vox, pair, Item { kind, grid })).id()

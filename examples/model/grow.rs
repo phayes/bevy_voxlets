@@ -1,4 +1,4 @@
-//! A tree made by a compute shader, which never leaves the GPU.
+//! Generates a tree with a compute shader and keeps its triangles on the GPU for baking.
 use super::sample::LEAF;
 use anyhow::{Result, ensure};
 use bevy::prelude::*;
@@ -8,10 +8,10 @@ use bevy_voxlets::models::{
 };
 use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 
-/// The most triangles that fit in the buffers. The tree has fewer.
+/// Buffer capacity in triangles. The shader writes the actual count separately.
 const MOST: u32 = 16_384;
 
-/// The same settings that a `.bake.yaml` file would hold.
+/// Keeps wood as meshlets and lets leaves switch to voxels with distance.
 pub fn config() -> ModelConfig {
     let wood = TagPolicy {
         uses: Some(Use::Meshlets),
@@ -31,7 +31,8 @@ pub fn config() -> ModelConfig {
     }
 }
 
-/// Runs the shader and describes what it writes. This doesn't wait for the GPU.
+/// Submit the tree generator on the device's queue. The returned model can be imported
+/// on that queue without waiting. Returns an error if the GPU refuses the submission.
 pub fn tree(device: &w::Device, queue: &w::Queue) -> Result<GeneratedModel> {
     let buffer = |label, size| {
         device.create_buffer(&w::BufferDescriptor {
@@ -78,7 +79,7 @@ pub fn tree(device: &w::Device, queue: &w::Queue) -> Result<GeneratedModel> {
     let submitted = queue.submit([encoder.finish()]);
     ensure!(submitted.is_some(), "the GPU refused to grow the tree");
 
-    // Textures can come from the GPU as well. This one is small and simple.
+    // Upload the sample leaf image. A shader could also supply this texture.
     let leaf = device.create_texture_with_data(
         queue,
         &w::TextureDescriptor {
@@ -101,7 +102,7 @@ pub fn tree(device: &w::Device, queue: &w::Queue) -> Result<GeneratedModel> {
     );
 
     Ok(GeneratedModel {
-        // The shader's material numbers refer to these.
+        // This order must match the shader's material indices, wood first and leaves second.
         materials: vec![
             Material {
                 tag: Some("Wood".into()),

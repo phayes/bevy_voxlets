@@ -1,26 +1,26 @@
-//! Standalone GPU-resident proxy experiment. The host supplies resource
-//! bindings and command order. No generated counts or payloads come back.
+//! Bake a group of voxel models into one far mesh and draw it on the GPU.
+//! Supply the input buffers and submit commands in the order you record them.
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, UVec3, Vec3, Vec4};
 use wgpu as w;
 
 const BAKE: &str = include_str!(concat!(env!("OUT_DIR"), "/proxy_bake.wgsl"));
-/// Deferred companion for the unsimplified ridge study.
+/// Bevy deferred prepass shader for a far mesh before simplification.
 pub const DEFERRED_DRAW: &str = include_str!(concat!(env!("OUT_DIR"), "/proxy_deferred.wgsl"));
 const DRAW: &str = include_str!(concat!(env!("OUT_DIR"), "/proxy_draw.wgsl"));
 
-/// Whole storage buffers in the renderer's instance and field layout.
-/// Keep all three immutable for the duration of a job.
+/// Input storage buffers for a far mesh. Bind each buffer in full and keep all
+/// three unchanged until the job finishes.
 #[derive(Clone, Copy)]
 pub struct Resident<'a> {
-    /// Array of 256-byte scene::Instance records, including affine inverses.
+    /// One 256-byte `scene::Instance` per placement, including its inverse transform.
     pub instances: &'a w::Buffer,
-    /// Supply voxel data in the format the selected pipeline expects (original or packed).
+    /// Voxel data in the original or packed format selected when creating the renderer.
     pub blocks: &'a w::Buffer,
-    /// An array of u32 pairs. Each instance indexes a (start, count) header.
-    /// Follow it to (word offset, relative mip shift) pairs, sorted finest
-    /// to coarsest. Several placements may share a single list.
+    /// Pairs of `u32` values. Each placement points to a `(start, count)` header
+    /// for a list of `(word offset, relative mip shift)` pairs, finest first.
+    /// Placements can share a list.
     /// The coarsest pair can link to a shared [`bounds`] record in this
     /// buffer via [`bounds::with_record`].
     pub levels: &'a w::Buffer,
@@ -136,14 +136,13 @@ struct Kernel {
     bindings: &'static [u32],
 }
 
-/// Optional single-job probe for the unsimplified projection path.
-/// The outer pair stamps the first and last compute passes. Detailed
-/// mode also records net publication and each of seven gather passes.
+/// GPU timestamps for one bake. Enable timestamp queries on the device.
+/// Detailed timing also covers mesh publication and the seven views.
 #[derive(Clone)]
 pub struct BakeProbe {
     pub set: w::QuerySet,
     detailed: bool,
-    // First view of the second submission, or one submission per view.
+    // Start the second submission at this view. A value of 1 gives each view its own submission.
     slice: usize,
 }
 impl BakeProbe {
@@ -159,7 +158,7 @@ impl BakeProbe {
             slice: 0,
         }
     }
-    /// Trace-only diagnostic. Record three extra compute pairs per view.
+    /// For direct tracing, time hit pairing, placement binning and tracing in each view.
     pub fn projections(d: &w::Device) -> Self {
         let set = d.create_query_set(&w::QuerySetDescriptor {
             label: Some("Seven projections"),
@@ -172,7 +171,7 @@ impl BakeProbe {
             slice: 0,
         }
     }
-    /// Time each stage of a queued bake. All views must fit in one batch.
+    /// Time a queued bake. All seven views must fit in one batch.
     /// Read the timestamp pairs in [`Self::QUEUE_STAGES`] order.
     pub fn queued(d: &w::Device) -> Self {
         let set = d.create_query_set(&w::QuerySetDescriptor {
@@ -186,7 +185,7 @@ impl BakeProbe {
             slice: 0,
         }
     }
-    /// Stage names in query order. [`Self::queued`] records a start and end time for each.
+    /// Each stage uses two consecutive queries in this order, start then end.
     pub const QUEUE_STAGES: [&str; 9] = [
         "bin_children",
         "support",
@@ -198,8 +197,9 @@ impl BakeProbe {
         "gather_view",
         "fit_full",
     ];
-    /// Timestamp the first and last real passes in a progressive submission.
-    /// The caller resolves the same four queries after each slice.
+    /// Time the first and last passes of each submission. Set `one_at_a_time` for
+    /// one view per submission. Otherwise split after three views. Resolve all four
+    /// queries after each submission before reusing them.
     pub fn sliced(d: &w::Device, one_at_a_time: bool) -> Self {
         Self {
             slice: if one_at_a_time { 1 } else { 3 },
@@ -231,8 +231,8 @@ impl BakeProbe {
     }
 }
 
-/// Compile once per device, input format and target. All tiles in this
-/// renderer share one world-space camera uniform.
+/// Reuse a renderer for tiles with the same device, voxel format and render target.
+/// Changing the camera affects all of its tiles.
 pub struct Renderer {
     pub probe: Option<BakeProbe>,
     kernels: Vec<Kernel>,
@@ -344,10 +344,9 @@ impl Renderer {
     }
 }
 
-/// Creates a buffer with these contents, which must be a multiple of 4 bytes long.
+/// Creates a buffer from a byte slice whose length must be a multiple of four.
 ///
-/// If there isn't enough memory, the device reports an error and the buffer can't be used.
-/// wgpu's own `create_buffer_init` panics then.
+/// If memory runs out, the device reports an error and the returned buffer is unusable.
 pub fn filled(d: &w::Device, label: &str, contents: &[u8], usage: w::BufferUsages) -> w::Buffer {
     let buffer = d.create_buffer(&w::BufferDescriptor {
         label: Some(label),
@@ -396,8 +395,8 @@ pub enum Stage {
     Nets,
     Simplified,
 }
-/// Reservations, including atlas slack. Device padding and input buffers
-/// are excluded. Capture both numbers to distinguish baking from display.
+/// Bytes reserved for drawing and temporary bake work. Includes unused texture
+/// space and excludes input buffers and device padding.
 #[derive(Clone, Copy, Debug)]
 pub struct Bytes {
     pub display: u64,
@@ -415,15 +414,15 @@ struct Draw {
     group: w::BindGroup,
     geometry: Indexed,
 }
-/// Geometry and material buffers remain directly consumable by a later
-/// GPU clustering pass. An indirect instance count of zero keeps the source visible.
+/// Far mesh geometry and texture on the GPU. Keep drawing the original models
+/// when the indirect instance count is zero.
 #[derive(Clone)]
 pub struct Indexed {
-    /// Float4 lattice positions in tile space.
+    /// Grid points in tile coordinates, four floats per point.
     pub positions: w::Buffer,
-    /// Triangle list of u32 corner IDs, decoded by net_vertex.
+    /// Three `u32` corner IDs per triangle. Use `net_vertex` to decode them.
     pub indices: w::Buffer,
-    /// One u32x4 cell and oriented face descriptor per chart.
+    /// Four `u32` values per texture patch giving the cell coordinates and face orientation.
     pub charts: w::Buffer,
     pub material: w::TextureView,
 }
@@ -439,12 +438,12 @@ pub struct Mesh {
     pub bytes: Bytes,
 }
 impl Mesh {
-    /// Tile transform, lattice and chart dimensions.
+    /// Uniform buffer with the tile transform, grid size and texture patch dimensions.
     pub fn grid(&self) -> &w::Buffer {
         &self.grid
     }
-    /// Indexed indirect draw at byte 0, followed by the face count, error
-    /// flags, accepted patch count and an indirect compute dispatch.
+    /// The indexed draw command starts at byte 0. The face count, error flags and
+    /// accepted patch count follow, then the compute dispatch command at byte 32.
     pub fn commands(&self) -> &w::Buffer {
         &self.control
     }
@@ -452,7 +451,8 @@ impl Mesh {
         &self.draw.geometry
     }
 
-    /// Only counts published by completed GPU stages are nonzero.
+    /// Records a draw using the latest published counts. Draws nothing until the
+    /// GPU publishes the first mesh.
     pub fn draw(&self, pass: &mut w::RenderPass<'_>) {
         let draw = &self.draw;
         pass.set_pipeline(&draw.pipeline);
@@ -485,14 +485,14 @@ impl Job {
     pub fn mesh(&self) -> &Mesh {
         &self.mesh
     }
-    /// Release candidate lists, temporary support, page metadata and
-    /// references to child buffers when no further refinement is desired.
+    /// Keeps the current mesh and releases the job's temporary resources.
+    /// This skips any remaining stages.
     pub fn finish(self) -> Mesh {
         self.mesh
     }
 
-    /// Record one dependency group. The caller controls submission, pause,
-    /// cancellation (drop) and the number of jobs in flight.
+    /// Records the next stage and returns its name. Submit commands in order.
+    /// Pause between calls or drop the job to skip the remaining stages.
     pub fn advance(&mut self, e: &mut w::CommandEncoder) -> Stage {
         let control = &self.mesh.control;
         let (ids, next): (&[usize], Stage) = match self.stage {
@@ -509,8 +509,8 @@ impl Job {
             Stage::Charts => (&[6, 7], Stage::Nets),
             Stage::Nets if self.mesh.inward => return Stage::Nets,
             Stage::Nets => {
-                // Keep the previous instance gate while replacing index data
-                // in queue order. The two representations share the atlas.
+                // Replace indices in queue order, preserving the instance count.
+                // Both meshes use the same texture atlas.
                 e.clear_buffer(control, 0, Some(4));
                 (&[8, 7], Stage::Simplified)
             }
@@ -540,8 +540,8 @@ impl Renderer {
     pub fn start(&self, d: &w::Device, input: Resident<'_>, tile: Tile, q: Quality) -> Result<Job> {
         self.start_with(d, input, tile, q, false, false)
     }
-    /// Inward placement fixes the geometry for the directional chart and
-    /// projection experiments. That branch ends at Nets, with no C pass.
+    /// Starts a mesh suitable for projection painting. Stop at [`Stage::Nets`].
+    /// This job skips simplification.
     pub fn start_inward(
         &self,
         d: &w::Device,

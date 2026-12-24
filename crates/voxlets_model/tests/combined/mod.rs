@@ -1,4 +1,4 @@
-//! Checks baking meshlets and voxels together, and the files that hold them.
+//! Check that combined models preserve geometry, voxels and textures across baking and loading.
 use super::*;
 use glam::Vec2;
 use pecania::workgroup::{Meshlet, MeshletGroup};
@@ -18,7 +18,7 @@ fn bake(baker: &ModelBaker, source: &GpuSource, config: &ModelConfig) -> GpuMode
     baker.bake(source, &plan, config).unwrap()
 }
 
-/// Draws nothing twice: picks the meshlets for one error limit by testing every one.
+/// Selects meshlets at one error limit by checking every meshlet individually.
 fn picked(meshlets: &[Meshlet], groups: &[MeshletGroup], limit: f32) -> Vec<usize> {
     let coarse = |g: u32| g == u32::MAX || groups[g as usize].error <= limit;
     let mut picked: Vec<_> = (0..meshlets.len()).collect();
@@ -26,7 +26,7 @@ fn picked(meshlets: &[Meshlet], groups: &[MeshletGroup], limit: f32) -> Vec<usiz
     picked
 }
 
-/// Picks the same meshlets by testing only the groups that a renderer would.
+/// Selects meshlets by checking only the groups listed for this view.
 fn listed(meshlets: &[Meshlet], groups: &[MeshletGroup], listed: &[u32], limit: f32) -> Vec<usize> {
     let mut found = vec![];
     for &g in listed {
@@ -65,7 +65,7 @@ impl Drawn {
         }
     }
 
-    /// Lists the vertex numbers in each triangle of a meshlet, starting at the lowest.
+    /// Rotates each triangle's indices to put the smallest first while preserving winding.
     fn corners(&self, meshlet: usize) -> Vec<[u32; 3]> {
         let m = &self.meshlets[meshlet];
         let first = m.first_triangle as usize;
@@ -81,8 +81,7 @@ impl Drawn {
             .collect()
     }
 
-    /// Returns the flattened triangles to draw at an error limit, after checking that the
-    /// list of groups leads to the same ones.
+    /// Checks that both selection methods agree, then projects the triangles onto the XY plane.
     fn flat(&self, limit: f32) -> Vec<[Vec2; 3]> {
         let meshlets = picked(&self.meshlets, &self.groups, limit);
         let order = &self.order[..self.limits.groups(limit) as usize];
@@ -93,13 +92,13 @@ impl Drawn {
         triangles.map(|t| t.map(position)).collect()
     }
 
-    /// Returns the largest error of any triangles drawn at an error limit.
+    /// Largest group error at or below the limit, or zero if none qualify.
     fn largest_error(&self, limit: f32) -> f32 {
         let errors = self.groups.iter().map(|g| g.error);
         errors.filter(|&e| e <= limit).fold(0., f32::max)
     }
 
-    /// Lists limits just below, at and just above every error.
+    /// Samples both sides of each simplification threshold and the threshold itself.
     fn limits(&self) -> Vec<f32> {
         let mut limits = vec![0., f32::MAX.next_down()];
         let errors = self.groups.iter().map(|g| g.error);
@@ -112,8 +111,7 @@ impl Drawn {
     }
 }
 
-/// Counts how often triangles cover a point. A triangle that faces away counts as minus
-/// one, so that a small fold cancels out.
+/// Counts front faces as +1 and back faces as −1 at the point so folds cancel out.
 fn covers(triangles: &[[Vec2; 3]], p: Vec2) -> i32 {
     let covers = |t: &[Vec2; 3]| {
         let sides = [0, 1, 2].map(|k| (t[(k + 1) % 3] - t[k]).perp_dot(p - t[k]));
@@ -122,11 +120,10 @@ fn covers(triangles: &[[Vec2; 3]], p: Vec2) -> i32 {
     triangles.iter().map(covers).sum()
 }
 
-/// Where to look inside each square of a sheet.
+/// Sample offset within each unit square.
 const INSIDE: Vec2 = Vec2::new(0.37, 0.61);
 
-/// Counts how often triangles cover the point [`INSIDE`] each square of a sheet, like
-/// [`covers`] but much faster.
+/// Computes signed coverage at [`INSIDE`] for every square in the sheet.
 fn covered(triangles: &[[Vec2; 3]], side: u32) -> Vec<i32> {
     let mut counts = vec![0; (side * side) as usize];
     for t in triangles {
@@ -144,12 +141,12 @@ fn covered(triangles: &[[Vec2; 3]], side: u32) -> Vec<i32> {
     counts
 }
 
-/// A bumpy sheet with this many squares on each side, each one unit wide. `material` gives
-/// the material of each square.
+/// Builds a bumpy sheet of `side × side` unit squares. `material(x, y)` selects each
+/// square's material.
 fn sheet(side: u32, material: impl Fn(u32, u32) -> usize) -> Model {
     let row = side + 1;
     let height = |x: u32, y: u32| {
-        // Rougher towards one side, so that some groups lose more area than others.
+        // Vary roughness across the sheet so groups lose different amounts of area.
         let noise = (x.wrapping_mul(7919) ^ y.wrapping_mul(104_729)) % 97;
         noise as f32 / 97. * x as f32 / side as f32
     };
@@ -201,7 +198,7 @@ fn every_place_is_drawn_once_at_every_error_limit() {
     let mut areas: Vec<_> = areas.map(|g| g.area_left).collect();
     areas.sort_by(f32::total_cmp);
     assert!(areas.len() > 20);
-    // Hold back a few groups, then half of them, along with the ones that build on them.
+    // Try no area limit, then thresholds at the tenth percentile and median.
     let keeps = [0., areas[areas.len() / 10], areas[areas.len() / 2]];
     let mut fewest = vec![];
     for keep in keeps {
@@ -226,7 +223,7 @@ fn every_place_is_drawn_once_at_every_error_limit() {
         }
         fewest.push(drawn.flat(f32::MAX.next_down()).len());
     }
-    // Holding groups back must leave more triangles, but still fewer than at the start.
+    // Stricter area limits must retain more triangles while still allowing some simplification.
     assert!(fewest.is_sorted_by(|a, b| a < b), "{fewest:?}");
     assert!(*fewest.last().unwrap() < 2 * (SIDE * SIDE) as usize);
 }
@@ -246,8 +243,8 @@ fn neighbouring_materials_stay_joined() {
     assert_eq!(model.lods.len(), 2);
     let sides = [0, 1].map(|mesh| Drawn::new(&device, &queue, &model, mesh));
 
-    // Look closely around the border, with each side detailed and simplified. Leave out its
-    // ends, where the sheet's open edge may move by up to the error limit.
+    // Check the seam as each side simplifies independently. Skip its ends because the open
+    // edge can move by up to the error limit.
     const MARGIN: u32 = 5;
     let most = (MARGIN as f32).next_down();
     for side in &sides {
@@ -284,13 +281,13 @@ fn both_workflows_give_the_same_model() {
     let loaded = importer.upload(&loaded).unwrap().finish().unwrap();
 
     let models = [&grown, &loaded].map(|source| bake(&baker, source, &config));
-    // Wood on both trees, then the leaves of each tree alone.
+    // Both trees share one wood part and each has its own leaf part.
     assert_eq!(models[0].layout.parts.len(), 3);
     assert_eq!(models[0].voxels.iter().flatten().count(), 2);
     let [a, b] = models.each_ref().map(|m| baker.read(m, [7; 16]).unwrap());
     assert!(a == b, "the workflows differ");
 
-    // Save it, load it and compare everything with the original.
+    // Both workflows must produce identical files and preserve the model on reload.
     let bytes = a.to_bytes().unwrap();
     assert!(bytes == b.to_bytes().unwrap(), "the files differ");
     let back = ModelFile::from_bytes(&bytes).unwrap();
@@ -322,10 +319,10 @@ fn both_workflows_give_the_same_model() {
     assert_eq!(image.rgba, LEAF.as_flattened());
 }
 
-/// The kind and number of a section in a file, then its content.
+/// File section kind, index and contents.
 type Section = ([u8; 8], Vec<u8>);
 
-/// Splits a file into its fixed start and its sections.
+/// Separates the fixed header from the file sections.
 fn sections(bytes: &[u8]) -> (Vec<u8>, Vec<Section>) {
     let count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
     let mut rest = &bytes[28 + 32 * count + 16..];
@@ -374,7 +371,7 @@ fn damaged_files_are_errors() {
     let bytes = baker.read(&model, [1; 16]).unwrap().to_bytes().unwrap();
     eprintln!("{} bytes", bytes.len());
 
-    // Any changed, missing or extra byte.
+    // Check single-byte changes, truncation at every offset and a trailing byte.
     for i in 0..bytes.len() {
         let mut bad = bytes.clone();
         bad[i] ^= 1;
@@ -383,7 +380,7 @@ fn damaged_files_are_errors() {
     }
     assert!(ModelFile::from_bytes(&[&bytes[..], &[0]].concat()).is_err());
 
-    // Changes that come with the right checksums.
+    // Recompute checksums so the loader must detect invalid section contents.
     let (start, good) = sections(&bytes);
     assert_eq!(assemble(&start, &good), bytes);
     let last = good.len() - 1;
@@ -404,7 +401,7 @@ fn damaged_files_are_errors() {
         }
     }
 
-    // Meshlets whose tables don't belong with the model or with each other.
+    // Reject meshlet tables inconsistent with the model or with one another.
     let find = |kind| good.iter().position(|s| s.0[0] == kind).unwrap();
     let fails = |section: usize, change: &dyn Fn(&mut Vec<u8>), reason: &str| {
         let mut bad = good.clone();
@@ -434,7 +431,7 @@ fn damaged_files_are_errors() {
     let error = baker.upload(&file).unwrap().finish().err().unwrap();
     assert!(error.to_string().contains("damaged"), "{error}");
 
-    // Damage inside the compressed lists, which only shows up when they are unpacked.
+    // Some compressed data errors only become visible during decoding.
     let stream = good.iter().position(|s| s.0[0] == 8).unwrap();
     let mut caught = 0;
     for i in 0..good[stream].1.len() {
@@ -447,7 +444,7 @@ fn damaged_files_are_errors() {
     assert!(caught > 0, "no damage was noticed");
 }
 
-/// Runs the shader that joins equal positions, and returns one number for each.
+/// Returns the shader's shared index for each input position.
 fn join(device: &w::Device, queue: &w::Queue, positions: &[Vec4], steps: f64) -> Vec<u32> {
     let module = device.create_shader_module(w::ShaderModuleDescriptor {
         label: None,
@@ -499,7 +496,7 @@ fn join(device: &w::Device, queue: &w::Queue, positions: &[Vec4], steps: f64) ->
 #[ignore = "uses a native wgpu adapter"]
 fn equal_positions_are_joined_whatever_the_sign_of_zero() {
     let (device, queue) = open();
-    // A grid through zero, eight times over with every choice of signs for the zeros.
+    // Repeat each grid point for all eight sign combinations of zero in x, y and z.
     let positions: Vec<_> = (0..8 * 9 * 9 * 9)
         .map(|i| {
             let zero = |bit: u32| if (i % 8) >> bit & 1 == 1 { -0. } else { 0. };
@@ -520,7 +517,7 @@ fn equal_positions_are_joined_whatever_the_sign_of_zero() {
         assert!(seen.insert(own[0]));
     }
 
-    // A search that is cut short says so.
+    // An unfinished search must return the sentinel index.
     let joined = join(&device, &queue, &positions, 0.);
     assert!(joined.iter().all(|&j| j == u32::MAX));
 }
@@ -555,7 +552,7 @@ fn other_texture_formats_are_converted_to_save_them() {
     );
     let view = texture.create_view(&Default::default());
     let buffer = |bytes: &[u8]| Region::from(buffer(&device, bytes));
-    // The same picture as opaque colours, as colours with holes and as a normal map.
+    // Interpret one image as opaque colour, masked colour and a normal map.
     let colors = |cutoff| Material {
         color_texture: Some(usize::from(cutoff > 0.)),
         cutoff: (cutoff > 0.).then_some(cutoff),

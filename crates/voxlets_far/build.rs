@@ -2,7 +2,8 @@ use std::{env, fs, path::PathBuf};
 use wesl::{Compiler, resolver::StandardResolver};
 
 fn main() {
-    // These shaders share the voxel walk and lighting with the renderer.
+    // Put both sets of shaders in one package so far meshes can use the renderer's
+    // voxel sampling and lighting functions.
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for dir in ["../voxlets_shaders/src", "shaders"] {
         println!("cargo:rerun-if-changed={dir}");

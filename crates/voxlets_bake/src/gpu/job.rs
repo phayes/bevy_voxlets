@@ -1,4 +1,4 @@
-//! Bakes in small steps, so an app can keep drawing.
+//! Splits a bake into steps that can run between frames.
 use super::*;
 use field::{GpuLevel, GpuVoxels, REPORT};
 use readback::PAUSE;
@@ -26,21 +26,20 @@ struct Params {
     pad: [u32; 2],
 }
 
-/// Limits on the work in one submission. The GPU can't draw anything else until a
-/// submission ends, and some systems stop one that takes too long.
+/// Limit each submission to avoid long pauses in drawing and GPU timeouts.
 const MOST_RAYS: u32 = 4_194_304;
 const MOST_MARKED: u32 = 65_535;
 const MOST_SCORED: u32 = 8_192;
-/// Submissions to keep on the GPU at once, so it always has something to do.
+/// Maximum number of outstanding submissions per bake.
 const MOST_RUNNING: usize = 2;
 
-/// Words that list the nearby triangles of one cell: its number, how many there are, then
-/// the placement and triangle for each.
+/// Words per cell for its index, nearby triangle count and a placement index and triangle
+/// index for each nearby triangle.
 const LIST_WORDS: u32 = 2 + 2 * CAP;
 
 /// One submission's worth of work.
 enum Task {
-    /// Finds cells of a level that may hold something, for a range of blocks.
+    /// Marks potentially occupied cells in a range of blocks on one level.
     Mark(usize, Range<u32>),
     /// Counts the marked cells on every level.
     Count,
@@ -48,15 +47,15 @@ enum Task {
     List,
     /// Traces rays through a range of a level's listed cells.
     Trace(usize, Range<u32>),
-    /// Drops the cells that turned out empty on every level, and counts the rest.
+    /// Discards empty cells and counts the remaining cells separately for each level.
     Keep,
-    /// Writes the finished form of every level.
+    /// Packs the occupied cells into the final buffers.
     Pack,
     /// Compares a level with the next finer one, for a range of blocks.
     Score(usize, Range<u32>),
 }
 
-/// What happens when the next report arrives.
+/// Which stage of the bake produced the next GPU report.
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Marking,
@@ -65,11 +64,11 @@ enum Stage {
 }
 
 enum Step {
-    /// The GPU has more to do.
+    /// Sent one batch of work to the GPU.
     Submitted,
-    /// The CPU worked out what to do next.
+    /// Used a report to plan the next tasks.
     Planned,
-    /// Nothing can happen until the GPU finishes something.
+    /// Waiting for a submission, a report or another bake preparing the scene.
     Waiting,
     Done,
 }
@@ -77,11 +76,11 @@ enum Step {
 /// Buffers for one level while it bakes.
 struct Working {
     grid: Grid,
-    /// Header words of cells that may hold something.
+    /// Block headers marking potentially occupied cells.
     marked: w::Buffer,
-    /// Header words of cells that do.
+    /// Block headers marking cells still occupied after tracing.
     kept: w::Buffer,
-    /// The numbers of the marked cells, and what was found in each.
+    /// Marked cell indices and their tracing results, allocated after counting.
     cells: Option<[w::Buffer; 2]>,
 }
 
@@ -95,13 +94,13 @@ pub struct GpuBake {
     profile: Option<Profile>,
     /// Lists of nearby triangles for the cells in one submission.
     nearby: w::Buffer,
-    /// Cells traced in one submission.
+    /// Maximum number of cells to trace per submission.
     batch: u32,
     report: w::Buffer,
     reading: Option<Readback>,
     stage: Stage,
     tasks: VecDeque<Task>,
-    /// Submissions that may still be running, oldest first, and how many have ended.
+    /// Outstanding submissions, oldest first.
     running: VecDeque<w::SubmissionIndex>,
     submitted: usize,
     ended: Arc<AtomicUsize>,
@@ -110,7 +109,7 @@ pub struct GpuBake {
 }
 
 impl GpuBaker {
-    /// Starts baking on each grid. Each grid must line up with the one before it.
+    /// Pass aligned grids, finest first, and a scene on this baker's device.
     pub(super) fn start_on(
         &self,
         scene: &GpuScene,
@@ -139,7 +138,7 @@ impl GpuBaker {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        // Trace as many cells at once as the time, the grids and the device allow.
+        // Limit each batch by rays, workgroups, grid size and space for triangle lists.
         let list = LIST_WORDS * 4;
         let most = grids.iter().map(|g| g.cells()).max().unwrap_or(0);
         let batch = (MOST_RAYS / (3 * settings.samples * settings.samples))
@@ -177,9 +176,9 @@ impl GpuBaker {
 }
 
 impl GpuBake {
-    /// Continues the bake without waiting for the GPU. Each call gives the GPU a small
-    /// amount of work at most, except while preparing a large [`GpuScene`]. Returns `None`
-    /// until the bake finishes, then the voxels.
+    /// Advances the bake without waiting for the GPU. Call again after `Ok(None)`.
+    /// Each call submits at most one batch. Preparing a large [`GpuScene`] can still
+    /// delay drawing.
     ///
     /// The GPU may still be writing the last of the voxels. Commands that you submit to the
     /// same queue afterwards can use them right away.
@@ -204,9 +203,9 @@ impl GpuBake {
         }
     }
 
-    /// Waits until the bake needs nothing more from the CPU, then returns the voxels. Call
-    /// this on a background thread if an app is drawing, and never in a GPU callback. As with
-    /// [`GpuBake::advance`], the GPU may still be writing the last of them.
+    /// Blocks until all work is submitted or the bake fails. Use a background thread if
+    /// the app is drawing. Never call this in a GPU callback. As with [`GpuBake::advance`],
+    /// you can use the voxels in subsequent submissions to the same queue.
     pub fn finish(mut self) -> Result<GpuVoxels> {
         ensure!(!self.over, "this bake has already finished or failed");
         loop {
@@ -214,7 +213,7 @@ impl GpuBake {
                 Step::Submitted | Step::Planned => {}
                 Step::Waiting => match self.running.front() {
                     Some(submission) => wait_for(&self.baker.0.device, submission)?,
-                    // Another thread is about to pass on a result, or prepares the same model.
+                    // Give another thread time to deliver a report or prepare the shared scene.
                     None => std::thread::sleep(PAUSE),
                 },
                 Step::Done => return Ok(self.result()),
@@ -265,7 +264,7 @@ impl GpuBake {
         Ok(Step::Planned)
     }
 
-    /// Decides what to do next from the shaders' report.
+    /// Sizes the next buffers and queues tasks using the counts in the GPU report.
     fn plan(&mut self, words: &[u32]) -> Result<()> {
         let shared = &self.baker.0;
         let reports = words.as_chunks::<REPORT>().0;
@@ -286,7 +285,7 @@ impl GpuBake {
                 self.stage = Stage::Tracing;
             }
             Stage::Tracing => {
-                // Make room for the finished levels, then compare neighbouring ones.
+                // Allocate the final buffers before comparing adjacent levels.
                 self.tasks.push_back(Task::Pack);
                 let grids = self.levels.iter().map(|l| l.grid);
                 self.profile = Some(field::profile(reports, grids)?);
@@ -314,7 +313,7 @@ impl GpuBake {
         Ok(())
     }
 
-    /// Returns a function to call when a submission ends.
+    /// Returns a callback that counts one completed submission.
     fn on_end(&self) -> impl FnOnce() + Send + 'static {
         let ended = self.ended.clone();
         move || {
@@ -333,7 +332,7 @@ impl GpuBake {
         self.running.push_back(self.baker.0.submit(encoder)?);
         self.submitted += 1;
         if matches!(task, Task::Pack) {
-            // Only the finished form is needed from here on.
+            // Scoring only needs the packed levels.
             self.levels.clear();
         }
         Ok(())
@@ -448,8 +447,7 @@ impl GpuBake {
         self.scene.0.rays.as_ref().map(|r| (12, r.as_binding()))
     }
 
-    /// Records one packing shader for every block of every level. `entries` returns the
-    /// buffers for the level with a given number.
+    /// Runs the packing shader over all blocks. Supply each level's bindings by index.
     fn pack<'a>(
         &self,
         encoder: &mut w::CommandEncoder,
@@ -468,7 +466,7 @@ impl GpuBake {
         }
     }
 
-    /// Records turning the cell counts in a level's header into positions.
+    /// Records a pass that converts block counts into offsets in the cell list.
     fn rank(&self, encoder: &mut w::CommandEncoder, id: usize, header: &w::Buffer) {
         let shared = &self.baker.0;
         let entries = [
@@ -496,7 +494,7 @@ impl GpuBake {
 }
 
 impl Working {
-    /// Returns the marked cells and what was found in them. They must have been counted.
+    /// Returns the cell indices and tracing buffer. Panics before the count is processed.
     fn cells(&self) -> &[w::Buffer; 2] {
         self.cells.as_ref().expect("the cells were counted")
     }

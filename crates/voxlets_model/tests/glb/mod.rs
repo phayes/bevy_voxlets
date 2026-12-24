@@ -1,7 +1,7 @@
-//! Writes small `.glb` files for tests and examples.
+//! Build small binary glTF files in memory.
 use serde_json::{Value, json};
 
-/// Data for one file. Add buffers, then finish with the scene description.
+/// Add vertex data, indices and images before passing the scene description to [`Glb::finish`].
 #[derive(Default)]
 pub struct Glb {
     bytes: Vec<u8>,
@@ -29,7 +29,7 @@ impl Glb {
             "bufferView": view, "componentType": 5126, "count": values.len(),
             "type": format!("VEC{N}")
         });
-        // glTF requires bounds for positions.
+        // Include bounds for three-component vectors because glTF requires them for positions.
         if N == 3 {
             let edge = |pick: fn(f32, f32) -> f32| {
                 std::array::from_fn::<_, 3, _>(|k| {
@@ -50,7 +50,7 @@ impl Glb {
         }));
         self.accessors.len() - 1
     }
-    /// The description of an accessor or picture, for tests that break it.
+    /// Edits the JSON description of a data array. Panics if `id` is outside the accessor list.
     pub fn accessor(&mut self, id: usize) -> &mut Value {
         &mut self.accessors[id]
     }

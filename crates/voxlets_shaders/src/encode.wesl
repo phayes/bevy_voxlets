@@ -1,20 +1,20 @@
-// Stores a finished field in one of the smaller formats. The host writes the first four
-// words. Then either run `copy_blocks`, or run `group_blocks`, `rank` and `fill_groups` for
-// a directory without the empty blocks. Run `records` for the voxels.
+// Compress a baked voxel field. Write the four header words on the host first.
+// Run copy_blocks to keep all block entries. To omit empty blocks, run group_blocks,
+// rank and fill_groups in that order. Finish with records to write the voxels.
 import package::half::pack_nearest;
 import package::sum::running_sum;
 
 struct Params {
     // Size of the field in blocks.
     dims: vec3u,
-    // Words in each voxel, before and after.
+    // Input and output lengths in 32-bit words per voxel.
     stride: u32,
     output_stride: u32,
     flags: u32,
-    // Where the voxels start, and where the block directory ends.
+    // Word offsets for the voxel data and the end of the block directory.
     payload: u32,
     end: u32,
-    // Occupied cells in the field.
+    // Number of occupied cells.
     cells: u32,
     // The first block, group or pair of voxels for this dispatch.
     start: u32,
@@ -37,8 +37,8 @@ fn copy_blocks(@builtin(global_invocation_id) id: vec3u) {
     for (var k = 0u; k < 3u; k++) { output[PREFIX + 3u * block + k] = field[3u * block + k]; }
 }
 
-// A group holds 4x4x4 blocks. Its entry says which of them aren't empty, as 64 bits, then
-// where their own entries start.
+// Each group covers 4×4×4 blocks. Its 64-bit mask marks occupied blocks.
+// The next word eventually points to the first entry for those blocks.
 fn groups() -> vec3u { return (params.dims + 3u) / 4u; }
 fn group_count() -> u32 {
     let g = groups();
@@ -69,7 +69,7 @@ fn group_blocks(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_inde
     output[entry + 2u] = countOneBits(low) + countOneBits(high);
 }
 
-// Turns the number of blocks in each group into how many come before it.
+// Replace each group's count with the number of occupied blocks in earlier groups.
 @compute @workgroup_size(256)
 fn rank(@builtin(local_invocation_index) lane: u32) {
     _ = running_sum(&output, group_count(), 3u, PREFIX + 2u, lane);
@@ -82,7 +82,7 @@ fn fill_groups(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index
     let low = output[entry];
     let high = output[entry + 1u];
     let first = PREFIX + 3u * (group_count() + output[entry + 2u]);
-    // Wait for every thread to read the entry before changing it.
+    // All threads must read the count before lane zero replaces it with a word offset.
     storageBarrier();
     workgroupBarrier();
     if lane == 0u { output[entry + 2u] = first; }
@@ -99,8 +99,7 @@ fn nearest(x: f32) -> f32 { return sign(x) * floor(abs(x) + 0.5); }
 fn unsigned_byte(x: f32) -> u32 { return u32(clamp(nearest(x * 254.), 1., 255.)); }
 fn signed_byte(x: f32) -> u32 { return u32(i32(nearest(x * 127.))) & 255u; }
 
-// Writes one voxel and returns its density in half precision, if the format has room for
-// it elsewhere.
+// Write one voxel. Return its 16-bit density for formats that store densities separately.
 fn record(id: u32) -> u32 {
     let old = 3u * block_count() + params.stride * id;
     var to = params.payload + params.output_stride * id;
@@ -130,7 +129,7 @@ fn record(id: u32) -> u32 {
     return rate;
 }
 
-// Each thread writes two voxels, because their densities can share a word.
+// Keep each pair on one thread so two threads never write the same density word.
 @compute @workgroup_size(64)
 fn records(@builtin(global_invocation_id) id: vec3u) {
     let first = 2u * (params.start + id.x);

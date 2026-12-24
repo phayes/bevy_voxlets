@@ -1,5 +1,4 @@
-// Lists the numbers of a set of items in order of their keys. The host plans the steps with
-// Nibe's `SortPlan`.
+// Write item indices in key order. Run the steps in the order given by Nibe's `SortPlan`.
 import nibe_gpu::device::sort::{SortStep, radix_sort_indices};
 import workgroup::context::{WORKGROUP_SIZE, WorkgroupContext};
 

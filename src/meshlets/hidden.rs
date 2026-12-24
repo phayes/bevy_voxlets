@@ -1,4 +1,4 @@
-//! Keeps the farthest depth in each part of a camera's image, to find what is hidden.
+//! Find hidden meshlets using the farthest visible depth in each region of the camera image.
 use super::draw::whole;
 use bevy::math::{DMat4, Mat4, UVec2, UVec4, Vec4Swizzles};
 use wgpu::{self as w, util::DeviceExt};
@@ -6,9 +6,9 @@ use wgpu::{self as w, util::DeviceExt};
 const FORMAT: w::TextureFormat = w::TextureFormat::R32Float;
 
 pub(super) struct Pipelines {
-    /// Copies the depth buffer.
+    /// Copies the viewport's depth at full resolution.
     copy: w::ComputePipeline,
-    /// Makes a copy of half the size.
+    /// Keeps the farthest depth in each region as the resolution decreases.
     reduce: w::ComputePipeline,
 }
 
@@ -70,25 +70,26 @@ impl Pipelines {
     }
 }
 
-/// How shaders read a [`Pyramid`].
+/// Read exact depth values without filtering between pixels.
 pub(super) const SAMPLES: w::TextureSampleType = w::TextureSampleType::Float { filterable: false };
 
-/// Copies of a camera's depth at full size, half the size and so on. All zero at first, which
-/// hides nothing.
+/// A camera's depth at successively smaller resolutions down to 1×1.
+/// With reversed depth, the initial zeros hide nothing.
 pub(super) struct Pyramid {
-    /// The part of the depth buffer that it shows.
+    /// Viewport x, y, width and height in physical pixels.
     viewport: UVec4,
     levels: Vec<w::TextureView>,
-    /// All levels.
+    /// Texture view spanning every resolution.
     pub all: w::TextureView,
     corner: w::Buffer,
-    /// Bindings that make each level after the first.
+    /// Bindings for consecutive source and destination levels, largest first.
     groups: Vec<w::BindGroup>,
     bytes: u64,
 }
 
 impl Pyramid {
-    /// `viewport` can't be empty.
+    /// Pass `viewport` as x, y, width and height in pixels. Both dimensions must be
+    /// positive. A zero-by-zero viewport panics when computing the level count.
     pub fn new(device: &w::Device, pipelines: &Pipelines, viewport: UVec4) -> Self {
         let size = viewport.zw();
         let count = size.max_element().ilog2() + 1;
@@ -147,12 +148,13 @@ impl Pyramid {
         self.viewport
     }
 
-    /// Memory on the GPU.
+    /// Bytes of depth data across all levels.
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
 
-    /// Records copying a depth buffer, which can be larger than the viewport.
+    /// Record a copy of the viewport from `depth`, then build each smaller level in order.
+    /// The source depth buffer may extend beyond the viewport.
     pub fn update(
         &self,
         device: &w::Device,
@@ -189,15 +191,15 @@ impl Pyramid {
     }
 }
 
-/// The size of a level.
+/// Width and height in pixels at this level, each at least one.
 fn side(size: UVec2, level: u32) -> UVec2 {
     size.map(|n| (n >> level).max(1))
 }
 
-/// What a camera saw in the last frame.
+/// Previous frame's depth and camera transforms.
 #[derive(Default)]
 pub(super) struct Last {
     pub pyramid: Option<Pyramid>,
-    /// From the world to the camera, then to the image.
+    /// World-to-camera and camera-to-clip matrices, in that order.
     pub view: Option<(DMat4, Mat4)>,
 }

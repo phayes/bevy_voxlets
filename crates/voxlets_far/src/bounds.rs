@@ -1,11 +1,11 @@
-//! Help the baker skip rays that can only cross empty space.
+//! Mark where a ray could hit voxels so the baker can skip empty space.
 //!
-//! Build one bounds record per voxel field and share it across all placements.
-//! The record encloses every occupied cell, including its edges.
+//! A bounds record encloses whole occupied cells, including their edges. Reuse one
+//! record for every placement of the same voxel field.
 use glam::{UVec3, Vec3};
 use voxlets_core::{Grid, Level};
 
-/// Maximum number of diagonal slabs allowed in a [`Shape`].
+/// Largest allowed value of [`Shape::slabs`].
 pub const MAX_SLABS: usize = NORMALS.len();
 
 // Keep these directions in the same order as NORMALS in paint.wesl.
@@ -22,22 +22,21 @@ const NORMALS: [Vec3; 10] = [
     Vec3::new(1., -1., -1.),
 ];
 
-/// Choose how tightly to enclose a field's occupied cells.
+/// How closely the bounds follow the occupied cells.
 ///
-/// The default uses a single box. Add slabs or smaller boxes to exclude
-/// more empty space before the baker queues rays.
+/// Start with the default single box. Add diagonal cuts or smaller boxes if it
+/// contains a lot of empty space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shape {
-    /// Number of diagonal slabs, up to [`MAX_SLABS`]. Each slab keeps the space
-    /// between two parallel planes. Use 2 for an upright octagonal prism,
-    /// 6 to trim all edges, or 10 to trim corners too.
+    /// Number of pairs of parallel planes that trim the box, up to [`MAX_SLABS`].
+    /// Use 2 to trim vertical edges, 6 for all edges or 10 to trim corners too.
     pub slabs: usize,
-    /// Maximum number of boxes stacked along Y. Zero disables them.
-    /// Empty slices need no box.
+    /// Number of horizontal slices to fit with separate boxes, up to one per cell
+    /// layer. Empty slices are skipped. Zero disables slicing.
     pub boxes: u32,
 }
 
-/// Build bounds for `level`. Returns `None` for an empty field.
+/// Encloses the occupied cells of one level. Returns `None` if all cells are empty.
 ///
 /// Append the returned pairs to `Resident::levels`. Use [`with_record`]
 /// to store the first pair's index in the coarsest level's entry.
@@ -49,8 +48,8 @@ pub fn record(level: &Level, shape: Shape) -> Option<Vec<[u32; 2]>> {
     record_cells(level.grid(), &level.occupied_cells(), shape)
 }
 
-/// Build bounds from occupied cell coordinates in `grid` using the same format as
-/// [`record`]. Returns `None` for an empty list.
+/// Pass the indices of occupied cells within `grid`. Returns the same pairs as
+/// [`record`], or `None` for an empty list.
 ///
 /// # Panics
 ///
@@ -70,8 +69,7 @@ pub fn record_cells(grid: Grid, cells: &[UVec3], shape: Shape) -> Option<Vec<[u3
         })
         .collect();
 
-    // Multiply cell indices by the cell size in the same order as the ray
-    // tracer so both round each face position identically.
+    // Match the ray tracer's order of operations so face positions round identically.
     let pair = |a: f32, b: f32| [a.to_bits(), b.to_bits()];
     let faces = |(a, b): (UVec3, UVec3)| {
         let (a, b) = (a.as_vec3() * grid.edge, b.as_vec3() * grid.edge);
@@ -93,19 +91,19 @@ pub fn record_cells(grid: Grid, cells: &[UVec3], shape: Shape) -> Option<Vec<[u3
     Some(out)
 }
 
-/// Build bounds from the box around the occupied cells, for when the cells themselves are only
-/// on the GPU. `low` and `high` are corners of cells in `grid`, in the same space as its
-/// `lower`. The format is the same as for [`record`].
+/// Use this when you know only the box around the occupied cells. Pass its outer
+/// corners in the same coordinates as `grid.lower`. Both must lie on cell boundaries.
+/// Returns the same format as [`record`] with the default shape.
 pub fn record_box(grid: Grid, low: Vec3, high: Vec3) -> Vec<[u32; 2]> {
-    // Go back to whole cells, so that each face rounds the same way as in the ray tracer.
+    // Recover integer cell indices first to match the ray tracer's rounding.
     let cell = |p: Vec3| ((p - grid.lower) / grid.edge).round() * grid.edge;
     let (a, b) = (cell(low).to_array(), cell(high).to_array());
     let faces = [0, 1, 2].map(|k| [a[k].to_bits(), b[k].to_bits()]);
     [[0; 2]].into_iter().chain(faces).collect()
 }
 
-/// Pack the level's relative mip shift and bounds index into the second
-/// word of the coarsest level's entry.
+/// Returns the second word of the coarsest level's entry. Keep the existing
+/// relative mip shift when adding a bounds index.
 ///
 /// Count `index` in pairs from the start of the levels buffer. Use zero
 /// when the field has no bounds record.
@@ -118,7 +116,7 @@ pub fn with_record(shift: u32, index: usize) -> u32 {
     shift | (index as u32) << 5
 }
 
-// Return cell coordinates with an inclusive lower and exclusive upper corner.
+// Include the lowest cell and stop one past the highest cell on each axis.
 fn extent(cells: impl Iterator<Item = UVec3>) -> Option<(UVec3, UVec3)> {
     cells
         .map(|c| (c, c + 1))
@@ -155,7 +153,7 @@ mod tests {
         assert_eq!(v[..3], [[0.5, 3.], [0., 3.5], [1., 1.5]]);
         // Check the ranges of x + z, x - z, x + y and x - y for cells of size 0.5.
         assert_eq!(v[3..7], [[1.5, 4.5], [-1., 2.], [0.5, 6.5], [-1., 1.]]);
-        // Each half contains one cell, so its box should fit that cell exactly.
+        // Each slice holds one cell. Its box should touch all six faces.
         assert_eq!(v[7..10], [[0.5, 1.], [0., 0.5], [1., 1.5]]);
         assert_eq!(v[10..], [[2.5, 3.], [3., 3.5], [1., 1.5]]);
     }
@@ -174,7 +172,7 @@ mod tests {
 
     #[test]
     fn a_box_gives_the_same_bounds_as_its_cells() {
-        // An edge that floating point can't hold exactly.
+        // A width of 0.1 exposes differences in floating-point rounding.
         let grid = Grid {
             lower: Vec3::new(-3.3, 1.7, 7.1),
             edge: 0.1,

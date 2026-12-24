@@ -34,9 +34,9 @@ use voxlets_core::{
 };
 const SIZE: u32 = 16;
 
-/// Opens the default GPU for the test. To use a specific GPU, set
-/// `WGPU_ADAPTER_NAME` to its name. The test fails if no GPU matches.
-/// Set `WGPU_BACKEND` to choose the graphics API.
+/// Opens the default GPU with the supported subset of `optional`. Set `WGPU_BACKEND`
+/// to choose the graphics API and `WGPU_ADAPTER_NAME` to request a particular GPU.
+/// Returns an error if the adapter or device cannot be opened.
 fn open_gpu(optional: w::Features) -> Result<(w::Device, w::Queue)> {
     let options = w::InstanceDescriptor::new_without_display_handle_from_env();
     let instance = w::Instance::new(options);
@@ -245,7 +245,7 @@ fn resident_pipeline() -> Result<()> {
     };
     for packed in [false, true] {
         let renderer = Renderer::new(&d, target, packed, view)?;
-        // A generation with a missing child must suppress the indirect draw.
+        // Skip the indirect draw if any child is missing from this generation.
         let [instances, blocks, levels] = resident(&d, packed, false)?;
         let missing = d.create_buffer_init(&w::util::BufferInitDescriptor {
             label: None,
@@ -258,8 +258,8 @@ fn resident_pipeline() -> Result<()> {
                 blocks: &blocks,
                 levels: if absent { &missing } else { &levels },
             };
-            // This off-centre box has curved dual cells. Only unchanged
-            // patches may simplify at an extremely close projected size.
+            // The off-centre box has curved patches. At this magnification,
+            // simplification must preserve their shape.
             let mut job = renderer.start(
                 &d,
                 input,
@@ -452,7 +452,7 @@ fn scaled_coverage_and_opaque_reverse_depth() -> Result<()> {
     };
     let renderer = Renderer::new(&d, target, true, view)?;
     let mut job = renderer.start(&d, input, tile, config)?;
-    // Record and release all setup and scratch before the first submission.
+    // Finish recording and release temporary buffers before the first submission.
     let mut e = d.create_command_encoder(&Default::default());
     while job.advance(&mut e) != Stage::Simplified {}
     let mesh = job.finish();
@@ -584,7 +584,7 @@ fn coarsest_specimens_match_direct_child_rays() -> Result<()> {
             ..Default::default()
         },
     )?;
-    // Axis Z has an 18² projection including its one sample border.
+    // The Z projection is 18 by 18 samples including a one-sample border.
     job.advance(&mut e)?;
     let audit = job.audit(&mut e)?;
     let read = d.create_buffer(&w::BufferDescriptor {
@@ -904,8 +904,8 @@ fn projected_half_transmission_and_empty_lines() -> Result<()> {
         let stats: &[u32] = bytemuck::cast_slice(&data[..256]);
         assert_eq!(stats[12] > 0, cap == 1);
         let sample: &[[f32; 4]] = bytemuck::cast_slice(&data[256..]);
-        // Two coincident half-opaque layers on half the footprint block
-        // 0.75 per covered ray and 0.375 on average, excluding the apron.
+        // Two overlapping layers each block half the remaining light. They cover
+        // half the area, so expect 75% blocked there and 37.5% overall, excluding the border.
         let mut blocked = 0.;
         let mut observed = 0;
         for [full, owned, _, peak] in sample {
@@ -1144,9 +1144,8 @@ fn compare_bounds(
         let ([jobs, kept], intervals) = measure(shape)?;
         assert_eq!(kept, useful, "{shape:?} lost material");
 
-        // Word 8 and the high byte of each colour (words 6 and 9) store coverage.
-        // Adding placements in different orders can change its rounding, so
-        // compare coverage separately and require exact matches elsewhere.
+        // Placement order can change rounding in coverage (word 8 and the high bytes
+        // of words 6 and 9). All other values must match exactly.
         assert_eq!(intervals.len(), expected.len());
         for (a, b) in intervals.iter().zip(&expected) {
             let exact = |s: &[u32; 10]| {
@@ -1175,19 +1174,19 @@ fn compare_bounds(
     Ok(())
 }
 
-/// Painted corners become shared vertices with the right colour, coverage and normals, turned
-/// like the tile.
+/// Shared vertices must retain the painted colour and coverage, with normals rotated
+/// to follow the tile.
 #[test]
 #[ignore = "native GPU correctness only"]
 fn vertices_keep_what_was_painted_around_them() -> Result<()> {
     let (d, q) = open_gpu(w::Features::empty())?;
-    // Rays pass through the thin block, and stop at the surface of the solid one.
+    // Try the same block at low density and again when it is nearly opaque.
     painted_block(&d, &q, 0.3)?;
     painted_block(&d, &q, 8.)
 }
 
-/// Checks half of a block, red on the left and green on the right. Its normals are close to the
-/// line where y equals z.
+/// Fills half a block with red on the left and green on the right. Its normals
+/// concentrate near the diagonal between the Y and Z axes.
 fn painted_block(d: &w::Device, q: &w::Queue, density: f32) -> Result<()> {
     let grid = voxlets_core::Grid {
         lower: Vec3::ZERO,
@@ -1199,7 +1198,7 @@ fn painted_block(d: &w::Device, q: &w::Queue, density: f32) -> Result<()> {
         let [a, b] = [a, b].map(|v| u32::from(half::f16::from_f32(v).to_bits()));
         a | b << 16
     };
-    // A triangular matrix. Multiplied by its transpose, it gives the moments below.
+    // Multiplying this triangular matrix by its transpose gives the expected normal moments.
     let normals = [half(0.3162, 0.), half(0., 0.6708), half(0.5217, 0.4216)];
     let cells = (0..64).filter(|&i| grid.coords(i).z < 2).map(|i| {
         let color = if grid.coords(i).x < 2 { 0xff } else { 0xff00 };
@@ -1277,7 +1276,7 @@ fn painted_block(d: &w::Device, q: &w::Queue, density: f32) -> Result<()> {
     let report: Vec<u32> = download(d, q, &numbered.report)?;
     let (corners, faces, errors, count) = (report[0], report[5], report[6], report[8]);
     assert_eq!((errors, corners), (0, 6 * faces));
-    // As on any closed surface without holes.
+    // A closed mesh of quads without holes has two more vertices than faces.
     assert_eq!(count, faces + 2);
 
     let mut e = d.create_command_encoder(&Default::default());
@@ -1338,7 +1337,7 @@ fn painted_block(d: &w::Device, q: &w::Queue, density: f32) -> Result<()> {
         near(mean(9 + k, &all), expected, 0.03, "normals");
     }
 
-    // The packed vertices hold the same, a little rounded.
+    // Packing should change the vertex values only by rounding.
     for (own, (row, position)) in packed.iter().zip(values.iter().zip(&positions)) {
         assert_eq!(
             [own[0], own[1], own[2]],
@@ -1347,7 +1346,7 @@ fn painted_block(d: &w::Device, q: &w::Queue, density: f32) -> Result<()> {
         let bytes = own[3..].iter().flat_map(|word| word.to_le_bytes());
         let bytes: Vec<_> = bytes.collect();
         let unorm = [0, 1, 2, 3, 4, 5, 9, 10].iter().zip(&bytes[..8]);
-        // Here the colour isn't multiplied by how much is covered.
+        // Packed colours store brightness independently of coverage.
         let covered = (row[3] + row[4] + row[5]) / 3.;
         for (&k, &byte) in unorm {
             let scale = if k < 3 { covered } else { 1. };

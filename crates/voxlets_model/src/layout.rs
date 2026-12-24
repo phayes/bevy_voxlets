@@ -1,46 +1,47 @@
-//! Works out which meshlets each part of a model needs, without repeating any.
+//! Map model parts to placements and share meshlets between parts with compatible settings.
 use crate::{Part, Scene};
 use anyhow::{Result, ensure};
 use glam::{Mat4, Vec3};
 
-/// Meshlets to build from one surface.
+/// Settings for building all levels of detail from one surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModelLod {
     /// Position in [`Scene::surfaces`].
     pub surface: usize,
-    /// How strongly simplification protects shading.
+    /// Higher values preserve surface normals more closely during simplification.
     pub normal_weight: f32,
-    /// How strongly simplification protects texture positions. Zero if the material has no
-    /// texture.
+    /// Higher values preserve texture coordinates more closely during simplification.
+    /// Zero for untextured materials.
     pub uv_weight: f32,
 }
 
-/// Meshlets as some parts draw them.
+/// A set of meshlets and the limit on how far they can simplify when drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModelMesh {
     /// Position in [`ModelLayout::lods`].
     pub lod: usize,
-    /// Never draw simpler triangles that keep less than this share of the surface.
+    /// Minimum fraction of surface area to keep, from 0 to 1.
     pub keep_area: f32,
 }
 
-/// Everything a combined model contains, apart from its triangles, voxels and images.
+/// Scene, parts and mesh references for a combined model. Geometry and images live separately.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelLayout {
     pub scene: Scene,
-    /// The same as [`ModelPlan::parts`](crate::ModelPlan::parts). Numbers stay the same
-    /// when the model is saved and loaded.
+    /// Parts in [`ModelPlan::parts`](crate::ModelPlan::parts) order. Saving and loading
+    /// preserve their indices.
     pub parts: Vec<Part>,
     pub lods: Vec<ModelLod>,
     pub meshes: Vec<ModelMesh>,
-    /// For each part, the position in `meshes` for each of its placements. Empty for parts
-    /// without meshlets.
+    /// One list per part, containing indices into [`Self::meshes`] in placement order.
+    /// Parts without meshlets have an empty list.
     pub part_meshes: Vec<Vec<usize>>,
 }
 
 impl ModelLayout {
-    /// Returns an error if a number refers to something missing, a transform can't be
-    /// undone, or the parts don't cover every placement once.
+    /// Assign every scene placement to exactly one part and give each part at least one
+    /// placement. Returns an error for missing or repeated placements, invalid materials,
+    /// surfaces or settings, or transforms that aren't finite, affine and invertible.
     pub fn new(scene: Scene, parts: Vec<Part>) -> Result<Self> {
         check(&scene, &parts)?;
         let mut lods = vec![];
@@ -54,7 +55,7 @@ impl ModelLayout {
                     .map(|&id| {
                         let surface = scene.placements[id].surface;
                         let material = &scene.materials[scene.surfaces[surface].material];
-                        // Seams don't matter where there is no texture to stretch.
+                        // Untextured placements can share meshlets regardless of UV weight.
                         let textured = material.textured();
                         let lod = place(
                             &mut lods,
@@ -79,7 +80,8 @@ impl ModelLayout {
         })
     }
 
-    /// Returns the box around every placement in a part, as its lower and upper corners.
+    /// Returns the lower and upper corners of the model-space box enclosing the part's
+    /// placements. Panics if `part` is outside [`Self::parts`].
     pub fn part_bounds(&self, part: usize) -> (Vec3, Vec3) {
         let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
         let placements = self.parts[part].placements.iter();
@@ -93,8 +95,8 @@ impl ModelLayout {
         })
     }
 
-    /// Returns whether meshlets need each of the model's textures. Voxels already contain
-    /// their colours.
+    /// Marks texture slots used by meshlets, up to the highest slot referenced by any
+    /// material. Slots used only for baking voxels are false.
     pub fn used_textures(&self) -> Vec<bool> {
         let textures = |m: &crate::Material| [m.color_texture, m.normal_texture];
         let count = self.scene.materials.iter().flat_map(textures).flatten();
@@ -111,20 +113,20 @@ impl ModelLayout {
         used
     }
 
-    /// Returns whether a texture holds sRGB colours rather than a normal map.
+    /// Returns whether any material uses this slot for an sRGB colour texture.
     pub fn is_color(&self, texture: usize) -> bool {
         let mut materials = self.scene.materials.iter();
         materials.any(|m| m.color_texture == Some(texture))
     }
 
-    /// Returns whether a material uses the opacity in a texture.
+    /// Returns whether any material uses this texture's alpha to cut holes in the surface.
     pub(crate) fn is_masked(&self, texture: usize) -> bool {
         let mut materials = self.scene.materials.iter();
         materials.any(|m| m.color_texture == Some(texture) && m.cutoff.is_some())
     }
 
-    /// Lists sets of surfaces that one object places together, so they may touch. Each has
-    /// at least two, and no surface is in more than one set.
+    /// Groups meshlet surfaces connected by shared scene nodes, including indirect links.
+    /// Each set has at least two surfaces and the sets do not overlap.
     pub(crate) fn neighbours(&self) -> Vec<Vec<usize>> {
         // Give every surface a set of its own, then merge the sets that share an object.
         let mut sets: Vec<_> = (0..self.scene.surfaces.len()).collect();
@@ -161,7 +163,7 @@ fn place<T: PartialEq>(list: &mut Vec<T>, value: T) -> usize {
     })
 }
 
-/// Returns the box around a transformed box.
+/// Encloses all eight transformed corners in an axis-aligned box.
 fn transformed(transform: &Mat4, (low, high): (Vec3, Vec3)) -> (Vec3, Vec3) {
     let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
     (0..8).fold(start, |(a, b), corner| {
@@ -171,7 +173,7 @@ fn transformed(transform: &Mat4, (low, high): (Vec3, Vec3)) -> (Vec3, Vec3) {
     })
 }
 
-/// The most textures a model can have, so that a damaged file can't ask for a huge list.
+/// Limit texture slot indices so a damaged file cannot force a huge allocation.
 const MAX_TEXTURES: usize = 1 << 16;
 
 fn check(scene: &Scene, parts: &[Part]) -> Result<()> {
@@ -287,7 +289,7 @@ mod tests {
             "voxlets: { edges: [0.1] }
 tags: { Wood: {}, Leaf: { use: both, split: 1, uv_weight: 2 }, Rock: { use: voxlets } }",
         );
-        // Each tree's leaves are a part of their own, but both use the same meshlets.
+        // The trees have separate leaf parts that share one set of meshlets.
         assert_eq!(layout.parts.len(), 4);
         let lod = |surface, uv_weight| ModelLod {
             surface,

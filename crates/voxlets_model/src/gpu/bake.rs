@@ -1,4 +1,4 @@
-//! Hands parts of a model to the voxel baker without leaving the GPU.
+//! Prepares a model part for voxel baking while its triangles and textures stay on the GPU.
 use super::*;
 use crate::{ModelConfig, Part};
 use glam::{UVec2, Vec4};
@@ -7,7 +7,7 @@ use voxlets_bake::{GpuBaker, GpuInput, GpuMaterial, GpuMesh, GpuScene, Texel};
 const HAS_COLOR: u32 = 1;
 const HAS_NORMAL: u32 = 2;
 const SMOOTH: u32 = 4;
-/// Pixels on each side of the square that one workgroup converts.
+/// Width and height of a workgroup's tile in pixels.
 const TILE: u32 = 8;
 
 /// Matches `Params` in `texels.wesl`.
@@ -24,15 +24,15 @@ struct Params {
     pad: [u32; 3],
 }
 
-/// A material and the maps to read for it, before its texels have been written.
+/// Source maps and output settings for one material.
 struct Conversion {
     params: Params,
     maps: [w::TextureView; 2],
     material: GpuMaterial,
 }
 
-/// Returns the largest copy of a texture that fits, as its level and size. `features` are
-/// the device's.
+/// Returns the largest texture level whose width and height fit `limit` pixels.
+/// Pass the device features to check whether the texture supports filtering.
 fn fitting(view: &w::TextureView, limit: u32, features: w::Features) -> Result<(u32, UVec2)> {
     let texture = view.texture();
     let sample = w::TextureSampleType::Float { filterable: true };
@@ -58,14 +58,14 @@ fn fitting(view: &w::TextureView, limit: u32, features: w::Features) -> Result<(
 }
 
 impl Importer {
-    /// Prepares one part of a model for baking into voxels. Use a baker that shares this
-    /// importer's device. The result doesn't depend on `source` afterwards.
+    /// Prepares a part from `source` for voxel baking. Use a baker on this importer's
+    /// device and a part planned for this model. You can drop `source` afterwards.
     ///
-    /// Textures that are too large use one of their smaller copies. Those usually store 8
-    /// bits per channel, so rounding can move the edge of a cut-out slightly.
+    /// Textures larger than `voxlets.max_texture` pixels on either side use a smaller
+    /// texture level. Rounding in 8-bit channels can shift the edges of cut-outs slightly.
     ///
-    /// Returns an error if a texture has no copy small enough for the settings, or if
-    /// the part needs a larger buffer than the device allows.
+    /// Returns an error for missing or unsupported textures, textures with no level small
+    /// enough, or buffers that exceed device limits.
     pub fn scene(
         &self,
         baker: &GpuBaker,
@@ -76,7 +76,7 @@ impl Importer {
         let shared = &self.0;
         let contents = part.contents(&source.scene);
 
-        // Find a place for each material's texels.
+        // Reserve a contiguous range of texels for each material.
         let mut conversions = vec![];
         let mut total = 0;
         for &id in &contents.materials {
@@ -132,7 +132,7 @@ impl Importer {
 }
 
 impl Shared {
-    /// Works out how to convert a material, whose texels start at `base`.
+    /// Selects texture levels for one material. `base` counts texels from the buffer start.
     fn conversion(
         &self,
         material: &Material,
@@ -153,7 +153,7 @@ impl Shared {
             let Some(id) = texture else { continue };
             let view = textures.get(id).context("a material has no texture")?;
             let (level, own) = fitting(view, limit, self.device.features())?;
-            // The baker keeps both maps in one picture, so it takes the larger size.
+            // Combine the maps at the greater width and greater height independently.
             size = size.max(own);
             levels[k] = level;
             flags |= flag;
@@ -183,7 +183,7 @@ impl Shared {
         })
     }
 
-    /// Records writing a material's texels.
+    /// Records the conversion into the material's reserved texel range.
     fn convert(&self, encoder: &mut w::CommandEncoder, from: &Conversion, texels: &w::Buffer) {
         let params = self
             .device

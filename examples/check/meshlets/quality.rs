@@ -1,4 +1,4 @@
-//! Checks the settings that trade image quality for speed.
+//! Checks how global and per-camera quality settings affect models and far meshes.
 use super::{
     far::{Look, cell_size, settle, view},
     *,
@@ -6,11 +6,11 @@ use super::{
 use bevy_voxlets::{FarQuality, LodQuality, ViewQuality, VoxletFarGroup, VoxletFarMember};
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
-/// The width of the far mesh's cells.
+/// Far mesh cell width in world units.
 const PITCH: f32 = 0.05;
 
-/// A rock of each kind: one that changes to voxels, one of only triangles that can fade out, and
-/// one that a far mesh draws.
+/// Three rocks exercise the switch to voxels, the fade of a triangle-only model
+/// and the switch to a far mesh.
 struct Rocks {
     both: Entity,
     solid: Entity,
@@ -79,7 +79,7 @@ fn spawn(check: &mut Check, assets: &[Handle<VoxletModelAsset>; 3]) -> Rocks {
     }
 }
 
-/// Returns roughly the box around a rock.
+/// Estimates the rock's lower and upper corners in world space.
 fn bounds(check: &Check, rock: Entity) -> (Vec3, Vec3) {
     let place = check.app.world().get::<Transform>(rock).unwrap();
     let reach = 0.5 * place.scale;
@@ -95,8 +95,8 @@ fn set(check: &mut Check, view: ViewQuality) {
     check.app.world_mut().resource_mut::<LodQuality>().view = view;
 }
 
-/// Makes sure that a value for every camera, the same value for only this one, and another way
-/// to ask for the same all give the same image. `change` does the latter and `undo` reverts it.
+/// Compares the same quality change applied globally, to one camera and through
+/// `change`. All three images must match, and `undo` must restore the original.
 fn same(
     check: &mut Check,
     shot: &Shot,
@@ -146,7 +146,7 @@ fn same(
     Ok(())
 }
 
-/// Each value for a camera does the same as its counterpart for a model, a group or a bake.
+/// Compares camera settings with equivalent changes to models, groups or bake settings.
 fn counterparts(
     check: &mut Check,
     shot: &Shot,
@@ -205,7 +205,7 @@ fn counterparts(
     let undo = |world: &mut World| scale(world, 1.);
     same(check, shot, "triangle error", own, change, undo)?;
 
-    // The rest needs voxels to look at.
+    // Force voxels while comparing voxel size and shadow detail.
     voxels(check.app.world_mut(), VoxletHandoffMode::Voxels);
     let own = ViewQuality {
         voxel_size: 6.,
@@ -234,7 +234,7 @@ fn counterparts(
     same(check, shot, "shadows", own, change, undo)?;
     voxels(check.app.world_mut(), VoxletHandoffMode::Auto);
 
-    // The far mesh hasn't started to take over, and is about halfway with twice the size.
+    // Doubling the threshold should move the far mesh from invisible to halfway visible.
     let start = cell_size(shot, bounds(check, rocks.far)) / HIGH.far_switch / 2.;
     let scale = |world: &mut World, scale: f32| {
         let mut group = world.get_mut::<VoxletFarGroup>(rocks.group).unwrap();
@@ -254,15 +254,15 @@ fn counterparts(
     Ok(())
 }
 
-/// Each camera uses its own quality, whatever another one has.
+/// Changing one camera's quality must leave the other camera's image unchanged.
 fn cameras(check: &mut Check, shot: &Shot) -> Result<()> {
     let high = image(check, shot)?;
     set(check, ViewQuality::LOW);
     let low = image(check, shot)?;
     set(check, ViewQuality::HIGH);
 
-    // The image comes from the camera that draws last. The second one stands still, so it has
-    // another motion.
+    // Capture the camera that draws last. Keep the second camera still so its motion
+    // vectors distinguish the two images.
     let world = check.app.world_mut();
     let second = world.entity_mut(check.camera).clone_and_spawn();
     let surface = |image: &Pixels| -> Vec<_> {
@@ -303,7 +303,8 @@ fn cameras(check: &mut Check, shot: &Shot) -> Result<()> {
     Ok(())
 }
 
-/// Only another cell size makes a far mesh again, and the old one stays until then.
+/// Checks when a quality change rebuilds the far mesh and whether the old mesh
+/// stays visible while its replacement is baking.
 fn remade(check: &mut Check, shot: &Shot, rocks: &Rocks) -> Result<()> {
     let far = |check: &mut Check, pitch_scale| {
         let mut quality = check.app.world_mut().resource_mut::<LodQuality>();
@@ -331,7 +332,7 @@ fn remade(check: &mut Check, shot: &Shot, rocks: &Rocks) -> Result<()> {
     }
     ensure!(view(check, shot)? == fine, "the mesh was made again");
 
-    // Going back at once keeps the mesh, which is still the right one.
+    // Restoring the original cell width should cancel the pending replacement.
     far(check, 1.7);
     check.app.update();
     check.app.update();
@@ -377,8 +378,8 @@ fn remade(check: &mut Check, shot: &Shot, rocks: &Rocks) -> Result<()> {
         "{a:?} {b:?}"
     );
 
-    // A whole preset also changes when meshes take over. This one has just finished doing so in
-    // high quality, and has long done so in the others.
+    // Presets also change the switch distance. Keep the group far enough away
+    // for every preset to draw only the far mesh.
     let size = cell_size(shot, bounds(check, rocks.far));
     let scale = |check: &mut Check, scale| {
         let world = check.app.world_mut();
@@ -406,7 +407,7 @@ fn remade(check: &mut Check, shot: &Shot, rocks: &Rocks) -> Result<()> {
     let stats = check.stats();
     ensure!(stats.far_ready == 0 && stats.far_draws == 0, "{stats:?}");
 
-    // Neither does it if the new cells can't work.
+    // Invalid or impractically small cells should restore individual voxel draws.
     settle(check)?;
     for pitch_scale in [0., f32::NAN, 0.01] {
         far(check, 1.);

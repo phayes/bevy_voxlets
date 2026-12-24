@@ -1,5 +1,5 @@
-// The renderer binds only the mesh, the finished material texture and
-// uniforms. The field and bake scratch bindings can be released.
+// Drawing needs only the far mesh, its material texture and uniforms.
+// The source voxels and temporary bake buffers can be released after baking.
 import package::proxy_common::{Grid,axis,index_of,chart_coord,fitted_alpha,tangents,lattice,patch_uv};
 import package::proxy_sampling::{params,eye_ray,sample_seed,threshold};
 import package::proxy_sampling::visible_normal;
@@ -32,8 +32,8 @@ struct Vertex {
     return Vertex(params.clip_from_field*(g.world*point),vec2f(offset+st),vec2u(base,select(1u,4u,full)),seed);
 }
 @fragment fn display(in:Vertex,@builtin(front_facing) front:bool,@builtin(sample_index) lane:u32)->@location(0) vec4f{
-    // The near face owns the whole fitted interval. Handedness follows
-    // the transform, including reflected projection frames.
+    // Draw only the nearer face because its coverage already includes the whole interval.
+    // Account for reflections in both the model transform and the projection.
     if front!=((params.sampling.z==0u)==(g.reserved.x>0.)) {discard;}
     let px=floor(in.pos.xy)+0.5;
     if !volume_pixel(px,g.fade,params.sampling.x){discard;}

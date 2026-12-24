@@ -1,18 +1,17 @@
-//! Settings that trade image quality for speed.
+//! Choose how much detail to draw in combined models and their shadows.
 use bevy::{
     prelude::{Component, Resource},
     render::{RenderApp, extract_component::ExtractComponent},
 };
 
-/// The least that some sizes can be, in pixels. It stands for zero, so that they can be used as
-/// divisors.
+/// Use a tiny positive value for settings that would otherwise divide by zero.
 const LEAST: f32 = 1e-6;
 
-/// How much detail to draw of every [`VoxletModel`](super::VoxletModel), for all cameras.
+/// Default quality for all cameras drawing [`VoxletModel`](super::VoxletModel) assets.
 ///
-/// Start with [`Self::HIGH`], [`Self::MEDIUM`] or [`Self::LOW`], and change single values if
-/// needed. It works with any `.voxmodel` file and can change while the app runs. A plain
-/// [`Voxlet`](crate::Voxlet) doesn't use it.
+/// Start with [`Self::HIGH`], [`Self::MEDIUM`] or [`Self::LOW`] and adjust individual
+/// settings at runtime. The same `.voxmodel` files work at every quality. Plain
+/// [`Voxlet`](crate::Voxlet) entities ignore these settings.
 ///
 /// ```
 /// use bevy_voxlets::{LodQuality, ViewQuality};
@@ -24,73 +23,71 @@ const LEAST: f32 = 1e-6;
 /// ```
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct LodQuality {
-    /// Detail for every camera without a [`ViewQuality`] of its own. A change shows in the
-    /// next frame.
+    /// Applies next frame to cameras without their own [`ViewQuality`].
     pub view: ViewQuality,
-    /// Detail of the meshes for every [`VoxletFarGroup`](super::VoxletFarGroup), which all
-    /// cameras share. After a change they are made again in the background. The old ones stay
-    /// until then, and longer while there isn't enough memory for finer ones.
+    /// All cameras share the mesh for each [`VoxletFarGroup`](super::VoxletFarGroup).
+    /// Changing this setting rebuilds those meshes in the background. Old meshes stay
+    /// visible until replacements are ready, which can take longer if memory runs low.
     pub far: FarQuality,
 }
 
-/// How much detail one camera and its shadows draw. Sizes are in pixels on screen.
+/// Detail for one camera and its shadows. Sizes are in screen pixels.
 ///
-/// Set it for every camera in [`LodQuality::view`], or add it to a camera that should differ,
-/// such as one for a small map. Values that aren't finite count as those of [`Self::HIGH`],
-/// and negative ones as zero. Zero does nothing for a model, group or tag whose own multiplier
-/// is infinite.
+/// Set [`LodQuality::view`] for all cameras or add this component to override one camera,
+/// such as a minimap. Nonfinite values use the corresponding [`Self::HIGH`] setting.
+/// Negative finite values act like zero. Zero can't cancel an infinite multiplier on
+/// a model, group or tag.
 #[derive(Component, ExtractComponent, Clone, Copy, Debug, PartialEq)]
 #[extract_app(RenderApp)]
 pub struct ViewQuality {
-    /// How large the finest voxel of a part looks when the part is halfway through changing
-    /// from meshlets to voxels. Larger values change sooner. Zero keeps the meshlets.
+    /// Width in pixels of the finest voxel halfway through the switch from meshlets
+    /// to voxels. Raise this to switch sooner. Zero keeps meshlets on parts with both.
     ///
-    /// The `switch` setting of each tag in the bake settings multiplies this.
+    /// Each tag's `switch` multiplies this width.
     pub voxel_switch: f32,
-    /// How large a cell of a far mesh looks when the mesh is halfway through taking over from
-    /// the voxels. Larger values change sooner. Zero keeps the voxels.
+    /// Cell width in pixels halfway through the switch from voxels to a far mesh.
+    /// Raise this to switch sooner. Zero keeps the voxels.
     pub far_switch: f32,
-    /// How far simpler triangles may be from the original surface. Larger values draw fewer
-    /// triangles. Zero keeps every detail, and then nothing fades out.
+    /// Allowed distance in pixels between simplified triangles and the original surface.
+    /// Raise this to draw fewer triangles. Zero keeps full detail and disables size-based fading.
     pub triangle_error: f32,
-    /// The largest voxel to draw. Smaller values draw finer voxels, as far as a model has
-    /// them.
+    /// Target maximum voxel width in pixels. Lower values favour finer voxels, down
+    /// to the smallest size baked into the model.
     pub voxel_size: f32,
-    /// How wide something drawn only as triangles looks when half of it has faded out for
-    /// being too small. Zero keeps it at any distance.
+    /// Width in pixels at which a triangle-only placement is halfway faded out.
+    /// Zero keeps it at any distance.
     ///
-    /// The `fade_out` setting of each tag in the bake settings multiplies this.
+    /// Each tag's `fade_out` multiplies this width.
     pub fade_out: f32,
-    /// Multiplies `triangle_error` and `voxel_size` for shadows, where they count in pixels of
-    /// the shadow map. Larger values are faster, and 1 allows as many pixels as in the camera's
-    /// view. [`VoxletSettings::shadow_lod_bias`](crate::VoxletSettings::shadow_lod_bias) comes
-    /// on top of this.
+    /// Multiplies `triangle_error` and `voxel_size` in shadow map pixels. Use 1 for the
+    /// camera's pixel limits or raise it to simplify shadows further.
+    /// [`VoxletSettings::shadow_lod_bias`](crate::VoxletSettings::shadow_lod_bias) also applies.
     pub shadow_scale: f32,
 }
 
-/// How much detail the meshes for every [`VoxletFarGroup`](super::VoxletFarGroup) have.
+/// Shared mesh detail for all [`VoxletFarGroup`](super::VoxletFarGroup) entities.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FarQuality {
-    /// Multiplies the `pitch` of every group. Larger cells need less memory and draw faster,
-    /// but look softer. It must be more than zero, or no group can have a mesh.
+    /// Multiplies each group's cell width (`pitch`). Use a positive, finite value to
+    /// enable far meshes. Larger cells save memory and draw faster but look softer.
     ///
-    /// Larger cells alone also make the meshes take over further away. Raise
-    /// [`ViewQuality::far_switch`] as well to keep that distance.
+    /// Larger cells move the switch farther away. Increase [`ViewQuality::far_switch`]
+    /// by the same factor to keep the switch distance.
     pub pitch_scale: f32,
 }
 
 impl LodQuality {
-    /// The most detail of the three. This is the default.
+    /// Default preset with the most detail and the original far mesh cell width.
     pub const HIGH: Self = Self {
         view: ViewQuality::HIGH,
         far: FarQuality { pitch_scale: 1. },
     };
-    /// Between the other two.
+    /// Switches sooner and makes far mesh cells 1.5 times as wide.
     pub const MEDIUM: Self = Self {
         view: ViewQuality::MEDIUM,
         far: FarQuality { pitch_scale: 1.5 },
     };
-    /// The fastest of the three.
+    /// Switches earliest and doubles the far mesh cell width.
     pub const LOW: Self = Self {
         view: ViewQuality::LOW,
         far: FarQuality { pitch_scale: 2. },
@@ -104,7 +101,7 @@ impl Default for LodQuality {
 }
 
 impl ViewQuality {
-    /// The most detail of the three. This is the default.
+    /// Default view with the finest detail of the three presets.
     pub const HIGH: Self = Self {
         voxel_switch: 1.,
         far_switch: 1.75,
@@ -113,7 +110,7 @@ impl ViewQuality {
         fade_out: 1.,
         shadow_scale: 1.,
     };
-    /// Between the other two.
+    /// Switches to voxels sooner and doubles the shadow pixel limits relative to the view.
     pub const MEDIUM: Self = Self {
         voxel_switch: 1.5,
         far_switch: 3.5,
@@ -122,7 +119,7 @@ impl ViewQuality {
         fade_out: 1.5,
         shadow_scale: 2.,
     };
-    /// The fastest of the three.
+    /// Favours speed with larger voxels, fewer triangles and simpler shadows.
     pub const LOW: Self = Self {
         voxel_switch: 2.,
         far_switch: 5.,
@@ -132,7 +129,7 @@ impl ViewQuality {
         shadow_scale: 3.,
     };
 
-    /// Replaces values that can't be used.
+    /// Clamps finite values to their minimum and replaces nonfinite values with defaults.
     pub(super) fn checked(self) -> Self {
         let high = Self::HIGH;
         let check = |own: f32, high: f32, least| {

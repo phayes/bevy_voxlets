@@ -1,4 +1,4 @@
-// Draws the meshlets that `pick.wesl` chose. One instance per meshlet.
+// Draw one instance for each meshlet selected by `pick.wesl`.
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX, corner_vertex, triangle_vertices};
 import pecania::meshlets::layout::Meshlet;
 import package::drawing::{Batch, COLOR_MAP, NORMAL_MAP, Object, PAINTED, Placed, TWO_SIDED};
@@ -15,7 +15,7 @@ import package::surface::{MESHLET_PAINT, gbuffer, painted, screen};
 @group(1) @binding(1) var<storage, read> meshlets: array<Meshlet>;
 @group(1) @binding(2) var<storage, read> lists: array<u32>;
 @group(1) @binding(3) var<storage, read> triangles: array<u32>;
-// Twelve values each: position, texture position, normal, then tangent.
+// Twelve floats per vertex in order. Position uses three, UV two, normal three and tangent four.
 @group(1) @binding(4) var<storage, read> vertices: array<f32>;
 @group(1) @binding(5) var colors: texture_2d<f32>;
 @group(1) @binding(6) var normals: texture_2d<f32>;
@@ -34,12 +34,12 @@ struct Corner {
     @location(5) @interpolate(flat) tag: u32,
 }
 
-// A corner of the mesh and where it belongs.
+// Placement, vertex index and meshlet index for one triangle corner.
 struct Source { own: Placed, vertex: u32, meshlet: u32 }
 
 fn source(instance: u32, corner: u32) -> Source {
     let own = visible[batch.first_visible + instance];
-    // Swap two corners where a mirror turned the triangle round.
+    // Swap the last two corners to restore front faces after a reflection.
     var k = corner;
     if placed[own.x].mirrored != 0u && k % 3u != 0u { k = 3u * (k / 3u) + 3u - k % 3u; }
     return Source(placed[own.x], corner_vertex(&lists, &triangles, meshlets[own.y], k), own.y);
@@ -48,16 +48,16 @@ fn source(instance: u32, corner: u32) -> Source {
 fn vec3_at(i: u32) -> vec3f { return vec3f(vertices[i], vertices[i + 1u], vertices[i + 2u]); }
 fn largest(v: vec3f) -> f32 { return max(abs(v.x), max(abs(v.y), abs(v.z))); }
 
-// Which way a triangle faces in its mesh. The length has no meaning.
+// Face normal in mesh coordinates. Only its direction matters.
 fn facing(meshlet: u32, triangle: u32) -> vec3f {
     var corners = 12u * triangle_vertices(&lists, &triangles, meshlets[meshlet], triangle);
-    // Saving a model can turn its triangles round, so always start with the same corner.
+    // Saving can rotate the corner order. Always start at the lowest vertex index.
     let first = min(corners.x, min(corners.y, corners.z));
     if corners.y == first { corners = corners.yzx; } else if corners.z == first { corners = corners.zxy; }
     let a = vec3_at(corners.x);
     let x = vec3_at(corners.y) - a;
     let y = vec3_at(corners.z) - a;
-    // The product of two very short sides would be too small for a float.
+    // Scale short edges before taking their cross product to avoid underflow.
     return cross(x / max(largest(x), 1e-37), y / max(largest(y), 1e-37));
 }
 
@@ -73,13 +73,13 @@ fn camera_corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) 
     let placement = placements[from_.own.placement];
     let inside = placement * position;
 
-    // The cofactors turn normals correctly even when the mesh is stretched. The sign keeps
-    // them facing out when it's mirrored.
+    // Cofactors keep normals perpendicular to stretched surfaces. Correct their sign
+    // for mirrored placements so they still point outwards.
     let m = object.world * placement;
     let sides = mat3x3f(cross(m[1].xyz, m[2].xyz), cross(m[2].xyz, m[0].xyz), cross(m[0].xyz, m[1].xyz));
     let mirror = select(1., -1., dot(m[0].xyz, sides[0]) < 0.);
     var own = vec3_at(at + 5u);
-    // Meshes without normals have flat triangles.
+    // Use the face normal for flat shading when a vertex has no normal.
     if dot(own, own) <= 1e-20 { own = facing(from_.meshlet, corner / 3u); }
     let normal = normalize(mirror * (sides * own));
     let along = (m * vec4f(vec3_at(at + 8u), 0.)).xyz;
@@ -111,7 +111,7 @@ fn shadow_corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) 
     return shadow(instance, corner);
 }
 
-// The same, for GPUs that always cut triangles at the near plane. Use `shadow_depth` with it.
+// Pair this with `shadow_depth` on GPUs that always clip triangles at the near plane.
 @vertex
 fn shadow_corner_clamped(@builtin(instance_index) instance: u32, @builtin(vertex_index) corner: u32) -> Shadow {
     var out = shadow(instance, corner);
@@ -136,14 +136,14 @@ fn camera_color(uv: vec2f) -> vec4f {
     return select(batch.color, batch.color * own, (batch.flags & COLOR_MAP) != 0u);
 }
 
-// Whether some copies leave pixels to voxels.
+// Enable when placements give pixels to voxels or fade out.
 @id(1) override FADES: bool = false;
 
 fn relinquished(clip: vec4f, tag: u32, phase: u32) -> bool {
     return FADES && volume_pixel(clip.xy, tag, phase);
 }
 
-// For solid surfaces, where the GPU can skip hidden pixels early.
+// Solid surfaces allow an early depth check to skip hidden pixels.
 @fragment
 fn camera(in: Corner, @builtin(front_facing) front: bool) -> Output {
     let mapped = textureSampleBias(normals, around, in.uv, batch.sharpness).xyz * 2. - 1.;
@@ -159,7 +159,7 @@ fn camera_holes(in: Corner, @builtin(front_facing) front: bool) -> Output {
 }
 
 fn surface(in: Corner, front: bool, color: vec4f, mapped: vec3f) -> Output {
-    // Like Bevy, use the tangent and normal as they were interpolated.
+    // Match Bevy by applying the normal map before normalizing the interpolated vectors.
     var n = in.normal;
     if (batch.flags & NORMAL_MAP) != 0u {
         let across = in.tangent.w * cross(in.normal, in.tangent.xyz);
@@ -167,7 +167,7 @@ fn surface(in: Corner, front: bool, color: vec4f, mapped: vec3f) -> Output {
     }
     let side = select(1., -1., !front && (batch.flags & TWO_SIDED) != 0u);
     n = side * normalize(n);
-    // Effects such as ambient occlusion use the surface without its small bumps.
+    // Ambient occlusion uses the original surface normal without normal map detail.
     let plain = side * normalize(in.normal);
     let motion = screen(view.stable * vec4f(in.world, 1.)) - screen(previous.stable * vec4f(in.before, 1.));
     let shown = select(color.xyz, painted(color.xyz, MESHLET_PAINT), (batch.flags & PAINTED) != 0u);

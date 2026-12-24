@@ -1,27 +1,26 @@
-// Turns generated triangles into checked surfaces, one per material. Run `inspect`
-// first and read its report. Then run `keys` if the mesh has several materials, and
-// sort the triangles by key. For each surface, run `claim`, `find`, `keep` and `number`
-// to join equal vertices. Read the vertex count from the report, then run `emit_indices`
-// and `emit_vertices`.
+// Build one surface per material from generated triangles. Run `inspect` first and check
+// its report. For multiple materials, run `keys` and sort the triangles by material key.
+// On each surface run `claim`, `find`, `keep` and `number` in order to merge identical
+// vertices. Read the resulting vertex count before running `emit_indices` and `emit_vertices`.
 import package::sum::running_sum;
 
 struct Params {
     vertices: u32,
-    // The most triangles the buffers can hold.
+    // Triangle capacity of the input buffers.
     capacity: u32,
-    // Counted items per triangle. Zero means `capacity` is the exact count.
+    // Counter units per triangle. Zero uses `capacity` as the exact triangle count.
     unit: u32,
     materials: u32,
-    // The material of every triangle, unless PER_TRIANGLE is set.
+    // Shared material index unless PER_TRIANGLE is set.
     material: u32,
     flags: u32,
     // Threads in one row of the dispatch.
     width: u32,
     // The first triangle in this surface.
     first: u32,
-    // Threads with work to do. See each entry point for what they work on.
+    // Input count for this pass, in triangles, corners or blocks.
     count: u32,
-    // Places in the hash table.
+    // Number of hash table slots.
     places: u32,
 }
 const INDEXED: u32 = 1u;
@@ -30,7 +29,8 @@ const SORTED: u32 = 4u;
 const KEEP_UV: u32 = 8u;
 const KEEP_TANGENT: u32 = 16u;
 
-// Position and U, then V and normal, then tangent, as raw bits.
+// Raw float bits in three groups of four. Position and U come first, then V and normal,
+// then the tangent and its sign.
 struct Vertex { a: vec4u, b: vec4u, c: vec4u }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -39,9 +39,9 @@ struct Vertex { a: vec4u, b: vec4u, c: vec4u }
 @group(0) @binding(3) var<storage, read> materials: array<u32>;
 @group(0) @binding(4) var<storage, read> counter: array<u32>;
 
-// Problems found, as flags, then a count and the first bad triangle. The count is of
-// triangles after `inspect` and of joined vertices after `number`. From `inspect`, each
-// material then has a triangle count and the lower and upper corners of its bounds.
+// The report starts with error flags, a count and the first invalid triangle index.
+// `inspect` counts triangles and appends each material's triangle count and bounds.
+// `number` replaces the header count with the number of distinct vertices.
 @group(0) @binding(5) var<storage, read_write> report: array<atomic<u32>>;
 const OVERFLOW: u32 = 1u;
 const INCOMPLETE: u32 = 2u;
@@ -69,9 +69,9 @@ fn material(triangle: u32) -> u32 {
 }
 
 fn finite(v: vec4u) -> bool { return all((v & vec4u(0x7f800000u)) != vec4u(0x7f800000u)); }
-// Both zeros count as the same position.
+// Give positive and negative zero the same bits before comparing or hashing vertices.
 fn zeros(v: vec4u) -> vec4u { return select(v, vec4u(0u), v == vec4u(0x80000000u)); }
-// Maps the bits of a float to an integer with the same order.
+// Preserve float order so integer minimum and maximum give the correct bounds.
 fn ordered(v: vec3u) -> vec3u {
     return select(v ^ vec3u(0x80000000u), ~v, v >= vec3u(0x80000000u));
 }
@@ -127,14 +127,14 @@ fn keys(@builtin(global_invocation_id) id: vec3u) {
     if triangle < params.count { output[triangle] = material(triangle); }
 }
 
-// Triangle numbers sorted by material.
+// Original triangle indices in material order.
 @group(0) @binding(7) var<storage, read> order: array<u32>;
 
 fn triangle_at(at: u32) -> u32 {
     if (params.flags & SORTED) != 0u { return order[params.first + at]; }
     return params.first + at;
 }
-// Reads one corner, clearing whatever its material doesn't use.
+// Clear unused attributes so they cannot prevent identical corners from merging.
 fn clean(at: u32) -> Vertex {
     var v = vertices[corner(triangle_at(at / 3u), at % 3u)];
     if (params.flags & KEEP_UV) == 0u {
@@ -166,13 +166,13 @@ fn same(a: Vertex, b: Vertex) -> bool {
     return all(a.a == b.a) && all(a.b == b.b) && all(a.c == b.c);
 }
 
-// A hash table with one place for each different vertex. A place holds one more than
-// the first matching corner, or zero while it is empty. Start with all zeros.
+// Start with every slot zeroed. Each distinct vertex stores its first corner index
+// plus one so zero always means empty.
 @group(0) @binding(8) var<storage, read_write> table: array<atomic<u32>>;
-// The table is at most half full, so searches are short. This only stops a runaway.
+// Bound the search even if many vertices collide in the half-full table.
 const MOST_STEPS: u32 = 4096u;
 
-// For each corner, finds the place that belongs to its vertex and offers itself.
+// Record the lowest corner index for each distinct vertex.
 @compute @workgroup_size(64)
 fn claim(@builtin(global_invocation_id) id: vec3u) {
     let at = item(id);
@@ -187,7 +187,7 @@ fn claim(@builtin(global_invocation_id) id: vec3u) {
         let found = atomicLoad(&table[place]);
         if found == 0u {
             if atomicCompareExchangeWeak(&table[place], 0u, at + 1u).exchanged { return; }
-            // Another corner may have taken it first, so look again.
+            // Retry this slot in case another corner just claimed it.
             continue;
         }
         if same(own, clean(found - 1u)) {
@@ -212,7 +212,7 @@ fn find(@builtin(global_invocation_id) id: vec3u) {
     var place = hash(own) % params.places;
     for (var i = 0u; i < MOST_STEPS; i++) {
         let found = atomicLoad(&table[place]);
-        // Only a corner that `claim` reported has no place.
+        // A missing entry means `claim` already reported an error.
         if found == 0u { return; }
         if same(own, clean(found - 1u)) {
             firsts[at] = found - 1u;
@@ -222,15 +222,15 @@ fn find(@builtin(global_invocation_id) id: vec3u) {
     }
 }
 
-// Which of 32 corners come first, as bits, then how many come first in the words
-// before this one in its block. A block has 64 words.
+// Each bit marks the first occurrence of a vertex among 32 corners. `before` counts
+// set bits in earlier words of the same 64-word block.
 struct Kept { bits: u32, before: u32 }
 @group(0) @binding(10) var<storage, read_write> kept: array<Kept>;
-// How many corners come first in each block. After `number`, how many do before it.
+// Vertex count per block. After `number`, each entry holds the block's first vertex index.
 @group(0) @binding(12) var<storage, read_write> blocks: array<u32>;
 var<workgroup> counts: array<u32, 64>;
 
-// For each word of 32 corners, marks those that come first. `count` is of corners.
+// Mark first occurrences in groups of 32. Pass the total corner count in `count`.
 @compute @workgroup_size(64)
 fn keep(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
     let word = item(id);
@@ -249,21 +249,21 @@ fn keep(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     }
 }
 
-// Turns block counts into starting positions, in one workgroup. `count` is of blocks.
+// Run one workgroup with `count` set to the block count to compute vertex offsets.
 @compute @workgroup_size(256)
 fn number(@builtin(local_invocation_index) lane: u32) {
     let total = running_sum(&blocks, params.count, 1u, 0u, lane);
     if lane == 0u { atomicStore(&report[1], total); }
 }
 
-// The joined vertex that a first corner became. They keep the order of their corners.
+// Number distinct vertices in order of their first occurrence.
 fn vertex_of(first: u32) -> u32 {
     let word = kept[first / 32u];
     let below = word.bits & ((1u << (first % 32u)) - 1u);
     return blocks[first / 2048u] + word.before + countOneBits(below);
 }
 
-// For each triangle, writes its three joined vertices.
+// Write three indices per triangle into the merged vertex list.
 @compute @workgroup_size(64)
 fn emit_indices(@builtin(global_invocation_id) id: vec3u) {
     let at = item(id);
@@ -275,7 +275,7 @@ fn emit_indices(@builtin(global_invocation_id) id: vec3u) {
 
 @group(0) @binding(11) var<storage, read_write> output_vertices: array<Vertex>;
 
-// For each corner, writes its vertex if it comes first.
+// Only the first corner using a vertex writes its attributes.
 @compute @workgroup_size(64)
 fn emit_vertices(@builtin(global_invocation_id) id: vec3u) {
     let at = item(id);

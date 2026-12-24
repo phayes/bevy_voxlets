@@ -6,8 +6,7 @@ import package::proxy_bake::g;
 import package::proxy_common::{axis, index_of, lattice, tangents};
 import package::paint::vertices as points;
 
-// For each point of the lattice, zero if no face uses it and the number of its vertex plus 2
-// otherwise.
+// Each grid point holds zero if unused, one while claimed, then its vertex index plus two.
 @group(0) @binding(34) var<storage, read_write> slots: array<atomic<u32>>;
 // Eight words of the net's own report, then the number of vertices.
 @group(0) @binding(35) var<storage, read_write> report: array<atomic<u32>>;
@@ -22,11 +21,11 @@ import package::paint::vertices as points;
 const COLOR: u32 = 0u;
 const DIAGONAL: u32 = 3u;
 const CROSS: u32 = 6u;
-// How much of the corners the views saw.
+// Total visibility of the corners sharing this vertex.
 const SEEN: u32 = 9u;
 const MOMENTS: u32 = 10u;
 const TURNED: u32 = 13u;
-// How much material the views met.
+// Total weight of material samples at this vertex.
 const MASS: u32 = 16u;
 const POINT: u32 = 17u;
 const WORDS: u32 = 18u;
@@ -35,7 +34,7 @@ const SCALE: f32 = 65536.;
 const VALUES: u32 = 15u;
 const PACKED: u32 = 7u;
 
-// The lattice point at one corner of a face.
+// Map a face corner to its grid point.
 fn point_at(corner: u32) -> u32 {
     let face = faces[corner / 4u];
     let across = tangents((face.w >> 1u) & 3u);
@@ -58,8 +57,7 @@ fn add3(at: u32, value: vec3f) {
     add(at + 2u, value.z);
 }
 
-// Corners that were seen better count for more. Those that nothing saw say nothing about how
-// much they cover.
+// Weight coverage by visibility. An unseen corner contributes no evidence of a gap.
 @compute @workgroup_size(64)
 fn add_corners(@builtin(global_invocation_id) id: vec3u) {
     plane = planes[0];
@@ -82,7 +80,7 @@ fn add_corners(@builtin(global_invocation_id) id: vec3u) {
 fn sum(at: u32) -> f32 { return f32(atomicLoad(&sums[at])) / SCALE; }
 fn sum3(at: u32) -> vec3f { return vec3f(sum(at), sum(at + 1u), sum(at + 2u)); }
 
-// Turns a symmetric matrix the way the net is turned.
+// Transform the coverage or normal matrix from tile axes to world axes.
 fn turn(diagonal: vec3f, cross_: vec3f) -> mat3x3f {
     let r = mat3x3f(g.world[0].xyz, g.world[1].xyz, g.world[2].xyz);
     return r * matrix(diagonal, cross_) * transpose(r);
@@ -92,7 +90,7 @@ fn turn(diagonal: vec3f, cross_: vec3f) -> mat3x3f {
 fn finish(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= arrayLength(&positions) { return; }
     let at = WORDS * id.x;
-    // Turned like the net, but not moved.
+    // Apply the tile transform without its translation.
     let position = (g.world * vec4f(points[atomicLoad(&sums[at + POINT])].xyz, 0.)).xyz;
     let mass = sum(at + MASS);
     let seen = max(sum(at + SEEN), 1e-6);
@@ -108,7 +106,7 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
     );
     positions[id.x] = vec4f(position, 1.);
     for (var i = 0u; i < VALUES; i++) { values[VALUES * id.x + i] = all[i / 3u][i % 3u]; }
-    // A colour matters as much as it covers.
+    // Weight RGB by average coverage along the three axes only in the unpacked values.
     let weight = dot(all[1], vec3f(1. / 3.));
     for (var i = 0u; i < 3u; i++) { values[VALUES * id.x + i] = weight * color[i]; }
 

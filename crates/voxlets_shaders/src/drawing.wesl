@@ -1,18 +1,18 @@
-// Tables shared by the shaders that choose and draw meshlets.
+// Shared layouts for selecting meshlets and drawing them in camera and shadow views.
 import pecania::meshlets::cull::MeshletView;
 
 const TWO_SIDED: u32 = 1u;
 const COLOR_MAP: u32 = 2u;
 const NORMAL_MAP: u32 = 4u;
-// Leave meshlets that other things hide for later.
+// Defer meshlets hidden behind other surfaces.
 const SKIP_HIDDEN: u32 = 8u;
-// The camera's depth already shows this frame when the batch starts.
+// The camera depth buffer already contains this frame's depths.
 const NEW_DEPTH: u32 = 16u;
-// Show what draws each surface instead of its own colour.
+// Tint surfaces to identify meshlets, voxels and far meshes.
 const PAINTED: u32 = 32u;
 
-// One mesh in one view, drawn with one call. The CPU gives it a range in each list that is
-// long enough for everything it could pick.
+// One draw call for one mesh in one view. Each list reserves enough space for the
+// largest possible selection.
 struct Batch {
     // The material's linear colour and opacity.
     color: vec4f,
@@ -23,7 +23,7 @@ struct Batch {
     high: vec3f,
     first_placed: u32,
     most_placed: u32,
-    // The most groups that any of its placements tests, starting with the largest errors.
+    // Maximum groups to test per placement, largest errors first.
     tests: u32,
     first_found: u32,
     most_found: u32,
@@ -31,28 +31,28 @@ struct Batch {
     most_visible: u32,
     // This batch's row in `counts` and `steps`.
     row: u32,
-    // Batches that run together. Only the first one's value is used.
+    // Number of batches to run together. Read only from the first batch.
     together: u32,
     cutoff: f32,
     normal_scale: f32,
     flags: u32,
     // Corners to draw for every meshlet.
     corners: u32,
-    // The two words of the G-buffer that are the same for every surface. Metal can write
-    // wrong values when these are constants in the shader.
+    // Two shared surface words for the G-buffer. Keep these in the uniform because
+    // Metal can write incorrect values when they are shader constants.
     surface: vec2u,
-    // Added to the texture level that a camera would choose. Negative is sharper.
+    // Camera texture level bias. Negative values sharpen the image.
     sharpness: f32,
-    // The frame's pattern of samples in the camera. Shadows use zero.
+    // Camera sampling pattern for this frame. Shadows use zero.
     phase: u32,
-    // The view.
+    // Projection from view space to clip space.
     clip_from_view: mat4x4f,
     // The image's size in pixels.
     image: vec2f,
     near: f32,
-    // Keep what is between a light and its near plane, because it still casts a shadow.
+    // In shadow views, keep casters between the light and its near plane.
     shadow: u32,
-    // How wide the mesh looks, in its own units.
+    // Mesh width in local units.
     width: f32,
     pad0: u32,
     pad1: u32,
@@ -62,21 +62,20 @@ struct Batch {
 // An object in a view.
 struct Pair {
     view_from_object: mat4x4f,
-    // From the object to the image in the last frame.
+    // Transform from object space to the previous frame's clip space.
     last_clip_from_object: mat4x4f,
     // The largest error to accept, in pixels.
     threshold: f32,
     object: u32,
     seed: u32,
-    // The object's first row among the shares.
+    // First row of this object's pixel shares.
     first_share: u32,
     gauge: Gauge,
 }
 
-// Measures how large placements look to the camera, in this view and in its shadow maps.
+// Camera and shadow views use the same camera scale to estimate placement size.
 struct Gauge {
-    // Where the camera is, in the object's space. The last number is zero if its rays are
-    // parallel.
+    // Camera position in object space. A zero w indicates parallel rays.
     eye: vec4f,
     // Pixels per unit, at a distance of one for a perspective camera.
     scale: f32,
@@ -85,14 +84,13 @@ struct Gauge {
     pad2: f32,
 }
 
-// Placements next to each other in the list, all in one part of an object and one view.
+// Consecutive placements of one object part in one view.
 struct Item {
     pair: u32,
     first: u32,
     count: u32,
     share: u32,
-    // How wide a placement looks to the camera, in pixels, when half of it has faded out. Zero
-    // if none of these has started to fade.
+    // Screen width in pixels at half fade. Zero if no placement in this range has begun fading.
     fade_out: f32,
     // Rows of `order` to test for each placement.
     first_group: u32,
@@ -108,12 +106,11 @@ struct Placed {
     last_clip_from_mesh: mat4x4f,
     object: u32,
     placement: u32,
-    // Triangles appear to turn the other way.
+    // A reflection reverses the order of triangle corners on screen.
     mirrored: u32,
-    // The share of its pixels to leave out, for voxels or because it is fading out, and the
-    // pattern to use, for `volume_pixel`.
+    // Fraction and pattern of pixels that `volume_pixel` skips during a switch or fade.
     tag: u32,
-    // The same as in its `Item`.
+    // Group range and vertex offset copied from the source Item.
     first_group: u32,
     groups: u32,
     first_vertex: u32,

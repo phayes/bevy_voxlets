@@ -1,4 +1,4 @@
-//! Builds meshlets with levels of detail, and limits how far they may be simplified.
+//! Build meshlets at several levels of detail and limit how much surface area they can lose.
 use super::*;
 use crate::{MeshletSettings, ModelLayout, ModelLod};
 use pecania::workgroup::{
@@ -37,7 +37,7 @@ impl Pipelines {
     }
 }
 
-/// A surface's vertices as Pecania reads them.
+/// Vertex data split into position and attribute buffers for Pecania.
 struct Prepared {
     positions: w::Buffer,
     attributes: w::Buffer,
@@ -107,7 +107,7 @@ impl Shared {
         lods.collect()
     }
 
-    /// Records separating positions from the values that simplification protects.
+    /// Separates positions from normals and texture coordinates before simplification.
     fn split(&self, encoder: &mut w::CommandEncoder, surface: &GpuSurface) -> Result<Prepared> {
         let count = surface.vertex_count;
         let positions = self.output(u64::from(count) * 16)?;
@@ -130,7 +130,7 @@ impl Shared {
         })
     }
 
-    /// Records finding the vertices where surfaces touch.
+    /// Locks shared vertices so simplification cannot open gaps between surfaces.
     fn lock(
         &self,
         encoder: &mut w::CommandEncoder,
@@ -138,7 +138,7 @@ impl Shared {
         surfaces: &[usize],
         prepared: &mut [Option<Prepared>],
     ) -> Result<()> {
-        // Match the positions of all of them together.
+        // Compare positions across all surfaces in this set.
         let counts = surfaces.iter().map(|&s| source.surfaces[s].vertex_count);
         let total = counts
             .clone()
@@ -181,7 +181,7 @@ impl Shared {
         ];
         self.dispatch(encoder, &self.lod.join, &params, total, &entries);
 
-        // Find the surfaces at each position, then lock the positions with several.
+        // All surfaces must claim their positions before we lock positions with multiple owners.
         let owners = self.output(u64::from(total) * 8)?;
         let places = (4, places.as_entire_binding());
         let owners = (5, owners.as_entire_binding());
@@ -209,7 +209,7 @@ fn label(source: &GpuSource, surface: usize) -> String {
     )
 }
 
-/// Checks everything about the tables that drawing relies on.
+/// Checks the hierarchy, areas, bounds and group order required for drawing.
 pub(super) fn validate(hierarchy: &MeshletHierarchy) -> Result<()> {
     if let Err(fault) = hierarchy.validate() {
         bail!("the meshlet tables are damaged: {fault:?}");
@@ -242,13 +242,9 @@ pub(super) fn validate(hierarchy: &MeshletHierarchy) -> Result<()> {
     Ok(())
 }
 
-/// Returns the groups to draw with, so that simpler triangles never keep less than
-/// `keep_area` of the surface. The tables must have passed [`validate`].
-///
-/// Pecania draws a meshlet if its source's error is acceptable and its own group's isn't.
-/// A group that may not be replaced gets the error of a group without a replacement. So
-/// does every coarser group that would have used its replacement, or those would be drawn
-/// over it.
+/// Prevents replacements that retain less than `keep_area` of the surface.
+/// The tables must have passed [`validate`]. Mark blocked groups with maximum error,
+/// then block every coarser group that depends on them to avoid drawing both versions.
 pub(super) fn limited(hierarchy: &MeshletHierarchy, keep_area: f32) -> Vec<MeshletGroup> {
     let mut groups = hierarchy.groups.clone();
     for i in 0..groups.len() {
@@ -265,23 +261,26 @@ pub(super) fn limited(hierarchy: &MeshletHierarchy, keep_area: f32) -> Vec<Meshl
     groups
 }
 
-/// The tables for choosing which meshlets of one mesh to draw, before they go to the GPU as
-/// [`GpuTables`](super::GpuTables).
+/// CPU tables for choosing which meshlets to draw for one mesh.
 #[derive(Clone, Debug)]
 pub struct MeshletTables {
-    /// The groups to use instead of the hierarchy's own.
+    /// Use these groups in place of the original hierarchy's groups to enforce `keep_area`.
     pub groups: Vec<MeshletGroup>,
-    /// The number of each group, starting with the one with the largest error.
+    /// Group indices in decreasing order of simplification error.
     pub order: Vec<u32>,
     pub limits: MeshletLimits,
 }
 
 impl MeshletTables {
-    /// Makes the tables for any mesh with levels of detail. Its triangles can become simpler
-    /// as long as they keep at least `keep_area` of the surface, from 0 to 1.
+    /// Set `keep_area` to the minimum fraction of surface area to retain, from 0 to 1.
+    /// For example, 0.8 rules out simplifications that lose more than 20% of the area.
     ///
-    /// Returns an error if the hierarchy is damaged.
+    /// Returns an error if the hierarchy is damaged or `keep_area` is out of range.
     pub fn new(hierarchy: &MeshletHierarchy, keep_area: f32) -> Result<Self> {
+        ensure!(
+            (0. ..=1.).contains(&keep_area),
+            "keep_area must be 0 to 1, not {keep_area}"
+        );
         validate(hierarchy)?;
         Ok(Self::from_valid(hierarchy, keep_area))
     }
@@ -298,21 +297,19 @@ impl MeshletTables {
     }
 }
 
-/// Tells how many meshlets a view could pick, so that lists can be made long enough before
-/// the GPU picks any.
+/// Upper bounds for sizing a view's draw lists before the GPU selects meshlets.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshletLimits {
     /// The error of each group, largest first.
     groups: Vec<f32>,
-    /// For each meshlet, the error of simplifying it, smallest first.
+    /// Errors after one more simplification per meshlet, sorted smallest first.
     own: Vec<f32>,
-    /// For each meshlet, the error it already has, smallest first.
+    /// Current meshlet errors, sorted smallest first.
     source: Vec<f32>,
-    /// Encloses every group, as a center and a radius.
+    /// Bounding sphere of all groups, with centre in xyz and radius in w.
     pub sphere: glam::Vec4,
-    /// How large the mesh looks: the side of a square that covers about as much of an image
-    /// as the mesh does, on average over every direction. A long thin twig is much smaller
-    /// than its sphere.
+    /// Estimated width in mesh units, equal to the square root of a quarter of the original
+    /// surface area. A thin twig can have a much smaller width than its bounding diameter.
     pub width: f32,
 }
 
@@ -332,7 +329,7 @@ impl MeshletLimits {
             hierarchy.nodes.first().map_or([0.; 4], |n| n.sphere).into(),
         );
 
-        // From a random direction, a closed convex shape covers a quarter of its surface.
+        // A closed convex shape projects to a quarter of its surface area on average.
         let original = hierarchy.meshlets.iter().zip(&hierarchy.bounds);
         let original = original.filter(|(m, _)| m.source == u32::MAX);
         let area: f64 = original.map(|(_, b)| f64::from(b.area)).sum();
@@ -340,10 +337,10 @@ impl MeshletLimits {
         (limits, order)
     }
 
-    /// Makes limits from the error of each group, and for each meshlet the errors of the
-    /// group that simplifies it and the group it came from. Use zero for an original
-    /// meshlet's source, and `f32::MAX` for a group that nothing simplifies. `sphere`
-    /// encloses the mesh, with its center first and its radius last. The width is zero.
+    /// Pass one error per group and one `[group_error, source_error]` pair per meshlet.
+    /// Use `f32::MAX` for a group with no simpler replacement and zero for the source
+    /// error of an original meshlet. Supply the bounding sphere as `[x, y, z, radius]`.
+    /// This constructor sets [`Self::width`] to zero.
     pub fn from_errors(
         mut groups: Vec<f32>,
         meshlets: impl IntoIterator<Item = [f32; 2]>,
@@ -369,11 +366,11 @@ impl MeshletLimits {
         self.groups.partition_point(|&e| e > error) as u32
     }
 
-    /// Returns the most meshlets that one placement can pick. `near` and `far` are the
-    /// largest errors that are acceptable at the nearest and farthest points of the mesh.
+    /// Upper bound on the meshlets drawn for one placement. Pass the maximum acceptable
+    /// errors at its nearest and farthest points, with `near <= far`.
     pub fn meshlets(&self, near: f32, far: f32) -> u32 {
-        // Leave out meshlets that are too detailed everywhere or too simple everywhere.
-        // None are both, because a meshlet's own error is less than its group's.
+        // Exclude meshlets that are too detailed even up close or too coarse even at the
+        // far end. These sets are disjoint because source error cannot exceed group error.
         let detailed = self.own.partition_point(|&e| e <= near);
         let simple = self.source.len() - self.source.partition_point(|&e| e <= far);
         self.own.len().saturating_sub(detailed + simple) as u32
@@ -385,8 +382,7 @@ mod tests {
     use super::*;
     use pecania::workgroup::{Meshlet, MeshletGroupStatus};
 
-    /// Builds tables by hand: each group gives its error, share of area left and the
-    /// sources of its meshlets.
+    /// Each tuple gives a group's error, remaining area fraction and source group indices.
     fn tables(groups: &[(f32, f32, &[u32])]) -> MeshletHierarchy {
         let mut tables = MeshletHierarchy::default();
         for (g, &(error, area_left, sources)) in groups.iter().enumerate() {
@@ -454,8 +450,8 @@ mod tests {
         assert_eq!(drawn(&tables, &held, 2.5), [0, 1, 4]);
         assert_eq!(drawn(&tables, &held, 9.), [0, 1, 4]);
 
-        // At one distance the limits are exact. Over a range they cover everything that any
-        // distance in it could pick.
+        // At one distance the count is exact. Across a range it must cover the union of
+        // all meshlets selected at those distances.
         for groups in [free, held] {
             let (limits, order) = MeshletLimits::new(&tables, &groups);
             let errors = [0., 0.5, 1., 1.5, 2., 2.5, 3., 9.];

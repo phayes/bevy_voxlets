@@ -2,7 +2,7 @@ use std::{env, fs, path::PathBuf};
 use wesl::{Compiler, mangler::EscapeMangler, resolver::StandardResolver};
 use workgroup::config::WorkgroupConfig;
 
-/// Threads per workgroup in the sorting shader. Each group of 32 needs 16 words to share.
+/// Threads per sorting workgroup. Reserve 16 shared atomic words for every 32 threads.
 const SORT_THREADS: u32 = 256;
 
 fn main() {
@@ -82,7 +82,7 @@ fn main() {
         fs::write(out.join(format!("{name}.wgsl")), format!("{enable}{wgsl}")).unwrap();
     }
 
-    // Pecania comes with its own version of Nibe, so its shaders are linked separately.
+    // Link Pecania's shaders separately so they use its version of Nibe.
     #[cfg(feature = "meshlets")]
     {
         let mut resolver = StandardResolver::new("src");

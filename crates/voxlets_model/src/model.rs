@@ -8,9 +8,9 @@ use voxlets_bake::{Mesh, Wrap};
 pub struct Image {
     pub width: u32,
     pub height: u32,
-    /// Colour and opacity. Use an opacity of 255 throughout for materials without a
-    /// `cutoff`, or smaller copies of the picture take their colours from its more
-    /// opaque pixels.
+    /// Red, green, blue and opacity, in that order. For opaque materials set every
+    /// opacity byte to 255. Otherwise more opaque pixels contribute more colour
+    /// when the texture shrinks.
     pub rgba: Vec<u8>,
     /// Whether the pixels are sRGB colours. False for normal maps.
     pub srgb: bool,
@@ -25,9 +25,9 @@ pub struct Material {
     pub tag: Option<String>,
     /// Linear colour and opacity, multiplied with the colour texture.
     pub color: Vec4,
-    /// Position of the colour texture in the model's list. Its colours are sRGB.
+    /// Index of the sRGB colour texture in the model's images or GPU texture views.
     pub color_texture: Option<usize>,
-    /// Position of the tangent-space normal map in the model's list.
+    /// Index of the tangent-space normal map in the same list. Use a linear texture.
     pub normal_texture: Option<usize>,
     /// How strongly the normal map tilts the surface.
     pub normal_scale: f32,
@@ -36,7 +36,7 @@ pub struct Material {
     pub double_sided: bool,
     /// Blend neighbouring pixels instead of showing square ones.
     pub smooth: bool,
-    /// What texture positions outside 0 to 1 show, across and down.
+    /// How to sample outside the texture's 0 to 1 range, horizontally then vertically.
     pub wrap: [Wrap; 2],
 }
 
@@ -59,12 +59,12 @@ impl Default for Material {
 }
 
 impl Material {
-    /// Returns whether texture positions affect how the surface looks.
+    /// Whether the material uses a colour texture or a normal map.
     pub fn textured(&self) -> bool {
         self.color_texture.is_some() || self.normal_texture.is_some()
     }
 
-    /// Returns an error if the voxel baker can't use this colour or normal scale.
+    /// Requires colour and opacity in 0 to 1 and a finite normal map strength.
     pub(crate) fn check(&self) -> anyhow::Result<()> {
         let color = Vec4::ZERO.cmple(self.color) & self.color.cmple(Vec4::ONE);
         anyhow::ensure!(
@@ -90,7 +90,7 @@ pub struct Surface {
     /// Position in [`Scene::materials`].
     pub material: usize,
     pub triangles: u32,
-    /// The smallest box around the triangles, as its lower and upper corners.
+    /// Minimum and maximum triangle coordinates before applying the placement transform.
     pub bounds: (Vec3, Vec3),
 }
 
@@ -101,15 +101,15 @@ pub struct Placement {
     /// Position in [`Scene::surfaces`].
     pub surface: usize,
     pub transform: Mat4,
-    /// The scene object that placed it, as its number in the source.
+    /// Index of the node in the source scene.
     pub node: usize,
     pub node_name: Option<String>,
     /// `bake_tag` on the scene object.
     pub node_tag: Option<String>,
 }
 
-/// What a model contains and where everything goes, without its triangles or images.
-/// Repeated objects share one [`Surface`].
+/// Materials, surfaces and their placements. Copies can share a [`Surface`].
+/// The triangle and image data live separately on the CPU or GPU.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
@@ -126,7 +126,7 @@ pub struct Model {
     pub meshes: Vec<Mesh>,
     /// The textures that materials refer to.
     pub images: Vec<Image>,
-    /// Features the bake ignores, worth showing to the person baking the model.
+    /// Import warnings about features the bake ignores.
     pub warnings: Vec<String>,
 }
 

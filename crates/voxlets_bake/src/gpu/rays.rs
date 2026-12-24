@@ -6,8 +6,8 @@ use wgpu::{AccelerationStructureFlags, AccelerationStructureGeometryFlags};
 
 /// A 24-bit index can identify this many placements or triangles.
 const MAX_ID: u64 = 1 << 24;
-/// The most triangles to build in one submission where meshes can be built separately,
-/// unless a single mesh has more. An Apple M1 Max builds 10,000 to 20,000 in a millisecond.
+/// Triangle budget per submission where separate builds are supported. A single mesh
+/// can exceed this limit because it must be built in one piece.
 const MOST_BUILT: usize = 250_000;
 
 /// Checks that the device has ray queries enabled and room for a scene and its meshes.
@@ -20,8 +20,8 @@ pub(super) fn supported(device: &w::Device) -> bool {
         && limits.max_blas_geometry_count > 0
 }
 
-/// Plans building a scene for ray queries. The buffers hold vertices, then vertex
-/// numbers counted from each shape's first vertex, and need `BLAS_INPUT` usage.
+/// Prepares a ray tracing scene. Pass a vertex buffer and an index buffer, both with
+/// `BLAS_INPUT` usage. Indices start at zero for each shape.
 ///
 /// Returns the scene and the parts to submit in order, or `None` if the scene exceeds ray
 /// tracing limits. A mesh can't be split, so a very large one keeps the GPU busy for a while.
@@ -72,9 +72,8 @@ pub(super) fn plan(
         })
         .collect();
 
-    // Build as many meshes at once as the budget allows, and the scene with the last ones.
-    // On Metal, wgpu neither loads nor waits for meshes that were built in an earlier
-    // submission, so build everything in one call there.
+    // Build the scene with the last batch of meshes. Metal requires one call for all
+    // meshes because wgpu neither loads nor waits for meshes from earlier submissions.
     let most = match device.adapter_info().backend {
         w::Backend::Metal => usize::MAX,
         _ => MOST_BUILT,

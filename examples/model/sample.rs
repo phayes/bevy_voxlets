@@ -1,4 +1,4 @@
-//! A small tagged model of a bush growing beside a rock, written as an ordinary glTF file.
+//! Build a tagged glTF example with a leafy bush and a rock.
 #[allow(dead_code)]
 #[path = "../../crates/voxlets_model/tests/glb/mod.rs"]
 mod glb;
@@ -10,7 +10,7 @@ use bevy::{
 use glb::Glb;
 use serde_json::json;
 
-/// Settings for [`file`], which belong beside it in `bush.bake.yaml`.
+/// Save these settings as `bush.bake.yaml` beside `bush.glb` from [`file`].
 pub const CONFIG: &str = "\
 voxlets:
   edges: [0.02, 0.04, 0.08, 0.16]
@@ -20,10 +20,10 @@ tags:
   Rock: { use: meshlets }
 ";
 
-/// The width and height of the picture of a leaf.
+/// Width and height of the leaf texture in pixels.
 pub const LEAF: u32 = 32;
 
-/// Draws a leaf. The corners are transparent.
+/// Returns RGBA pixels in row order, transparent outside the leaf.
 pub fn leaf() -> Vec<[u8; 4]> {
     let pixels = (0..LEAF * LEAF).map(|i| {
         let half = LEAF as f32 / 2.;
@@ -55,7 +55,7 @@ impl Shape {
             .extend([0, 1, 2, 0, 2, 3].map(|corner| start + corner));
     }
 
-    /// A straight branch with six sides, thinner at its tip.
+    /// Adds a six-sided branch. `width` is the base radius in model units.
     fn branch(&mut self, foot: Vec3, tip: Vec3, width: f32) {
         let (x, y) = (tip - foot).normalize().any_orthonormal_pair();
         let side = |i: u32| {
@@ -86,7 +86,7 @@ impl Shape {
     }
 }
 
-/// Returns the bush's stems and its leaves.
+/// Keeps wood and leaves separate so each can have its own material and tag.
 fn bush() -> [Shape; 2] {
     let mut state = 7u32;
     let mut random = move || {
@@ -95,7 +95,7 @@ fn bush() -> [Shape; 2] {
     };
     let [mut wood, mut leaves] = [Shape::default(), Shape::default()];
     for i in 0..26 {
-        // Stems spread out from one root.
+        // Turn each stem around the same root and vary how far it leans.
         let turn = 2.4 * i as f32;
         let lean = 0.15 + 0.85 * random();
         let out = Vec3::new(lean * turn.cos(), 1.1, lean * turn.sin()).normalize();
@@ -129,7 +129,7 @@ fn rock() -> Shape {
     for p in positions {
         let [x, y, z] = *p;
         let bump = 0.07 * (11. * z + 6. * x).sin() + 0.05 * (13. * y - 7. * x).sin();
-        // The lower half ends flat on the ground.
+        // Flatten the bottom of the sphere at ground level.
         *p = [x, 0.7 * y.max(0.), z].map(|v| v * (1. + bump));
     }
     mesh.compute_normals();
@@ -152,7 +152,7 @@ fn rock() -> Shape {
     }
 }
 
-/// Writes the whole model as a `.glb` file, in memory.
+/// Returns the bytes of `bush.glb`, including the leaf texture.
 pub fn file() -> Vec<u8> {
     let mut glb = Glb::default();
     let [wood, leaves] = bush();
@@ -163,8 +163,8 @@ pub fn file() -> Vec<u8> {
         let [r, g, b] = color;
         json!({"baseColorFactor": [r, g, b, 1.], "metallicFactor": 0})
     };
-    // A tag can be on a node, a mesh or a material. Without one, a matching name works too, so
-    // the rock needs no tag.
+    // Wood and Leaf use bake_tag on their materials. The Rock node gets its settings
+    // by name because it matches the Rock tag in CONFIG.
     glb.finish(json!({
         "scene": 0,
         "scenes": [{"nodes": [0, 1]}],

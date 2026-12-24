@@ -1,22 +1,22 @@
-//! Checks that skipping hidden meshlets never changes the image.
+//! Compare frames with and without skipping hidden meshlets as the camera and objects move.
 use super::*;
 use bevy::camera::Viewport;
 
-/// How many frames each film has.
+/// Frames per sequence.
 const FRAMES: usize = 14;
 
-/// What a frame looked like, with the meshlets drawn and skipped a frame or so earlier.
+/// A frame and its latest meshlet counts. The counts can lag behind the image.
 struct Shown {
     image: Pixels,
     drawn: u64,
     skipped: u64,
-    /// Those of `drawn` that seemed hidden at first.
+    /// Meshlets included in `drawn` after an earlier check marked them as hidden.
     late: u64,
     rounds: usize,
 }
 
-/// Films things that move while the camera does. `front` hides most of them, but not in every
-/// frame. A `viewport` moves and grows twice along the way.
+/// Records moving models as `front` briefly moves out of the way. The camera moves too.
+/// If supplied, the viewport shifts and grows twice during the sequence.
 fn film(
     check: &mut Check,
     shot: &Shot,
@@ -27,7 +27,7 @@ fn film(
     let camera = check.camera;
     let world = check.app.world_mut();
     world.get_mut::<Camera>(camera).unwrap().viewport = viewport.clone();
-    // Without shadows, only the camera can need several rounds.
+    // Disable shadows for small draw lists so only the camera needs multiple rounds.
     let settings = world.resource::<VoxletModelSettings>();
     let cast_shadows = settings.list_bytes == VoxletModelSettings::default().list_bytes;
     let mut spawn = |asset: &Handle<_>, pose, mode, seed| {
@@ -40,14 +40,14 @@ fn film(
     let auto = VoxletHandoffMode::Auto;
     let entities = poses.iter().map(|&p| spawn(behind, p, auto, 5));
     let entities: Vec<_> = entities.collect();
-    // Halfway to the camera, and facing it.
+    // Face the camera halfway between it and the origin.
     let place = Transform {
         translation: 0.5 * shot.camera.translation,
         rotation: shot.camera.rotation,
         scale: Vec3::new(2., 2., 0.5),
     };
-    // Voxels leave a few pixels open. Other patterns behind them close those. They can't be in
-    // the same place, because which one shows would be up to chance.
+    // Layer different voxel sample patterns to fill gaps. Separate the layers in depth
+    // so ties cannot change which one appears in front.
     let count = if mode == VoxletHandoffMode::Voxels {
         30
     } else {
@@ -69,7 +69,7 @@ fn film(
     let mut film = vec![];
     for frame in 0..FRAMES {
         let mut shot = shot.clone();
-        // Sway a little, then look from the other side without warning.
+        // Interrupt the slow orbit with a sudden jump to the other side.
         let turn = 0.02 * frame as f32 + if (9..12).contains(&frame) { 2.5 } else { 0. };
         shot.camera
             .rotate_around(Vec3::ZERO, Quat::from_rotation_y(turn));
@@ -111,12 +111,11 @@ fn film(
     Ok(film)
 }
 
-/// Whether two images are the same. The objects here cross and move differently. Where two of
-/// their triangles have exactly the same depth, either can be on top, so a few pixels may have
-/// another motion as well as another colour or normal.
+/// Require identical camera and shadow depths. At most four pixels may differ in other
+/// channels because crossing triangles at equal depth can have different motion and shading.
 fn same(a: &Pixels, b: &Pixels) -> bool {
     let pairs = a.iter().zip(b);
-    // The depths in the image and in the shadow map.
+    // Compare both depth channels before counting other differences.
     pairs.clone().all(|(a, b)| (a[0], a[4]) == (b[0], b[4]))
         && pairs.filter(|(a, b)| a != b).count() <= 4
 }
@@ -164,7 +163,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                 Some(part.clone()),
                 normal,
             ),
-            // What shows through the hole must be found in the right place.
+            // The viewport offset must also apply to geometry visible through the hole.
             (
                 "a hole in part of the image",
                 &card,
@@ -197,7 +196,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                     apart[0]
                 );
                 ensure!((own.rounds > 1) == (list_bytes < normal), "{}", own.rounds);
-                // The first numbers come from before the film.
+                // The first two frames can still report counts from the previous sequence.
                 let sum = own.drawn + own.skipped;
                 ensure!(
                     frame < 2 || whole.skipped == 0 && sum == whole.drawn,
@@ -209,15 +208,15 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             }
             let skipped = skipping.iter().map(|s| s.skipped).max().unwrap();
             let all = whole.iter().map(|s| s.drawn).max().unwrap();
-            // The hole in the card shows much of what is behind it. With tiny lists, some
-            // meshlets are drawn before the rock.
+            // Expect fewer skipped meshlets through the card's hole or when small lists
+            // cause some meshlets to draw before the rock.
             let least = match name.as_str() {
                 n if n.contains("tiny") || n.contains("hole") => 0,
                 _ => all / 2,
             };
             ensure!(skipped > least, "{name}: skipped {skipped} of {all}");
-            // Most of what the front object hid must be drawn when it goes away. Other movement
-            // reveals only a little at a time. The numbers can come a frame late.
+            // Moving the front object away should reveal at least half the hidden meshlets
+            // at once. Check several frames because GPU counts can arrive a frame late.
             let hid = skipping[4].skipped;
             let late = skipping[4..7].iter().map(|s| s.late).max().unwrap();
             ensure!(2 * late >= hid, "{name}: {late} of {hid} were drawn late");

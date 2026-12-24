@@ -1,7 +1,6 @@
-// Chooses which meshlets to draw. Run `places`, `groups_in_view` and `meshlets_in_view` for
-// every batch, in that order, with `plan` after each of them. Meshlets that were hidden in the
-// last frame are left out. Once everything else is drawn, `hidden_in_view` finds those that
-// show now.
+// For each batch, run `places`, `groups_in_view` and `meshlets_in_view` in that order.
+// Run `plan` after each pass. Draw the visible meshlets before `hidden_in_view` rechecks
+// the ones initially hidden against this frame's depth.
 import pecania::meshlets::bounds::MeshletBounds;
 import pecania::meshlets::cull::{
     hides_meshlet_reversed, in_view, meshlet_view, picks_meshlet, sees_meshlet, visits_node,
@@ -11,7 +10,7 @@ import package::drawing::{Batch, Item, NEW_DEPTH, Pair, Placed, SKIP_HIDDEN, TWO
 import package::scene::{part_seed, placement_seed};
 import nibe_gpu::geom::plane::Plane;
 
-// How far each batch has come. The first four words are the arguments of its draw call.
+// Per-batch counts. The first four words must match the indirect draw arguments.
 struct Counts {
     corners: u32,
     instances: u32,
@@ -20,9 +19,9 @@ struct Counts {
     placed: atomic<u32>,
     found: atomic<u32>,
     visible: atomic<u32>,
-    // Things that didn't fit in their lists. This stays zero unless the CPU's limits are wrong.
+    // Entries dropped because a list exceeded its CPU allocation. Expect zero.
     missed: atomic<u32>,
-    // The arguments of a second draw call, for meshlets that turned out to show after all.
+    // Second draw arguments for meshlets that passed the new depth check.
     late_corners: u32,
     late: atomic<u32>,
     first_late_corner: u32,
@@ -50,10 +49,10 @@ struct Steps { groups: vec4u, meshlets: vec4u, hidden: vec4u }
 @group(0) @binding(8) var<storage, read> items: array<Item>;
 // The voxels' share of every part, from `share.wesl`.
 @group(0) @binding(9) var<storage, read> shares: array<u32>;
-// A placement and a meshlet, at the same places as in `visible`.
+// Hidden placement and meshlet pairs use the same batch offsets as `visible`.
 @group(0) @binding(10) var<storage, read_write> hidden: array<vec2u>;
-// The farthest depth in each part of the image, from `pyramid.wesl`. It shows this
-// frame for batches with NEW_DEPTH and in `hidden_in_view`, and the last frame otherwise.
+// Farthest depth per image region. Use this frame's pyramid for NEW_DEPTH and
+// `hidden_in_view`. Other checks use the previous frame.
 @group(0) @binding(11) var pyramid: texture_2d<f32>;
 
 @group(1) @binding(2) var<storage, read> placements: array<mat4x4f>;
@@ -64,7 +63,7 @@ struct Steps { groups: vec4u, meshlets: vec4u, hidden: vec4u }
 @group(1) @binding(6) var<storage, read> bounds: array<MeshletBounds>;
 
 const THREADS: u32 = 64u;
-// Workgroups in one row of a dispatch.
+// Maximum workgroups per row.
 const ROW: u32 = 32768u;
 
 fn rows(workgroups: u32) -> vec4u {
@@ -72,7 +71,7 @@ fn rows(workgroups: u32) -> vec4u {
     return vec4u(ROW, (workgroups + ROW - 1u) / ROW, 1u, 0u);
 }
 
-// Sets how much work the next step has. One thread per batch.
+// One thread per batch sets the next dispatch and draw sizes within the list limits.
 @compute @workgroup_size(1)
 fn plan(@builtin(workgroup_id) id: vec3u) {
     if id.x >= batch.together { return; }
@@ -87,19 +86,18 @@ fn plan(@builtin(workgroup_id) id: vec3u) {
     counts[own.row].late_corners = own.corners;
 }
 
-// How much the width of a placement varies while it fades out, as a part of the width halfway.
-// The same as in `plan.rs`.
+// Fade range as a fraction of the placement's width at half visibility.
+// Must match `plan.rs`.
 const FADE: f32 = 0.42;
 
 const NEAREST: f32 = 1e-5;
 
-// The share of its pixels, from 0 to 65535, that a placement has lost by being too small.
-// `stretch` is how much the whole transform enlarges the mesh.
+// Fraction of pixels to drop as the placement shrinks, from 0 (keep all) to 65535
+// (fully faded). `stretch` includes the scale of the complete mesh transform.
 fn faded(pair: Pair, placement: u32, stretch: f32, halfway: f32) -> u32 {
     var apart = 1.;
     if pair.gauge.eye.w != 0. {
-        // Every view turns the object without changing its size, so any view gives the
-        // distance to the camera.
+        // View rotation preserves distance, so any view can measure this camera offset.
         let inside = (placements[placement] * vec4f(batch.sphere.xyz, 1.)).xyz;
         let away = pair.view_from_object * vec4f(inside - pair.gauge.eye.xyz, 0.);
         apart = max(length(away.xyz), NEAREST);
@@ -125,12 +123,12 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     var view = meshlet_view(view_from_mesh, flat, batch.image, batch.near, pair.threshold);
     if batch.shadow != 0u { view.frustum.planes[5] = Plane(vec3f(0.), 1.); }
 
-    // The cone lets triangles face any way.
+    // Accept all triangle orientations when testing the whole placement.
     let whole = MeshletBounds(batch.sphere, vec4f(0., 0., 0., 1.), batch.low, 0., batch.high);
     if !in_view(view, whole) { return; }
     if item.fade_out > 0. {
-        // Only parts without voxels fade out, so the share is free. Each placement gets its
-        // own pattern, or they would all lose the same pixels.
+        // Parts that fade have no voxels, so reuse the voxel share for missing pixels.
+        // Give each placement a different pattern to avoid matching holes.
         share = faded(pair, placement, view.stretch, item.fade_out);
         if share == 65535u { return; }
         seed = placement_seed(seed, placement);
@@ -149,7 +147,7 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     );
 }
 
-// Tests groups of meshlets. One thread per placement and group.
+// One thread checks whether a group in a placement needs a closer look.
 @compute @workgroup_size(THREADS)
 fn groups_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
     let i = (id.y * ROW + id.x) * THREADS + thread;
@@ -168,14 +166,14 @@ fn groups_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_in
     found[batch.first_found + n] = vec2u(at, g);
 }
 
-// Tests the meshlets in each group that was found. One workgroup per group.
+// One workgroup checks each surviving group's meshlets for detail and visibility.
 @compute @workgroup_size(THREADS)
 fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
     let i = id.y * ROW + id.x;
     if i >= min(atomicLoad(&counts[batch.row].found), batch.most_found) { return; }
     let own = found[batch.first_found + i];
     let view = placed[own.x].view;
-    // Look where the meshlets were when the pyramid was made.
+    // The mesh transform must match the frame that supplied the depth pyramid.
     var seen = placed[own.x].last_clip_from_mesh;
     if (batch.flags & NEW_DEPTH) != 0u { seen = placed[own.x].clip_from_mesh; }
     let first = groups[own.y].first_meshlet;
@@ -204,8 +202,8 @@ fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_
     }
 }
 
-// Tests the meshlets that were left out, one per thread. Those that show replace the ones in
-// `visible`, which must have been drawn already.
+// Draw `visible` before this pass. Each thread rechecks one hidden meshlet and
+// writes newly visible ones over the previous list.
 @compute @workgroup_size(THREADS)
 fn hidden_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
     let i = (id.y * ROW + id.x) * THREADS + thread;

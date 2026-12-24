@@ -31,7 +31,7 @@ impl ProxyHandoff {
         tag
     }
 
-    /// The samples that a far mesh with this share leaves to its members.
+    /// Encodes the group's sampling pattern and the fraction left to individual models.
     pub(crate) fn tag(seed: u32, mesh_share: u16) -> u32 {
         let salt = seed.wrapping_mul(31337).wrapping_add(1) & 32767;
         (u32::from(u16::MAX - mesh_share) << 16) | (salt << 1)

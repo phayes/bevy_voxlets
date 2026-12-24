@@ -1,4 +1,4 @@
-//! Compares meshlets with Bevy's own meshes in the camera and in shadows.
+//! Compares camera images and shadow maps from meshlets and ordinary Bevy meshes.
 use super::*;
 use bevy::{
     asset::RenderAssetUsages,
@@ -34,7 +34,7 @@ struct Subject {
     material: models::Material,
     images: Vec<models::Image>,
     placements: Vec<Mat4>,
-    /// Whether the baker gets no normals. The mesh needs flat ones for Bevy.
+    /// For flat shading, omit normals in the bake and supply face normals to Bevy.
     flat: bool,
 }
 
@@ -45,7 +45,7 @@ impl Subject {
             mesh,
             base: StandardMaterial {
                 base_color: Color::linear_rgb(color.x, color.y, color.z),
-                // The fixed values that Voxlets gives every surface.
+                // Match the fixed surface settings used by Voxlets.
                 perceptual_roughness: 0.82,
                 reflectance: 0.3,
                 clearcoat_perceptual_roughness: 0.,
@@ -104,7 +104,7 @@ impl Subject {
         self.bake_with(baker, "")
     }
 
-    /// Bakes with more settings, as YAML.
+    /// Appends `settings` as YAML after the meshlet limits and bakes the model.
     fn bake_with(&self, baker: &ModelBaker, settings: &str) -> Result<GpuModel> {
         let meshlets = "meshlets: { max_vertices: 64, max_triangles: 32, group_size: 8 }";
         let config = ModelConfig::from_yaml(&format!("{meshlets}\n{settings}"))?;
@@ -113,8 +113,8 @@ impl Subject {
         baker.bake(&source, &plan, &config)
     }
 
-    /// Moves the triangles themselves, turning mirrored ones round so that Bevy shows the
-    /// same side.
+    /// Applies the transform to the vertices. Reverses the vertex order of mirrored
+    /// triangles so Bevy still shows the same side.
     fn moved(&self, m: Mat4) -> Mesh {
         let source = bake::mesh(&self.mesh, 0).unwrap();
         let mirror = m.determinant().signum();
@@ -141,8 +141,8 @@ impl Subject {
     }
 }
 
-/// Halves a square picture, averaging light instead of stored values. Clear pixels count
-/// for less, so that holes don't change the colour around them.
+/// Halves each side of a square texture. For sRGB colours, weight each pixel by
+/// opacity so transparent pixels don't tint the edges of holes.
 fn half(pixels: &[[u8; 4]], side: usize, srgb: bool) -> Vec<[u8; 4]> {
     let read = |c: u8| {
         let c = Srgba::gamma_function(f32::from(c) / 255.);
@@ -173,7 +173,7 @@ fn half(pixels: &[[u8; 4]], side: usize, srgb: bool) -> Vec<[u8; 4]> {
     (0..side * side / 4).map(average).collect()
 }
 
-/// Makes Bevy's copy of a square picture, with smaller versions for distant views.
+/// Builds a Bevy texture with smaller copies (mip levels) for distant views.
 fn picture(image: &models::Image) -> Image {
     let mut data = image.rgba.clone();
     let mut pixels = image.rgba.as_chunks::<4>().0.to_vec();
@@ -230,7 +230,7 @@ fn rock(detail: u32, two_sided: bool) -> Subject {
         let bump = 1. + 0.05 * (9. * x).sin() * (11. * y).cos() + 0.04 * (13. * z).sin();
         *p = [x * bump, y * bump, z * bump];
     }
-    // Bevy ignores triangles as small as these, and would leave normals at zero.
+    // Enlarge a copy before computing normals. Bevy skips tiny triangles, leaving zero normals.
     let mut large = mesh.clone().scaled_by(Vec3::splat(100.));
     large.compute_smooth_normals();
     let normals = large.remove_attribute(Mesh::ATTRIBUTE_NORMAL).unwrap();
@@ -313,14 +313,14 @@ fn trunk(images: &mut Assets<Image>) -> Result<Subject> {
     Ok(trunk)
 }
 
-/// How the camera looks at the scene.
+/// Camera position, projection and sampling settings for one image.
 #[derive(Clone, Debug)]
 struct Shot {
     name: &'static str,
     projection: Projection,
     camera: Transform,
     jitter: Vec2,
-    /// Added to the texture level.
+    /// Offset in mip levels. Positive values select blurrier textures.
     bias: f32,
 }
 
@@ -371,7 +371,7 @@ fn shots() -> Vec<Shot> {
     ]
 }
 
-/// Unpacks the direction that Bevy stores for lighting.
+/// Decodes the surface normal Bevy stores for lighting.
 fn unpack(word: u32) -> Vec3 {
     let flat = UVec2::new(word & 4095, (word >> 12) & 4095).as_vec2() / 4095. * 2. - 1.;
     let mut n = flat.extend(1. - flat.x.abs() - flat.y.abs());
@@ -389,7 +389,7 @@ struct Difference {
     both: usize,
     /// Pixels that only one covers.
     coverage: usize,
-    /// Pixels that both cover, but differently.
+    /// Pixels covered in both images whose depths differ beyond the tolerance.
     depth: usize,
     motion: usize,
     material: usize,
@@ -431,8 +431,8 @@ impl Difference {
             let same = same && a[3] == b[3] && a[9..11] == b[9..11] && a[11] >> 24 == b[11] >> 24;
             out.material += usize::from(!same);
 
-            // The normal for lighting, then the plain one, which Bevy doesn't turn round on
-            // the back of a surface.
+            // Compare lighting normals directly. Accept either sign for the unmodified
+            // normal because Bevy keeps its direction on back faces.
             let [m, n] = [a, b].map(|p| unpack(p[11]));
             let [plain, own] = [a, b].map(|p| {
                 let stored = [12, 13, 14].map(|k| f32::from_bits(p[k]));
@@ -444,8 +444,8 @@ impl Difference {
         out
     }
 
-    /// Allows for edges that pass exactly through a pixel, and for surfaces seen from the
-    /// side, where small rounding errors change how far textures are blurred.
+    /// Allows small discrepancies at pixel edges and on surfaces viewed almost edge-on,
+    /// where rounding can change the texture blur.
     fn check(&self, name: &str) -> Result<()> {
         let few = |n: usize, of: usize| n <= 2 + of / 1000;
         let blurred = 6 + self.both / 100;
@@ -470,11 +470,11 @@ struct Check<'a> {
     camera: Entity,
     probe: &'a Probe,
     device: RenderDevice,
-    /// How many rounds the last image took.
+    /// Number of drawing rounds in the last frame.
     rounds: usize,
 }
 
-/// How far everything moves before each image, to test motion.
+/// Shared transform applied before capture to check motion vectors.
 fn step() -> Transform {
     Transform::from_xyz(0.03, -0.02, 0.05).with_rotation(Quat::from_rotation_y(0.1))
 }
@@ -495,7 +495,7 @@ impl Check<'_> {
         self.probe.raw(self.device.wgpu_device())
     }
 
-    /// Updates until every model is ready.
+    /// Updates until all models are ready. Returns an error on failure or after 30 seconds.
     fn wait(&mut self) -> Result<()> {
         let start = Instant::now();
         loop {
@@ -523,7 +523,8 @@ impl Check<'_> {
         ));
     }
 
-    /// Draws a group of things in motion and returns the last image. Removes them again.
+    /// Spawn the subjects under the supplied parent. On success the group is removed
+    /// after capturing a frame with the parent in motion.
     fn film(&mut self, spawn: impl FnOnce(&mut World, Entity)) -> Result<Pixels> {
         let world = self.app.world_mut();
         let parent = world
@@ -625,7 +626,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
         rounds: 0,
     };
 
-    // Three materials, straight from the GPU and through a file, in every kind of view.
+    // Compare direct GPU bakes and saved models for each material and camera setup.
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let subjects = [
         ("rock", rock(12, false)),
@@ -688,9 +689,9 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     Ok(())
 }
 
-/// The GPU must pick exactly the meshlets that testing every one picks.
+/// The GPU's meshlet count must match a separate check of every meshlet.
 fn counts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    // From both sides and wholly in view, so that nothing else rules meshlets out.
+    // Keep a two-sided rock in view so back faces also count.
     let model = rock(24, true).bake(baker)?;
     let hierarchy = model.lods[0].meshlets.hierarchy.clone();
     let asset = check.add(model);
@@ -738,7 +739,7 @@ fn counts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                 .filter(|m| fine(m.source) && !fine(m.group))
                 .count() as u64;
             let stats = check.stats();
-            // The near side hides some of the far side.
+            // Include selected meshlets hidden by the front of the rock.
             ensure!(
                 stats.camera_meshlets + stats.hidden_meshlets == expected && stats.missed == 0,
                 "{}: picked the wrong meshlets at {pixels} pixels, expected {expected} {stats:?}",
@@ -760,8 +761,8 @@ fn counts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Looks for gaps and stray triangles. One pixel of error may move an edge, but only into a
-/// neighbouring pixel. The border is left out, because edges there can come from outside.
+/// Checks for gaps and stray triangles, allowing edges to move by one pixel.
+/// Skip the border because geometry can move into view from outside the image.
 fn even(expected: &Pixels, image: &Pixels, name: &str) -> Result<()> {
     let covered = |image: &Pixels, x: u32, y: u32| image[(x + y * SIDE) as usize][0] != 0;
     for y in 2..SIDE - 2 {
@@ -778,8 +779,8 @@ fn even(expected: &Pixels, image: &Pixels, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Copies that are much longer one way than another must keep every meshlet, although
-/// Pecania measures their distance differently from some directions.
+/// Checks for missing triangles when a rock is stretched unevenly and viewed from
+/// different angles.
 fn stretched(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut subject = rock(32, false);
     let mut state = 11;
@@ -792,7 +793,7 @@ fn stretched(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     check.look(&shot);
     for ratio in [5., 6., 6.5, 7., 7.5, 7.9, 9.] {
         for size in [Vec3::new(ratio, 1., 1.), Vec3::new(ratio, ratio, 1.)] {
-            // One copy at a time, because the gap between two could grow by itself.
+            // Isolate one copy so a gap between copies cannot look like a missing triangle.
             subject.placements = vec![Mat4::from_scale(size / ratio)];
             let asset = check.add(subject.bake(baker)?);
             for _ in 0..8 {
@@ -830,7 +831,7 @@ impl CameraProjection for Turned {
     }
 }
 
-/// Mirroring or turning the projection must do only that to the image.
+/// Rotating or mirroring the projection should preserve the image under the same transform.
 fn turned(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let asset = check.add(rock(12, false).bake(baker)?);
     let mut shot = shots().remove(1);
@@ -899,15 +900,14 @@ fn zoom(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Whether two images are the same. Where two triangles have exactly the same depth, either
-/// can be on top, so a few pixels may have another colour or normal.
+/// Allows up to four differing pixels because either triangle can win a depth tie.
 fn alike(a: &Pixels, b: &Pixels) -> bool {
-    // Depth, motion and shadows come first.
+    // Depth, motion and shadows must still match exactly.
     let pairs = a.iter().zip(b);
     pairs.clone().all(|(a, b)| a[..6] == b[..6]) && pairs.filter(|(a, b)| a != b).count() <= 4
 }
 
-/// Many objects, stretched and turned every way, with long and with tiny lists.
+/// Compares large and small draw lists for a crowd of rotated and stretched objects.
 fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let subject = trunk(&mut images)?;
@@ -955,7 +955,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Things that the camera can't see still cast shadows.
+/// Off-camera objects must still cast visible shadows.
 fn casters(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let light = Vec3::new(0.5, 0.5, 1.).normalize();
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
@@ -965,7 +965,7 @@ fn casters(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         for shot in &shots()[..2] {
             check.look(shot);
             for distance in [4., 9., 30., 200.] {
-                // End up straight between the light and what the camera sees.
+                // Place the caster between the light and the visible surface.
                 let end = Mat4::from_translation(light * distance);
                 let pose = [Transform::from_matrix(step().to_matrix().inverse() * end)];
                 let expected = check.reference(subject, &pose)?;
@@ -986,7 +986,7 @@ fn casters(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
-/// Models come and go without leaving anything behind.
+/// Checks that replacing or removing an asset updates both the image and the shadows.
 fn lifecycle(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     check.look(&shots()[0]);
     let small = rock(6, false).bake(baker)?;
@@ -1012,7 +1012,7 @@ fn lifecycle(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         check.app.update();
         ensure!(check.read()? != image, "the old model stayed");
 
-        // Without the asset there is nothing to draw.
+        // Keep the entity. It should wait for the missing asset without drawing.
         let world = check.app.world_mut();
         world
             .resource_mut::<Assets<VoxletModelAsset>>()

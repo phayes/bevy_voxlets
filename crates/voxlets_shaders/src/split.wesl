@@ -1,31 +1,30 @@
-// Prepares vertices for simplification. Run `split` to separate positions from the values
-// that should survive simplification. To find positions shared by several surfaces, put the
-// positions of all of them in one list and run `join`. Then run `claim` for each surface,
-// and `lock` for each.
+// Keep shared edges together during simplification. Run `split` to separate positions
+// from normals and texture coordinates. Combine all positions into one list and run `join`.
+// Run `claim` for every surface before running `lock` for any surface.
 struct Params {
     // Threads in one row of the dispatch.
     width: u32,
     // Vertices in this surface, or in all of them for `join`.
     count: u32,
-    // Vertices in the surfaces before this one.
+    // Vertex offset of this surface in the combined list.
     first: u32,
-    // This surface's place among the ones that may touch, and how many there are.
+    // Zero-based surface index and total number of surfaces that may touch.
     surface: u32,
     surfaces: u32,
-    // Places in the hash table.
+    // Number of hash table slots.
     slots: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
-// Twelve values each: position, texture position, normal, then tangent.
+// Twelve floats per vertex in position, UV, normal and tangent order.
 @group(0) @binding(1) var<storage, read> vertices: array<f32>;
 @group(0) @binding(2) var<storage, read_write> positions: array<vec4f>;
-// Five values each: normal, then texture position.
+// Three normal components followed by two texture coordinates per vertex.
 @group(0) @binding(3) var<storage, read_write> attributes: array<f32>;
-// The same number for equal positions.
+// Vertices at the same position share an index.
 @group(0) @binding(4) var<storage, read> places: array<u32>;
-// The last surface at each position, counting from one, then the first, counting back
-// from the end.
+// Store the last surface counted from the start and the first counted from the end.
+// Both counts start at one.
 @group(0) @binding(5) var<storage, read_write> owners: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> locks: array<u32>;
 
@@ -41,18 +40,18 @@ fn split(@builtin(global_invocation_id) id: vec3u) {
     for (var k = 0u; k < 2u; k++) { attributes[5u * i + 3u + k] = vertices[v + 3u + k]; }
 }
 
-// A hash table with one place for each different position. A place holds one more than the
-// number of a vertex there, or zero while it is empty. Start with all zeros.
+// Start with all slots zeroed. Each distinct position stores a vertex index plus one,
+// leaving zero for empty slots.
 @group(0) @binding(7) var<storage, read_write> table: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read_write> joined: array<u32>;
-// The table is at most half full, so searches are short. This only stops a runaway.
+// Limit retries even if many positions collide in the half-full table.
 @id(0) override MOST_STEPS: u32 = 65536u;
-// What `join` writes when it gives up. `lock` then plays safe and locks the vertex.
+// If `join` exhausts its retries, `lock` must keep this vertex fixed.
 const LOST: u32 = 0xffffffffu;
 
 fn hash(position: vec3f) -> u32 {
-    // Both zeros are the same position. Test the bits, because Metal may treat the zeros as
-    // equal and leave them as they are.
+    // Hash both signs of zero alike. Compare bits because Metal may treat the floats
+    // as equal and skip the sign change.
     let bits = bitcast<vec3u>(position);
     let p = select(bits, vec3u(0u), bits == vec3u(0x80000000u));
     var h = 0x9e3779b9u;
@@ -64,7 +63,7 @@ fn hash(position: vec3f) -> u32 {
     return h;
 }
 
-// For each vertex, finds one vertex that speaks for everything at its position.
+// Choose one representative vertex for each distinct position.
 @compute @workgroup_size(64)
 fn join(@builtin(global_invocation_id) id: vec3u) {
     let i = id.y * params.width + id.x;
@@ -79,7 +78,7 @@ fn join(@builtin(global_invocation_id) id: vec3u) {
                 joined[i] = i;
                 return;
             }
-            // Another vertex may have taken it first, so look again.
+            // Retry this slot in case another vertex just claimed it.
             continue;
         }
         if all(positions[found - 1u].xyz == own) {
@@ -111,6 +110,6 @@ fn lock(@builtin(global_invocation_id) id: vec3u) {
     }
     let last =atomicLoad(&owners[2u * place]);
     let first = atomicLoad(&owners[2u * place + 1u]);
-    // The two add up to this only when the first and last are the same surface.
+    // Only a position owned by one surface has complementary counts and can move freely.
     locks[i] = select(FIXED, 0u, last + first == params.surfaces + 1u);
 }

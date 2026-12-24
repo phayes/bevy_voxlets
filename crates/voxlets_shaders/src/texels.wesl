@@ -1,14 +1,14 @@
-// Combines a material's colour and normal maps into the texels that the baker reads.
+// Combine colour and normal maps into one grid of samples for baking.
 struct Params {
     color: vec4f,
     size: vec2u,
-    // Position of the first texel in the output.
+    // Index of the first output texel.
     base: u32,
     flags: u32,
-    // Which smaller copy to read from each map.
+    // Mip levels for colour and normals, respectively. Zero selects full resolution.
     levels: vec2i,
-    // What each map shows past its edges, across and down: 0 for its last pixel, 1 for
-    // the picture again and 2 for a mirrored picture.
+    // Horizontal and vertical edge modes for both maps. 0 clamps to the nearest edge,
+    // 1 repeats the image and 2 mirrors alternate repeats.
     wrap: vec2u,
     normal_scale: f32,
 }
@@ -34,7 +34,7 @@ fn load(map: texture_2d<f32>, at: vec2i, size: vec2i, level: i32) -> vec4f {
     let place = vec2i(edge(at.x, size.x, params.wrap.x), edge(at.y, size.y, params.wrap.y));
     return textureLoad(map, place, level);
 }
-// Reads a map at a pixel of the output, stretching it if it's smaller.
+// Sample at the output pixel centre. Use bilinear interpolation when resizing with SMOOTH.
 fn read(map: texture_2d<f32>, at: vec2u, level: i32) -> vec4f {
     let size = vec2i(textureDimensions(map, level));
     if all(size == vec2i(params.size)) { return textureLoad(map, vec2i(at), level); }
@@ -47,7 +47,7 @@ fn read(map: texture_2d<f32>, at: vec2u, level: i32) -> vec4f {
     let b = load(map, base + vec2i(1, 0), size, level);
     let c = load(map, base + vec2i(0, 1), size, level);
     let d = load(map, base + vec2i(1, 1), size, level);
-    // Written so that equal colours stay exactly equal.
+    // Interpolate differences so identical colours stay exactly equal.
     let top = a + (b - a) * t.x;
     let bottom = c + (d - c) * t.x;
     return top + (bottom - top) * t.y;

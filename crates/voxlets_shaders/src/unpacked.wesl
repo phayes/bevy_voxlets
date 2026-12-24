@@ -1,9 +1,9 @@
-// Checks meshlets after unpacking them, and counts the ones that can't be drawn.
+// Count each meshlet once if decoding failed or any vertex or triangle index is out of range.
 struct Params {
-    // Threads in one row of the dispatch.
+    // Total threads across one row of workgroups.
     width: u32,
     meshlets: u32,
-    // Vertices in the mesh.
+    // Vertex count for the entire mesh, shared by all its meshlets.
     vertices: u32,
 }
 struct Meshlet {

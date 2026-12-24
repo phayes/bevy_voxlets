@@ -1,4 +1,4 @@
-//! Shaders and passes that choose and draw meshlets.
+//! Select and draw meshlets for a camera and its shadow maps, then recheck hidden meshlets.
 use super::{
     hidden,
     model::{Batch, DrawModel, NEW_DEPTH, PAINTED, SKIP_HIDDEN},
@@ -25,26 +25,26 @@ use voxlets_bake::Readback;
 use voxlets_model::Material;
 use wgpu::{self as w, BufferUsages as U};
 
-/// Bytes in each row of `counts`, which holds two draw calls.
+/// Bytes per batch in `counts`, including both indirect draw commands.
 const COUNTS: u64 = 64;
-/// Where the second draw call starts, for meshlets that turned out to show after all.
+/// Byte offset within a row for drawing meshlets that passed the second visibility check.
 const LATE: u64 = 32;
-/// Bytes in each row of `steps`, and in the arguments for one stage.
+/// Bytes per batch in `steps`. Each dispatch occupies `STEP` bytes.
 const STEPS: u64 = 48;
 const STEP: u64 = 16;
-/// Bytes in each entry of the lists: placements in view, groups and meshlets.
+/// Bytes per entry for visible placements, groups and meshlets, in that order.
 pub(super) const ENTRIES: Lengths = [336, 8, 8];
-/// Bytes to bind of Bevy's last view.
+/// Bytes to bind from Bevy's previous view uniform.
 pub(super) const PREVIOUS: u64 = 192;
 
-/// What a mesh needs from its pipeline.
+/// Mesh properties that select a drawing pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Kind {
     holes: bool,
     two_sided: bool,
-    /// Whether some copies can share pixels with voxels.
+    /// Whether placements can fade out or switch to voxels.
     fades: bool,
-    /// Whether it stands for the voxels of many models. Shadow maps never show those.
+    /// Far meshes represent a group of models. Never draw them into shadow maps.
     far: bool,
 }
 
@@ -58,7 +58,7 @@ impl Kind {
         }
     }
 
-    /// A far mesh.
+    /// Selects the far mesh pipeline with coverage and fading enabled.
     pub fn far() -> Self {
         Self {
             holes: true,
@@ -77,19 +77,19 @@ pub(super) struct Stage {
 }
 
 pub(super) struct Pipelines {
-    /// Three stages before drawing, then one that finds what was wrongly taken for hidden.
+    /// Test placements, groups and meshlets in order, then recheck hidden meshlets.
     pub pick: [Stage; 4],
     plan: Stage,
     shader: w::ShaderModule,
     far: w::ShaderModule,
-    /// For a camera and for shadows, in the order of [`Kind`]'s fields.
+    /// Camera and shadow pipelines, indexed by two-sided, holes, fades and far bits.
     draw: [[OnceLock<w::RenderPipeline>; 16]; 2],
     frame: w::BindGroupLayout,
     pub mesh: w::BindGroupLayout,
     views: w::BindGroupLayout,
-    /// Whether triangles can reach past the near plane of a shadow map.
+    /// Whether the device can draw shadow casters beyond the near plane without clipping.
     unclipped: bool,
-    /// Stands in for textures that a material doesn't have.
+    /// Placeholder for missing colour or normal maps.
     pub blank: w::TextureView,
     pub voxels: voxels::Pipelines,
     pub hidden: hidden::Pipelines,
@@ -131,7 +131,7 @@ impl Pipelines {
             })
         };
 
-        // Each stage gets only the buffers it uses, because devices limit their number.
+        // Bind only the buffers each stage uses to stay within device limits.
         let pick = shader(voxlets_shaders::PICK);
         const COMPUTE: w::ShaderStages = w::ShaderStages::COMPUTE;
         let stage = |entry, frame: &[(u32, w::BufferBindingType)], pyramid, mesh: &[u32]| {
@@ -264,7 +264,7 @@ impl Pipelines {
         }
     }
 
-    /// Compiles everything that a model's meshes need, so that drawing doesn't have to.
+    /// Compiles camera and shadow pipelines for a regular model before its first draw.
     pub fn warm(&self, device: &w::Device, model: &DrawModel) {
         for mesh in &model.meshes {
             for shadow in [false, true] {
@@ -275,12 +275,12 @@ impl Pipelines {
         }
     }
 
-    /// Does the same for far meshes.
+    /// Compiles the camera pipeline for far meshes before their first draw.
     pub fn warm_far(&self, device: &w::Device) {
         self.draw(device, false, Kind::far());
     }
 
-    /// Returns the pipeline that draws a kind of mesh, compiling it the first time.
+    /// Compiles each pipeline on first use. Far meshes require `shadow` to be false.
     fn draw(&self, device: &w::Device, shadow: bool, kind: Kind) -> &w::RenderPipeline {
         let bits = [kind.two_sided, kind.holes, kind.fades, kind.far].map(usize::from);
         let slot = bits[0] + 2 * bits[1] + 4 * bits[2] + 8 * bits[3];
@@ -322,7 +322,7 @@ impl Pipelines {
                 vertex: w::VertexState {
                     module: shader,
                     entry_point: Some(vertex),
-                    // The same arithmetic as when choosing, so that the tests stay right.
+                    // Match selection arithmetic so positions agree with visibility tests.
                     compilation_options: pecania::geometry_pipeline_options(&[]),
                     buffers: &[],
                 },
@@ -370,17 +370,18 @@ pub(super) fn check(device: &w::Device, bytes: u64) -> Result<u64> {
 pub(super) struct Growing(Option<w::Buffer>);
 
 impl Growing {
-    /// Bytes on the GPU.
+    /// Allocated bytes, or zero before the first allocation.
     pub fn size(&self) -> u64 {
         self.0.as_ref().map_or(0, w::Buffer::size)
     }
 
-    /// Returns an error if the device can't use a buffer this large.
+    /// Reuses or replaces the buffer to fit at least `bytes`. Keep `usage` the same
+    /// across calls. Returns an error if the requested size exceeds the binding limit.
     pub fn fit(&mut self, device: &w::Device, bytes: u64, usage: U) -> Result<w::Buffer> {
         if let Some(buffer) = self.0.as_ref().filter(|b| b.size() >= bytes) {
             return Ok(buffer.clone());
         }
-        // Grow in large steps, but not past what a shader can use.
+        // Round up to a power of two only if the whole buffer can still be bound.
         let most = check(device, bytes)?;
         let size = bytes.max(256).next_power_of_two();
         let buffer = device.create_buffer(&w::BufferDescriptor {
@@ -397,12 +398,12 @@ impl Growing {
 #[derive(Default)]
 pub(super) struct Lists {
     own: [Growing; 3],
-    /// Meshlets that may be hidden, in the same places as those to draw.
+    /// Candidates for a second visibility check. Batch offsets match the visible list.
     hidden: Growing,
 }
 
 impl Lists {
-    /// Bytes on the GPU.
+    /// Total allocated bytes across all lists, including hidden meshlets.
     pub fn bytes(&self) -> u64 {
         self.own.iter().map(Growing::size).sum::<u64>() + self.hidden.size()
     }
@@ -428,17 +429,17 @@ pub(super) struct Uploads {
     pub voxels: voxels::Uploads,
     pub shadows: super::shadow::Shadows,
     pub last: hidden::Last,
-    /// Whether the camera drew models since the last check.
+    /// Set when this camera has drawn models since the previous check.
     pub drawn: bool,
 }
 
-/// One draw call.
+/// One batch of a mesh for one view.
 struct Draw {
     model: Arc<DrawModel>,
     mesh: usize,
     view: usize,
     fades: bool,
-    /// Rows of `items` to test.
+    /// Number of item rows to test, one workgroup per row.
     items: u32,
 }
 
@@ -448,23 +449,23 @@ pub(super) struct Frame {
     rounds: Vec<Range<usize>>,
     counts: w::Buffer,
     steps: w::Buffer,
-    /// Bindings for each stage, for `plan` and for drawing.
+    /// Frame bindings in the same order as [`Pipelines::pick`].
     pick: [w::BindGroup; 4],
     plan: w::BindGroup,
     bindings: w::BindGroup,
     empty: w::BindGroup,
-    /// Whether the camera leaves meshlets for later that may be hidden.
+    /// Whether the camera defers potentially hidden meshlets for a second check.
     skip: bool,
 }
 
 impl Frame {
-    /// Uploads a plan. Returns `None` if there is nothing to draw, and an error if there is
-    /// more than the device can hold. `models` are the ones that the plan's numbers refer
-    /// to. `shares` holds the voxels' share of every part. `sharpness` is added to the
-    /// texture levels that the camera chooses, and `phase` is its pattern of samples. `paint`
-    /// shows meshlets and far meshes in colours that tell them apart.
+    /// Uploads a plan. Keep `models` and `poses` in the order the plan indexes them.
+    /// Supply each part's voxel share in `shares`. The camera adds `sharpness` to the
+    /// texture mip level and uses `phase` to vary the sample pattern. Set `paint` to
+    /// distinguish meshlets and far meshes by colour.
     ///
-    /// The camera skips what is hidden in [`Uploads::last`], unless that has no pyramid.
+    /// Returns `None` for an empty plan or an error if its buffers exceed device limits.
+    /// A depth pyramid in [`Uploads::last`] enables a second visibility check.
     pub fn new(
         (device, queue): (&w::Device, &w::Queue),
         pipelines: &Pipelines,
@@ -482,7 +483,7 @@ impl Frame {
         let size = size_of::<Batch>() * plan.batches.len();
         check(device, size as u64)?;
         let mut rows = Vec::with_capacity(plan.batches.len());
-        // Every round of the camera updates its depth for the next one.
+        // After the first camera round, later rounds can use this frame's depth.
         let mut hides = SKIP_HIDDEN;
         for round in &plan.rounds {
             for i in round.clone() {
@@ -611,12 +612,12 @@ impl Frame {
         }))
     }
 
-    /// Records everything, except for meshlets that may be hidden. If the camera skips those,
-    /// draw what else can hide them, then call [`Self::record_hidden`].
+    /// Records camera and shadow draws. If [`Self::skips`] is true, draw the remaining
+    /// objects that can hide meshlets, update depth, then call [`Self::record_hidden`].
     ///
-    /// `target` starts a render pass for a view. A view gets one in every round that draws to
-    /// it. `views` binds the camera's own view. `see` updates [`Uploads::last`] with what is
-    /// drawn so far.
+    /// Supply camera bindings in `views`. Let `target` open a render pass for the
+    /// requested view, possibly several times. Use `see` to refresh [`Uploads::last`]
+    /// with the depth drawn so far.
     pub fn record(
         &self,
         (device, pipelines): (&w::Device, &Pipelines),
@@ -636,7 +637,7 @@ impl Frame {
                 self.draw(device, pipelines, &mut pass, rows, views, 0);
             }
 
-            // The next round uses the same lists, so this one must finish.
+            // Recheck hidden meshlets before the next round overwrites the lists.
             let camera = self.camera(round);
             if self.skip && r + 1 < self.rounds.len() && !camera.is_empty() {
                 see(encoder);
@@ -645,14 +646,14 @@ impl Frame {
         }
     }
 
-    /// Whether [`Self::record_hidden`] has anything to do.
+    /// Whether to call [`Self::record_hidden`] after the first draw.
     pub fn skips(&self) -> bool {
         self.skip
     }
 
-    /// Records drawing the camera's meshlets that turn out to show. [`Uploads::last`] must
-    /// have everything that was drawn in this frame. The other arguments are the same as for
-    /// [`Self::record`].
+    /// Rechecks the final round against this frame's depth and draws newly visible meshlets.
+    /// Update [`Uploads::last`] with everything drawn so far before calling this.
+    /// Pass the same bindings and target as for [`Self::record`].
     pub fn record_hidden(
         &self,
         shared: (&w::Device, &Pipelines),
@@ -665,7 +666,7 @@ impl Frame {
         }
     }
 
-    /// The camera's batches in a round. They are always the last ones.
+    /// Returns the camera batches. All shadow batches must precede them in each round.
     fn camera(&self, round: &Range<usize>) -> Range<usize> {
         let shadows = self.draws[round.clone()].iter().filter(|d| d.view > 0);
         round.start + shadows.count()..round.end
@@ -689,8 +690,8 @@ impl Frame {
         self.draw(device, pipelines, &mut pass, rows, views, LATE);
     }
 
-    /// Draws batches that belong to one view. `call` is where the draw call starts in a row
-    /// of `counts`.
+    /// Draws one view's batches. Pass byte offset zero for the first draw or `LATE`
+    /// for meshlets that passed the second check.
     fn draw(
         &self,
         device: &w::Device,
@@ -707,7 +708,7 @@ impl Frame {
                 pass.set_bind_group(2, views.0, &views.1);
             }
             let mesh = &draw.model.meshes[draw.mesh];
-            // Far meshes have holes anyway, so a second pipeline wouldn't make them faster.
+            // Far meshes always check pixel coverage, even outside a fade.
             let fades = draw.fades || mesh.kind.far;
             let kind = Kind { fades, ..mesh.kind };
             pass.set_pipeline(pipelines.draw(device, shadow, kind));
@@ -717,7 +718,7 @@ impl Frame {
         }
     }
 
-    /// Records one stage of choosing meshlets for some batches.
+    /// Runs selection stage `k` for the specified batch rows.
     fn stage(
         &self,
         pipelines: &Pipelines,
@@ -740,7 +741,7 @@ impl Frame {
         }
     }
 
-    /// Records choosing the meshlets for one round.
+    /// Selects meshlets for one round. Plan the next dispatch after each stage.
     fn choose(&self, pipelines: &Pipelines, encoder: &mut w::CommandEncoder, round: Range<usize>) {
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
             label: Some("Voxlets choose meshlets"),
@@ -815,9 +816,9 @@ pub(super) fn bind_views(
 /// What a frame drew, on its way back to the CPU.
 pub(super) struct Report {
     read: Readback,
-    /// Whether each batch of meshlets is for a shadow.
+    /// One flag per meshlet batch, true for shadow maps.
     meshlets: Vec<bool>,
-    /// The row of each draw call for voxels, and whether it is for a shadow.
+    /// Counter row and shadow flag for each voxel draw.
     voxels: Vec<(usize, bool)>,
 }
 
@@ -826,17 +827,17 @@ pub(super) struct Report {
 pub(super) struct Totals {
     pub meshlets: [u64; 2],
     pub voxels: [u64; 2],
-    /// Meshlets that the camera skipped because something hides them.
+    /// Meshlets still hidden after the second check.
     pub hidden: u64,
-    /// Meshlets that the camera drew after taking them for hidden at first.
+    /// Meshlets drawn only after the second check.
     pub late: u64,
-    /// Things that didn't fit in the lists.
+    /// Entries dropped because the selection lists were full.
     pub missed: u64,
 }
 
 impl Report {
-    /// Records copying the results back to the CPU. Returns `None` if the device can't make a
-    /// buffer that holds them all.
+    /// Records a copy of meshlet and voxel counts for CPU readback. Returns `None`
+    /// if the combined counts exceed the device's buffer size limit.
     pub fn record(
         device: &w::Device,
         encoder: &mut w::CommandEncoder,
@@ -866,7 +867,7 @@ impl Report {
         })
     }
 
-    /// Returns `None` until the numbers arrive.
+    /// Returns `None` while the copy is pending or an error if readback fails.
     pub fn take(&mut self) -> anyhow::Result<Option<Totals>> {
         let Some(words) = self.read.take::<u32>()? else {
             return Ok(None);

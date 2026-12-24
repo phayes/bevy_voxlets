@@ -20,8 +20,8 @@ wgpu = { version = "=31.0.0", default-features = false, features = ["std", "meta
 [profile.dev]
 debug = 0
 
-# Bevy, Pecania and Voxlets must share one copy of this wgpu fork. Cargo ignores
-# this section in dependencies, so applications need the same lines.
+# Copy these patches into the application's workspace root. Cargo ignores patches in
+# dependencies, and Bevy, Pecania and Voxlets must all use the same wgpu fork.
 [patch.crates-io]
 naga = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
 wgpu = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }

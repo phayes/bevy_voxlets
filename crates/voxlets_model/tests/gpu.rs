@@ -1,5 +1,5 @@
-//! Compares geometry made on the GPU with the same geometry loaded from a file.
-//! These need a GPU, so run them with `--ignored`.
+//! Compare GPU-generated models with their glTF equivalents, from import through baking.
+//! These tests require a GPU. Run them with `--ignored`.
 #![cfg(feature = "gpu")]
 use bytemuck::Pod;
 use glam::{Mat4, Vec3, Vec4};
@@ -22,7 +22,7 @@ fn open() -> (w::Device, w::Queue) {
     ))
     .unwrap();
     eprintln!("{:?}", adapter.get_info());
-    // Whole trees need larger buffers than the defaults allow.
+    // Request the adapter's buffer limits so a whole tree fits.
     let most = adapter.limits();
     let options = w::DeviceDescriptor {
         required_limits: w::Limits {
@@ -87,7 +87,7 @@ fn read<T: Pod>(device: &w::Device, queue: &w::Queue, buffer: &w::Buffer) -> Vec
     copy.take().unwrap().unwrap()
 }
 
-/// Lists every triangle corner in order, so shared vertices don't matter.
+/// Expands indices in triangle order so meshes can share vertices differently.
 fn corners(device: &w::Device, queue: &w::Queue, surface: &GpuSurface) -> Vec<Vertex> {
     let vertices: Vec<Vertex> = read(device, queue, &surface.vertices);
     let indices: Vec<u32> = read(device, queue, &surface.indices);
@@ -96,7 +96,7 @@ fn corners(device: &w::Device, queue: &w::Queue, surface: &GpuSurface) -> Vec<Ve
 }
 
 fn bits(v: &Vertex) -> [u32; 12] {
-    // Adding zero turns negative zero into zero.
+    // Give positive and negative zero the same bits before comparing vertices.
     bytemuck::cast::<_, [f32; 12]>(*v).map(|x| (x + 0.).to_bits())
 }
 
@@ -125,11 +125,11 @@ fn materials() -> Vec<Material> {
     ]
 }
 
-/// Runs the growing shader. Unused space in the buffers holds invalid numbers.
+/// Grows a tree on the GPU. Invalid numbers mark unused buffer space.
 fn grow(device: &w::Device, queue: &w::Queue) -> GeneratedModel {
     let vertices = buffer(device, &vec![0xff; MOST * 3 * size_of::<Vertex>()]);
     let ids = buffer(device, &vec![0xff; MOST * 4]);
-    // Put the draw arguments partway into a larger buffer.
+    // Use a nonzero offset so reading the start of the buffer would give the wrong count.
     let draw = buffer(device, &[0xff; 512]);
 
     let module = device.create_shader_module(w::include_wgsl!("grow.wgsl"));
@@ -220,7 +220,7 @@ fn grow(device: &w::Device, queue: &w::Queue) -> GeneratedModel {
     }
 }
 
-/// Reads the grown triangles back and saves them as an ordinary file, divided by material.
+/// Returns glTF bytes grouped by material and the number of triangles the shader wrote.
 fn save(device: &w::Device, queue: &w::Queue, model: &GeneratedModel) -> (Vec<u8>, usize) {
     let mesh = &model.meshes[0];
     let TriangleCount::OnGpu { count, .. } = &mesh.triangles else {
@@ -280,7 +280,7 @@ fn a_grown_tree_matches_the_same_tree_from_a_file() {
     let (file, live) = save(&device, &queue, &grown);
     assert!((500..MOST).contains(&live), "{live} triangles");
 
-    // Only call `advance`, as an app would, and count the frames.
+    // Treat each call to `advance` as one frame and cap the wait.
     let mut job = importer.start(grown).unwrap();
     let mut frames = 0;
     let source = loop {
@@ -298,7 +298,7 @@ fn a_grown_tree_matches_the_same_tree_from_a_file() {
     assert_eq!(uploaded.scene, model.scene);
     assert_eq!(source.scene, model.scene);
 
-    // Both give the same parts.
+    // The generated model and the file should produce identical bake plans.
     let config = ModelConfig::from_yaml(
         "voxlets: { edges: [0.1] }
 tags: { Wood: {}, Leaf: { use: both, split: 1 } }",
@@ -306,12 +306,12 @@ tags: { Wood: {}, Leaf: { use: both, split: 1 } }",
     .unwrap();
     let plan = ModelPlan::new(&source.scene, &config).unwrap();
     assert_eq!(plan, ModelPlan::new(&model.scene, &config).unwrap());
-    // Wood on both trees, then the leaves of each tree alone.
+    // Both trees share one wood part, but each has its own foliage part.
     let mut parts: Vec<_> = plan.parts.iter().map(|p| p.placements.clone()).collect();
     parts.sort();
     assert_eq!(parts, [vec![0, 2], vec![1], vec![3]]);
 
-    // Both hold the triangles from the file, sharing every vertex they can.
+    // Preserve triangle order and store each distinct vertex once.
     let mut total = 0;
     for ((made, sent), mesh) in source
         .surfaces
@@ -336,7 +336,7 @@ tags: { Wood: {}, Leaf: { use: both, split: 1 } }",
     assert_eq!(total, live);
 }
 
-/// A square made of two triangles, with a tangent and texture position to keep.
+/// Two triangles with texture coordinates and tangents at each corner.
 fn square() -> Vec<Vertex> {
     [[0., 0.], [1., 0.], [1., 1.], [0., 1.]]
         .map(|[x, y]| Vertex {
@@ -497,7 +497,7 @@ fn bad_geometry_is_reported() {
         );
     }
 
-    // Bad values are harmless where nothing reads them.
+    // Ignore invalid values outside the range the importer reads.
     for case in [
         Case {
             vertices: broken(|v| v.position.y = f32::NAN),
@@ -518,21 +518,21 @@ fn bad_geometry_is_reported() {
 fn only_matching_vertices_are_shared() {
     let (device, queue) = open();
     let importer = Importer::new(&device, &queue).unwrap();
-    // Two triangles with six separate corners, where two pairs touch.
+    // Start with six vertices. Two pairs coincide along the shared edge.
     let pair = |edit: fn(&mut Vertex)| {
         let all = square();
         let mut vertices: Vec<_> = [0, 1, 2, 0, 2, 3].map(|i| all[i]).to_vec();
         edit(&mut vertices[3]);
         vertices
     };
-    // A change to one corner, whether a normal map is used, and the vertices left.
+    // Each case specifies a corner edit, whether to use a normal map and the expected count.
     type Change = (fn(&mut Vertex), bool, u32);
     let cases: [Change; 6] = [
         (|_| (), false, 4),
         (|v| v.position.x = -0., false, 4),
         (|v| v.position.x = 1e-30, false, 5),
         (|v| v.normal.x = 0.1, false, 5),
-        // Texture positions and tangents only matter when a normal map uses them.
+        // A plain material ignores UVs. A normal map needs the tangent's handedness.
         (|v| v.uv.x = 0.5, false, 4),
         (|v| v.tangent.w = -1., true, 5),
     ];
@@ -547,7 +547,7 @@ fn only_matching_vertices_are_shared() {
         assert_eq!(source.surfaces[0].vertex_count, expected, "case {i}");
     }
 
-    // Materials that take turns come apart in order.
+    // Group alternating materials while preserving triangle order within each group.
     let case = Case {
         indices: vec![0, 1, 2, 0, 2, 3, 1, 2, 3],
         materials: vec![1, 0, 1],
@@ -569,7 +569,7 @@ fn only_matching_vertices_are_shared() {
     );
 }
 
-/// One triangle in a plain material, as if read from a file.
+/// Wraps the supplied geometry in one plain surface with placeholder counts and bounds.
 fn plain(vertices: Vec<Vertex>, faces: Vec<[u32; 3]>) -> Model {
     let mut model = Model::default();
     model.scene.materials.push(Material::default());
@@ -601,7 +601,7 @@ fn plain(vertices: Vec<Vertex>, faces: Vec<[u32; 3]>) -> Model {
 fn millions_of_vertices_are_joined_in_order() {
     let (device, queue) = open();
     let importer = Importer::new(&device, &queue).unwrap();
-    // A sheet of squares. Odd rows use a second copy of every vertex.
+    // Alternate between two copies of the vertices on successive rows of squares.
     const SIDE: u32 = 1000;
     let row = SIDE + 1;
     let sheet = (0..row * row).map(|i| Vertex {
@@ -616,11 +616,11 @@ fn millions_of_vertices_are_joined_in_order() {
             [[a, a + 1, a + row + 1], [a, a + row + 1, a + row]]
         })
         .collect();
-    // This many corners need more than one row of workgroups.
+    // Force the dispatch to span multiple rows of workgroups.
     let limit = device.limits().max_compute_workgroups_per_dimension;
     assert!(faces.len() as u32 * 3 > limit * 64);
 
-    // Number each different position when it first appears.
+    // Assign indices in order of first appearance.
     let mut places = std::collections::HashMap::new();
     let expected: Vec<u32> = faces
         .as_flattened()
@@ -644,7 +644,7 @@ fn millions_of_vertices_are_joined_in_order() {
         let position = joined[id as usize].position;
         assert_eq!(position, model.meshes[0].vertices[place as usize].position);
     }
-    // The description is measured, not copied from the out-of-date one.
+    // Replace the placeholder triangle count and bounds with the measured values.
     let far = Vec3::new(SIDE as f32, SIDE as f32, 0.);
     let described = &source.scene.surfaces[0];
     assert_eq!(described.triangles, 2 * SIDE * SIDE);
@@ -661,7 +661,7 @@ fn meshes_too_large_for_the_device_are_errors() {
     .unwrap();
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let importer = Importer::new(&device, &queue).unwrap();
-    // The buffer is allowed, but a shader can't see all of it at once.
+    // Choose a legal buffer size that exceeds the limit for a single shader binding.
     let vertex_count = 3_000_000;
     let size = u64::from(vertex_count) * size_of::<Vertex>() as u64;
     let limits = device.limits();
@@ -706,8 +706,8 @@ fn meshes_too_large_for_the_device_are_errors() {
     }
 }
 
-/// Checks that two bakes agree. Colours and shading may differ by their last step,
-/// because the GPU and the importer decode textures separately.
+/// Requires matching occupancy and density. Allow small colour and shading differences
+/// because the importer and GPU round texture values separately.
 fn same_voxels(a: &Voxels, b: &Voxels) {
     assert_eq!(a.levels().len(), b.levels().len());
     for (k, (a, b)) in a.levels().iter().zip(b.levels()).enumerate() {
@@ -733,7 +733,7 @@ fn same_voxels(a: &Voxels, b: &Voxels) {
     }
 }
 
-/// Bakes a part from the CPU's copy of the model, then from the GPU's.
+/// Compares GPU bakes of one part from uploaded and GPU-generated geometry.
 fn bake_both(
     importer: &Importer,
     baker: &GpuBaker,
@@ -750,7 +750,7 @@ fn bake_both(
     let expected = part.source(model, config).unwrap().prepare().unwrap();
     let expected = baker.bake(&expected, edges, settings).unwrap();
 
-    // Only call `advance`, as an app would.
+    // Advance the bake one frame at a time.
     let scene = importer.scene(baker, source, part, config).unwrap();
     let mut job = baker.start(&scene, edges, settings).unwrap();
     let mut frames = 0;
@@ -766,7 +766,7 @@ fn bake_both(
     assert_eq!(made.source_hash(), [7; 16]);
     same_voxels(&made, &expected);
 
-    // The measurements describe the voxels.
+    // Compare the reported sizes and bounds with the voxels read back from the GPU.
     for (k, (level, own)) in field.levels.iter().zip(made.levels()).enumerate() {
         assert_eq!(level.words as usize, own.words().len());
         assert_eq!(level.cells as usize, own.occupied());
@@ -808,7 +808,7 @@ fn converted_textures_bake_like_the_importers() {
     let (device, queue) = open();
     let importer = Importer::new(&device, &queue).unwrap();
     let baker = GpuBaker::new(&device, &queue).unwrap();
-    // Two uneven maps, so the smaller one has to stretch.
+    // Use different map sizes to exercise resampling of the smaller map.
     let picture = |width: u32, height: u32, srgb| Image {
         width,
         height,
@@ -822,7 +822,7 @@ fn converted_textures_bake_like_the_importers() {
         (true, [Wrap::Mirror, Wrap::Repeat]),
         (false, [Wrap::Repeat, Wrap::Clamp]),
     ] {
-        // Show more than one copy of the picture.
+        // Extend the texture coordinates beyond one tile.
         let mut vertices = square();
         for v in &mut vertices {
             v.uv = 2.3 * v.uv - 0.4;
@@ -852,7 +852,7 @@ defaults: {{ use: voxlets }}"
         }
     }
 
-    // A texture without smaller copies can't meet the limit.
+    // An oversized texture needs a smaller mip level to meet the limit.
     let source = import(
         &device,
         &importer,
@@ -894,7 +894,7 @@ defaults: {{ use: voxlets }}"
 fn smaller_textures_match_the_baker() {
     let (device, queue) = open();
     let importer = Importer::new(&device, &queue).unwrap();
-    // An uneven picture with odd sides, holes and strong colours.
+    // Odd dimensions and sharp colour and alpha changes expose rounding differences.
     let (width, height) = (13, 6);
     let pixels: Vec<[u8; 4]> = (0..width * height)
         .map(|i: u32| {
@@ -930,7 +930,7 @@ fn smaller_textures_match_the_baker() {
             let expected = model.bake_material(0, size[0]).unwrap();
             assert_eq!([expected.width, expected.height], size);
 
-            // Copy the picture out with padded rows.
+            // Pad each row to the GPU's copy alignment.
             let copy = device.create_buffer(&w::BufferDescriptor {
                 label: None,
                 size: 256 * u64::from(size[1]),
@@ -968,14 +968,14 @@ fn smaller_textures_match_the_baker() {
                         1.055 * v.powf(1. / 2.4) - 0.055
                     }
                 };
-                // The baker keeps no opacity for normal maps, so there is none to compare.
+                // Compare only RGB for normal maps because the baker discards their alpha.
                 let want = if srgb {
                     let color = texel.rgba.truncate().map(encode);
                     vec![color.x, color.y, color.z, texel.rgba.w]
                 } else {
                     ((texel.normal + 1.) / 2.).to_array().to_vec()
                 };
-                // Each smaller copy rounds again.
+                // Allow rounding error to accumulate with each smaller mip level.
                 for (a, b) in bytes[at].iter().zip(want.iter().map(|v| v * 255.)) {
                     let slack = 1. + 1.5 * level as f32;
                     assert!(
