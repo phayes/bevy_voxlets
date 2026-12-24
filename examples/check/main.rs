@@ -181,7 +181,7 @@ fn slab() -> VoxletAsset {
         0,
     ];
     let l = Level::pack(g, Fit::Scalar, [(0, packed)]).unwrap();
-    let parent = Level::pack(voxlets_core::cluster_grid(g), Fit::Scalar, [(0, packed)]).unwrap();
+    let parent = Level::pack(voxlets::cluster_grid(g), Fit::Scalar, [(0, packed)]).unwrap();
     Voxels::exact([0; 16], vec![l, parent]).unwrap().into()
 }
 // Two 50% sheets. The near sheet changes from green to red only in
@@ -193,7 +193,7 @@ fn stacked() -> Result<VoxletAsset> {
         edge: 1. / 128.,
         dims: UVec3::new(128, 128, 16),
     };
-    let coarse = voxlets_core::cluster_grid(grid);
+    let coarse = voxlets::cluster_grid(grid);
     let field = |g: Grid, far, near, colour| {
         let cells = (0..g.cells()).filter_map(|i| {
             let z = g.coords(i).z;
@@ -227,7 +227,7 @@ fn stacked() -> Result<VoxletAsset> {
             }
         })
         .collect();
-    let root = voxlets_core::cluster_grid(coarse);
+    let root = voxlets::cluster_grid(coarse);
     // No ordinary adjacent substitution into the last level. The independent
     // hierarchy test below supplies its own direct error for that level.
     Ok(Voxels::from_calibrated(
@@ -541,11 +541,11 @@ fn main() -> Result<()> {
     }
     // Exercise the inline boundary, the shared spill pool and then
     // the same-frame fallback. Both existing slabs are also visible.
-    let inline = voxlets_core::tiles::INLINE as usize;
-    let camera_bins = voxlets_core::tiles::Layout::Linked
+    let inline = voxlets::tiles::INLINE as usize;
+    let camera_bins = voxlets::tiles::Layout::Linked
         .camera(SIDE, SIDE, u64::MAX)
         .unwrap();
-    let tiles = u64::from(SIDE.div_ceil(voxlets_core::tiles::TILE)).pow(2);
+    let tiles = u64::from(SIDE.div_ceil(voxlets::tiles::TILE)).pow(2);
     let pool = ((camera_bins.bytes - camera_bins.clear_bytes) / 8 / tiles) as usize;
     let mut dense = vec![];
     for n in [inline - 2, inline + 1, inline + pool + 16] {

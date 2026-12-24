@@ -11,7 +11,7 @@ use bevy::{
 };
 use bevy_voxlets::{GatheredFields, Voxlet, VoxletAsset, VoxletFields};
 use std::collections::{HashMap, hash_map::Entry};
-use voxlets_core::encoding::Profile;
+use voxlets::encoding::Profile;
 use voxlets_far::{
     Mesh, Quality, Renderer, Resident, Target, Tile, View,
     bounds::{self, Shape},

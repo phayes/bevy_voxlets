@@ -357,7 +357,7 @@ mod tests {
                 )
                 .unwrap(),
             );
-            g = voxlets_core::cluster_grid(g);
+            g = voxlets::cluster_grid(g);
         }
         Voxels::from_calibrated([3; 16], levels, vec![vec![0., 0., 0.1, 0.4], vec![0., 0.]])
             .unwrap()
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn streamed_assets_are_refused_without_a_panic() {
         let mut file = vec![];
-        voxlets_core::stream::write(fixture().data(), default(), |_| Ok(None), &mut file).unwrap();
+        voxlets::stream::write(fixture().data(), default(), |_| Ok(None), &mut file).unwrap();
         let source = Arc::new(crate::MemoryRanges(file.into()));
         let asset = bevy::tasks::block_on(VoxletAsset::open(source)).unwrap();
         let error = CutPlan::new(&asset, CutPolicy::Whole(0), &[])

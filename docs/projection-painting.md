@@ -145,7 +145,7 @@ tau         = rate(cell, local_dir) * local_span
 If the box intersection already returns distances along a normalized
 specimen-space ray, the length is already local. Apply the scale once.
 Use the same scalar or directional rate, packed decoding, parallel-ray
-rules and half-open cell boundaries as the [field walker](../crates/voxlets_shaders/src/voxels.wesl).
+rules and half-open cell boundaries as the [field walker](../crates/voxlets/shaders/voxels.wesl).
 A line on a shared face must not charge both cells.
 
 ### Resolve opacity before spatial filtering

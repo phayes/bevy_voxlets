@@ -105,7 +105,7 @@ two-sheet check verifies actual coarse substitutions and retained gaps.
 
 ## Can a single cut span three or four levels?
 
-Yes. The [offline study](../crates/voxlets_bake/src/options/study.rs)
+Yes. The [offline study](../crates/voxlets/src/bake/options/study.rs)
 assigns every finest 4³ block one owner. It visits the coarsest blocks
 first and descends wherever a block fails the test. It checks for
 overlap and holes including partial upper faces. A unit test traverses

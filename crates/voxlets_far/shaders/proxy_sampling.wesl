@@ -1,5 +1,5 @@
 // Camera rays and random material samples for far mesh previews and deferred rendering.
-import package::voxels::{key,draw};
+import voxlets::voxels::{key,draw};
 import nibe_gpu::rand::sample::cosine_hemisphere_direction;
 import nibe_gpu::transforms::frame::orthonormal_basis;
 

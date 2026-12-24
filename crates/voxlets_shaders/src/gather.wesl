@@ -2,7 +2,7 @@
 // its report. For multiple materials, run `keys` and sort the triangles by material key.
 // On each surface run `claim`, `find`, `keep` and `number` in order to merge identical
 // vertices. Read the resulting vertex count before running `emit_indices` and `emit_vertices`.
-import package::sum::running_sum;
+import voxlets::sum::running_sum;
 
 struct Params {
     vertices: u32,

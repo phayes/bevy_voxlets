@@ -3,9 +3,9 @@ import package::bevy::{DepthOutput, SurfaceOutput, gbuffer};
 import lodlets_core::scene::{Instance, PAINTED_VOXELS};
 import lodlets_core::surface::{painted, VOXEL_PAINT};
 import package::tiles::{bins, TILE, bucket, candidate, tile_grid};
-import package::voxel_view::{full_bounds, local_ray, motion, trace, view, world};
-import package::voxels::{EMPTY, Events, Hit, PACKED, Ray, items, owns, sample_key, sample_normal, walk, word};
-@if(voxlet_counts) import package::voxels::{record, visits};
+import voxlets::voxel_view::{full_bounds, local_ray, motion, trace, view, world};
+import voxlets::voxels::{EMPTY, Events, Hit, PACKED, Ray, items, owns, sample_key, sample_normal, walk, word};
+@if(voxlet_counts) import voxlets::voxels::{record, visits};
 
 // Each draw uses a list of indices into `items`. The first word gives the list offset.
 @if(voxlet_model) @group(0) @binding(18) var<storage,read> lists:array<u32>;

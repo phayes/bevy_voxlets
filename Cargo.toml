@@ -8,8 +8,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 lodlets_core = { path = "crates/lodlets_core", default-features = false }
 meshlets = { path = "crates/meshlets", default-features = false }
-voxlets_core = { path = "crates/voxlets_core" }
-voxlets_bake = { path = "crates/voxlets_bake", default-features = false }
+voxlets = { path = "crates/voxlets", default-features = false }
 voxlets_shaders = { path = "crates/voxlets_shaders" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
@@ -31,19 +30,19 @@ license.workspace = true
 publish = false
 
 [features]
-aggregate-study = ["bake", "cut-study", "voxlets_bake/aggregate-study"]
+aggregate-study = ["bake", "cut-study", "voxlets/aggregate-study"]
 far-mesh = []
 default = []
 # Decode Zstandard chunks in experimental .voxstream assets.
-zstd = ["voxlets_core/zstd"]
+zstd = ["voxlets/zstd"]
 cut-study = ["dep:anyhow", "voxlets_shaders/cut-study"]
-bake = ["dep:voxlets_bake", "dep:anyhow"]
-gpu-bake = ["bake", "voxlets_bake/gpu"]
+bake = ["dep:anyhow", "voxlets/bake"]
+gpu-bake = ["bake", "voxlets/gpu"]
 # Draw combined models from .voxmodel files.
 models = [
     "bevy/multi_threaded", "dep:anyhow", "dep:meshlets", "dep:pecania", "dep:pollster",
-    "dep:voxlets_bake", "dep:voxlets_far", "dep:voxlets_model", "far-mesh", "lodlets_core/gpu",
-    "voxlets_bake/gpu", "voxlets_shaders/meshlets"
+    "dep:voxlets_far", "dep:voxlets_model", "far-mesh", "lodlets_core/gpu", "voxlets/gpu",
+    "voxlets_shaders/meshlets"
 ]
 
 [dependencies]
@@ -52,14 +51,13 @@ meshlets = { workspace = true, features = ["gpu"], optional = true }
 voxlets_far = { path = "crates/voxlets_far", optional = true }
 voxlets_model = { path = "crates/voxlets_model", optional = true }
 pecania = { workspace = true, features = ["workgroup-gpu"], optional = true }
-voxlets_bake = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
     "std", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light"
 ] }
 glam.workspace = true
 pollster = { workspace = true, optional = true }
-voxlets_core.workspace = true
+voxlets.workspace = true
 voxlets_shaders.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
@@ -85,7 +83,7 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 2
 
-[profile.dev.package.voxlets_bake]
+[profile.dev.package.voxlets]
 opt-level = 2
 
 [profile.dev.package.voxlets_reference]

@@ -1,6 +1,6 @@
 // Draw the original voxels under the same light as the far mesh for comparison.
 import package::proxy_sampling::{params,eye_ray,sample_seed};
-import package::voxels::{items,Ray,RayBounds,packet_ray,sample_normal,Hit,word,EMPTY};
+import voxlets::voxels::{items,Ray,RayBounds,packet_ray,sample_normal,Hit,word,EMPTY};
 @id(5) override SUBPIXEL:bool=false;
 struct Out {
     @builtin(position) pos:vec4f,

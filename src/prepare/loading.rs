@@ -18,7 +18,7 @@ use std::{
     task::{Context, Poll, Waker},
     time::Instant,
 };
-use voxlets_core::{
+use voxlets::{
     Error,
     stream::{Cuts, Directory, FieldCheck},
 };
@@ -303,7 +303,7 @@ impl Part {
         let d = self.directory();
         let mut check = self.check;
         let mut at = 0;
-        let stored = |c: &voxlets_core::stream::Chunk| {
+        let stored = |c: &voxlets::stream::Chunk| {
             let start = (c.offset - self.piece.file.start) as usize;
             &file[start..start + c.stored as usize]
         };
@@ -973,7 +973,7 @@ impl Loads {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use voxlets_core::stream::{self, Options};
+    use voxlets::stream::{self, Options};
 
     const ALL: Room = Room {
         batch: u64::MAX,
@@ -992,7 +992,7 @@ mod tests {
             let cell = [0xff00, 0x3c00, 0x3c000000, 0x3c000000, 1f32.to_bits(), 0];
             let cells = (0..grid.cells() / 64).map(|b| (b * 64 + b % 64, cell));
             levels.push(Level::pack(grid, Fit::Scalar, cells).unwrap());
-            grid = voxlets_core::cluster_grid(grid);
+            grid = voxlets::cluster_grid(grid);
         }
         let mut out = vec![];
         let options = Options {

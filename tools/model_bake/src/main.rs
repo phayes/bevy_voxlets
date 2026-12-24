@@ -8,7 +8,7 @@ use std::{
     process::ExitCode,
     time::Instant,
 };
-use voxlets_bake::GpuBaker;
+use voxlets::bake::GpuBaker;
 use voxlets_model::{Model, ModelBaker, ModelConfig, ModelFile, ModelPlan, file_identity};
 
 #[derive(Parser)]

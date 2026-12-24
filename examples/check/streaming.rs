@@ -8,7 +8,7 @@ use std::{
     task::{Poll, Waker},
     time::Duration,
 };
-use voxlets_core::{
+use voxlets::{
     Error,
     encoding::Profile,
     stream::{self, Layout, Options},
@@ -204,8 +204,8 @@ fn odd_words(seed: u32) -> Result<Voxels> {
         edge: 1. / 36.,
         dims: UVec3::new(36, 36, 4),
     };
-    let mid = voxlets_core::cluster_grid(fine);
-    let grids = [fine, mid, voxlets_core::cluster_grid(mid)];
+    let mid = voxlets::cluster_grid(fine);
+    let grids = [fine, mid, voxlets::cluster_grid(mid)];
     for skip in 0..2 {
         let levels = grids
             .iter()

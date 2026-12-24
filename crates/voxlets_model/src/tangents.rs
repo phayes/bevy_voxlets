@@ -3,7 +3,7 @@ use anyhow::Result;
 use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
 use glam::{Vec2, Vec4};
 use std::collections::HashMap;
-use voxlets_bake::{Mesh, Vertex};
+use voxlets::bake::{Mesh, Vertex};
 
 /// A material's texture coordinate set and transform.
 #[derive(Clone, Copy, Debug, PartialEq)]

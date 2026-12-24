@@ -2,7 +2,7 @@
 use super::Shared;
 use crate::Image;
 use anyhow::{Result, ensure};
-use voxlets_bake::Readback;
+use voxlets::bake::Readback;
 use wgpu as w;
 
 const COLORS: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;

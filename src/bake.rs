@@ -5,7 +5,7 @@ use bevy::{
     mesh::{Mesh as BevyMesh, PrimitiveTopology, VertexAttributeValues as Attr},
     prelude::{Image, Vec2, Vec3, Vec4},
 };
-pub use voxlets_bake::*;
+pub use voxlets::bake::*;
 use wgpu::{TextureDimension, TextureFormat};
 
 /// Copy one triangle primitive before Bevy discards its main-world mesh data.

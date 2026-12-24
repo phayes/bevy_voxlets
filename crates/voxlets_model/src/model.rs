@@ -1,7 +1,7 @@
 //! A model in memory, independent of where it came from.
 use glam::{Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
-use voxlets_bake::{Mesh, Wrap};
+use voxlets::bake::{Mesh, Wrap};
 
 /// Decoded pixels, four bytes each, from the top row down.
 #[derive(Clone, Debug, PartialEq, Eq)]

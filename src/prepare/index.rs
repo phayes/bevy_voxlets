@@ -196,7 +196,7 @@ fn gpu_bins(
     count: u32,
     shadow: bool,
 ) -> Option<(Bins, u32, [u32; 2])> {
-    use voxlets_core::tiles::{self, TILE};
+    use voxlets::tiles::{self, TILE};
     let grid = UVec2::new(size.x.div_ceil(TILE), size.y.div_ceil(TILE));
     let n = grid.x.checked_mul(grid.y)?;
     let limits = dev.limits();

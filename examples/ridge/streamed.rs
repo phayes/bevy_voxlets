@@ -12,7 +12,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-use voxlets_core::stream::{Directory, Layout};
+use voxlets::stream::{Directory, Layout};
 
 const DEFAULT: Policy = if cfg!(feature = "zstd") {
     Policy::Hybrid

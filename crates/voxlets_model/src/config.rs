@@ -6,7 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use voxlets_bake::{Fit, MAX_LEVELS};
+use voxlets::{Fit, MAX_LEVELS};
 
 /// How to draw a part of a model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

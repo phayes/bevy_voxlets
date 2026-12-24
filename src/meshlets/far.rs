@@ -29,7 +29,7 @@ use std::{
     sync::{Arc, Weak},
     thread::JoinHandle,
 };
-use voxlets_bake::Readback;
+use voxlets::bake::Readback;
 use voxlets_far::{
     ColoredMesh, Colorer, Numbered, Quality, Renderer, Resident, Target, Tile, VALUES,
     View as BakeView, bounds, filled,

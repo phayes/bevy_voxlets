@@ -7,7 +7,7 @@ publish = false
 description = "Turns the voxels of many objects into one mesh for drawing far away"
 
 [dependencies]
-voxlets_core.workspace = true
+voxlets.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
@@ -18,10 +18,11 @@ wgpu.workspace = true
 lodlets_core.workspace = true
 pecania.workspace = true
 nibe_gpu.workspace = true
+voxlets.workspace = true
 workgroup = "0.1"
 wesl = { version = "=0.6.0", features = ["naga-ext"] }
 
 [dev-dependencies]
 naga = { version = "=31.0.0", features = ["wgsl-in"] }
 pollster.workspace = true
-voxlets_bake = { workspace = true, features = ["aggregate-study"] }
+voxlets = { workspace = true, features = ["aggregate-study"] }

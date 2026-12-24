@@ -7,7 +7,7 @@ publish = false
 
 [workspace]
 [dependencies]
-voxlets_core = { path = "../../../crates/voxlets_core" }
+voxlets = { path = "../../../crates/voxlets", default-features = false }
 glam = "0.34"
 [profile.release]
 debug = 0

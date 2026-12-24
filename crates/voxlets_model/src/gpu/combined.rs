@@ -3,7 +3,7 @@ use super::*;
 use crate::{Image, ModelConfig, ModelLayout, ModelPlan, gpu::file::FileLod};
 use meshlets::MeshletTables;
 use pecania::workgroup::gpu::{EncodedMeshlets, MeshletLists, MeshletLod};
-use voxlets_bake::{GpuBaker, GpuVoxels, Settings};
+use voxlets::bake::{GpuBaker, GpuVoxels, Settings};
 
 /// Meshlets for one surface, at every level of detail.
 #[derive(Clone, Debug)]

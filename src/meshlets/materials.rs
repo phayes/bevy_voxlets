@@ -149,7 +149,7 @@ struct Picture {
 }
 
 /// The parts of a material that select a sampler: wrapping and smoothing.
-type Sampling = ([voxlets_bake::Wrap; 2], bool);
+type Sampling = ([voxlets::bake::Wrap; 2], bool);
 
 /// A model's materials after replacements. Models with equal sets can be drawn together.
 #[derive(Clone)]

@@ -201,7 +201,7 @@ fn reload(name: &'static str) {
         let asset = field(edge);
         let out = fs::File::create(&file).unwrap();
         if path.ends_with("voxstream") {
-            use voxlets_core::stream;
+            use voxlets::stream;
             stream::write(asset.data(), default(), |_| Ok(None), out).unwrap();
         } else {
             asset.data().write(out).unwrap()

@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use voxlets_core::{
+use voxlets::{
     Error,
     encoding::Profile,
     stream::{self, Directory},
@@ -578,7 +578,7 @@ impl Default for VoxletStreaming {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use voxlets_core::stream::Options;
+    use voxlets::stream::Options;
 
     fn voxels() -> Voxels {
         let fine = Grid {
@@ -587,7 +587,7 @@ mod tests {
             dims: UVec3::splat(16),
         };
         let cell = [0xff00, 0x3c00, 0x3c000000, 0x3c000000, 1f32.to_bits(), 0];
-        let coarse = voxlets_core::cluster_grid(fine);
+        let coarse = voxlets::cluster_grid(fine);
         Voxels::exact(
             [4; 16],
             vec![

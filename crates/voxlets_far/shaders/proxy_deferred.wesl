@@ -3,8 +3,8 @@
 import package::proxy_common::{Grid,axis,index_of,tangents,lattice,chart_coord,fitted_alpha};
 import package::bevy::oct;
 import lodlets_core::surface::screen;
-import package::voxel_view::{view,previous,world};
-import package::voxels::{key,draw};
+import voxlets::voxel_view::{view,previous,world};
+import voxlets::voxels::{key,draw};
 import package::proxy_sampling::visible_normal;
 import lodlets_core::fade::volume_pixel;
 

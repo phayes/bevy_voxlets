@@ -15,7 +15,7 @@ lodlets_core.workspace = true
 meshlets = { workspace = true, optional = true }
 pecania = { workspace = true, optional = true }
 nibe_gpu.workspace = true
-workgroup = "0.1"
+voxlets.workspace = true
 wesl = { version = "=0.6.0", features = ["naga-ext"] }
 
 [dev-dependencies]

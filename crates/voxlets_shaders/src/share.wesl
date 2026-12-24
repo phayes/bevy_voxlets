@@ -1,6 +1,6 @@
 // Split samples between meshlets and voxels. Run `decide` once per camera before choosing
 // voxel levels for that camera and its shadow maps. They all share the split.
-import package::levels::{ALL, Object, Part, ROW, THREADS, eye, levels, objects, parts, pixel_scale, state};
+import voxlets::levels::{ALL, Object, Part, ROW, THREADS, eye, levels, objects, parts, pixel_scale, state};
 
 // The CPU left this part's voxel share for `decide` to calculate.
 const UNDECIDED: u32 = 0xffffffffu;

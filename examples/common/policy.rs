@@ -2,7 +2,7 @@
 //! compression policy and chunk size.
 use anyhow::{Result, ensure};
 use std::io::Write;
-use voxlets_core::{
+use voxlets::{
     Error, Voxels,
     encoding::Encoding,
     stream::{self, Directory, Layout, Options},

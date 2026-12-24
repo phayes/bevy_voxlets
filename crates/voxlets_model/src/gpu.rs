@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use pecania::workgroup::gpu::Runtime;
 use std::{ops::Range, sync::Arc};
-use voxlets_bake::{Readback, Vertex, wait_for};
+use voxlets::bake::{Readback, Vertex, wait_for};
 use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 
 mod bake;

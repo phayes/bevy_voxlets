@@ -28,7 +28,7 @@ fn proxy_shaders_validate() {
     assert_eq!(size_of::<Camera>(), 192);
 }
 
-use voxlets_core::{
+use voxlets::{
     Fit, Level, Voxels,
     encoding::{Encoding, Profile},
 };
@@ -160,7 +160,7 @@ fn readback(
 
 fn resident(d: &w::Device, packed: bool, gap: bool) -> Result<[w::Buffer; 3]> {
     let level = |size: u32, edge: f32, rgb: u32, cut: bool| {
-        let grid = voxlets_core::Grid {
+        let grid = voxlets::Grid {
             lower: Vec3::ZERO,
             edge,
             dims: UVec3::splat(size),
@@ -377,7 +377,7 @@ fn resident_pipeline() -> Result<()> {
 #[ignore = "native GPU correctness only"]
 fn scaled_coverage_and_opaque_reverse_depth() -> Result<()> {
     let (d, q) = open_gpu(w::Features::empty())?;
-    let grid = voxlets_core::Grid {
+    let grid = voxlets::Grid {
         lower: Vec3::ZERO,
         edge: 1.,
         dims: UVec3::splat(4),
@@ -481,7 +481,7 @@ fn scaled_coverage_and_opaque_reverse_depth() -> Result<()> {
 #[test]
 #[ignore = "native GPU and local bakes/forest files"]
 fn coarsest_specimens_match_direct_child_rays() -> Result<()> {
-    use voxlets_bake::aggregate::{Child, Scene};
+    use voxlets::bake::aggregate::{Child, Scene};
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bakes/forest");
     let mut assets = Vec::new();
     for name in ["linden", "pine"] {
@@ -807,7 +807,7 @@ fn projected_half_transmission_and_empty_lines() -> Result<()> {
     };
     let renderer = Renderer::new(&d, target, false, view)?;
     let painter = Painter::new(&d, false);
-    let grid = voxlets_core::Grid {
+    let grid = voxlets::Grid {
         lower: Vec3::ZERO,
         edge: 1.,
         dims: UVec3::splat(4),
@@ -928,7 +928,7 @@ fn projected_half_transmission_and_empty_lines() -> Result<()> {
 #[ignore = "native GPU correctness only"]
 fn field_bounds_drop_only_empty_rays() -> Result<()> {
     let (d, q) = open_gpu(w::Features::empty())?;
-    let grid = voxlets_core::Grid {
+    let grid = voxlets::Grid {
         lower: Vec3::new(-4., -4., -4.),
         edge: 0.5,
         dims: UVec3::splat(16),
@@ -1188,7 +1188,7 @@ fn vertices_keep_what_was_painted_around_them() -> Result<()> {
 /// Fills half a block with red on the left and green on the right. Its normals
 /// concentrate near the diagonal between the Y and Z axes.
 fn painted_block(d: &w::Device, q: &w::Queue, density: f32) -> Result<()> {
-    let grid = voxlets_core::Grid {
+    let grid = voxlets::Grid {
         lower: Vec3::ZERO,
         edge: 1.,
         dims: UVec3::splat(4),

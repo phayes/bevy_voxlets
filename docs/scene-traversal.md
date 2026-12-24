@@ -74,7 +74,7 @@ All lanes must participate in the barriers, even in a partial tile.
 
 ### Tile storage per view
 
-Size the camera list with `voxlets_core::tiles::Layout`. Pass the actual
+Size the camera list with `voxlets::tiles::Layout`. Pass the actual
 rendered width and height, and the smaller of the device's maximum
 buffer and storage binding sizes. The result includes all headers and
 IDs. The budget scales by pixel count from **128 MiB at 3840×2160**.

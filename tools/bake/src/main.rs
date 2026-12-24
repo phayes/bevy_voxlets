@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
-use voxlets_bake::*;
+use voxlets::bake::*;
 
 #[derive(Parser)]
 #[command(about = "Bake a RAMI foliage GLB or a Stage 4 Procgena card export")]

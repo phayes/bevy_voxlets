@@ -2,7 +2,7 @@
 use glam::{Vec2, Vec3};
 use serde_json::{Value, json};
 use std::path::Path;
-use voxlets_bake::{Fit, Settings, Wrap};
+use voxlets::bake::{Fit, Settings, Wrap};
 use voxlets_model::{Model, ModelConfig, ModelPlan, TagOrigin, Use};
 
 mod glb;
@@ -242,7 +242,7 @@ tags: { card: { use: both, fit: directional } }",
     let plan = ModelPlan::new(&model.scene, &settings).unwrap();
     assert_eq!(plan.parts[0].policy.fit, Fit::Directional);
     let source = plan.parts[0].source(&model, &settings).unwrap();
-    let grid = voxlets_bake::Grid {
+    let grid = voxlets::bake::Grid {
         lower: Vec3::new(0., 0., -0.1),
         edge: 0.25,
         dims: glam::UVec3::splat(4),

@@ -1,8 +1,8 @@
 // One workgroup per instance. Project occupied brick bounds into the same
 // clipped NDC rectangle used by the candidate test. The mask only rejects
 // empty space. Ray integration and stochastic ownership stay in the draw.
-import package::voxel_view::view;
-import package::voxels::{items,word,directory,EMPTY,PACKED,GROUPED};
+import voxlets::voxel_view::view;
+import voxlets::voxels::{items,word,directory,EMPTY,PACKED,GROUPED};
 
 @group(0) @binding(9) var<storage,read_write> offsets:array<u32>;
 var<workgroup> rows:array<atomic<u32>,8>;

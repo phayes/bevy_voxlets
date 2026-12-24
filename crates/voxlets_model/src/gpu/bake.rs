@@ -2,7 +2,7 @@
 use super::*;
 use crate::{ModelConfig, Part};
 use glam::{UVec2, Vec4};
-use voxlets_bake::{GpuBaker, GpuInput, GpuMaterial, GpuMesh, GpuScene, Texel};
+use voxlets::bake::{GpuBaker, GpuInput, GpuMaterial, GpuMesh, GpuScene, Texel};
 
 const HAS_COLOR: u32 = 1;
 const HAS_NORMAL: u32 = 2;

@@ -1,7 +1,7 @@
 // Shared by Bevy's deferred pass and forward renderers. Clear before
 // inserting. Bind the same buffer read-only in the subsequent pass.
 // The first two words hold the overflow flag and allocated node count.
-// Match TILE and INLINE in voxlets_core::tiles.
+// Match TILE and INLINE in voxlets::tiles.
 const TILE: u32 = 8u;
 const CAP: u32 = 64u;
 @group(0) @binding(15) var<storage, read_write> write_bins: array<atomic<u32>>;

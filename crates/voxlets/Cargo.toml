@@ -1,0 +1,50 @@
+[package]
+name = "voxlets"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Bakes meshes into voxels and draws them with any wgpu renderer"
+
+[features]
+default = ["gpu"]
+# Bake voxels on the CPU.
+bake = ["dep:anyhow", "dep:bytemuck", "dep:rayon", "dep:twox-hash"]
+# Bake and draw voxels on the GPU.
+gpu = ["bake", "dep:wgpu", "lodlets_core/gpu"]
+serde = ["dep:serde", "glam/serde"]
+# Independent Zstandard frames for the experimental stream container.
+zstd = ["dep:zstd"]
+aggregate-study = ["bake"]
+cut-study = []
+
+[dependencies]
+lodlets_core.workspace = true
+nibe_gpu.workspace = true
+workgroup = "0.1"
+glam.workspace = true
+half.workspace = true
+thiserror = "2"
+wesl-core = "0.1.0"
+anyhow = { workspace = true, optional = true }
+bytemuck = { workspace = true, features = ["extern_crate_alloc"], optional = true }
+rayon = { version = "1", optional = true }
+serde = { version = "1", optional = true, features = ["derive"] }
+twox-hash = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+zstd = { version = "0.13", optional = true, default-features = false }
+
+[build-dependencies]
+lodlets_core.workspace = true
+nibe_gpu.workspace = true
+workgroup = "0.1"
+wesl = { version = "=0.6.0", features = ["naga-ext", "package"] }
+
+[dev-dependencies]
+anyhow.workspace = true
+naga = { version = "=31.0.0", features = ["wgsl-in"] }
+pollster.workspace = true
+
+[[test]]
+name = "contract"
+required-features = ["bake"]

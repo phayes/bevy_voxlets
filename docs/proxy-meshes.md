@@ -153,7 +153,7 @@ silhouette, lighting or depth error. The chosen Ridge mesh uses the
 full net. Future meshlet work can cluster its charts and indices
 independently of client bake boundaries.
 
-`voxlets_bake::aggregate::proxy` provides a separate CPU reference
+`voxlets::bake::aggregate::proxy` provides a separate CPU reference
 behind `aggregate-study`. `Scene::bake_nets` fits triangular charts
 through the actual mesh exit. `proxy_reference` caches expected
 first-hit images and fifteen intermediate depth planes.
@@ -166,7 +166,7 @@ tile seams. Evaluate on held-out views independently.
 
 ```sh
 cargo test --locked -p bevy_voxlets --features far-mesh --lib far::
-cargo test --locked -p voxlets_bake --lib --no-default-features --features aggregate-study aggregate::
+cargo test --locked -p voxlets --lib --no-default-features --features aggregate-study aggregate::
 cargo test --locked -p voxlets_far
 cargo test --locked -p voxlets_far -- --ignored --test-threads=1
 ```

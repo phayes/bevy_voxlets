@@ -92,15 +92,15 @@ pub use probe::{VoxletPassExperiment, VoxletPassProbe};
 pub use render::VoxletWorkProbe;
 use std::sync::Arc;
 pub use stream::{FileRanges, HEAD_LIMIT, MemoryRanges, RangeFuture, RangeSource, VoxletStreaming};
-pub use voxlets_core::encoding::Encoding as VoxletEncoding;
-pub use voxlets_core::{Fit, Grid, Level, Voxels};
+pub use voxlets::encoding::Encoding as VoxletEncoding;
+pub use voxlets::{Fit, Grid, Level, Voxels};
 
 /// Shareable voxel levels loaded from a `.voxlets` file or created from [`Voxels`].
 #[derive(Asset, TypePath, Clone)]
 pub struct VoxletAsset(Arc<stream::Backing>);
 impl From<Voxels> for VoxletAsset {
     fn from(data: Voxels) -> Self {
-        let profile = voxlets_core::encoding::Profile::new(&data);
+        let profile = voxlets::encoding::Profile::new(&data);
         Self(Arc::new(stream::Backing::Memory { data, profile }))
     }
 }
@@ -121,7 +121,7 @@ struct Loader;
 impl AssetLoader for Loader {
     type Asset = VoxletAsset;
     type Settings = ();
-    type Error = voxlets_core::Error;
+    type Error = voxlets::Error;
     async fn load(
         &self,
         reader: &mut dyn Reader,
@@ -598,7 +598,7 @@ mod tests {
             dims: UVec3::splat(8),
             edge: 0.25,
         };
-        let coarse = voxlets_core::cluster_grid(fine);
+        let coarse = voxlets::cluster_grid(fine);
         let field = |grid| {
             Level::pack(
                 grid,
@@ -633,7 +633,7 @@ mod tests {
         limits.max_storage_buffer_binding_size = 31;
         assert_eq!(grid(&settings, &limits), None);
         settings.encoding = VoxletEncoding::Lossless;
-        let encoded = voxlets_core::encoding::Profile::new(asset.data())
+        let encoded = voxlets::encoding::Profile::new(asset.data())
             .plan(&asset.data().levels()[1], 1, settings.encoding, false)
             .byte_len();
         assert!(encoded > 32);

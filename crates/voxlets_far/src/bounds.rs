@@ -3,7 +3,7 @@
 //! A bounds record encloses whole occupied cells, including their edges. Reuse one
 //! record for every placement of the same voxel field.
 use glam::{UVec3, Vec3};
-use voxlets_core::{Grid, Level};
+use voxlets::{Grid, Level};
 
 /// Largest allowed value of [`Shape::slabs`].
 pub const MAX_SLABS: usize = NORMALS.len();
@@ -126,7 +126,7 @@ fn extent(cells: impl Iterator<Item = UVec3>) -> Option<(UVec3, UVec3)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use voxlets_core::Fit;
+    use voxlets::Fit;
 
     fn field(cells: &[UVec3]) -> Level {
         let grid = Grid {

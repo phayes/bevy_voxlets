@@ -3,7 +3,7 @@
 //! ignoring where the line crosses the mesh.
 use glam::*;
 use std::collections::BTreeMap;
-use voxlets_core::{Level, Voxels};
+use voxlets::{Level, Voxels};
 
 struct Seq(u32);
 impl Seq {

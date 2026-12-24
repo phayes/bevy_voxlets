@@ -77,7 +77,7 @@ units as the midpoint. Every near mesh must use the extension and reserve
 
 | Area | What the implementation assumes |
 | --- | --- |
-| Authoring | [Both bakers](../crates/voxlets_bake/src/lib.rs) accept indexed triangles, materials and affine placements. [Tags](../crates/voxlets_bake/src/options.rs) are caller-defined. The default includes all geometry with scalar extinction. Directional rates and alpha testing also apply to screens, fences and other thin surfaces. |
+| Authoring | [Both bakers](../crates/voxlets/src/bake.rs) accept indexed triangles, materials and affine placements. [Tags](../crates/voxlets/src/bake/options.rs) are caller-defined. The default includes all geometry with scalar extinction. Directional rates and alpha testing also apply to screens, fences and other thin surfaces. |
 | Inputs | The [Bevy adapters](../src/bake.rs) accept CPU-readable triangle lists and explicit RGBA8 mips. The [fixture CLI](../tools/bake/src/main.rs) still knows RAMI wood, foliage colours and Procgena card filenames. Use the library for arbitrary models. |
 | Placement and animation | [Extraction](../src/prepare.rs) uses current and previous affine transforms. Wind, branch grouping, terrain and species rules stay in examples. A baked field cannot follow vertex deformation within one instance. |
 | Traversal | Bounds, overlap, projected cell size, occupancy and optional error scores drive selection. [Auto](scene-traversal.md) chooses direct draws or shared lists independently per view. Traversal changes reuse the same bakes. |

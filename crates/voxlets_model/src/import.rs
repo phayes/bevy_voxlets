@@ -20,7 +20,7 @@ use std::{
     fs,
     path::Path,
 };
-use voxlets_bake::{Mesh, Vertex, Wrap};
+use voxlets::bake::{Mesh, Vertex, Wrap};
 
 /// Custom property on a node, primitive, mesh or material.
 const TAG: &str = "bake_tag";

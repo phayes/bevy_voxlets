@@ -144,7 +144,7 @@ fn field(mesh: &Surface) -> Result<Voxels> {
         }
         cells.sort_unstable_by_key(|c| c.0);
         levels.push(Level::pack(grid, Fit::Scalar, cells)?);
-        grid = voxlets_core::cluster_grid(grid);
+        grid = voxlets::cluster_grid(grid);
     }
     let mut hash = XxHash3_128::new();
     hash.write(b"ridge-terrain-v1");

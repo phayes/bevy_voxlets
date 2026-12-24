@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use twox_hash::XxHash3_128;
-use voxlets_bake::{Grid, Level, MAX_LEVELS, Profile, Voxels};
+use voxlets::bake::{Grid, Level, MAX_LEVELS, Profile, Voxels};
 
 /// File signature ending in the format version.
 const MAGIC: &[u8; 8] = b"VOXMODL1";

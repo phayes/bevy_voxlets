@@ -353,7 +353,7 @@ cargo build --release --locked -p voxlets_cli
 python3 tools/quality/baker.py /path/to/previous/voxlets_cli \
   target/release/voxlets_cli bakes/baker-comparison --pairs 6 \
   --cases linden pine maple branch --batch
-cargo test --release --locked -p voxlets_bake --features gpu \
+cargo test --release --locked -p voxlets --features gpu \
   --test contract gpu_ -- --ignored
 ```
 

@@ -29,7 +29,7 @@ archive or a network cache.
 
 ## File
 
-`voxlets_core::stream` documents the layout. After a 48-byte header come the
+`voxlets::stream` documents the layout. After a 48-byte header come the
 mip and chunk entries, the coarsest field, then each finer field followed by
 its cut data. The header gives the length of the directory plus fallback, so
 opening takes one 48-byte read and one range read. Field offsets are relative

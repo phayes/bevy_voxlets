@@ -1514,8 +1514,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "twox-hash",
- "voxlets_bake",
- "voxlets_core",
+ "voxlets",
  "voxlets_far",
  "voxlets_model",
  "voxlets_shaders",
@@ -4756,7 +4755,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "voxlets_bake"
+name = "voxlets"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -4764,14 +4763,18 @@ dependencies = [
  "glam",
  "half",
  "lodlets_core",
+ "naga",
  "nibe_gpu",
  "pollster",
  "rayon",
  "serde",
+ "thiserror 2.0.21",
  "twox-hash",
- "voxlets_core",
- "voxlets_shaders",
+ "wesl",
+ "wesl-core",
  "wgpu",
+ "workgroup",
+ "zstd",
 ]
 
 [[package]]
@@ -4785,21 +4788,10 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
- "voxlets_bake",
+ "voxlets",
  "voxlets_reference",
  "wgpu",
  "yaml_serde",
-]
-
-[[package]]
-name = "voxlets_core"
-version = "0.1.0"
-dependencies = [
- "glam",
- "half",
- "serde",
- "thiserror 2.0.21",
- "zstd",
 ]
 
 [[package]]
@@ -4815,8 +4807,7 @@ dependencies = [
  "nibe_gpu",
  "pecania",
  "pollster",
- "voxlets_bake",
- "voxlets_core",
+ "voxlets",
  "wesl",
  "wgpu",
  "workgroup",
@@ -4839,7 +4830,7 @@ dependencies = [
  "serde",
  "serde_json",
  "twox-hash",
- "voxlets_bake",
+ "voxlets",
  "voxlets_shaders",
  "wgpu",
  "yaml_serde",
@@ -4852,7 +4843,7 @@ dependencies = [
  "anyhow",
  "clap",
  "pollster",
- "voxlets_bake",
+ "voxlets",
  "voxlets_model",
  "wgpu",
 ]
@@ -4881,8 +4872,8 @@ dependencies = [
  "naga",
  "nibe_gpu",
  "pecania",
+ "voxlets",
  "wesl",
- "workgroup",
 ]
 
 [[package]]

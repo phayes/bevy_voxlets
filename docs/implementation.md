@@ -308,7 +308,7 @@ the default keeps single-level hysteresis.
 
 The default plugin needs no baker at runtime. Enable the `bake` feature for
 Bevy mesh and image adapters or `gpu-bake` for both backends. The standalone
-`voxlets_bake` crate also works without Bevy. Both paths accept `Source`,
+`voxlets` crate also works without Bevy. Both paths accept `Source`,
 a set of triangle meshes, materials and affine placements.
 
 ```rust
@@ -408,7 +408,7 @@ let gpu = plan.bake_gpu(&gpu_baker)?; // gpu-bake feature
   in all three lanes where appropriate. The file format is unchanged.
   Automatic fit selection, gap adjustment and split channels remain open.
 
-The CLI reads `--config` YAML via the optional `voxlets_bake/serde`
+The CLI reads `--config` YAML via the optional `voxlets/serde`
 feature. Start with [foliage only](../tools/bake/foliage-only.yaml) or
 [whole tree](../tools/bake/whole-tree.yaml). Explicit `--edges`, `--samples`,
 `--seed` and `--include-wood` override the recipe. `--fit scalar` or
@@ -492,7 +492,7 @@ Pass the farthest reverse-Z limit, then depth-test each lane separately.
 Use `voxels::sample_normal` with the winning lane, seed and encoding flags
 to stratify SGGX directions. `voxel_view::trace` is the scalar equivalent.
 `tiles::insert_rect` and `tiles::candidate` share the buffer layout in
-`voxlets_core::tiles`. A host clears the [header prefix](scene-traversal.md#tile-storage-per-view)
+`voxlets::tiles`. A host clears the [header prefix](scene-traversal.md#tile-storage-per-view)
 before binning, reads the lists in a separate pass and falls back to direct draws when `bins[0]`
 is nonzero.
 
@@ -662,7 +662,7 @@ both RAMI fixtures.
 
 ```sh
 cargo run --release --locked --all-features --example check
-cargo test --locked -p voxlets_bake --features gpu --test contract -- --ignored
+cargo test --locked -p voxlets --features gpu --test contract -- --ignored
 cargo test --release --locked -p voxlets_reference --lib -- --ignored
 ```
 

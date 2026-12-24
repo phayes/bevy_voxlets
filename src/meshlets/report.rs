@@ -1,6 +1,6 @@
 //! Brings a frame's draw counts back to the CPU.
 use super::{draw, voxels};
-use voxlets_bake::Readback;
+use voxlets::bake::Readback;
 use wgpu as w;
 
 /// What a frame drew, on its way back to the CPU.

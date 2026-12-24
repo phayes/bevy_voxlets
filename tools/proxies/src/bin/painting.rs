@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use glam::{Mat3, Mat4, UVec3, Vec3, Vec4};
 use std::fs;
-use voxlets_core::Voxels;
+use voxlets::Voxels;
 use voxlets_far::{Mesh, Quality, Renderer, Resident, Stage, Target, Tile, View};
 use wgpu::{self as w, util::DeviceExt};
 fn control() -> bool {
@@ -91,7 +91,7 @@ fn inputs(d: &w::Device) -> Result<([w::Buffer; 3], u32)> {
         }
     }
     let trees = if control() {
-        use voxlets_core::{Fit, Grid, Level};
+        use voxlets::{Fit, Grid, Level};
         let g = Grid {
             lower: Vec3::ZERO,
             edge: 1.,

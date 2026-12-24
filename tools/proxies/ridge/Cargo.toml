@@ -9,10 +9,10 @@ publish = false
 [workspace]
 
 [features]
-zstd = ["bevy_voxlets/zstd", "voxlets_core/zstd"]
+zstd = ["bevy_voxlets/zstd", "voxlets/zstd"]
 
 [dependencies]
-voxlets_core = { path = "../../../crates/voxlets_core" }
+voxlets = { path = "../../../crates/voxlets", default-features = false }
 anyhow = "1"
 bevy_voxlets = { path = "../../..", features = ["gpu-bake", "far-mesh"] }
 voxlets_far = { path = "../../../crates/voxlets_far" }
@@ -32,7 +32,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 [profile.dev]
 debug = 0
 
-[profile.dev.package.voxlets_bake]
+[profile.dev.package.voxlets]
 opt-level = 2
 
 # Bevy, Pecania and Voxlets must share one copy of this wgpu fork. Cargo ignores

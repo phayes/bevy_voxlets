@@ -2,21 +2,21 @@ use std::{env, fs, path::PathBuf};
 use wesl::{Compiler, resolver::StandardResolver};
 
 fn main() {
-    // Put both sets of shaders in one package so far meshes can use the renderer's
-    // voxel sampling and lighting functions.
+    // Put Bevy's lighting format in the same package as our shaders.
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for dir in ["../voxlets_shaders/src", "shaders"] {
-        println!("cargo:rerun-if-changed={dir}");
-        for file in fs::read_dir(dir).unwrap() {
-            let file = file.unwrap();
-            if file.path().extension().is_some_and(|e| e == "wesl") {
-                fs::copy(file.path(), out.join(file.file_name())).unwrap();
-            }
+    let bevy = PathBuf::from("../voxlets_shaders/src/bevy.wesl");
+    println!("cargo:rerun-if-changed={}", bevy.display());
+    println!("cargo:rerun-if-changed=shaders");
+    let own = fs::read_dir("shaders").unwrap();
+    for file in own.map(|file| file.unwrap().path()).chain([bevy]) {
+        if file.extension().is_some_and(|e| e == "wesl") {
+            fs::copy(&file, out.join(file.file_name().unwrap())).unwrap();
         }
     }
     let mut resolver = StandardResolver::new(&out);
     resolver.add_package(&lodlets_core::lodlets_core::PACKAGE);
     resolver.add_package(&nibe_gpu::nibe_gpu::PACKAGE);
+    resolver.add_package(&voxlets::voxlets::PACKAGE);
     resolver.add_package(&workgroup::workgroup::PACKAGE);
     resolver.add_package(&pecania::pecania::PACKAGE);
     let mut c = Compiler::new(Default::default()).with_resolver(resolver);

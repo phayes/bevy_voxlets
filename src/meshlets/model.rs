@@ -12,7 +12,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use voxlets_bake::Wrap;
+use voxlets::bake::Wrap;
 use voxlets_model::GpuModel;
 use wgpu as w;
 
@@ -34,6 +34,13 @@ const FAR: Program = Program {
     shadow: None,
     always_fades: true,
 };
+/// Draws voxels.
+const VOXELS: voxels::Program = voxels::Program {
+    source: voxlets_shaders::MODEL,
+    vertex: "model_bounds",
+    camera: ["clipped", "camera"],
+    shadow: "model_shadow",
+};
 
 /// Everything compiled for drawing models.
 pub(super) struct Pipelines {
@@ -46,7 +53,7 @@ pub(super) struct Pipelines {
 
 impl Pipelines {
     pub fn new(device: &w::Device, formats: Formats) -> Self {
-        let voxels = voxels::Pipelines::new(device, &formats);
+        let voxels = voxels::Pipelines::new(device, &formats, VOXELS);
         Self {
             share: handoff::pipeline(device, &voxels),
             voxels,

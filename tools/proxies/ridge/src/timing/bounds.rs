@@ -5,7 +5,7 @@ use crate::{Schedule, bake::bounds_cases, ridge::PlacedTree};
 use bevy_voxlets::{Voxlet, VoxletAsset};
 use clap::ValueEnum;
 use std::collections::BTreeMap;
-use voxlets_core::{Fit, Grid, Level, Voxels};
+use voxlets::{Fit, Grid, Level, Voxels};
 use voxlets_far::paint;
 
 /// Choose whether to check the results or measure GPU time.

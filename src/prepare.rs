@@ -13,7 +13,7 @@ use bevy::{
 };
 use bytemuck::{Pod, Zeroable};
 use std::collections::{HashMap, HashSet};
-use voxlets_core::encoding::Profile;
+use voxlets::encoding::Profile;
 use wgpu::{Buffer, BufferUsages, util::DeviceExt};
 mod cuts;
 mod draws;
@@ -248,7 +248,7 @@ impl Codec {
             usize::from(self.0 != VoxletEncoding::Original)
         }
     }
-    fn plan(self, data: &Voxels, profile: &Profile, k: usize) -> voxlets_core::encoding::Plan {
+    fn plan(self, data: &Voxels, profile: &Profile, k: usize) -> voxlets::encoding::Plan {
         profile.plan(&data.levels()[k], k, self.0, self.1)
     }
 }
@@ -262,7 +262,7 @@ struct Resident {
     /// finishes.
     load: Option<loading::Load>,
     /// Regional errors and occupancy needed to choose between adjacent levels.
-    cuts: Option<Arc<voxlets_core::stream::Cuts>>,
+    cuts: Option<Arc<voxlets::stream::Cuts>>,
 }
 #[derive(Resource, Default)]
 pub(crate) struct Cache {

@@ -1497,8 +1497,7 @@ dependencies = [
  "glam",
  "lodlets_core",
  "tracing",
- "voxlets_bake",
- "voxlets_core",
+ "voxlets",
  "voxlets_shaders",
  "wgpu",
 ]
@@ -3923,7 +3922,7 @@ dependencies = [
  "image",
  "png",
  "twox-hash",
- "voxlets_core",
+ "voxlets",
  "voxlets_far",
  "wgpu",
 ]
@@ -4589,7 +4588,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "voxlets_bake"
+name = "voxlets"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -4599,19 +4598,12 @@ dependencies = [
  "lodlets_core",
  "nibe_gpu",
  "rayon",
- "twox-hash",
- "voxlets_core",
- "voxlets_shaders",
- "wgpu",
-]
-
-[[package]]
-name = "voxlets_core"
-version = "0.1.0"
-dependencies = [
- "glam",
- "half",
  "thiserror 2.0.21",
+ "twox-hash",
+ "wesl",
+ "wesl-core",
+ "wgpu",
+ "workgroup",
  "zstd",
 ]
 
@@ -4626,7 +4618,7 @@ dependencies = [
  "lodlets_core",
  "nibe_gpu",
  "pecania",
- "voxlets_core",
+ "voxlets",
  "wesl",
  "wgpu",
  "workgroup",
@@ -4638,8 +4630,8 @@ version = "0.1.0"
 dependencies = [
  "lodlets_core",
  "nibe_gpu",
+ "voxlets",
  "wesl",
- "workgroup",
 ]
 
 [[package]]

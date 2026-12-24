@@ -42,4 +42,4 @@ pub use model::{
     Image, Material, Model, Placement, Scene, Surface, VOXEL_REFLECTANCE, VOXEL_ROUGHNESS,
 };
 pub use plan::{ModelPlan, Part, TagOrigin, divide};
-pub use voxlets_bake::{Fit, Vertex, Wrap};
+pub use voxlets::bake::{Fit, Vertex, Wrap};

@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 pollster = "0.4"
 png = "0.18"
-voxlets_core = { path = "../../crates/voxlets_core" }
+voxlets = { path = "../../crates/voxlets", default-features = false }
 voxlets_far = { path = "../../crates/voxlets_far" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }

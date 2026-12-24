@@ -19,7 +19,7 @@ pub(super) fn cut_words(fine: &Level, parent: &Level, errors: &[f32], tolerance:
 }
 
 /// Use the tolerance, streamed errors and occupancy to choose detail per region.
-pub(super) fn streamed_words(cuts: &voxlets_core::stream::Cuts, tolerance: f32) -> Vec<u32> {
+pub(super) fn streamed_words(cuts: &voxlets::stream::Cuts, tolerance: f32) -> Vec<u32> {
     cuts.errors
         .iter()
         .enumerate()
@@ -82,7 +82,7 @@ mod tests {
     use super::*;
     #[test]
     fn streamed_scores_rebuild_the_same_table() {
-        use voxlets_core::{Fit, Grid, Voxels, cluster_grid, stream};
+        use voxlets::{Fit, Grid, Voxels, cluster_grid, stream};
         let fine = Grid {
             lower: bevy::math::Vec3::ZERO,
             edge: 0.25,

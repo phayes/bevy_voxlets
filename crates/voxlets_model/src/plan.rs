@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
-use voxlets_bake::Source;
+use voxlets::bake::Source;
 
 /// Where a placement's tag came from, in order of priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -210,7 +210,7 @@ impl Part {
                 .map(|&id| model.bake_material(id, limit))
                 .collect::<Result<_>>()?,
             meshes: meshes
-                .map(|&(id, material)| voxlets_bake::Mesh {
+                .map(|&(id, material)| voxlets::bake::Mesh {
                     vertices: model.meshes[id].vertices.clone(),
                     faces: model.meshes[id].faces.clone(),
                     material,
@@ -236,7 +236,7 @@ impl Part {
                 contents.surfaces.push((placement.surface, material));
                 contents.surfaces.len() - 1
             });
-            contents.placements.push(voxlets_bake::Placement {
+            contents.placements.push(voxlets::bake::Placement {
                 mesh,
                 transform: placement.transform,
             });
@@ -253,7 +253,7 @@ pub(crate) struct Contents {
     /// Each pair gives the scene surface index and the part's local material index.
     pub surfaces: Vec<(usize, usize)>,
     /// Placements with mesh indices into this part's `surfaces`.
-    pub placements: Vec<voxlets_bake::Placement>,
+    pub placements: Vec<voxlets::bake::Placement>,
 }
 
 /// Returns the tag for one placement and where it was found.

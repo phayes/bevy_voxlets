@@ -2,7 +2,7 @@
 use crate::{Image, Material, Model};
 use anyhow::{Context, Result, ensure};
 use glam::{IVec2, UVec2, Vec2, Vec3, Vec4};
-use voxlets_bake::{Texel, Wrap};
+use voxlets::bake::{Texel, Wrap};
 
 /// Linear pixel values in rows from top to bottom.
 struct Pixels {
@@ -126,7 +126,7 @@ impl Model {
     /// as needed to match the greater width and height.
     ///
     /// Returns an error for a zero limit or a missing or invalid material or image.
-    pub fn bake_material(&self, material: usize, limit: u32) -> Result<voxlets_bake::Material> {
+    pub fn bake_material(&self, material: usize, limit: u32) -> Result<voxlets::bake::Material> {
         let materials = &self.scene.materials;
         let material = materials.get(material).context("missing material")?;
         let Material {
@@ -184,7 +184,7 @@ impl Model {
                 Texel::new(rgba.min(Vec4::ONE) * *color, normal.truncate())
             })
             .collect();
-        Ok(voxlets_bake::Material {
+        Ok(voxlets::bake::Material {
             width: size.x,
             height: size.y,
             texels,
@@ -210,7 +210,7 @@ mod tests {
     }
 
     /// Uses the first image for colour and the second, if present, for normals.
-    fn convert(images: Vec<Image>, material: Material, limit: u32) -> voxlets_bake::Material {
+    fn convert(images: Vec<Image>, material: Material, limit: u32) -> voxlets::bake::Material {
         let mut model = Model {
             images,
             ..Default::default()

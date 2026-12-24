@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
-use voxlets_core::{
+use voxlets::{
     Voxels,
     encoding::{Encoding, Profile},
     stream::{self, Archive, Codec, Directory, Layout, frames},
@@ -355,7 +355,7 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use bevy::math::{UVec3, Vec3};
-    use voxlets_core::{Fit, Grid, Level, cluster_grid};
+    use voxlets::{Fit, Grid, Level, cluster_grid};
 
     /// Use enough data to split fields into several 64 KiB chunks and exercise the
     /// hybrid policy's size threshold.

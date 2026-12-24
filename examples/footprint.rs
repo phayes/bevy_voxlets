@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use clap::Parser;
 use half::f16;
 use std::{fs, io::Write, path::PathBuf};
-use voxlets_core::{
+use voxlets::{
     Fit, Voxels,
     encoding::{Encoding::*, Profile},
 };

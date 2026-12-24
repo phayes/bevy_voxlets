@@ -44,7 +44,7 @@ impl VoxletFields {
         let (mips, _) = self
             .0
             .get(&(asset, 0))
-            .or_else(|| (1..voxlets_core::MAX_LEVELS).find_map(|k| self.0.get(&(asset, k))))?;
+            .or_else(|| (1..voxlets::MAX_LEVELS).find_map(|k| self.0.get(&(asset, k))))?;
         self.get(asset, mips - 1)
     }
     /// Record GPU commands to copy each asset's fallback into a single new buffer.

@@ -109,7 +109,7 @@ pub fn calibrate(models: &[Vec<Level>], mode: &str) -> Result<Vec<Level>> {
             };
             let mut grid = l.grid();
             for _ in 0..n.ilog2() {
-                grid = voxlets_core::cluster_grid(grid);
+                grid = voxlets::cluster_grid(grid);
             }
             Scene::new(&[Child {
                 level: l,

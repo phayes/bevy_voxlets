@@ -40,6 +40,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
 };
+use voxlets::draw as voxels;
 use voxlets_model::{GpuModel, ModelBaker, ModelFile, ModelLayout, ModelUpload};
 use wgpu as w;
 
@@ -51,7 +52,6 @@ mod model;
 mod quality;
 mod report;
 mod shadow;
-mod voxels;
 
 use draw::{ENTRIES, Frame, Lists, Pose};
 use far::{Groups, Member};

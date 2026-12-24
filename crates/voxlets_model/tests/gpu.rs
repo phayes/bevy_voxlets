@@ -5,7 +5,7 @@ use bytemuck::Pod;
 use glam::{Mat4, Vec3, Vec4};
 use serde_json::json;
 use std::collections::HashSet;
-use voxlets_bake::{GpuBaker, Settings, Vertex, Voxels, Wrap};
+use voxlets::bake::{GpuBaker, Settings, Vertex, Voxels, Wrap};
 use voxlets_model::*;
 use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 
@@ -81,7 +81,7 @@ fn buffer(device: &w::Device, bytes: &[u8]) -> w::Buffer {
 
 fn read<T: Pod>(device: &w::Device, queue: &w::Queue, buffer: &w::Buffer) -> Vec<T> {
     let mut encoder = device.create_command_encoder(&Default::default());
-    let mut copy = voxlets_bake::Readback::record(device, &mut encoder, buffer);
+    let mut copy = voxlets::bake::Readback::record(device, &mut encoder, buffer);
     queue.submit([encoder.finish()]).unwrap();
     device.poll(w::PollType::wait_indefinitely()).unwrap();
     copy.take().unwrap().unwrap()
@@ -612,7 +612,7 @@ fn plain(vertices: Vec<Vertex>, faces: Vec<[u32; 3]>) -> Model {
         node_name: None,
         node_tag: None,
     });
-    model.meshes.push(voxlets_bake::Mesh {
+    model.meshes.push(voxlets::bake::Mesh {
         vertices,
         faces,
         material: 0,
