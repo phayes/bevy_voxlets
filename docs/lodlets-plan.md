@@ -253,7 +253,7 @@ The old path picks voxel levels on the CPU, so it knows what to load. Here the G
 - **Every image check also confirms how much was drawn** by the path under test, including nothing where that's intended, and that no list overflowed.
 - **Two reviews of every step:** I review the full diff myself, and a fresh Fable agent reviews it without seeing my findings. I check each finding, fix the real ones and list the rejected ones in the commit.
 - **Codex only for the hard parts,** because its credits are low. I expect to use it for step 1's pipeline and step 7's memory reuse, and to settle a serious disagreement. The final comment rewrite also uses Codex. If credits run out, I do that part with Fable and say so.
-- **Timings:** on the Mac in a window agreed with the other sessions. On the RTX 3050 laptop once it's back, NVIDIA card only, in short bursts. Your notes still say "light use only". I take your "It's free" as covering this work too.
+- **Timings:** on the Mac only, in a quiet window agreed with the "Nibe worker" session. **The server isn't used** (Patrick, 2026-12-23). Everything this plan asks for on the RTX 3050, Vulkan or Direct3D 12 is recorded as owed and doesn't hold up a step.
 - **At the end:** bake both trees, the card and the rock with `lodlets bake`, and view them in Bevy and in the plain wgpu example. Grow and bake the test tree on the GPU. Stream Ridge with a small memory budget.
 
 ## Main risks
