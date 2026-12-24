@@ -151,7 +151,7 @@ fn source<'a>(
         normal_map: texture(material.normal_texture)?,
         sampler: sampler(device, (material.wrap, material.smooth)),
     };
-    let source = MeshSource::new(&lod.meshlets, tables, &lod.vertices, surface.bounds, look)?;
+    let source = MeshSource::new(&lod.meshlets, tables, &lod.vertices, look)?;
     Ok((source, surface.material))
 }
 

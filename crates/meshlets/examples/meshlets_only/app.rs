@@ -133,9 +133,6 @@ impl App {
 
         // Describe how the mesh looks, and place it once in the object.
         let tables = MeshletTables::new(&lod.hierarchy, 0.)?.upload(device, queue)?;
-        let bounds = vertices.iter().map(|v| v.position);
-        let low = bounds.clone().fold(Vec3::INFINITY, Vec3::min);
-        let high = bounds.fold(Vec3::NEG_INFINITY, Vec3::max);
         let surface = Surface {
             color: Vec4::new(0.8, 0.35, 0.12, 1.),
             cutoff: None,
@@ -149,7 +146,7 @@ impl App {
             normal_map: None,
             sampler: device.create_sampler(&Default::default()),
         };
-        let source = MeshSource::new(&lod, &tables, &mesh.vertices, (low, high), surface)?;
+        let source = MeshSource::new(&lod, &tables, &mesh.vertices, surface)?;
         let part = PartSource {
             placements: vec![(0, Mat4::IDENTITY)],
             fade_out: 1.,

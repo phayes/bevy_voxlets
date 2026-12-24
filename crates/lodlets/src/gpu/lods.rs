@@ -25,6 +25,7 @@ pub(super) struct Pipelines {
     join: w::ComputePipeline,
     claim: w::ComputePipeline,
     lock: w::ComputePipeline,
+    grow: w::ComputePipeline,
 }
 
 impl Pipelines {
@@ -34,6 +35,7 @@ impl Pipelines {
             join: compile("join"),
             claim: compile("claim"),
             lock: compile("lock"),
+            grow: compile("grow"),
         }
     }
 }
@@ -54,7 +56,7 @@ impl Shared {
         source: &GpuSource,
         layout: &ModelLayout,
         settings: &MeshletSettings,
-    ) -> Result<Vec<MeshletLod>> {
+    ) -> Result<Vec<GpuLod>> {
         let options = MeshletLodOptions {
             meshlets: MeshletOptions {
                 max_vertices: settings.max_vertices,
@@ -83,6 +85,7 @@ impl Shared {
         }
         batches.submit()?;
 
+        let mut batches = Batches::new(self);
         let lods = layout.lods.iter().map(|lod| {
             let ready = prepared[lod.surface].as_ref().unwrap();
             let [n, t] = [lod.normal_weight, lod.uv_weight];
@@ -98,14 +101,61 @@ impl Shared {
                 locks: ready.locks.as_ref(),
             };
             let triangles = source.scene.surfaces[lod.surface].triangles;
+            let options = MeshletLodOptions {
+                keep_area: lod.grow,
+                ..options
+            };
             let built = self
                 .runtime
                 .build_meshlet_lod(&self.queue, input, triangles, options);
             let built = built.with_context(|| label(source, lod.surface))?;
             validate(&built.hierarchy).with_context(|| label(source, lod.surface))?;
-            Ok(built)
+
+            let own = &source.surfaces[lod.surface];
+            let step = batches.step()?;
+            self.with_grown(step, (&own.vertices, own.vertex_count), built)
+                .with_context(|| label(source, lod.surface))
         });
-        lods.collect()
+        let lods = lods.collect::<Result<_>>()?;
+        batches.submit()?;
+        Ok(lods)
+    }
+
+    /// Pairs meshlets with the vertices that they were built from. Pass that buffer, which needs
+    /// `COPY_SRC`, and the number of vertices in it.
+    ///
+    /// If leaves have grown, this records commands that add their vertices to a copy. Submit
+    /// `encoder` before using the result.
+    pub(super) fn with_grown(
+        &self,
+        encoder: &mut w::CommandEncoder,
+        (originals, first): (&w::Buffer, u32),
+        meshlets: MeshletLod,
+    ) -> Result<GpuLod> {
+        let count = meshlets.grown_count;
+        let total = first.checked_add(count).context("too many vertices")?;
+        let mut vertices = originals.clone();
+        if count > 0 {
+            let bytes = |n: u32| u64::from(n) * size_of::<Vertex>() as u64;
+            vertices = self.output(bytes(total))?;
+            encoder.copy_buffer_to_buffer(originals, 0, &vertices, 0, bytes(first));
+            let params = SplitParams {
+                width: self.width(count),
+                count,
+                first,
+                ..Default::default()
+            };
+            let entries = [
+                (9, meshlets.grown.as_entire_binding()),
+                (10, vertices.as_entire_binding()),
+            ];
+            self.dispatch(encoder, &self.lod.grow, &params, count, &entries);
+        }
+        Ok(GpuLod {
+            vertices,
+            vertex_count: total,
+            meshlets: Arc::new(meshlets),
+        })
     }
 
     /// Separates positions from normals and texture coordinates before simplification.

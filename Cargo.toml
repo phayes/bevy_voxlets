@@ -18,7 +18,7 @@ half = "2"
 nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "802c7739b13ce2f43057d4ffd3e6c5177d372cbf" }
 twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_128"] }
 wgpu = { version = "=31.0.0", default-features = false, features = ["std", "metal", "dx12", "vulkan", "wgsl"] }
-pecania = { git = "https://github.com/phayes/pecania", rev = "afecd252d4b228079819d66e15af09cd1c86f44d" }
+pecania = { git = "https://github.com/phayes/pecania", rev = "86593b6a8bfd7a0fa45ff9eda9bf1743f88cb299" }
 pollster = "0.4"
 
 [package]

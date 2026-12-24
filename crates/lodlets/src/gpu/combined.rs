@@ -1,6 +1,9 @@
 //! Bake combined models on the GPU and transfer them to and from saved model files.
 use super::*;
-use crate::{Image, ModelConfig, ModelLayout, ModelPlan, gpu::file::FileLod};
+use crate::{
+    Image, ModelConfig, ModelLayout, ModelPlan,
+    gpu::file::{FileLod, GrownVertex},
+};
 use meshlets::{GpuTables, MeshletTables};
 use pecania::workgroup::gpu::{EncodedMeshlets, MeshletLists, MeshletLod};
 use voxlets::{
@@ -11,8 +14,10 @@ use voxlets::{
 /// Meshlets for one surface, at every level of detail.
 #[derive(Clone, Debug)]
 pub struct GpuLod {
-    /// Tightly packed [`Vertex`] values indexed by the meshlets.
+    /// Tightly packed [`Vertex`] values indexed by the meshlets. The surface's own vertices come
+    /// first, then any that [`Policy::grow`](crate::Policy::grow) added.
     pub vertices: w::Buffer,
+    /// Number of vertices, including those that were added.
     pub vertex_count: u32,
     /// Use [`GpuTables`] to select meshlets for drawing. The groups and nodes here ignore
     /// the minimum surface area each part must keep.
@@ -92,16 +97,7 @@ impl ModelBaker {
         );
         let layout = ModelLayout::new(source.scene.clone(), plan.parts.clone())?;
         let shared = &self.importer.0;
-        let lods: Vec<_> = shared
-            .lods(source, &layout, &config.meshlets)?
-            .into_iter()
-            .zip(&layout.lods)
-            .map(|(meshlets, lod)| GpuLod {
-                vertices: source.surfaces[lod.surface].vertices.clone(),
-                vertex_count: source.surfaces[lod.surface].vertex_count,
-                meshlets: Arc::new(meshlets),
-            })
-            .collect();
+        let lods = shared.lods(source, &layout, &config.meshlets)?;
 
         let voxels = layout.parts.iter().map(|part| {
             if !part.policy.uses.voxlets() {
@@ -145,13 +141,25 @@ impl ModelBaker {
         });
         file::check_images(sizes)?;
 
-        // Copy the vertices of each surface once.
+        // Copy the vertices of each surface once, and those that were added for every use.
         let mut encoder = device.create_command_encoder(&Default::default());
+        let mut start_of = |buffer: &w::Buffer, size: u64| {
+            Readback::record_with(device, &mut encoder, size, |encoder, staging| {
+                encoder.copy_buffer_to_buffer(buffer, 0, staging, 0, size);
+            })
+        };
         let mut vertices = std::collections::BTreeMap::new();
+        let mut grown = vec![];
         for (lod, info) in model.lods.iter().zip(&layout.lods) {
+            let added = lod.meshlets.grown_count;
+            let originals = lod.vertex_count.checked_sub(added);
+            let originals = originals.context("a mesh has the wrong number of vertices")?;
+            let originals = u64::from(originals) * size_of::<Vertex>() as u64;
             vertices
                 .entry(info.surface)
-                .or_insert_with(|| Readback::record(device, &mut encoder, &lod.vertices));
+                .or_insert_with(|| start_of(&lod.vertices, originals));
+            let bytes = u64::from(added) * size_of::<GrownVertex>() as u64;
+            grown.push((added > 0).then(|| start_of(&lod.meshlets.grown, bytes)));
         }
         let mut encoded = vec![];
         for lod in &model.lods {
@@ -187,9 +195,11 @@ impl ModelBaker {
         let vertices = vertices
             .into_iter()
             .map(|(surface, copy)| Ok((surface, copy.wait()?)));
-        let lods = model.lods.iter().zip(encoded).map(|(lod, copies)| {
-            let [table, stream] = copies;
+        let copies = encoded.into_iter().zip(grown);
+        let lods = model.lods.iter().zip(copies).map(|(lod, copies)| {
+            let ([table, stream], grown) = copies;
             Ok(FileLod {
+                grown: grown.map_or(Ok(vec![]), |copy| copy.wait())?,
                 hierarchy: lod.meshlets.hierarchy.clone(),
                 table: table.wait()?,
                 stream: stream.wait()?,
@@ -258,13 +268,9 @@ impl ModelBaker {
             vertices.insert(surface, (shared.table(list)?, list.len() as u32));
         }
         let lods = file.lods().iter().zip(&layout.lods).map(|(lod, info)| {
-            let (vertices, vertex_count) = vertices[&info.surface].clone();
-            let meshlets = shared.unpack(batches.step()?, lod, vertex_count, &damaged)?;
-            Ok(GpuLod {
-                vertices,
-                vertex_count,
-                meshlets: Arc::new(meshlets),
-            })
+            let (vertices, count) = &vertices[&info.surface];
+            let meshlets = shared.unpack(batches.step()?, lod, *count, &damaged)?;
+            shared.with_grown(batches.step()?, (vertices, *count), meshlets)
         });
         let lods = lods.collect::<Result<Vec<_>>>()?;
         let report = Readback::record(device, batches.step()?, &damaged);
@@ -357,15 +363,19 @@ impl Shared {
     }
 
     /// Records commands to decode meshlets and add the number that fail validation to `damaged`.
+    /// Pass the number of vertices without those that were added.
     fn unpack(
         &self,
         encoder: &mut w::CommandEncoder,
         lod: &FileLod,
-        vertex_count: u32,
+        originals: u32,
         damaged: &w::Buffer,
     ) -> Result<MeshletLod> {
         let hierarchy = &lod.hierarchy;
         let count = hierarchy.meshlets.len() as u32;
+        let grown_count = u32::try_from(lod.grown.len())?;
+        let vertex_count = originals.checked_add(grown_count);
+        let vertex_count = vertex_count.context("too many vertices")?;
         let [vertices, triangles] = lod.lengths();
         let result = MeshletLod {
             meshlets: self.table(&hierarchy.meshlets)?,
@@ -374,6 +384,8 @@ impl Shared {
             nodes: self.table(&hierarchy.nodes)?,
             vertices: self.output(vertices * 4)?,
             triangles: self.output(triangles * 4)?,
+            grown: self.table(&lod.grown)?,
+            grown_count,
             hierarchy: hierarchy.clone(),
         };
         let encoded = EncodedMeshlets {

@@ -104,7 +104,7 @@ pub struct Surface<'a> {
 pub struct MeshSource<'a> {
     pub buffers: MeshBuffers<'a>,
     pub limits: Arc<MeshletLimits>,
-    /// Opposite corners of the box around the vertices.
+    /// Opposite corners of a box around the triangles at every level of detail.
     pub bounds: (Vec3, Vec3),
     /// Numbers of meshlets and of groups.
     pub counts: [usize; 2],
@@ -116,18 +116,23 @@ pub struct MeshSource<'a> {
 impl<'a> MeshSource<'a> {
     /// Describes a mesh that Pecania has divided into meshlets. Make the tables from
     /// `lod.hierarchy` with [`MeshletTables`](crate::MeshletTables). `vertices` holds one
-    /// [`Vertex`](crate::Vertex) for each position that Pecania got. `bounds` are opposite
-    /// corners of the box around them.
+    /// [`Vertex`](crate::Vertex) for each position that Pecania got, then one for each row of
+    /// `lod.grown`.
     ///
     /// Returns an error if there are no meshlets.
     pub fn new(
         lod: &'a MeshletLod,
         tables: &'a GpuTables,
         vertices: &'a w::Buffer,
-        bounds: (Vec3, Vec3),
         surface: Surface<'a>,
     ) -> Result<Self> {
         let hierarchy = &lod.hierarchy;
+        let boxes = hierarchy.bounds.iter();
+        let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let bounds = boxes.fold(start, |(low, high), own| {
+            let own_high = Vec3::from_slice(&own.high);
+            (low.min(own.low.into()), high.max(own_high))
+        });
         let triangles = hierarchy.meshlets.iter().map(|m| m.triangle_count).max();
         Ok(Self {
             buffers: MeshBuffers {

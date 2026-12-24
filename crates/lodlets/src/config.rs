@@ -98,6 +98,7 @@ pub struct TagPolicy {
     pub uses: Option<Use>,
     pub switch: Option<f32>,
     pub keep_area: Option<f32>,
+    pub grow: Option<f32>,
     pub fade_out: Option<f32>,
     pub split: Option<u32>,
     pub fit: Option<Fit>,
@@ -120,6 +121,15 @@ pub struct Policy {
     /// The share of surface area that simpler triangles must keep, from 0 to 1.
     /// Zero sets no limit. The default is 0.8 for parts using both and 0 for others.
     pub keep_area: f32,
+    /// Enlarges the leaves or needles that remain as triangles simplify, to make up for those
+    /// that are gone. This is the share of surface area to aim for, from 0 to 1. Try 0.9 for a
+    /// tree that takes many triangles or looks bare at a middle distance. Defaults to 0, which
+    /// turns it off. Use a value above [`Self::keep_area`], because simpler triangles that keep
+    /// less than that are never drawn.
+    ///
+    /// Use it only for parts made entirely of small separate pieces. Trunks and branches need a
+    /// tag of their own without it, or they can swell too.
+    pub grow: f32,
     /// For [`Use::Meshlets`], multiplies the width in pixels at which each placement fades.
     /// The width is that of a square covering the same area, so a long, thin twig can
     /// fade while it still looks long. Use 2 to fade sooner or 0 to disable fading.
@@ -206,6 +216,7 @@ impl ModelConfig {
             uses,
             switch: own.switch.or(base.switch).unwrap_or(1.),
             keep_area: own.keep_area.or(base.keep_area).unwrap_or(keep),
+            grow: own.grow.or(base.grow).unwrap_or(0.),
             fade_out: own.fade_out.or(base.fade_out).unwrap_or(1.),
             split: own.split.or(base.split),
             fit: own.fit.or(base.fit).unwrap_or(Fit::Scalar),
@@ -265,6 +276,7 @@ impl Policy {
             uses: Some(self.uses),
             switch: Some(self.switch),
             keep_area: Some(self.keep_area),
+            grow: Some(self.grow),
             fade_out: Some(self.fade_out),
             split: self.split,
             fit: Some(self.fit),
@@ -283,10 +295,12 @@ impl TagPolicy {
             self.switch.is_none_or(|x| x.is_finite() && x > 0.),
             "{place}.switch must be more than zero"
         );
-        ensure!(
-            self.keep_area.is_none_or(|x| (0. ..=1.).contains(&x)),
-            "{place}.keep_area must be 0 to 1"
-        );
+        for (name, value) in [("keep_area", self.keep_area), ("grow", self.grow)] {
+            ensure!(
+                value.is_none_or(|x| (0. ..=1.).contains(&x)),
+                "{place}.{name} must be 0 to 1"
+            );
+        }
         ensure!(self.split != Some(0), "{place}.split must be at least 1");
         for (name, value) in [
             ("fade_out", self.fade_out),
@@ -310,10 +324,10 @@ mod tests {
 voxlets:
   edges: [0.05, 0.10, 0.20]
 meshlets: { group_size: 8 }
-defaults: { use: meshlets, uv_weight: 2 }
+defaults: { use: meshlets, uv_weight: 2, grow: 0.5 }
 tags:
   Wood: {}
-  Foliage: { use: both, split: 256, switch: 1.5, uv_weight: 0 }
+  Foliage: { use: both, split: 256, switch: 1.5, uv_weight: 0, grow: 0.9 }
   Moss: { use: voxlets, fit: directional, compact: true, far: false }
 ";
 
@@ -329,11 +343,11 @@ tags:
         assert_eq!(foliage.uses, Use::Both);
         assert_eq!(foliage.switch, 1.5);
         assert_eq!((foliage.keep_area, foliage.uv_weight), (0.8, 0.));
-        assert_eq!(foliage.split, Some(256));
+        assert_eq!((foliage.split, foliage.grow), (Some(256), 0.9));
 
         let wood = config.policy(Some("Wood"));
         assert_eq!(wood.uses, Use::Meshlets);
-        assert_eq!((wood.keep_area, wood.uv_weight), (0., 2.));
+        assert_eq!((wood.keep_area, wood.grow, wood.uv_weight), (0., 0.5, 2.));
         assert_eq!(wood, config.policy(None));
 
         let moss = config.policy(Some("Moss"));
@@ -352,6 +366,7 @@ tags:
             ("defaults: { switch: 0 }", "defaults.switch"),
             ("tags: { Wood: { split: 0 } }", "tags.Wood.split"),
             ("tags: { Wood: { keep_area: 1.1 } }", "tags.Wood.keep_area"),
+            ("tags: { Leaf: { grow: -0.1 } }", "tags.Leaf.grow"),
             ("tags: { '': {} }", "empty name"),
             ("voxlets: { edges: [0.1, 0.3] }", "voxlets.edges"),
             ("voxlets: { edges: [0.2, 0.1] }", "voxlets.edges"),

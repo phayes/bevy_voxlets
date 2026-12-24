@@ -1,10 +1,11 @@
 //! Check that combined models preserve geometry, voxels and textures across baking and loading.
 use super::*;
 use glam::Vec2;
+use meshlets::meshes::{self, MeshSource};
 use pecania::workgroup::{Meshlet, MeshletGroup};
 use std::{slice, sync::Arc};
 use twox_hash::XxHash3_128;
-use voxlets::ranges::MemoryRanges;
+use voxlets::{container::Table, ranges::MemoryRanges};
 
 const SETTINGS: &str = "
 voxlets: { edges: [0.1, 0.2] }
@@ -266,6 +267,177 @@ fn neighbouring_materials_stay_joined() {
             assert_eq!(covers(&triangles, p), 1, "{p} at {limits:?}");
         }
     }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn leaves_grow_to_replace_those_that_are_gone() {
+    let (device, queue) = open();
+    let baker = ModelBaker::new(&device, &queue).unwrap();
+    const SIDE: u32 = 40;
+    // Separate leaves in two trees. Only the second tree's grow.
+    let leaves = (0..SIDE * SIDE).flat_map(|i| {
+        let place = Vec3::new((i % SIDE) as f32, (i / SIDE) as f32, (i * 7 % 11) as f32);
+        square().into_iter().map(move |mut v| {
+            v.position = 0.4 * v.position + place;
+            v
+        })
+    });
+    let faces = (0..SIDE * SIDE).flat_map(|i| [[0, 1, 2], [0, 2, 3]].map(|f| f.map(|v| 4 * i + v)));
+    let mut model = plain(leaves.collect(), faces.collect());
+    model
+        .scene
+        .placements
+        .push(model.scene.placements[0].clone());
+    for (placement, tag) in model.scene.placements.iter_mut().zip(["Plain", "Full"]) {
+        placement.node_tag = Some(tag.into());
+    }
+    let config = "meshlets: { max_vertices: 64, max_triangles: 32, group_size: 4 }
+tags: { Plain: {}, Full: { grow: 0.9 } }";
+    let config = ModelConfig::from_yaml(config).unwrap();
+    let source = baker.importer().upload(&model).unwrap().finish().unwrap();
+    let baked = bake(&baker, &source, &config);
+    assert_eq!((source.surfaces.len(), baked.lods.len()), (1, 2));
+
+    // Compare the area of the coarsest version of each tree.
+    let tree = |model: &GpuModel, grow: f32| {
+        let lods = &model.layout.lods;
+        let mesh = |m: &ModelMesh| lods[m.lod].grow == grow;
+        let mesh = model.layout.meshes.iter().position(mesh).unwrap();
+        Drawn::new(&device, &queue, model, mesh)
+    };
+    let trees = [0., 0.9].map(|grow| tree(&baked, grow));
+    let area = |tree: &Drawn, limit: f32| -> f32 {
+        let triangles = picked(&tree.meshlets, &tree.groups, limit);
+        let triangles = triangles.into_iter().flat_map(|m| tree.corners(m));
+        let areas = triangles.map(|t| {
+            let [a, b, c] = t.map(|v| tree.vertices[v as usize].position);
+            0.5 * (b - a).cross(c - a).length()
+        });
+        areas.sum()
+    };
+    let whole = area(&trees[0], 0.);
+    let [bare, full] = [0, 1].map(|i| area(&trees[i], f32::MAX.next_down()) / whole);
+    eprintln!("the coarsest trees have {bare} and {full} of the area");
+    assert!(bare < 0.5 && full > 0.8, "{bare} {full}");
+
+    // The new vertices come after the original ones and only differ in their positions.
+    let count = source.surfaces[0].vertex_count as usize;
+    let lod = |grow| {
+        baked
+            .layout
+            .lods
+            .iter()
+            .position(|l| l.grow == grow)
+            .unwrap()
+    };
+    let [plain, grown] = [0., 0.9].map(|grow| &baked.lods[lod(grow)]);
+    assert_eq!(
+        (plain.vertex_count as usize, trees[0].vertices.len()),
+        (count, count)
+    );
+    let added = grown.meshlets.grown_count as usize;
+    assert!(added > 0);
+    assert_eq!(grown.vertex_count as usize, count + added);
+    let (originals, new) = trees[1].vertices.split_at(count);
+    assert_eq!(originals, trees[0].vertices);
+    let rows: Vec<[f32; 4]> = read(&device, &queue, &grown.meshlets.grown);
+    assert_eq!((rows.len(), new.len()), (added, added));
+    for (v, [x, y, z, from]) in new.iter().zip(rows) {
+        let original = originals[from.to_bits() as usize];
+        let position = Vec3::new(x, y, z);
+        assert_eq!(
+            *v,
+            Vertex {
+                position,
+                ..original
+            }
+        );
+    }
+
+    // Saving keeps the vertices of both trees.
+    let file = baker.read(&baked, [2; 16]).unwrap();
+    let bytes = file.to_bytes().unwrap();
+    let back = ModelFile::from_bytes(&bytes).unwrap();
+    assert!(back == file);
+    let restored = baker.upload(&back).unwrap().finish().unwrap();
+    for (own, grow) in trees.iter().zip([0., 0.9]) {
+        let restored = tree(&restored, grow);
+        assert_eq!(own.vertices, restored.vertices);
+        for m in 0..own.meshlets.len() {
+            assert_eq!(own.corners(m), restored.corners(m));
+        }
+    }
+
+    // Reject a vertex copied from one that doesn't exist, or moved to nowhere.
+    let table = Table::decode(b"LODLETS1", &bytes).unwrap();
+    let good = table.sections.iter().map(|s| {
+        let content = s.decode(s.within(&bytes).unwrap()).unwrap();
+        let name = u64::from(s.kind) | u64::from(s.index) << 32;
+        (name.to_le_bytes(), content.into_owned())
+    });
+    let good: Vec<Section> = good.collect();
+    assert!(ModelFile::from_bytes(&assemble(&bytes[..24], &good)).unwrap() == file);
+    let section = good.iter().position(|s| s.0[0] == 12).unwrap();
+    for (at, value) in [(12, count as u32), (0, f32::NAN.to_bits())] {
+        let mut bad = good.clone();
+        bad[section].1[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        let error = ModelFile::from_bytes(&assemble(&bytes[..24], &bad)).unwrap_err();
+        assert!(error.to_string().contains("bad vertex"), "{error}");
+    }
+
+    // Meshlets that use an added vertex the file no longer has.
+    let mut bad = good.clone();
+    let rows = &mut bad[section].1;
+    rows.truncate(rows.len() - 16);
+    let file = ModelFile::from_bytes(&assemble(&bytes[..24], &bad)).unwrap();
+    let error = baker.upload(&file).unwrap().finish().err().unwrap();
+    assert!(error.to_string().contains("damaged"), "{error}");
+
+    // The box for culling has to include the larger leaves.
+    let mesh = |grow: f32| {
+        let found = |m: &ModelMesh| baked.layout.lods[m.lod].grow == grow;
+        baked.layout.meshes.iter().position(found).unwrap()
+    };
+    let [small, large] = [(plain, 0.), (grown, 0.9)].map(|(lod, grow)| {
+        let look = meshes::Surface {
+            color: Vec4::ONE,
+            cutoff: None,
+            normal_scale: 1.,
+            roughness: 1.,
+            metallic: 0.,
+            reflectance: 0.5,
+            glow: Vec3::ZERO,
+            double_sided: true,
+            color_map: None,
+            normal_map: None,
+            sampler: device.create_sampler(&Default::default()),
+        };
+        let tables = &baked.tables[mesh(grow)];
+        let source = MeshSource::new(&lod.meshlets, tables, &lod.vertices, look);
+        source.unwrap().bounds
+    });
+    assert_eq!(small, source.scene.surfaces[0].bounds);
+    let inside = |v: &Vertex| v.position.cmpge(large.0).all() && v.position.cmple(large.1).all();
+    assert!(trees[1].vertices.iter().all(inside));
+    assert_ne!(small, large);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn models_without_room_to_grow_can_be_saved() {
+    let (device, queue) = open();
+    let baker = ModelBaker::new(&device, &queue).unwrap();
+    let model = plain(square(), vec![[0, 1, 2], [0, 2, 3]]);
+    let source = baker.importer().upload(&model).unwrap().finish().unwrap();
+    let config = ModelConfig::from_yaml("defaults: { grow: 0.9 }").unwrap();
+    let baked = bake(&baker, &source, &config);
+    assert_eq!(baked.lods[0].meshlets.grown_count, 0);
+    let file = baker.read(&baked, [4; 16]).unwrap();
+    let back = ModelFile::from_bytes(&file.to_bytes().unwrap()).unwrap();
+    assert!(back == file);
+    let restored = baker.upload(&back).unwrap().finish().unwrap();
+    assert_eq!(restored.lods[0].vertex_count, 4);
 }
 
 #[test]

@@ -1,12 +1,14 @@
 // Keep shared edges together during simplification. Run `split` to separate positions
 // from normals and texture coordinates. Combine all positions into one list and run `join`.
-// Run `claim` for every surface before running `lock` for any surface.
+// Run `claim` for every surface before running `lock` for any surface. After simplification,
+// `grow` adds the vertices of leaves that were made larger.
 struct Params {
     // Threads in one row of the dispatch.
     width: u32,
-    // Vertices in this surface, or in all of them for `join`.
+    // Vertices in this surface, in all of them for `join`, or to add for `grow`.
     count: u32,
-    // Vertex offset of this surface in the combined list.
+    // Vertex offset of this surface in the combined list, or number of original vertices
+    // for `grow`.
     first: u32,
     // Zero-based surface index and total number of surfaces that may touch.
     surface: u32,
@@ -112,4 +114,20 @@ fn lock(@builtin(global_invocation_id) id: vec3u) {
     let first = atomicLoad(&owners[2u * place + 1u]);
     // Only a position owned by one surface has complementary counts and can move freely.
     locks[i] = select(FIXED, 0u, last + first == params.surfaces + 1u);
+}
+
+// New positions, each with the vertex that keeps its other values.
+struct Grown { position: vec3f, vertex: u32 }
+@group(0) @binding(9) var<storage, read> grown: array<Grown>;
+@group(0) @binding(10) var<storage, read_write> extended: array<f32>;
+
+// Add a vertex for each new position. `extended` must start with the `first` original ones.
+@compute @workgroup_size(64)
+fn grow(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.y * params.width + id.x;
+    if i >= params.count { return; }
+    let original = 12u * grown[i].vertex;
+    let own = 12u * (params.first + i);
+    for (var k = 0u; k < 3u; k++) { extended[own + k] = grown[i].position[k]; }
+    for (var k = 3u; k < 12u; k++) { extended[own + k] = extended[original + k]; }
 }

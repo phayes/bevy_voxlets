@@ -93,6 +93,7 @@ The other settings have defaults that suit most models:
 | --- | --- | --- |
 | `switch` | How soon to change to voxels, compared with other parts. `2` changes at half the distance, where the voxels look twice as large. | `1` |
 | `keep_area` | The share of its surface that a part must keep as its triangles get simpler, from 0 to 1. | `0.8` for `both`, otherwise `0` |
+| `grow` | Enlarges the leaves or needles that remain as triangles get simpler, so that a tree doesn't look bare. This is the share of the surface to aim for. Try `0.9`, but only for a tag without trunks or branches, because those can swell too. It should be higher than `keep_area`. | `0` (off) |
 | `fade_out` | How soon something drawn only as triangles fades out once it is tiny. `2` starts when it looks twice as large, and `0` never fades. | `1` |
 | `split` | The most mesh placements in one part, such as twigs on a tree. Larger parts are divided by position, and the pieces change separately. | not divided |
 | `fit` | `scalar`, or `directional` for flat cards that look different from each side. | `scalar` |

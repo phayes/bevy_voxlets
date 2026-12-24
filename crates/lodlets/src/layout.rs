@@ -14,6 +14,9 @@ pub struct ModelLod {
     /// Higher values preserve texture coordinates more closely during simplification.
     /// Zero for materials that keep no texture coordinates.
     pub uv_weight: f32,
+    /// Share of the surface area that small separate pieces grow to keep, from 0 to 1. See
+    /// [`Policy::grow`](crate::Policy::grow).
+    pub grow: f32,
 }
 
 /// A set of meshlets and the limit on how far they can simplify when drawn.
@@ -67,6 +70,7 @@ impl ModelLayout {
                                 surface,
                                 normal_weight: part.policy.normal_weight,
                                 uv_weight: if material.has_uvs() { weight } else { 0. },
+                                grow: part.policy.grow,
                             },
                         );
                         let keep_area = part.policy.keep_area;
@@ -302,6 +306,7 @@ tags: { Wood: {}, Leaf: { use: both, split: 1, uv_weight: 2 }, Rock: { use: voxl
             surface,
             normal_weight: 0.5,
             uv_weight,
+            grow: 0.,
         };
         let mut lods = layout.lods.clone();
         lods.sort_by_key(|l| l.surface);

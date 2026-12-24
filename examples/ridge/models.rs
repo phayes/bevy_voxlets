@@ -30,7 +30,7 @@ voxlets:
   edges: [0.025, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6]
 tags:
   Wood: { use: meshlets }
-  Foliage: { use: both, split: 256, compact: true }
+  Foliage: { use: both, split: 256, compact: true, grow: 0.9 }
 ";
 
 /// Each patch of grass or shrubs is a part of its own, so that it can change by itself.

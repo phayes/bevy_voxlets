@@ -56,6 +56,17 @@ enum Kind {
     /// One voxel level of one part. See [`level_index`].
     Voxels,
     Image,
+    /// Only for meshlets with [`ModelLod::grow`](crate::ModelLod::grow) above zero.
+    Grown,
+}
+
+/// A vertex that was added to make a leaf larger.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub(super) struct GrownVertex {
+    pub position: [f32; 3],
+    /// The original vertex, which has the same normal, texture coordinates and tangent.
+    pub vertex: u32,
 }
 
 /// Meshlets and compressed triangle data for one surface.
@@ -65,6 +76,8 @@ pub(super) struct FileLod {
     /// Location and size of each meshlet's lists in `stream`.
     pub table: Vec<EncodedMeshlet>,
     pub stream: Vec<u32>,
+    /// Meshlets number these after the surface's own vertices.
+    pub grown: Vec<GrownVertex>,
 }
 
 impl FileLod {
@@ -162,6 +175,14 @@ impl ModelFile {
             ensure!(
                 vertices.is_some_and(|v| !v.is_empty()),
                 "some meshlets have no vertices"
+            );
+            let count = vertices.map_or(0, Vec::len);
+            let valid = |own: &GrownVertex| {
+                (own.vertex as usize) < count && own.position.iter().all(|x| x.is_finite())
+            };
+            ensure!(
+                lod.grown.iter().all(valid) && (info.grow > 0. || lod.grown.is_empty()),
+                "a leaf that was made larger has a bad vertex"
             );
         }
         for vertices in vertices.values() {
@@ -268,10 +289,11 @@ impl ModelFile {
         let parts = parts.filter(|(_, part)| part.policy.uses.voxlets());
         sections.extend(parts.map(|(p, _)| (Kind::VoxelDescription, p)));
         sections.extend(surfaces.into_iter().map(|s| (Kind::Vertices, s)));
-        for i in 0..layout.lods.len() as u32 {
+        for (i, lod) in (0..).zip(&layout.lods) {
             use Kind::*;
             let kinds = [Meshlets, Bounds, Groups, Nodes, EncodedTable, EncodedStream];
             sections.extend(kinds.map(|kind| (kind, i)));
+            sections.extend((lod.grow > 0.).then_some((Grown, i)));
         }
         let used = (0..).zip(layout.used_textures());
         sections.extend(used.filter(|u| u.1).map(|(i, _)| (Kind::Image, i)));
@@ -341,6 +363,7 @@ impl ModelFile {
             Kind::Nodes => rows(&self.lods[i].hierarchy.nodes),
             Kind::EncodedTable => rows(&self.lods[i].table),
             Kind::EncodedStream => rows(&self.lods[i].stream),
+            Kind::Grown => rows(&self.lods[i].grown),
             Kind::Voxels => unreachable!("written separately"),
             Kind::Image => {
                 let image = self.images[i].as_ref().context("an image is missing")?;
@@ -419,6 +442,7 @@ impl ModelFile {
                     hierarchy: Default::default(),
                     table: vec![],
                     stream: vec![],
+                    grown: vec![],
                 });
             }
             match kind {
@@ -431,6 +455,7 @@ impl ModelFile {
                 Kind::Nodes => file.lods[at].hierarchy.nodes = rows(&bytes)?,
                 Kind::EncodedTable => file.lods[at].table = rows(&bytes)?,
                 Kind::EncodedStream => file.lods[at].stream = rows(&bytes)?,
+                Kind::Grown => file.lods[at].grown = rows(&bytes)?,
                 Kind::Image => {
                     let srgb = file.layout.is_color(at);
                     file.images[at] = Some(picture(&bytes, srgb, &mut memory)?);
