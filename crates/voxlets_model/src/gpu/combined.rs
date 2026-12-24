@@ -1,6 +1,7 @@
 //! Bake combined models on the GPU and transfer them to and from saved model files.
 use super::*;
 use crate::{Image, ModelConfig, ModelLayout, ModelPlan, gpu::file::FileLod};
+use meshlets::MeshletTables;
 use pecania::workgroup::gpu::{EncodedMeshlets, MeshletLists, MeshletLod};
 use voxlets_bake::{GpuBaker, GpuVoxels, Settings};
 

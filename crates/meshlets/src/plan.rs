@@ -1,13 +1,15 @@
 //! Group mesh placements for each view and size the GPU lists used to select meshlets.
-use super::view::{Lens, Stretch, View, stretch, uneven};
+use crate::MeshletLimits;
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat4, DVec3, Mat3A, Mat4, Vec2, Vec3, Vec4};
-use lodlets_core::rules::ALL;
+use lodlets_core::{
+    rules::ALL,
+    view::{Lens, Stretch, View, stretch, uneven},
+};
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
-use voxlets_model::MeshletLimits;
 
 /// Maximum placements per chunk. One shader workgroup handles each chunk.
-pub(super) const CHUNK: usize = 64;
+pub const CHUNK: usize = 64;
 /// Maximum workgroups per dispatch along one axis.
 const MOST_ITEMS: usize = 65535;
 /// Keep the number of placement and group pairs below this limit so the count
@@ -24,7 +26,7 @@ const NEAREST: f32 = 1e-5;
 
 /// Nearby placements that can be skipped together when outside the view.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Chunk {
+pub struct Chunk {
     /// Index of this chunk's first placement in the model.
     pub first: u32,
     pub count: u32,
@@ -40,7 +42,7 @@ pub(super) struct Chunk {
 
 /// The placements of one mesh in one part.
 #[derive(Clone, Debug)]
-pub(super) struct Section {
+pub struct Section {
     /// Mesh index within the model.
     pub mesh: usize,
     /// Part index within the model.
@@ -53,7 +55,7 @@ pub(super) struct Section {
 
 /// Groups consecutive placements starting at row `first`. Pass the mesh's bounding
 /// sphere before placement, with the centre in XYZ and radius in W.
-pub(super) fn chunks(placements: &[Mat4], first: u32, sphere: Vec4) -> Vec<Chunk> {
+pub fn chunks(placements: &[Mat4], first: u32, sphere: Vec4) -> Vec<Chunk> {
     let starts = (first..).step_by(CHUNK);
     let chunks = starts.zip(placements.chunks(CHUNK));
     let chunk = |(first, own): (u32, &[Mat4])| {
@@ -91,7 +93,7 @@ pub(super) fn chunks(placements: &[Mat4], first: u32, sphere: Vec4) -> Vec<Chunk
 
 /// A model placed in the world.
 #[derive(Clone, Debug)]
-pub(super) struct Object<'a> {
+pub struct Object<'a> {
     /// Model index for this frame.
     pub model: usize,
     pub sections: &'a [Section],
@@ -122,7 +124,7 @@ pub(super) struct Object<'a> {
 
 /// Whether placements in a chunk are small enough to fade out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Fade {
+pub enum Fade {
     None,
     /// Check individual placements because their fade states may differ.
     Some,
@@ -133,7 +135,7 @@ pub(super) enum Fade {
 /// visible placements keep their shadows. The layout must match `Gauge` in `drawing.wesl`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
-pub(super) struct Gauge {
+pub struct Gauge {
     /// Camera position in object coordinates. W is zero for parallel rays and one
     /// for perspective views.
     eye: Vec4,
@@ -218,7 +220,7 @@ impl Gauge {
 /// Matches `Pair` in `drawing.wesl`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
-pub(super) struct Pair {
+pub struct Pair {
     view_from_object: Mat4,
     last_clip_from_object: Mat4,
     threshold: f32,
@@ -232,7 +234,7 @@ pub(super) struct Pair {
 /// Matches `Item` in `drawing.wesl`.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
-pub(super) struct Item {
+pub struct Item {
     pub pair: u32,
     pub first: u32,
     pub count: u32,
@@ -246,11 +248,11 @@ pub(super) struct Item {
 }
 
 /// Entry counts for visible placements, candidate groups and meshlets to draw, in order.
-pub(super) type Lengths = [u64; 3];
+pub type Lengths = [u64; 3];
 
 /// One mesh in one view.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Batch {
+pub struct Batch {
     pub view: usize,
     pub model: usize,
     pub mesh: usize,
@@ -266,7 +268,7 @@ pub(super) struct Batch {
 
 /// Projection settings passed to the GPU for one view.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Projection {
+pub struct Projection {
     pub clip_from_view: Mat4,
     /// Image width and height in pixels.
     pub image: Vec2,
@@ -277,7 +279,7 @@ pub(super) struct Projection {
 
 /// Everything to upload and draw for one frame.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Plan {
+pub struct Plan {
     /// Projection settings keyed by view number within the frame.
     pub views: BTreeMap<usize, Projection>,
     pub pairs: Vec<Pair>,

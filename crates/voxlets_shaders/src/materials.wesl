@@ -1,8 +1,8 @@
 // Feed meshlets selected by `pick.wesl` to Bevy's own material shaders. Output locations must
 // match `VertexOutput` in Bevy's `prepass/io.wesl`.
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
-import package::drawing::Row;
-import package::fetch::{facing, source, vec3_at, vertices};
+import meshlets::drawing::Row;
+import meshlets::fetch::{facing, source, vec3_at, vertices};
 
 @group(2) @binding(0) var<storage, read> table: array<Row>;
 

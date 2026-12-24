@@ -7,6 +7,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use bytemuck::Pod;
 use glam::Mat4;
+use meshlets::{MeshletLimits, MeshletTables};
 use pecania::workgroup::{Meshlet, MeshletBounds, MeshletGroup, MeshletHierarchy, gpu::MeshletLod};
 use std::{
     iter,
@@ -14,7 +15,6 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 use voxlets_far::PACKED;
-use voxlets_model::{MeshletLimits, MeshletTables};
 use wgpu::{self as w, BufferUsages as U};
 
 /// Maximum triangles per far meshlet.

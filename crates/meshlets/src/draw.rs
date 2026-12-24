@@ -1,13 +1,15 @@
 //! Select and draw meshlets for a camera and its shadow maps, then recheck hidden meshlets.
-use super::{
-    gpu::{Formats, Growing, PREVIOUS, READ, VIEW, WRITE, buffer_entry, check, range, whole},
-    hidden,
+use crate::{
+    PICK, hidden,
     meshes::{Batch, MATERIAL, Meshes, NEW_DEPTH, PAINTED, SKIP_HIDDEN, TWO_SIDED},
     plan::{Item, Lengths, Pair, Plan},
 };
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, UVec4};
+use lodlets_core::gpu::{
+    Formats, Growing, PREVIOUS, READ, VIEW, WRITE, buffer_entry, check, range, whole,
+};
 use std::{
     ops::Range,
     sync::{Arc, OnceLock},
@@ -22,13 +24,13 @@ const LATE: u64 = 32;
 const STEPS: u64 = 48;
 const STEP: u64 = 16;
 /// Bytes per entry for visible placements, groups and meshlets, in that order.
-pub(super) const ENTRIES: Lengths = [336, 8, 8];
+pub const ENTRIES: Lengths = [336, 8, 8];
 /// Bytes per row in Bevy's table of drawn objects.
 const TABLE_ROW: u64 = 176;
 
 /// Mesh properties that select a drawing pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Kind {
+pub struct Kind {
     holes: bool,
     two_sided: bool,
     /// Whether placements can fade out or give up pixels to something else.
@@ -60,7 +62,7 @@ impl Kind {
 /// WGSL that draws selected meshlets with the bindings in [`Pipelines`], and the names of its
 /// entry points. It must have an override with ID 1 that turns on fading.
 #[derive(Clone, Copy)]
-pub(super) struct Program {
+pub struct Program {
     pub source: &'static str,
     /// Vertex shader, then the pixel shaders for solid triangles and for those that need a
     /// test for every pixel.
@@ -73,7 +75,7 @@ pub(super) struct Program {
 
 /// Entry points for shadow maps.
 #[derive(Clone, Copy)]
-pub(super) struct ShadowProgram {
+pub struct ShadowProgram {
     pub vertex: &'static str,
     /// Pixel shader for triangles that need a test for every pixel. Solid ones have none.
     pub holes: &'static str,
@@ -83,7 +85,7 @@ pub(super) struct ShadowProgram {
 }
 
 /// A compiled [`Program`].
-pub(super) struct Shader {
+pub struct Shader {
     module: w::ShaderModule,
     program: Program,
     /// Camera and shadow pipelines, indexed by two-sided, holes and fades bits.
@@ -104,13 +106,13 @@ impl Shader {
 }
 
 /// One stage of choosing meshlets.
-pub(super) struct Stage {
+pub struct Stage {
     pipeline: w::ComputePipeline,
     frame: w::BindGroupLayout,
     pub mesh: w::BindGroupLayout,
 }
 
-pub(super) struct Pipelines {
+pub struct Pipelines {
     pub formats: Formats,
     /// Test placements, groups and meshlets in order, then recheck hidden meshlets.
     pub pick: [Stage; 4],
@@ -146,7 +148,7 @@ impl Pipelines {
         // Bind only the buffers each stage uses to stay within device limits.
         let pick = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Voxlets meshlets"),
-            source: w::ShaderSource::Wgsl(voxlets_shaders::PICK.into()),
+            source: w::ShaderSource::Wgsl(PICK.into()),
         });
         const COMPUTE: w::ShaderStages = w::ShaderStages::COMPUTE;
         let stage = |entry, frame: &[(u32, w::BufferBindingType)], pyramid, mesh: &[u32]| {
@@ -375,7 +377,7 @@ impl Pipelines {
 
 /// The lists that choosing fills. Views and rounds take turns using them.
 #[derive(Default)]
-pub(super) struct Lists {
+pub struct Lists {
     own: [Growing; 3],
     /// Candidates for a second visibility check. Batch offsets match the visible list.
     hidden: Growing,
@@ -393,7 +395,7 @@ impl Lists {
 
 /// How to draw one mesh in one kind of view.
 #[derive(Clone)]
-pub(super) struct Pass {
+pub struct Pass {
     /// Without and with fading.
     pub pipelines: [w::RenderPipeline; 2],
     /// Whether triangles that face away are drawn too.
@@ -401,7 +403,7 @@ pub(super) struct Pass {
 }
 
 /// A mesh's Bevy material, ready to draw.
-pub(super) struct Material {
+pub struct Material {
     /// The material's slot in its bind group.
     pub slot: u32,
     /// Flags for each of the mesh's rows in Bevy's table of drawn objects.
@@ -424,7 +426,7 @@ impl Material {
 
 /// Bindings that change with the view.
 #[derive(Clone, Copy)]
-pub(super) struct Views<'a> {
+pub struct Views<'a> {
     /// From [`bind_views`], with offsets for the camera's current and last view.
     pub own: &'a w::BindGroup,
     pub offsets: [u32; 2],
@@ -437,14 +439,14 @@ pub(super) struct Views<'a> {
 /// Where an object is now and where it was in the last frame. Matches `drawing.wesl`.
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-pub(super) struct Pose {
+pub struct Pose {
     pub world: Mat4,
     pub previous: Mat4,
 }
 
 /// One camera's buffers, kept from frame to frame.
 #[derive(Default)]
-pub(super) struct Uploads {
+pub struct Uploads {
     batches: Growing,
     pairs: Growing,
     items: Growing,
@@ -476,7 +478,7 @@ enum Shading {
 }
 
 /// Everything to draw for one camera and its shadows.
-pub(super) struct Frame {
+pub struct Frame {
     draws: Vec<Draw>,
     rounds: Vec<Range<usize>>,
     counts: w::Buffer,
@@ -883,7 +885,7 @@ impl Frame {
 }
 
 /// Starts a render pass that draws to part of an image.
-pub(super) fn begin<'e>(
+pub fn begin<'e>(
     encoder: &'e mut w::CommandEncoder,
     pass: &w::RenderPassDescriptor,
     viewport: UVec4,
@@ -899,7 +901,7 @@ fn offset(batch: usize) -> u32 {
 }
 
 /// Binds Bevy's uniforms for the camera's current and last view.
-pub(super) fn bind_views(
+pub fn bind_views(
     device: &w::Device,
     pipelines: &Pipelines,
     view: &w::Buffer,
@@ -923,7 +925,7 @@ pub(super) fn bind_views(
 
 /// Meshlet totals over a frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Totals {
+pub struct Totals {
     /// Meshlets drawn for the camera and for shadows.
     pub drawn: [u64; 2],
     /// Meshlets still hidden after the second check.

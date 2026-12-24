@@ -2,9 +2,9 @@
 // covered from different directions so gaps between leaves can still show through.
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
 import package::bevy::{Output, gbuffer};
-import package::drawing::PAINTED;
-import package::fetch::{batch, source, visible};
-import package::mesh_view::{objects, previous, relinquished, view};
+import meshlets::drawing::PAINTED;
+import meshlets::fetch::{batch, source, visible};
+import meshlets::mesh_view::{objects, previous, relinquished, view};
 import lodlets_core::surface::{FAR_PAINT, painted, screen};
 
 // Ratio of represented surface area to the meshlet's own area.

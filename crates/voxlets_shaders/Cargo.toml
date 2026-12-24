@@ -8,10 +8,11 @@ publish = false
 [features]
 cut-study = []
 # Enable meshlet selection and drawing with Pecania.
-meshlets = ["dep:pecania"]
+meshlets = ["dep:meshlets", "dep:pecania"]
 
 [build-dependencies]
 lodlets_core.workspace = true
+meshlets = { workspace = true, optional = true }
 pecania = { workspace = true, optional = true }
 nibe_gpu.workspace = true
 workgroup = "0.1"

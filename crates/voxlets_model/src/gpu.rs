@@ -11,12 +11,12 @@ use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 mod bake;
 mod combined;
 mod file;
-mod meshlets;
+mod lods;
 mod textures;
 
 pub use combined::{GpuLod, GpuModel, GpuTables, ModelBaker, ModelUpload};
 pub use file::ModelFile;
-pub use meshlets::{MeshletLimits, MeshletTables};
+pub use meshlets::MeshletLimits;
 
 /// Start of a mesh's data in a buffer. The byte offset must be a multiple of the
 /// device's `min_storage_buffer_offset_alignment`, usually 256 bytes.
@@ -184,7 +184,7 @@ struct Shared {
     queue: w::Queue,
     runtime: Runtime,
     pipelines: Pipelines,
-    lod: meshlets::Pipelines,
+    lod: lods::Pipelines,
     unpacked: w::ComputePipeline,
     shrink: textures::Shrink,
     /// Stands in for buffers a mesh doesn't have.
@@ -253,7 +253,7 @@ impl Importer {
                 emit_vertices: pipeline("emit_vertices"),
                 texels: compile(&load(voxlets_shaders::TEXELS), "main"),
             },
-            lod: meshlets::Pipelines::new(|entry| compile(&split, entry)),
+            lod: lods::Pipelines::new(|entry| compile(&split, entry)),
             unpacked: compile(&load(voxlets_shaders::UNPACKED), "main"),
             shrink: textures::Shrink::new(device),
             empty: storage(device, 16),

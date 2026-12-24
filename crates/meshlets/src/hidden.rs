@@ -1,11 +1,12 @@
 //! Find hidden meshlets using the farthest visible depth in each region of the camera image.
-use super::gpu::whole;
+use crate::PYRAMID;
 use glam::{DMat4, Mat4, UVec2, UVec4, Vec4Swizzles};
+use lodlets_core::gpu::whole;
 use wgpu::{self as w, util::DeviceExt};
 
 const FORMAT: w::TextureFormat = w::TextureFormat::R32Float;
 
-pub(super) struct Pipelines {
+pub struct Pipelines {
     /// Copies the viewport's depth at full resolution.
     copy: w::ComputePipeline,
     /// Keeps the farthest depth in each region as the resolution decreases.
@@ -16,7 +17,7 @@ impl Pipelines {
     pub fn new(device: &w::Device) -> Self {
         let shader = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Voxlets hidden meshlets"),
-            source: w::ShaderSource::Wgsl(voxlets_shaders::PYRAMID.into()),
+            source: w::ShaderSource::Wgsl(PYRAMID.into()),
         });
         let entry = |binding, ty| w::BindGroupLayoutEntry {
             binding,
@@ -71,11 +72,11 @@ impl Pipelines {
 }
 
 /// Read exact depth values without filtering between pixels.
-pub(super) const SAMPLES: w::TextureSampleType = w::TextureSampleType::Float { filterable: false };
+pub const SAMPLES: w::TextureSampleType = w::TextureSampleType::Float { filterable: false };
 
 /// A camera's depth at successively smaller resolutions down to 1×1.
 /// With reversed depth, the initial zeros hide nothing.
-pub(super) struct Pyramid {
+pub struct Pyramid {
     /// Viewport x, y, width and height in physical pixels.
     viewport: UVec4,
     levels: Vec<w::TextureView>,
@@ -198,7 +199,7 @@ fn side(size: UVec2, level: u32) -> UVec2 {
 
 /// Previous frame's depth and camera transforms.
 #[derive(Default)]
-pub(super) struct Last {
+pub struct Last {
     pub pyramid: Option<Pyramid>,
     /// World-to-camera and camera-to-clip matrices, in that order.
     pub view: Option<(DMat4, Mat4)>,

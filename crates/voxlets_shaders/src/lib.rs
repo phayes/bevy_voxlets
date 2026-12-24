@@ -34,37 +34,26 @@ pub const LEVELS: &str = include_str!(concat!(env!("OUT_DIR"), "/levels.wgsl"));
 /// Draws the combined model's voxels using the list from [`LEVELS`].
 pub const MODEL: &str = include_str!(concat!(env!("OUT_DIR"), "/model.wgsl"));
 
-/// Selects visible meshlets and checks previously hidden ones again after the first draw.
-#[cfg(feature = "meshlets")]
-pub const PICK: &str = include_str!(concat!(env!("OUT_DIR"), "/pick.wgsl"));
-/// Draws one instance per meshlet selected by [`PICK`].
+/// Draws one instance per meshlet selected by `meshlets::PICK`.
 #[cfg(feature = "meshlets")]
 pub const MESHLETS: &str = include_str!(concat!(env!("OUT_DIR"), "/meshlets.wgsl"));
-/// Vertex shaders that draw the meshlets selected by [`PICK`] with Bevy's materials.
+/// Vertex shaders that draw the meshlets selected by `meshlets::PICK` with Bevy's materials.
 #[cfg(feature = "meshlets")]
 pub const MATERIALS: &str = include_str!(concat!(env!("OUT_DIR"), "/materials.wgsl"));
-/// Draws far meshes selected by [`PICK`]. Supply 28 bytes per vertex in the layout
+/// Draws far meshes selected by `meshlets::PICK`. Supply 28 bytes per vertex in the layout
 /// of `voxlets_far::ColoredMesh::packed`.
 #[cfg(feature = "meshlets")]
 pub const FAR: &str = include_str!(concat!(env!("OUT_DIR"), "/far.wgsl"));
-/// Builds smaller depth maps for [`PICK`] to detect hidden meshlets. Supply reversed
-/// depth, with 1 at the near plane and 0 in the distance.
-#[cfg(feature = "meshlets")]
-pub const PYRAMID: &str = include_str!(concat!(env!("OUT_DIR"), "/pyramid.wgsl"));
 
 #[test]
 fn shaders_validate() {
     for source in [
-        #[cfg(feature = "meshlets")]
-        PICK,
         #[cfg(feature = "meshlets")]
         MESHLETS,
         #[cfg(feature = "meshlets")]
         MATERIALS,
         #[cfg(feature = "meshlets")]
         FAR,
-        #[cfg(feature = "meshlets")]
-        PYRAMID,
         TREE,
         SORT,
         FIELD,

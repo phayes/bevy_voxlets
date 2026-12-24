@@ -16,6 +16,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use bevy::prelude::{Component, Entity};
 use glam::{Mat3, Mat3A, Mat4, UVec3, Vec3, Vec4};
 use lodlets_core::rules::{self, ALL, VoxletHandoffMode};
+use meshlets::{MeshletLimits, MeshletTables};
 use pecania::workgroup::{
     MeshletLodOptions, MeshletOptions,
     gpu::{MeshletInput, MeshletLodInput, Runtime, VertexAttributes},
@@ -34,7 +35,6 @@ use voxlets_far::{
     View as BakeView, bounds, filled,
     paint::{Painter, Painting, Settings, Source},
 };
-use voxlets_model::{MeshletLimits, MeshletTables};
 use wgpu::{self as w, BufferUsages as U};
 
 /// Texture width and height per face, in texels.

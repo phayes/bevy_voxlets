@@ -4,24 +4,24 @@ import pecania::meshlets::draw::{corner_vertex, triangle_vertices};
 import pecania::meshlets::layout::Meshlet;
 import package::drawing::{Batch, Placed};
 
-@if(!materials) @group(0) @binding(0) var<uniform> batch: Batch;
+@if(!materials) @group(0) @binding(0) public var<uniform> batch: Batch;
 @if(!materials) @group(0) @binding(1) var<storage, read> placed: array<Placed>;
-@if(!materials) @group(0) @binding(2) var<storage, read> visible: array<vec2u>;
+@if(!materials) @group(0) @binding(2) public var<storage, read> visible: array<vec2u>;
 // Bevy's materials use groups 0 and 3 themselves.
-@if(materials) @group(2) @binding(1) var<uniform> batch: Batch;
+@if(materials) @group(2) @binding(1) public var<uniform> batch: Batch;
 @if(materials) @group(2) @binding(2) var<storage, read> placed: array<Placed>;
-@if(materials) @group(2) @binding(3) var<storage, read> visible: array<vec2u>;
+@if(materials) @group(2) @binding(3) public var<storage, read> visible: array<vec2u>;
 
 @group(1) @binding(1) var<storage, read> meshlets: array<Meshlet>;
 @group(1) @binding(2) var<storage, read> lists: array<u32>;
 @group(1) @binding(3) var<storage, read> triangles: array<u32>;
 // Twelve floats per vertex in order. Position uses three, UV two, normal three and tangent four.
-@group(1) @binding(4) var<storage, read> vertices: array<f32>;
+@group(1) @binding(4) public var<storage, read> vertices: array<f32>;
 
 // Placement, its row in `placed`, vertex index and meshlet index for one triangle corner.
-struct Source { own: Placed, place: u32, vertex: u32, meshlet: u32 }
+public struct Source { own: Placed, place: u32, vertex: u32, meshlet: u32 }
 
-fn source(instance: u32, corner: u32) -> Source {
+public fn source(instance: u32, corner: u32) -> Source {
     let own = visible[batch.first_visible + instance];
     // Swap the last two corners to restore front faces after a reflection.
     var k = corner;
@@ -29,11 +29,11 @@ fn source(instance: u32, corner: u32) -> Source {
     return Source(placed[own.x], own.x, corner_vertex(&lists, &triangles, meshlets[own.y], k), own.y);
 }
 
-fn vec3_at(i: u32) -> vec3f { return vec3f(vertices[i], vertices[i + 1u], vertices[i + 2u]); }
+public fn vec3_at(i: u32) -> vec3f { return vec3f(vertices[i], vertices[i + 1u], vertices[i + 2u]); }
 fn largest(v: vec3f) -> f32 { return max(abs(v.x), max(abs(v.y), abs(v.z))); }
 
 // Face normal in mesh coordinates. Only its direction matters.
-fn facing(meshlet: u32, triangle: u32) -> vec3f {
+public fn facing(meshlet: u32, triangle: u32) -> vec3f {
     var corners = 12u * triangle_vertices(&lists, &triangles, meshlets[meshlet], triangle);
     // Saving can rotate the corner order. Always start at the lowest vertex index.
     let first = min(corners.x, min(corners.y, corners.z));

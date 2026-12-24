@@ -1506,6 +1506,7 @@ dependencies = [
  "half",
  "image",
  "lodlets_core",
+ "meshlets",
  "pecania",
  "png",
  "pollster",
@@ -3120,6 +3121,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "meshlets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "lodlets_core",
+ "naga",
+ "nibe_gpu",
+ "pecania",
+ "wesl",
+ "wesl-core",
+ "wgpu",
 ]
 
 [[package]]
@@ -4816,6 +4833,7 @@ dependencies = [
  "gltf",
  "half",
  "image",
+ "meshlets",
  "pecania",
  "pollster",
  "serde",
@@ -4859,6 +4877,7 @@ name = "voxlets_shaders"
 version = "0.1.0"
 dependencies = [
  "lodlets_core",
+ "meshlets",
  "naga",
  "nibe_gpu",
  "pecania",

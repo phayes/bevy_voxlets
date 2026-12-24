@@ -35,6 +35,7 @@ use bevy::{
     tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future},
 };
 use lodlets_core::{gpu, ids, rules, view};
+use meshlets::{draw, hidden, meshes, plan};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
@@ -43,14 +44,10 @@ use voxlets_model::{GpuModel, ModelBaker, ModelFile, ModelLayout, ModelUpload};
 use wgpu as w;
 
 mod atlas;
-mod draw;
 mod far;
 mod handoff;
-mod hidden;
 mod materials;
-mod meshes;
 mod model;
-mod plan;
 mod quality;
 mod report;
 mod shadow;

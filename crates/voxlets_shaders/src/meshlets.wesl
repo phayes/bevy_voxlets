@@ -1,9 +1,9 @@
 // Draw one instance for each meshlet selected by `pick.wesl`, with a plain matte surface.
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
 import package::bevy::{Output, gbuffer};
-import package::drawing::{COLOR_MAP, NORMAL_MAP, PAINTED, TWO_SIDED};
-import package::fetch::{batch, facing, source, vec3_at, vertices};
-import package::mesh_view::{objects, previous, relinquished, view};
+import meshlets::drawing::{COLOR_MAP, NORMAL_MAP, PAINTED, TWO_SIDED};
+import meshlets::fetch::{batch, facing, source, vec3_at, vertices};
+import meshlets::mesh_view::{objects, previous, relinquished, view};
 import lodlets_core::surface::{MESHLET_PAINT, painted, screen};
 
 @group(1) @binding(0) var<storage, read> placements: array<mat4x4f>;

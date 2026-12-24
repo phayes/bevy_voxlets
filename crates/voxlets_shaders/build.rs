@@ -89,11 +89,12 @@ fn main() {
     {
         let mut resolver = StandardResolver::new("src");
         resolver.add_package(&lodlets_core::lodlets_core::PACKAGE);
+        resolver.add_package(&meshlets::meshlets::PACKAGE);
         for package in pecania::shader_packages() {
             resolver.add_package(package);
         }
         let mut compiler = Compiler::new(Default::default()).with_resolver(resolver);
-        for name in ["pick", "meshlets", "far", "pyramid", "materials"] {
+        for name in ["meshlets", "far", "materials"] {
             let materials = name == "materials";
             compiler.options.features.set("materials", materials);
             let module = format!("package::{name}").parse().unwrap();

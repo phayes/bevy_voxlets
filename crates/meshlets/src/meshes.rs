@@ -1,33 +1,33 @@
 //! Prepare mesh placements, bounds and GPU bindings for drawing a set of meshes.
-use super::{
+use crate::{
+    MeshletLimits,
     draw::{ENTRIES, Kind, Pipelines, Shader},
-    gpu::{binding_limit, whole},
     plan::{Section, chunks},
 };
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
+use lodlets_core::gpu::{binding_limit, whole};
 use std::sync::Arc;
-use voxlets_model::MeshletLimits;
 use wgpu::{self as w, util::DeviceExt};
 
 /// Keep meshlets that face away from the view.
-pub(super) const TWO_SIDED: u32 = 1;
+pub const TWO_SIDED: u32 = 1;
 const COLOR_MAP: u32 = 2;
 const NORMAL_MAP: u32 = 4;
 /// Defer potentially hidden meshlets until the second visibility check.
-pub(super) const SKIP_HIDDEN: u32 = 8;
+pub const SKIP_HIDDEN: u32 = 8;
 /// The depth buffer already includes draws from this frame.
-pub(super) const NEW_DEPTH: u32 = 16;
+pub const NEW_DEPTH: u32 = 16;
 /// Draw in debug colours.
-pub(super) const PAINTED: u32 = 32;
+pub const PAINTED: u32 = 32;
 /// Fill Bevy's table of drawn objects while selecting meshlets.
-pub(super) const MATERIAL: u32 = 64;
+pub const MATERIAL: u32 = 64;
 
 /// Must match `Batch` in `drawing.wesl`. Keep the padding for 256-byte uniform alignment.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
-pub(super) struct Batch {
+pub struct Batch {
     pub color: Vec4,
     pub sphere: Vec4,
     pub low: Vec3,
@@ -62,7 +62,7 @@ pub(super) struct Batch {
 const _: () = assert!(size_of::<Batch>() == 256);
 
 /// What the shaders read for one mesh.
-pub(super) struct MeshBuffers<'a> {
+pub struct MeshBuffers<'a> {
     pub groups: &'a w::Buffer,
     pub order: &'a w::Buffer,
     pub meshlets: &'a w::Buffer,
@@ -74,7 +74,7 @@ pub(super) struct MeshBuffers<'a> {
 }
 
 /// How the built-in matte shader draws a mesh.
-pub(super) struct Surface<'a> {
+pub struct Surface<'a> {
     /// Multiplies the colour map, if there is one.
     pub color: Vec4,
     /// Leave out pixels with a lower alpha. `None` draws every pixel.
@@ -88,7 +88,7 @@ pub(super) struct Surface<'a> {
 }
 
 /// One mesh to prepare for drawing.
-pub(super) struct MeshSource<'a> {
+pub struct MeshSource<'a> {
     pub buffers: MeshBuffers<'a>,
     pub limits: Arc<MeshletLimits>,
     /// Opposite corners of the box around the vertices.
@@ -101,7 +101,7 @@ pub(super) struct MeshSource<'a> {
 }
 
 /// Placements that belong together, such as all the leaves of a tree.
-pub(super) struct PartSource {
+pub struct PartSource {
     /// Mesh index and object-space transform of each placement.
     pub placements: Vec<(usize, Mat4)>,
     /// Placement width in pixels at the midpoint of the fade, or zero to never fade.
@@ -112,7 +112,7 @@ pub(super) struct PartSource {
 }
 
 /// One mesh and its bindings.
-pub(super) struct DrawMesh {
+pub struct DrawMesh {
     /// Starting values shared by all batches of this mesh.
     pub batch: Batch,
     pub kind: Kind,
@@ -129,7 +129,7 @@ pub(super) struct DrawMesh {
 }
 
 /// Placed meshes that are ready to draw.
-pub(super) struct Meshes {
+pub struct Meshes {
     pub sections: Vec<Section>,
     pub list: Vec<DrawMesh>,
     /// Per-mesh bounds on the number of groups and meshlets a view may select.

@@ -34,8 +34,8 @@ pub use fingerprint::file_identity;
 #[cfg(feature = "gpu")]
 pub use gpu::{
     GeneratedMesh, GeneratedModel, GeneratedPlacement, GpuLod, GpuModel, GpuSource, GpuSurface,
-    GpuTables, Import, Importer, MeshletLimits, MeshletTables, ModelBaker, ModelFile, ModelUpload,
-    Region, TriangleCount, TriangleMaterial,
+    GpuTables, Import, Importer, MeshletLimits, ModelBaker, ModelFile, ModelUpload, Region,
+    TriangleCount, TriangleMaterial,
 };
 pub use layout::{ModelLayout, ModelLod, ModelMesh};
 pub use model::{

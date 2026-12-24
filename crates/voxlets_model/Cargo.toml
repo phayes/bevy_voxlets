@@ -9,11 +9,12 @@ description = "Tagged glTF models and bake settings for combined meshlets and vo
 [features]
 default = ["gpu"]
 gpu = [
-    "dep:bytemuck", "dep:image", "dep:pecania", "dep:voxlets_shaders", "dep:wgpu",
+    "dep:bytemuck", "dep:image", "dep:meshlets", "dep:pecania", "dep:voxlets_shaders", "dep:wgpu",
     "voxlets_bake/gpu"
 ]
 
 [dependencies]
+meshlets = { workspace = true, features = ["gpu"], optional = true }
 voxlets_bake = { workspace = true, features = ["serde"] }
 voxlets_shaders = { workspace = true, optional = true }
 pecania = { workspace = true, features = ["workgroup-gpu"], optional = true }

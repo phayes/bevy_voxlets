@@ -1,7 +1,8 @@
 //! Read and write combined models as `.voxmodel` files.
-use super::{meshlets::validate, *};
+use super::*;
 use crate::{Image, ModelLayout, Part};
 use image::ImageDecoder;
+use meshlets::validate;
 use pecania::workgroup::{EncodedMeshlet, MeshletHierarchy};
 use serde::{Deserialize, Serialize};
 use std::{

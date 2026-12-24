@@ -1,21 +1,21 @@
 // Shared layouts for selecting meshlets and drawing them in camera and shadow views.
 import pecania::meshlets::cull::MeshletView;
 
-const TWO_SIDED: u32 = 1u;
-const COLOR_MAP: u32 = 2u;
-const NORMAL_MAP: u32 = 4u;
+public const TWO_SIDED: u32 = 1u;
+public const COLOR_MAP: u32 = 2u;
+public const NORMAL_MAP: u32 = 4u;
 // Defer meshlets hidden behind other surfaces.
 const SKIP_HIDDEN: u32 = 8u;
 // The camera depth buffer already contains this frame's depths.
 const NEW_DEPTH: u32 = 16u;
 // Tint surfaces to identify meshlets, voxels and far meshes.
-const PAINTED: u32 = 32u;
+public const PAINTED: u32 = 32u;
 // Fill a `Row` for every visible placement, for drawing with a Bevy material.
 const MATERIAL: u32 = 64u;
 
 // One draw call for one mesh in one view. Each list reserves enough space for the
 // largest possible selection.
-struct Batch {
+public struct Batch {
     // The material's linear colour and opacity.
     color: vec4f,
     // The mesh's bounds.
@@ -103,7 +103,7 @@ struct Item {
 }
 
 // A placement that is in view.
-struct Placed {
+public struct Placed {
     view: MeshletView,
     clip_from_mesh: mat4x4f,
     last_clip_from_mesh: mat4x4f,
@@ -120,11 +120,11 @@ struct Placed {
     pad: u32,
 }
 
-struct Object { world: mat4x4f, previous: mat4x4f }
+public struct Object { world: mat4x4f, previous: mat4x4f }
 
 // What Bevy's material shaders read about one drawn object. The layout must match `Mesh` in
 // Bevy's `mesh_types.wesl`.
-struct Row {
+public struct Row {
     // Rows of the transforms from mesh space to world space, now and in the last frame.
     world: mat3x4f,
     previous: mat3x4f,
