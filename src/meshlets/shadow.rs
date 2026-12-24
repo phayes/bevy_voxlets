@@ -36,6 +36,8 @@ pub(super) struct Values {
     pub voxel_size: f32,
     /// Multiplier for the on-screen width at half visibility.
     pub fade_out: f32,
+    /// The version of the materials, or zero for the built-in shader.
+    pub look: u64,
 }
 
 /// Inputs that must agree across frames to reuse a shadow layer.

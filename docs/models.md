@@ -163,6 +163,45 @@ fn setup(mut commands: Commands, assets: Res<AssetServer>) {
 }
 ```
 
+### 6. Use your own materials
+
+Triangles use Bevy's `StandardMaterial`, made from each glTF material with its colour,
+roughness, metal, glow, occlusion and normal map. To replace one, give its name and any
+Bevy material:
+
+```rust
+use bevy::prelude::*;
+use bevy_voxlets::{VoxletModel, VoxletModelMaterials};
+
+fn plant(
+    mut commands: Commands,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    assets: Res<AssetServer>,
+) {
+    let wet = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.2, 0.15, 0.1),
+        perceptual_roughness: 0.3,
+        ..default()
+    });
+    commands.spawn((
+        VoxletModel::new(assets.load("pine.voxmodel")),
+        VoxletModelMaterials::default().with("Wood", wet),
+    ));
+}
+```
+
+- **Materials must use deferred rendering** and be opaque or masked. Inserting
+  `DefaultOpaqueRendererMethod::deferred()` is enough for most. They can't have their own
+  vertex shader. If a material can't be used, the model isn't drawn and the log says why.
+- **For new textures or normal maps**, the model must keep its texture coordinates. It does
+  if the original material has textures, and tangents too if it has a normal map. Otherwise,
+  list the material in the bake settings, such as `keep_uvs: [Wood]`.
+- **Parts that turn into voxels** need a material that shares its pixels with them.
+  `StandardMaterial` does. A material with its own shaders calls one function to do the same.
+  See `FadingMaterialPlugin`.
+- **Voxels and far meshes keep their baked colours**, so a very different material will
+  change at the switch.
+
 ## Bake a model already on the GPU
 
 Use this for geometry that a compute shader makes. The [tree in the
@@ -341,9 +380,13 @@ pine took 1.7 s with frames of up to 64 ms. Bake while a loading screen is up if
 
 - **Models can't be animated.** Skinning and shape keys (morph targets) stop the bake with
   an error. Animations are ignored with a warning.
-- **Materials are opaque or masked.** Blended transparency is an error. Every surface gets
-  the same roughness. Metal, glow, occlusion maps and vertex colours are ignored with a
-  warning. Voxels can't show any of these, so parts would change as they switched.
+- **Materials are opaque or masked.** Blended transparency is an error. Vertex colours are
+  ignored with a warning.
+- **Voxels and far meshes are always matte.** They have no metal and don't glow, so shiny
+  parts change as they switch. The bake warns about them. Use `meshlets` to keep such a part
+  the same at every distance.
+- **Set the metal value of every glTF material.** The format treats a missing
+  `metallicFactor` as fully metal. If a model looks too dark or mirror-like, check this first.
 - **Your app needs forks of Bevy and wgpu.** Copy [these lines](implementation.md#add-to-a-bevy-app)
   to its manifest, as for any other use of Voxlets.
 - **Parts change as a whole.** Use `split` for a model that is large compared with its

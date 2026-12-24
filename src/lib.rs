@@ -57,11 +57,12 @@ pub use far::ProxyHandoff;
 mod meshlets;
 #[cfg(feature = "models")]
 #[doc(hidden)]
-pub use meshlets::MaterialTrial;
+pub use meshlets::MatteMeshlets;
 #[cfg(feature = "models")]
 pub use meshlets::{
-    FarQuality, LodQuality, ShowRepresentations, SkipHiddenMeshlets, ViewQuality, VoxletFarGroup,
-    VoxletFarMember, VoxletModel, VoxletModelAsset, VoxletModelSettings, VoxletModelStats,
+    FadingMaterialPlugin, FarQuality, LodQuality, ShowRepresentations, SkipHiddenMeshlets,
+    ViewQuality, VoxletFarGroup, VoxletFarMember, VoxletModel, VoxletModelAsset,
+    VoxletModelMaterials, VoxletModelSettings, VoxletModelStats,
 };
 /// Tools to bake, save and load combined models for [`VoxletModel`].
 #[cfg(feature = "models")]

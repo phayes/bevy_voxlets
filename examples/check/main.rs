@@ -20,6 +20,11 @@ use bevy::{
         },
     },
     light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap},
+    log::{
+        LogPlugin,
+        tracing::{self},
+        tracing_subscriber::layer::{Context, Layer},
+    },
     pbr::{DefaultOpaqueRendererMethod, ShadowView, ViewLightEntities},
     prelude::*,
     render::{
@@ -32,6 +37,7 @@ use bevy::{
 };
 use bevy_voxlets::*;
 use passes::check_passes;
+use std::{fmt::Debug, sync::Mutex};
 use wgpu::{self as w, BufferUsages as U};
 
 const SIDE: u32 = 128;
@@ -243,8 +249,37 @@ fn select(app: &mut App, method: VoxletTraversal, clip: bool) {
     settings.opaque_depth_clipping = clip;
 }
 
+/// Error messages logged since the last call to [`Errors::take`].
+struct Errors;
+
+static ERRORS: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+impl Errors {
+    fn take() -> Vec<String> {
+        std::mem::take(&mut ERRORS.lock().unwrap())
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for Errors {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        if *event.metadata().level() == tracing::Level::ERROR {
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            ERRORS.lock().unwrap().push(text.0);
+        }
+    }
+}
+
 /// Whether to run a part of the checks. Set `CHECK_PARTS` to a comma-separated list to run
-/// only some: `materials`, `surfaces`, `custom`, `joined`, `small`, `far`, `quality`,
+/// only some: `materials`, `surfaces`, `looks`, `custom`, `joined`, `small`, `far`, `quality`,
 /// `hidden`, `reload`, `lifecycle`, `streaming` and `voxlets`.
 fn wanted(part: &str) -> bool {
     let parts = std::env::var("CHECK_PARTS");
@@ -265,15 +300,14 @@ fn main() -> Result<()> {
                     exit_condition: ExitCondition::DontExit,
                     ..default()
                 })
+                .set(LogPlugin {
+                    custom_layer: |_| Some(Box::new(Errors)),
+                    ..default()
+                })
                 .disable::<PipelinedRenderingPlugin>()
                 .disable::<WinitPlugin>(),
         )
         .add_plugins(VoxletsPlugin);
-    #[cfg(feature = "models")]
-    app.insert_resource(MaterialTrial {
-        on: std::env::var_os("VOXLETS_MATERIALS").is_some(),
-        ..default()
-    });
     #[cfg(all(feature = "bake", feature = "models"))]
     meshlets::custom::install(&mut app);
     while app.plugins_state() == PluginsState::Adding {

@@ -1,8 +1,9 @@
 //! Draws meshlets with an app's own material and compares them with ordinary Bevy meshes.
-use super::*;
+use super::{looks::wear, *};
 use bevy::{
     asset::uuid_handle,
-    mesh::MeshVertexBufferLayoutRef,
+    image::ImageSamplerDescriptor,
+    mesh::{MeshVertexBufferLayoutRef, UvChannel},
     pbr::{
         ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
         MaterialPlugin,
@@ -12,10 +13,10 @@ use bevy::{
     },
     shader::ShaderRef,
 };
-use bevy_voxlets::MaterialTrial;
-use std::any::TypeId;
 
 const SHADER: Handle<Shader> = uuid_handle!("5b6c51d0-1f57-4a35-8c3e-7a0f5c3b9d44");
+/// Has no shader until [`late`] adds one.
+const LATE: Handle<Shader> = uuid_handle!("0c9e7f3a-52d4-4b6b-9a41-e2d85c17f6b0");
 
 /// Multiplies the base colour. Can leave out the call to `fade` in one of its shaders.
 #[derive(Asset, AsBindGroup, Reflect, Clone, Debug)]
@@ -69,25 +70,125 @@ impl MaterialExtension for Tint {
     }
 }
 
-/// Adds the custom material. Call this before the app finishes setting up its plugins.
+/// Defines a material like [`Tint`] that never says it can fade.
+macro_rules! variant {
+    ($(#[$doc:meta])* $name:ident, $shader:expr, { $($more:item)* }) => {
+        $(#[$doc])*
+        #[derive(Asset, AsBindGroup, Reflect, Clone, Debug)]
+        struct $name {
+            #[uniform(100)]
+            tint: Vec4,
+        }
+
+        impl $name {
+            fn on(subject: &Subject, tint: Vec4) -> ExtendedMaterial<StandardMaterial, Self> {
+                ExtendedMaterial {
+                    base: subject.base.clone(),
+                    extension: Self { tint },
+                }
+            }
+        }
+
+        impl MaterialExtension for $name {
+            fn deferred_fragment_shader() -> ShaderRef {
+                $shader.into()
+            }
+
+            fn prepass_fragment_shader() -> ShaderRef {
+                $shader.into()
+            }
+
+            $($more)*
+        }
+    };
+}
+
+variant!(
+    /// Doesn't need anything special.
+    Stranger,
+    SHADER,
+    {}
+);
+variant!(
+    /// Its shader arrives late.
+    Late,
+    LATE,
+    {}
+);
+variant!(
+    /// Casts no shadows.
+    Ghost,
+    SHADER,
+    {
+        fn enable_shadows() -> bool {
+            false
+        }
+    }
+);
+variant!(
+    /// Moves its vertices.
+    Wave,
+    SHADER,
+    {
+        fn deferred_vertex_shader() -> ShaderRef {
+            SHADER.into()
+        }
+    }
+);
+variant!(
+    /// Needs a colour for each vertex.
+    Rainbow,
+    SHADER,
+    {
+        fn specialize(
+            _: &MaterialExtensionPipeline,
+            _: &mut RenderPipelineDescriptor,
+            layout: &MeshVertexBufferLayoutRef,
+            _: MaterialExtensionKey<Self>,
+        ) -> Result<(), SpecializedMeshPipelineError> {
+            let colors = Mesh::ATTRIBUTE_COLOR.at_shader_location(7);
+            layout.0.get_layout(&[colors])?;
+            Ok(())
+        }
+    }
+);
+
+/// Adds the custom materials. Call this before the app finishes setting up its plugins.
 pub(crate) fn install(app: &mut App) {
-    let shader = Shader::from_wesl(include_str!("tint.wesl"), "embedded://check/tint.wesl");
     let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
-    shaders.insert(SHADER.id(), shader).unwrap();
-    app.add_plugins(MaterialPlugin::<Tinted>::default());
+    shaders.insert(SHADER.id(), shader(false)).unwrap();
+    app.add_plugins((
+        MaterialPlugin::<Tinted>::default(),
+        MaterialPlugin::<ExtendedMaterial<StandardMaterial, Stranger>>::default(),
+        MaterialPlugin::<ExtendedMaterial<StandardMaterial, Late>>::default(),
+        MaterialPlugin::<ExtendedMaterial<StandardMaterial, Ghost>>::default(),
+        MaterialPlugin::<ExtendedMaterial<StandardMaterial, Wave>>::default(),
+        MaterialPlugin::<ExtendedMaterial<StandardMaterial, Rainbow>>::default(),
+        FadingMaterialPlugin::<Tinted>::default(),
+    ));
+}
+
+/// The shader of all these materials. Set `swapped` to exchange red and blue in the tint.
+fn shader(swapped: bool) -> Shader {
+    let source = include_str!("tint.wesl");
+    let (path, source) = if swapped {
+        let swapped = source.replace("base_color * tint", "base_color * tint.zyxw");
+        ("embedded://check/swapped.wesl", swapped)
+    } else {
+        ("embedded://check/tint.wesl", source.into())
+    };
+    Shader::from_wesl(source, path)
 }
 
 pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let world = check.app.world_mut();
-    let trial = world.resource::<MaterialTrial>().clone();
-    world.resource_mut::<MaterialTrial>().on = true;
-    let settings = *world.resource::<VoxletSettings>();
+    let settings = *check.app.world().resource::<VoxletSettings>();
     colours(check, baker)?;
     fades(check, baker)?;
+    ghosts(check, baker)?;
     refused(check, baker)?;
     reloaded(check, baker)?;
+    late(check, baker)?;
     check.app.insert_resource(settings);
-    check.app.insert_resource(trial);
     Ok(())
 }
 
@@ -98,16 +199,7 @@ fn tinted(subject: &Subject, tint: Vec4, forgets: Forgets) -> Tinted {
     }
 }
 
-/// Draws a model's first material with another.
-fn replace(world: &mut World, asset: &Handle<VoxletModelAsset>, material: Tinted) {
-    let material = world.resource_mut::<Assets<Tinted>>().add(material);
-    let mut trial = world.resource_mut::<MaterialTrial>();
-    trial
-        .replace
-        .insert((asset.id(), 0), material.clone().untyped());
-}
-
-/// Two models with different settings of one material must each keep their own.
+/// Copies of one model with different materials must each keep their own.
 fn colours(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let subjects = [
@@ -122,27 +214,22 @@ fn colours(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             .with_scale(Vec3::splat(0.45))
     });
     for (name, subject) in &subjects {
-        let mut spawned = vec![];
-        for (tint, pose) in tints.into_iter().zip(poses) {
-            let asset = check.add(subject.bake(baker)?);
-            let material = tinted(subject, tint, Forgets::Nothing);
-            replace(check.app.world_mut(), &asset, material);
-            spawned.push((asset, pose, tint));
-        }
+        let asset = check.add(subject.bake(baker)?);
+        let materials = tints.map(|tint| wear(check, tinted(subject, tint, Forgets::Nothing)));
         for shot in shots() {
             check.look(&shot);
             // Draw the models first, before any ordinary mesh uses the same kind of material.
             let image = check.film(|world, parent| {
-                for (asset, pose, _) in &spawned {
+                for (materials, pose) in materials.iter().zip(poses) {
                     let mut model = VoxletModel::new(asset.clone());
                     model.error_scale = 0.;
-                    world.spawn((model, *pose, ChildOf(parent)));
+                    world.spawn((model, materials.clone(), pose, ChildOf(parent)));
                 }
             })?;
-            let mut reference = |tinted_: bool| {
+            let mut reference = |colorful: bool| {
                 check.film(|world, parent| {
-                    for &(_, pose, tint) in &spawned {
-                        let tint = if tinted_ { tint } else { Vec4::ONE };
+                    for (tint, pose) in tints.into_iter().zip(poses) {
+                        let tint = if colorful { tint } else { Vec4::ONE };
                         let material = tinted(subject, tint, Forgets::Nothing);
                         let material = world.resource_mut::<Assets<Tinted>>().add(material);
                         for &placement in &subject.placements {
@@ -179,16 +266,13 @@ fn colours(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut own = check.app.world_mut().resource_mut::<VoxletSettings>();
     (own.sampling, own.temporal_sampling) = (VoxletSampling::Instance, true);
-    let mut trial = check.app.world_mut().resource_mut::<MaterialTrial>();
-    trial.fades.insert(TypeId::of::<Tinted>());
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let subjects = [("rock", rock(12, false)), ("card", card(&mut images))];
     for (name, subject) in &subjects {
         for forgets in [Forgets::Nothing, Forgets::Camera, Forgets::Shadows] {
             let title = format!("custom {name}, forgets {forgets:?}");
-            let result = joined::fade(check, baker, &title, subject, |world, asset| {
-                replace(world, asset, tinted(subject, Vec4::ONE, forgets));
-            });
+            let materials = wear(check, tinted(subject, Vec4::ONE, forgets));
+            let result = joined::fade(check, baker, &title, subject, &materials);
             if forgets == Forgets::Nothing {
                 result?;
                 continue;
@@ -204,69 +288,264 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     Ok(())
 }
 
+/// A material without shadows must look the same to the camera and leave shadow maps empty.
+fn ghosts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let subject = rock(12, false);
+    let asset = check.add(subject.bake(baker)?);
+    let solid = wear(check, Stranger::on(&subject, Vec4::ONE));
+    let ghost = wear(check, Ghost::on(&subject, Vec4::ONE));
+    check.look(&shots()[1]);
+    let mut images = vec![];
+    for materials in [solid, ghost] {
+        let model = VoxletModel::new(asset.clone());
+        let model = check.app.world_mut().spawn((model, materials)).id();
+        check.wait()?;
+        // The GPU's counts arrive a few frames late.
+        for _ in 0..4 {
+            check.app.update();
+            check.read()?;
+        }
+        images.push((check.read()?, check.stats()));
+        check.app.world_mut().despawn(model);
+        check.app.update();
+    }
+    let [(solid, casts), (ghost, none)] = &images[..] else {
+        unreachable!()
+    };
+    ensure!(
+        solid.iter().any(|p| p[4] != 0) && ghost.iter().all(|p| p[4] == 0),
+        "the shadows are wrong"
+    );
+    // There is one shadow map, so exactly one draw call must be gone.
+    ensure!(
+        casts.shadow_meshlets > 0 && none.shadow_meshlets == 0 && none.draws + 1 == casts.draws,
+        "{casts:?} {none:?}"
+    );
+    // Word 4 holds the shadow map's depth.
+    let camera = |image: &Pixels| -> Vec<_> {
+        let words = image.iter().map(|p| (p[..4].to_vec(), p[5..].to_vec()));
+        words.collect()
+    };
+    ensure!(camera(solid) == camera(ghost), "the camera's image changed");
+    println!("Materials can turn off their shadows.");
+    Ok(())
+}
+
 /// While Bevy compiles a changed shader, the model must keep its old look and never vanish.
 fn reloaded(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(12, false);
     let asset = check.add(subject.bake(baker)?);
-    let material = tinted(&subject, Vec4::new(1., 0.3, 0.1, 1.), Forgets::Nothing);
-    replace(check.app.world_mut(), &asset, material);
-    let shot = shots().remove(0);
-    check.look(&shot);
-    let model = check.app.world_mut().spawn(VoxletModel::new(asset)).id();
+    let tint = Vec4::new(1., 0.3, 0.1, 1.);
+    let materials = wear(check, tinted(&subject, tint, Forgets::Nothing));
+    check.look(&shots()[0]);
+    let model = (VoxletModel::new(asset), materials);
+    let model = check.app.world_mut().spawn(model).id();
     check.wait()?;
     check.app.update();
     let before = check.read()?;
 
     // Swap red and blue in the shader and watch every frame until the change shows.
-    let swapped = include_str!("tint.wesl").replace("base_color * tint", "base_color * tint.zyxw");
-    let shader = Shader::from_wesl(swapped, "embedded://check/tint.wesl");
-    let mut shaders = check.app.world_mut().resource_mut::<Assets<Shader>>();
-    shaders.insert(SHADER.id(), shader).unwrap();
-    let covered = |image: &Pixels| image.iter().filter(|p| p[0] != 0).count();
-    let color = |image: &Pixels| -> Vec<u32> { image.iter().map(|p| p[8] & 0xffffff).collect() };
-    let mut changed = None;
-    for frame in 0..60 {
-        check.app.update();
-        let image = check.read()?;
-        ensure!(
-            covered(&image) == covered(&before),
-            "frame {frame}: {} pixels instead of {}",
-            covered(&image),
-            covered(&before)
-        );
-        if color(&image) != color(&before) {
-            changed.get_or_insert(frame);
-        }
-    }
+    add_shader(check, &SHADER, true);
+    let changed = watch(check, &before, 60)?;
     ensure!(changed.is_some(), "the new shader was never used");
 
     check.app.world_mut().despawn(model);
+    add_shader(check, &SHADER, false);
     check.app.update();
     println!("Models stay visible while a shader is compiled again.");
     Ok(())
 }
 
-/// Parts that turn into voxels can't use a material that never said it can fade, or one
-/// that Bevy draws in a forward pass.
+fn add_shader(check: &mut Check, handle: &Handle<Shader>, swapped: bool) {
+    let mut shaders = check.app.world_mut().resource_mut::<Assets<Shader>>();
+    shaders.insert(handle.id(), shader(swapped)).unwrap();
+}
+
+/// Returns the first frame whose colours differ from `before`. Fails if a frame covers other
+/// pixels.
+fn watch(check: &mut Check, before: &Pixels, frames: usize) -> Result<Option<usize>> {
+    let covered = |image: &Pixels| image.iter().filter(|p| p[0] != 0).count();
+    let color = |image: &Pixels| -> Vec<u32> { image.iter().map(|p| p[8] & 0xffffff).collect() };
+    let mut changed = None;
+    for frame in 0..frames {
+        check.app.update();
+        let image = check.read()?;
+        ensure!(
+            covered(&image) == covered(before),
+            "frame {frame}: {} pixels instead of {}",
+            covered(&image),
+            covered(before)
+        );
+        if color(&image) != color(before) {
+            changed.get_or_insert(frame);
+        }
+    }
+    Ok(changed)
+}
+
+/// A new model waits for a shader that's still loading. One that was already visible keeps its
+/// old material until then.
+fn late(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let subject = rock(12, false);
+    let asset = check.add(subject.bake(baker)?);
+    let materials = wear(check, Late::on(&subject, Vec4::new(1., 0.3, 0.1, 1.)));
+    check.look(&shots()[0]);
+    let model = check.app.world_mut().spawn(VoxletModel::new(asset.clone()));
+    let model = model.id();
+    check.wait()?;
+    check.app.update();
+    let before = check.read()?;
+
+    let mut own = check.app.world_mut().entity_mut(model);
+    own.insert(materials.clone());
+    ensure!(
+        watch(check, &before, 10)?.is_none(),
+        "the old material was dropped too soon"
+    );
+    let stats = check.stats();
+    ensure!(
+        stats.loading == 1 && stats.waiting == 0 && stats.failed == 0,
+        "{stats:?}"
+    );
+
+    // Draw nothing instead of the wrong material.
+    let world = check.app.world_mut();
+    world.despawn(model);
+    let model = world.spawn((VoxletModel::new(asset), materials)).id();
+    for _ in 0..10 {
+        check.app.update();
+        let (stats, image) = (check.stats(), check.read()?);
+        ensure!(stats.waiting == 1 && stats.draws == 0, "{stats:?}");
+        ensure!(image.iter().all(|p| p[0] == 0), "something was drawn");
+    }
+
+    add_shader(check, &LATE, false);
+    check.wait()?;
+    check.app.update();
+    let after = check.read()?;
+    let difference = Difference::new(&before, &after);
+    ensure!(
+        difference.coverage == 0 && difference.material > difference.both * 9 / 10,
+        "the late shader isn't used {difference:?}"
+    );
+    check.app.world_mut().despawn(model);
+    check.app.update();
+    println!("Models wait for late shaders and keep their old look meanwhile.");
+    Ok(())
+}
+
+/// Materials that can't be drawn must be refused, and the log must say which and why.
 fn refused(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(12, false);
-    let mut trial = check.app.world_mut().resource_mut::<MaterialTrial>();
-    trial.fades.clear();
+    let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
+    let carded = card(&mut images);
+    let blank = images.add(Image {
+        sampler: ImageSampler::Descriptor(ImageSamplerDescriptor::linear()),
+        ..default()
+    });
     let fading = "voxlets: { edges: [0.025, 0.05, 0.1] }\ndefaults: { use: both }";
-    let plain = tinted(&subject, Vec4::ONE, Forgets::Nothing);
-    let mut blended = plain.clone();
-    blended.base.alpha_mode = AlphaMode::Blend;
-    let mut forward = plain.clone();
-    forward.base.opaque_render_method = bevy::material::OpaqueRendererMethod::Forward;
-    for (name, settings, material, fails) in [
-        ("unregistered", fading, plain.clone(), true),
-        ("without voxels", "", plain, false),
-        ("blended", "", blended, true),
-        ("forward", "", forward, true),
-    ] {
+    let mut kept = subject.clone();
+    kept.material.keep_uvs = true;
+    let with = |change: &dyn Fn(&mut StandardMaterial), subject: &Subject| {
+        let mut own = subject.base.clone();
+        change(&mut own);
+        own
+    };
+    let textured = with(&|m| m.base_color_texture = Some(blank.clone()), &subject);
+    let bumpy = with(&|m| m.normal_map_texture = Some(blank.clone()), &subject);
+    let second = with(&|m| m.base_color_channel = UvChannel::Uv1, &carded);
+    let blended = with(&|m| m.alpha_mode = AlphaMode::Blend, &subject);
+    let clear = with(&|m| m.specular_transmission = 0.5, &subject);
+    let forward = bevy::material::OpaqueRendererMethod::Forward;
+    let forward = with(&|m| m.opaque_render_method = forward, &subject);
+
+    // The last entry is part of the expected message, or `None` if the material works.
+    let cases: Vec<(&str, &Subject, &str, VoxletModelMaterials, Option<&str>)> = vec![
+        (
+            "unregistered",
+            &subject,
+            fading,
+            wear(check, Stranger::on(&subject, Vec4::ONE)),
+            Some("FadingMaterialPlugin"),
+        ),
+        (
+            "unregistered, without voxels",
+            &subject,
+            "",
+            wear(check, Stranger::on(&subject, Vec4::ONE)),
+            None,
+        ),
+        (
+            "without shadows",
+            &subject,
+            fading,
+            wear(check, Ghost::on(&subject, Vec4::ONE)),
+            Some("cast shadows"),
+        ),
+        (
+            "own vertex shader",
+            &subject,
+            "",
+            wear(check, Wave::on(&subject, Vec4::ONE)),
+            Some("vertex shader"),
+        ),
+        (
+            "vertex colours",
+            &subject,
+            "",
+            wear(check, Rainbow::on(&subject, Vec4::ONE)),
+            Some("Vertex_Color"),
+        ),
+        (
+            "second texture coordinates",
+            &carded,
+            "",
+            wear(check, second),
+            Some("second set of texture coordinates"),
+        ),
+        (
+            "missing texture coordinates",
+            &subject,
+            "",
+            wear(check, textured.clone()),
+            Some("without texture coordinates"),
+        ),
+        (
+            "kept texture coordinates",
+            &kept,
+            "",
+            wear(check, textured),
+            None,
+        ),
+        (
+            "missing tangents",
+            &carded,
+            "",
+            wear(check, bumpy.clone()),
+            Some("without tangents"),
+        ),
+        ("kept tangents", &kept, "", wear(check, bumpy), None),
+        (
+            "blended",
+            &subject,
+            "",
+            wear(check, blended),
+            Some("opaque and masked"),
+        ),
+        ("clear", &subject, "", wear(check, clear), Some("supported")),
+        (
+            "forward",
+            &subject,
+            "",
+            wear(check, forward),
+            Some("DefaultOpaqueRendererMethod"),
+        ),
+    ];
+    for (name, subject, settings, materials, reason) in cases {
         let asset = check.add(subject.bake_with(baker, settings)?);
-        replace(check.app.world_mut(), &asset, material);
-        let model = check.app.world_mut().spawn(VoxletModel::new(asset)).id();
+        Errors::take();
+        let model = (VoxletModel::new(asset), materials);
+        let model = check.app.world_mut().spawn(model).id();
         let start = Instant::now();
         let stats = loop {
             check.app.update();
@@ -279,7 +558,22 @@ fn refused(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                 "{name}: nothing happened {stats:?}"
             );
         };
-        ensure!(stats.failed == usize::from(fails), "{name}: {stats:?}");
+        // The same message must not appear in every frame.
+        for _ in 0..3 {
+            check.app.update();
+        }
+        let errors = Errors::take();
+        ensure!(
+            stats.failed == usize::from(reason.is_some()) && errors.len() == stats.failed,
+            "{name}: {stats:?} {errors:?}"
+        );
+        if let Some(reason) = reason {
+            ensure!(
+                errors[0].contains(reason) && errors[0].contains("\"Surface\""),
+                "{name}: the message doesn't help, {errors:?}"
+            );
+            println!("  {name}: {}", errors[0]);
+        }
         check.app.world_mut().despawn(model);
         check.app.update();
         check.app.update();

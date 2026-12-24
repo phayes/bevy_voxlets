@@ -15,7 +15,8 @@ use voxlets_bake::Wrap;
 use voxlets_model::{GpuModel, MeshletLimits};
 use wgpu::{self as w, util::DeviceExt};
 
-const TWO_SIDED: u32 = 1;
+/// Keep meshlets that face away from the view.
+pub(super) const TWO_SIDED: u32 = 1;
 const COLOR_MAP: u32 = 2;
 const NORMAL_MAP: u32 = 4;
 /// Defer potentially hidden meshlets until the second visibility check.
@@ -26,8 +27,8 @@ pub(super) const NEW_DEPTH: u32 = 16;
 pub(super) const PAINTED: u32 = 32;
 /// Fill Bevy's table of drawn objects while selecting meshlets.
 pub(super) const MATERIAL: u32 = 64;
-/// Shared Bevy G-buffer words. The first disables glow. The second packs reflectance,
-/// metallic strength, occlusion and coat.
+/// Bevy G-buffer words for the matte shader of far meshes and debug colours. The first
+/// disables glow. The second packs reflectance, metallic strength, occlusion and coat.
 pub(super) const SURFACE: [u32; 2] = [0, 0x00ff004d];
 
 /// Must match `Batch` in `drawing.wesl`. Keep the padding for 256-byte uniform alignment.

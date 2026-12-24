@@ -188,6 +188,40 @@ impl Look {
     }
 }
 
+/// Returns how far the average normals of the voxels and their far mesh are apart. Uses many
+/// sample patterns, because the result for a single one varies by about 0.01.
+fn normals_apart(
+    check: &mut Check,
+    asset: &Handle<VoxletModelAsset>,
+    poses: &[Transform],
+    shot: &Shot,
+) -> Result<f32> {
+    const PATTERNS: usize = 12;
+    let ids = [(); PATTERNS].map(|_| check.app.world_mut().spawn_empty().id());
+    check.look(shot);
+    let mut total = 0.;
+    for id in ids {
+        let seeds = SEEDS.map(|seed| grouped(seed, salt(id)));
+        let models = spawn(check, asset, poses, &seeds, None);
+        check.wait()?;
+        let voxels = Look::new(&view(check, shot)?);
+        despawn(check, models);
+
+        check.app.world_mut().entity_mut(id).insert(VoxletFarGroup {
+            switch_scale: f32::INFINITY,
+            ..VoxletFarGroup::new(PITCH)
+        });
+        let models = spawn(check, asset, poses, &SEEDS, Some(id));
+        let stats = settle(check)?;
+        ensure!(stats.far_draws == 1, "{}: {stats:?}", shot.name);
+        let mesh = Look::new(&view(check, shot)?);
+        despawn(check, models);
+        check.app.world_mut().despawn(id);
+        total += voxels.normal.distance(mesh.normal);
+    }
+    Ok(total / PATTERNS as f32)
+}
+
 /// Check that the far mesh resembles the voxels and each pixel has one owner during the switch.
 fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
@@ -240,9 +274,7 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             a.pixels
         );
         ensure!(
-            a.center.distance(b.center) < 1.5
-                && a.normal.distance(b.normal) < 0.1
-                && a.color.distance(b.color) < 6.,
+            a.center.distance(b.center) < 1.5 && a.color.distance(b.color) < 6.,
             "{name}: the mesh looks different, {a:?} {b:?}"
         );
         // Allow the mesh to sit closer by one coarse voxel (0.08 world units at this scale)
@@ -298,6 +330,10 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         despawn(check, models);
         let stats = check.stats();
         ensure!(stats.far_ready == 0 && stats.far_bytes == 0, "{stats:?}");
+
+        let apart = normals_apart(check, &asset, &poses, shot)?;
+        println!("  {name}: the normals are {apart} apart");
+        ensure!(apart < 0.1, "{name}: the normals are {apart} apart");
     }
     ensure!(seen.iter().all(|&n| n > 5000), "{seen:?}");
     check.app.world_mut().despawn(id);
@@ -1246,8 +1282,6 @@ fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             [1., 0.41, 0.79],
         ),
     ];
-    let materials = check.app.world().resource::<bevy_voxlets::MaterialTrial>();
-    let materials = materials.on;
     // Try several voxel sample patterns to catch occasional missing pixels.
     let voxels = (0..32).map(|seed| (cases[1], seed));
     let all = cases.iter().map(|&case| (case, SEEDS[0])).chain(voxels);
@@ -1267,19 +1301,11 @@ fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
         // Highlighting uses the built-in shader, so compare with an ordinary view from the
         // same shader.
-        let matte = if materials {
-            let switch = |check: &mut Check, on: bool| {
-                let world = check.app.world_mut();
-                world.resource_mut::<bevy_voxlets::MaterialTrial>().on = on;
-                settle(check)
-            };
-            switch(check, false)?;
-            let matte = view(check, &shot)?;
-            switch(check, true)?;
-            matte
-        } else {
-            plain
-        };
+        let world = check.app.world_mut();
+        world.entity_mut(camera).insert(MatteMeshlets);
+        let matte = view(check, &shot)?;
+        let world = check.app.world_mut();
+        world.entity_mut(camera).remove::<MatteMeshlets>();
 
         let mut covered = 0;
         for (i, (a, b)) in matte.iter().zip(&painted).enumerate() {

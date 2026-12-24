@@ -14,8 +14,7 @@ use bevy::{
     diagnostic::FrameCount,
     math::DMat4,
     pbr::{
-        LATE_SHADOW_PASS, MeshPipelineKey, PrepassViewBindGroup, ShadowView, ViewKeyPrepassCache,
-        ViewLightEntities, per_view_shadow_pass,
+        LATE_SHADOW_PASS, PrepassViewBindGroup, ShadowView, ViewLightEntities, per_view_shadow_pass,
     },
     prelude::*,
     render::{
@@ -51,9 +50,8 @@ use draw::{ENTRIES, Frame, Lists, Pipelines, Pose, Report, Uploads};
 use far::{Groups, Member};
 pub use far::{VoxletFarGroup, VoxletFarMember};
 use hidden::Pyramid;
-use materials::Look;
-#[doc(hidden)]
-pub use materials::MaterialTrial;
+use materials::{Choices, Looks, Made, MaterialSet, Status};
+pub use materials::{FadingMaterialPlugin, VoxletModelMaterials};
 use model::DrawModel;
 use plan::{Fade, Gauge, Lens, Object, Plan, View};
 pub use quality::{FarQuality, LodQuality, ViewQuality};
@@ -118,7 +116,10 @@ impl AssetLoader for Loader {
 }
 
 /// Spawn this component with a [`VoxletModelAsset`] handle. The model appears once
-/// its asset is ready on the GPU.
+/// its asset and materials are ready on the GPU.
+///
+/// Triangles use a [`StandardMaterial`] for each surface of the model. Add
+/// [`VoxletModelMaterials`] to use your own materials instead.
 ///
 /// Every camera set up for [`Voxlet`](crate::Voxlet) can see the model regardless of
 /// `RenderLayers`. Set detail with [`LodQuality`] or override it per camera with [`ViewQuality`].
@@ -174,6 +175,13 @@ pub struct SkipHiddenMeshlets;
 #[extract_app(RenderApp)]
 pub struct ShowRepresentations;
 
+/// Draws a camera's meshlets with the plain shader that [`ShowRepresentations`] uses. For
+/// tests only.
+#[doc(hidden)]
+#[derive(Component, ExtractComponent, Clone, Copy, Debug, Default)]
+#[extract_app(RenderApp)]
+pub struct MatteMeshlets;
+
 /// GPU memory budgets shared by all [`VoxletModel`] entities. Set detail with [`LodQuality`].
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct VoxletModelSettings {
@@ -216,16 +224,19 @@ impl Default for VoxletModelSettings {
 /// Asset counts include a shared model once, regardless of how many entities use it.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub struct VoxletModelStats {
-    /// Assets being prepared or uploaded to the GPU.
+    /// Assets being prepared or uploaded to the GPU, or waiting for a material.
     pub loading: usize,
     /// Assets ready to draw.
     pub ready: usize,
-    /// Assets that failed to prepare or upload. Check the log for the cause.
+    /// Assets that failed to prepare or upload, or have a material that can't be used.
+    /// Check the log for the cause.
     pub failed: usize,
     /// Visible entities without a ready asset, including missing and failed assets.
     pub waiting: usize,
     /// Draw calls in this frame, for cameras and shadows.
     pub draws: usize,
+    /// How many of these draw meshlets with a Bevy material.
+    pub material_draws: usize,
     /// Meshlet selection rounds across cameras this frame. Multiple rounds for one
     /// camera suggest increasing [`VoxletModelSettings::list_bytes`].
     pub rounds: usize,
@@ -286,14 +297,23 @@ struct Placed {
     seed: u32,
     /// Entity holding this model's optional far group.
     group: Option<Entity>,
+    /// Index of the materials to draw with, in [`Scene::sets`]. `None` until they exist.
+    set: Option<usize>,
+    /// The last materials that were ready for this entity and version of the model.
+    worn: Option<MaterialSet>,
 }
 
 /// Models, transforms, groups and settings copied into the render world each frame.
 #[derive(Resource, Default)]
 struct Scene {
     objects: Vec<Placed>,
+    /// The different sets of materials in use.
+    sets: Vec<MaterialSet>,
+    /// For each set, why the model's meshes can't be drawn with it.
+    lacks: Vec<Option<String>>,
     groups: HashMap<Entity, VoxletFarGroup>,
-    poses: HashMap<(Entity, Id), Mat4>,
+    /// Where each entity was in the last frame, and the materials it had.
+    last: HashMap<(Entity, Id), (Mat4, Option<MaterialSet>)>,
     settings: VoxletModelSettings,
     quality: LodQuality,
     voxlets: VoxletSettings,
@@ -327,9 +347,8 @@ struct Shared {
 struct Models {
     states: HashMap<Id, (VoxletModelAsset, State)>,
     shared: Arc<Shared>,
-    /// What to draw each model's meshes with. Models that still wait for a material or
-    /// pipeline are missing. `None` selects the built-in matte shader for all models.
-    looks: Option<HashMap<Id, Arc<Vec<Look>>>>,
+    /// What to draw meshes with, in the order of [`Scene::sets`].
+    looks: Vec<Status>,
     groups: Groups,
     lists: Lists,
     uploads: HashMap<Entity, Uploads>,
@@ -347,6 +366,7 @@ pub(crate) fn install(app: &mut App) {
             ExtractComponentPlugin::<ViewQuality>::default(),
             ExtractComponentPlugin::<SkipHiddenMeshlets>::default(),
             ExtractComponentPlugin::<ShowRepresentations>::default(),
+            ExtractComponentPlugin::<MatteMeshlets>::default(),
         ));
     materials::install(app);
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
@@ -380,26 +400,42 @@ type Instances<'w, 's> = Query<
         &'static GlobalTransform,
         &'static InheritedVisibility,
         Option<&'static VoxletFarMember>,
+        Option<&'static VoxletModelMaterials>,
     ),
 >;
 
+type Sources<'w> = (
+    Res<'w, Assets<VoxletModelAsset>>,
+    Res<'w, Made>,
+    Option<Res<'w, Assets<StandardMaterial>>>,
+);
+
+type Settings<'w> = (
+    Res<'w, VoxletModelSettings>,
+    Res<'w, LodQuality>,
+    Res<'w, VoxletSettings>,
+);
+
+#[expect(
+    clippy::mutable_key_type,
+    reason = "sets are compared by address and handles, which never change"
+)]
 fn extract(
-    mut scene: ResMut<Scene>,
-    mut models: ResMut<Models>,
+    (mut scene, mut models): (ResMut<Scene>, ResMut<Models>),
     items: Extract<Instances>,
     groups: Extract<Query<(Entity, &VoxletFarGroup)>>,
-    (assets, quality): (
-        Extract<Res<Assets<VoxletModelAsset>>>,
-        Extract<Res<LodQuality>>,
-    ),
-    (settings, voxlets): (
-        Extract<Res<VoxletModelSettings>>,
-        Extract<Res<VoxletSettings>>,
-    ),
+    sources: Extract<Sources>,
+    mut choices: Local<Choices>,
+    settings: Extract<Settings>,
     (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
 ) {
-    let last = std::mem::take(&mut scene.poses);
+    let (assets, made, materials) = &*sources;
+    let (settings, quality, voxlets) = &*settings;
+    let scene = &mut *scene;
+    let last = std::mem::take(&mut scene.last);
+    let mut numbers = HashMap::new();
     scene.objects.clear();
+    scene.sets.clear();
     scene.settings = **settings;
     scene.quality = **quality;
     scene.voxlets = **voxlets;
@@ -414,29 +450,45 @@ fn extract(
     };
     models.states.retain(|id, (asset, _)| current(id, asset));
 
-    for (entity, item, transform, visible, member) in &items {
+    for (entity, item, transform, visible, member, names) in &items {
         let world = transform.to_matrix();
         if !visible.get() || !world.inverse().is_finite() {
             continue;
         }
         let id = item.asset.id();
-        scene.poses.insert((entity, id), world);
         if let Some(asset) = assets.get(id) {
             models.start(id, asset, &device, &queue, settings.voxel_bytes);
         }
+
+        // Objects with equal materials share a set. Forget old materials of a replaced model.
+        let set = choices.choose(made, id, names);
+        let (previous, worn) = last.get(&(entity, id)).cloned().unwrap_or((world, None));
+        let worn = worn.filter(|worn| set.as_ref().is_some_and(|set| worn.same_model(set)));
+        let set = set.map(|set| {
+            *numbers.entry(set).or_insert_with_key(|set| {
+                scene.sets.push(set.clone());
+                scene.sets.len() - 1
+            })
+        });
+        scene.last.insert((entity, id), (world, worn.clone()));
         scene.objects.push(Placed {
             entity,
             id,
             world,
-            previous: last.get(&(entity, id)).copied().unwrap_or(world),
+            previous,
             shadows: item.cast_shadows,
             error_scale: item.error_scale,
             voxel_scale: item.voxel_scale,
             mode: item.mode,
             seed: item.seed.unwrap_or_else(|| crate::entity_seed(entity)),
             group: member.map(|m| m.0),
+            set,
+            worn,
         });
     }
+    choices.trim();
+    let lacks = |set: &MaterialSet| set.lacks(materials.as_ref()?);
+    scene.lacks = scene.sets.iter().map(lacks).collect();
 }
 
 impl Models {
@@ -460,40 +512,27 @@ impl Models {
             .insert(id, (asset.clone(), State::Starting(task)));
     }
 
-    fn ready(&self, id: Id) -> Option<&Arc<DrawModel>> {
-        match self.states.get(&id) {
-            Some((_, State::Ready(model))) if self.dressed(id) => Some(model),
-            _ => None,
+    /// The model and materials to draw with one of [`Scene::sets`], once both are ready.
+    fn ready(&self, scene: &Scene, set: usize) -> Option<(&Arc<DrawModel>, &Arc<Looks>)> {
+        match self.looks.get(set)? {
+            Status::Ready(looks) => Some((self.model(&scene.sets[set])?, looks)),
+            Status::Waiting | Status::Failed => None,
         }
     }
 
-    /// Collects what to draw a model's meshes with for one kind of camera. The list is empty
-    /// for the built-in shader. Returns `None` while something isn't ready.
-    fn materials(
-        &self,
-        id: Id,
-        camera: MeshPipelineKey,
-        groups: &MaterialBindGroupAllocators,
-    ) -> Option<Vec<draw::Material>> {
-        let Some(looks) = &self.looks else {
-            return Some(vec![]);
-        };
-        let looks = looks.get(&id)?.iter().map(|look| {
-            let group = groups.get(&look.kind)?.get(look.binding.group)?;
-            Some(draw::Material {
-                slot: *look.binding.slot,
-                group: (**group.bind_group()?).clone(),
-                pipelines: [look.camera(camera)?, look.shadow()].map(Clone::clone),
-            })
-        });
-        looks.collect()
-    }
-
-    /// Whether a model has all its materials and pipelines.
-    fn dressed(&self, id: Id) -> bool {
-        self.looks
-            .as_ref()
-            .is_none_or(|looks| looks.contains_key(&id))
+    /// Finds the models whose materials aren't ready. The value tells whether one failed.
+    fn undressed(&self, scene: &Scene) -> HashMap<Id, bool> {
+        let missing = scene.objects.iter().filter(|o| o.set.is_none());
+        let mut undressed: HashMap<_, _> = missing.map(|o| (o.id, false)).collect();
+        for (set, look) in scene.sets.iter().zip(&self.looks) {
+            let failed = match look {
+                Status::Ready(_) => continue,
+                Status::Waiting => false,
+                Status::Failed => true,
+            };
+            *undressed.entry(set.id()).or_default() |= failed;
+        }
+        undressed
     }
 
     /// Total bytes in cached shadow layers across cameras.
@@ -559,7 +598,6 @@ impl Shared {
                 }
             }
         };
-        pipelines.warm(device, &started.model);
         self.composite.warm(device);
         Ok(started)
     }
@@ -607,25 +645,23 @@ fn load(
         voxel_bytes: models.shared.memory.bytes(),
         ..default()
     };
+    let undressed = models.undressed(&scene);
     for (id, (_, state)) in &mut models.states {
         if let Err(error) = state.advance() {
             tracing::error!("a Voxlets model can't be drawn: {error:#}");
             *state = State::Failed;
         }
-        let looks = models.looks.as_ref();
-        let dressed = looks.is_none_or(|looks| looks.contains_key(id));
-        match state {
-            State::Starting(_) | State::Loading(_) => next.loading += 1,
-            State::Ready(_) if !dressed => next.loading += 1,
-            State::Ready(model) => {
+        match (state, undressed.get(id)) {
+            (State::Failed, _) | (State::Ready(_), Some(true)) => next.failed += 1,
+            (State::Starting(_) | State::Loading(_), _) | (_, Some(false)) => next.loading += 1,
+            (State::Ready(model), None) => {
                 next.ready += 1;
                 next.missing_parts += model.voxels.missing;
             }
-            State::Failed => next.failed += 1,
         }
     }
-    let waiting = scene.objects.iter();
-    next.waiting = waiting.filter(|o| models.ready(o.id).is_none()).count();
+    let ready = |o: &&Placed| o.set.is_some_and(|set| models.ready(&scene, set).is_some());
+    next.waiting = scene.objects.len() - scene.objects.iter().filter(ready).count();
 
     // Update far groups only after checking which members finished loading.
     if models.shared.pipelines.get().is_some() {
@@ -714,6 +750,7 @@ type CameraData = (
     (
         Has<SkipHiddenMeshlets>,
         Has<ShowRepresentations>,
+        Has<MatteMeshlets>,
         Option<&'static ViewQuality>,
     ),
 );
@@ -800,11 +837,7 @@ fn draw_models(
     (scene, number): (Res<Scene>, Res<FrameCount>),
     (mut models, mut stats): (ResMut<Models>, ResMut<VoxletModelStats>),
     (views, last_views): (Res<ViewUniforms>, Res<PreviousViewUniforms>),
-    (bevy_views, keys, groups): (
-        Res<PrepassViewBindGroup>,
-        Res<ViewKeyPrepassCache>,
-        Res<MaterialBindGroupAllocators>,
-    ),
+    (bevy_views, groups): (Res<PrepassViewBindGroup>, Res<MaterialBindGroupAllocators>),
     (device, queue, mut ctx): (Res<RenderDevice>, Res<RenderQueue>, RenderContext),
 ) {
     let id = camera.entity();
@@ -819,7 +852,7 @@ fn draw_models(
         msaa,
         resolution,
         bias,
-        (skip, paint, quality),
+        (skip, paint, matte, quality),
     ) = camera.into_inner();
     if *msaa != Msaa::Off || scene.objects.is_empty() {
         return;
@@ -842,32 +875,39 @@ fn draw_models(
     let (Some(now), Some(before)) = (views.uniforms.buffer(), last_views.uniforms.buffer()) else {
         return;
     };
+    let (Some(bevy_camera), Some(bevy_light)) =
+        (&bevy_views.motion_vectors, &bevy_views.no_motion_vectors)
+    else {
+        return;
+    };
     let models = &mut *models;
     let shared = models.shared.clone();
     let Some(pipelines) = shared.pipelines.get() else {
         return;
     };
 
-    // Assign one index per ready asset and keep a separate pose for each copy.
+    // Assign one index per ready set of materials and keep a separate pose for each copy.
     let mut numbers = HashMap::new();
     let mut ready: Vec<Arc<DrawModel>> = vec![];
     let mut materials: Vec<Vec<draw::Material>> = vec![];
+    let mut versions = vec![];
     let mut placed = vec![];
     let mut poses = vec![];
-    let Some(&key) = keys.get(&view.retained_view_entity) else {
-        return;
-    };
     for object in &scene.objects {
-        let number = *numbers.entry(object.id).or_insert_with(|| {
-            let model = models.ready(object.id)?;
+        let Some(set) = object.set else {
+            continue;
+        };
+        let number = *numbers.entry(set).or_insert_with(|| {
+            let (model, looks) = models.ready(&scene, set)?;
             // Debug colours need the built-in shader.
-            let own = if paint {
-                vec![]
+            let (own, version) = if paint || matte {
+                (vec![], 0)
             } else {
-                models.materials(object.id, key, &groups)?
+                (looks.materials(&groups)?, looks.version)
             };
             ready.push(model.clone());
             materials.push(own);
+            versions.push(version);
             Some(ready.len() - 1)
         });
         let Some(number) = number else {
@@ -1023,6 +1063,7 @@ fn draw_models(
                 error: error(object),
                 voxel_size: voxel_size(object),
                 fade_out: quality.fade_out,
+                look: versions[model],
             },
             shares: own.shares,
             fades: own.fades,
@@ -1087,12 +1128,21 @@ fn draw_models(
     };
     models.too_large.remove(&id);
     let voxel_draws = (0..all.len()).map(|v| voxels.draws(v)).sum::<usize>();
-    let late_draws = match &meshlets {
-        Some(meshlets) if meshlets.skips() => plan.batches.iter().filter(|b| b.view == 0).count(),
-        _ => 0,
-    };
+    // The camera's batches are drawn twice when some of their meshlets may be hidden.
+    let late = meshlets.as_ref().is_some_and(Frame::skips);
+    let calls = |batch: &plan::Batch| if late && batch.view == 0 { 2 } else { 1 };
+    stats.draws += voxel_draws;
+    for batch in &plan.batches {
+        // Materials without shadows draw nothing in shadow maps.
+        let material = materials[batch.model].get(batch.mesh);
+        let calls = match material {
+            Some(material) if material.pass(batch.view).is_none() => 0,
+            _ => calls(batch),
+        };
+        stats.draws += calls;
+        stats.material_draws += if material.is_some() { calls } else { 0 };
+    }
     stats.far_draws += far_draws;
-    stats.draws += plan.batches.len() + late_draws + voxel_draws;
     stats.rounds += plan.rounds.len();
 
     let canvas = Canvas {
@@ -1124,15 +1174,11 @@ fn draw_models(
         }
     };
     let own = draw::bind_views(device, pipelines, now, before);
-    let bevy = (
-        bevy_views.motion_vectors.as_deref(),
-        bevy_views.no_motion_vectors.as_deref(),
-    );
     let light_offsets: Vec<_> = lights.iter().map(|(_, _, offset)| offset.offset).collect();
     let bindings = draw::Views {
         own: &own,
         offsets,
-        bevy: bevy.0.zip(bevy.1).map(<[_; 2]>::from),
+        bevy: [bevy_camera, bevy_light],
         lights: &light_offsets,
     };
     if let Some(meshlets) = &meshlets {

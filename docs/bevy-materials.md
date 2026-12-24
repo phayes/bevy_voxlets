@@ -29,7 +29,7 @@ These timings were taken before the last fixes below. Those change when a model 
 - A custom material matches the same meshes drawn by Bevy exactly, in 15 views: coverage, depth, motion, colour, normals and shadows.
 - `StandardMaterial` passes the same comparisons as the matte shader, with the same tolerances.
 - Both trees, the bush and a crowd of 256 lindens keep the brightness they had in `v0.0.1`, to within 0.04 of 255. Repeated captures of `v0.0.1` itself differ by as much as 0.03.
-- Every pixel of a fade has one owner, except as listed under "Left for step 2". Leaving the fade out of a material's camera or shadow shader makes the check fail.
+- Every pixel of a fade has one owner, except as noted under [Since the experiment](#since-the-experiment). Leaving the fade out of a material's camera or shadow shader makes the check fail.
 
 ## Problems found and fixed
 
@@ -53,14 +53,14 @@ Changes to group order, G-buffer formats or the public types we use cause errors
 
 **A change to the Bevy fork is worth considering.** Its pipeline cache can't turn on strict Metal maths. Our selection pass and matte shader use it to keep edges exact. No difference has shown up without it. It would be one more option for each pipeline.
 
-## Left for step 2
+## Since the experiment
 
-Both reviews agreed on most of these.
+Step 2 made Bevy materials the only way that models draw their triangles. The matte shader remains for far meshes and debug colours.
 
-- **Changing a material must reach everything:** stored shadows keep an old cutout, culling still uses the baked one-sided setting, and new replacements are only read once.
-- **A new pipeline must not hide a model.** Adding a camera of another kind, or changing a material from solid to cutout, hides it until the new pipeline is ready. The checks compile immediately, so they can't see this yet.
-- **Refuse more materials by name:** those with vertex shaders of their own, or that need a second UV set or vertex colours. Respect materials that turn off shadows or the prepass.
-- Point and spot lights get the settings of a directional light. Bevy's own shaders don't care, but a custom one could.
-- Make drawing with `StandardMaterial` part of the default checks, and confirm how many draws used a material.
-- Test ownership before depth can hide a double.
-- Don't make materials for textures that only voxels use.
+- **Changing a material reaches everything,** including culling and stored shadows. The `looks` part of the checks compares both with freshly drawn images.
+- **A model keeps its old look** until a new material and its shaders are ready.
+- **Materials that can't work are refused by name,** including those with their own vertex shader, a second UV set or vertex colours. Materials can turn off their shadows.
+- Point and spot lights aren't affected, because models only cast shadows from directional lights.
+- All cameras that can show models need the same pipeline, so adding a camera compiles nothing new.
+
+**Still open:** ownership is only tested after depth. A triangle pixel drawn by mistake behind a voxel would go unnoticed.

@@ -1,75 +1,143 @@
-//! Draws meshlets with Bevy's materials in its deferred and shadow passes.
-//!
-//! This relies on details of Bevy's renderer: its pipelines for the prepass, the order of its
-//! bind groups and the layout of its table of drawn objects. Recheck them after each update.
-use super::{
-    Models, State, VoxletModel, VoxletModelAsset,
-    draw::Pipelines,
-    model::{DrawMesh, DrawModel, sampler},
-};
-use anyhow::{Result, anyhow, ensure};
+//! Gives every model a Bevy material for each of its surfaces, and lets apps replace them.
+use super::{VoxletModel, VoxletModelAsset};
 use bevy::{
-    asset::{RenderAssetUsages, UntypedAssetId, UntypedHandle, uuid_handle},
-    core_pipeline::prepass::DeferredPrepass,
-    material::{
-        OpaqueRendererMethod,
-        key::{ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
-    },
-    mesh::{Mesh, MeshVertexBufferLayoutRef, MeshVertexBufferLayouts, PrimitiveTopology},
-    pbr::{
-        DeferredFragmentShader, MeshPipelineKey, PreparedMaterial, PrepassFragmentShader,
-        PrepassPipeline, PrepassPipelineSpecializer, PrepassVertexShader, ViewKeyPrepassCache,
-        alpha_mode_pipeline_key,
-    },
+    asset::{UntypedHandle, uuid_handle},
+    material::OpaqueRendererMethod,
     prelude::*,
-    render::{
-        Extract, RenderApp,
-        erased_render_asset::ErasedRenderAssets,
-        material_bind_groups::MaterialBindingId,
-        render_asset::RenderAssets,
-        render_resource::{
-            BindGroupLayoutDescriptor, CachedPipelineState, CachedRenderPipelineId, PipelineCache,
-            RenderPipelineDescriptor, SpecializedMeshPipeline, VertexState,
-        },
-        renderer::RenderDevice,
-        texture::GpuImage,
-        view::ExtractedView,
-    },
-    shader::{ShaderCacheError, ShaderRef},
+    render::RenderApp,
 };
 use std::{
     any::TypeId,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    hash::{Hash, Hasher},
+    marker::PhantomData,
     sync::Arc,
 };
+use voxlets_model::Material as Surface;
 use wgpu as w;
 
-type Id = AssetId<VoxletModelAsset>;
+mod looks;
+pub(super) use looks::{Looks, MESH_FLAGS, Pass, Status, install_render};
 
-/// Flags that Bevy's shaders read for every drawn object: it receives shadows, and its front
-/// faces need no correction because the vertex shader already handles mirrored placements.
-/// The low half says that Bevy doesn't choose its level of detail.
-pub(super) const MESH_FLAGS: u32 = 1 << 29 | 1 << 31 | 0xffff;
+type Id = AssetId<VoxletModelAsset>;
 
 const VERTEX: Handle<Shader> = uuid_handle!("6f0b1c52-6a53-4c0e-9d0f-0c6a3a5d7e11");
 const FADE: Handle<Shader> = uuid_handle!("a3f5e2d8-7f0c-4b8e-8f3a-51c2d9b0e422");
 const FADING: Handle<Shader> = uuid_handle!("d81c7b96-2e4d-4f6a-b7c1-93e08a6f2b33");
 
-/// Switches [`VoxletModel`] meshlets to Bevy materials. This is an experiment.
-#[derive(Resource, Clone, Default)]
-pub struct MaterialTrial {
-    pub on: bool,
-    /// Materials to use in place of a model's own, by model and material index.
-    pub replace: HashMap<(Id, usize), UntypedHandle>,
-    /// Material types whose shaders call `bevy_voxlets::fade::fade`.
-    pub fades: HashSet<TypeId>,
+/// Draws parts of a [`VoxletModel`] with an app's own materials. Add it to the model's entity.
+///
+/// A [`VoxletModel`] normally draws each surface with a [`StandardMaterial`] made from the
+/// file. Give a material's name to draw that surface with something else, such as a
+/// [`StandardMaterial`] with other settings, an `ExtendedMaterial` or a material of your own.
+/// Triangles use the new material. Voxels and far meshes keep their baked colours.
+///
+/// ```
+/// use bevy::prelude::*;
+/// use bevy_voxlets::{VoxletModel, VoxletModelAsset, VoxletModelMaterials};
+///
+/// fn plant(
+///     mut commands: Commands,
+///     mut materials: ResMut<Assets<StandardMaterial>>,
+///     server: Res<AssetServer>,
+/// ) {
+///     let bark = materials.add(Color::srgb(0.4, 0.3, 0.2));
+///     commands.spawn((
+///         VoxletModel::new(server.load("oak.voxmodel")),
+///         VoxletModelMaterials::default().with("Bark", bark),
+///     ));
+/// }
+/// # bevy::ecs::system::assert_is_system(plant);
+/// ```
+///
+/// Copies of a model are drawn together, which is faster, if their replacements are the same.
+///
+/// # Requirements
+///
+/// A model whose material breaks one of these rules isn't drawn, and the log names the material:
+///
+/// - Use deferred rendering, with an opaque or masked alpha mode. For a material that leaves
+///   the choice to the app, insert `DefaultOpaqueRendererMethod::deferred()`.
+/// - Leave the vertex shader alone. Fragment shaders can read the position, normal, tangent
+///   and first set of texture coordinates, but no second set and no vertex colours.
+/// - For textures or a normal map on a surface that had none, list the material under
+///   `keep_uvs` in the model's bake settings. This is only checked for a [`StandardMaterial`].
+///   With any other material the model is drawn anyway, and the log only mentions that the
+///   surface has no texture coordinates.
+/// - For a part that turns into voxels, a material with shaders of its own must share its
+///   pixels with them. See [`FadingMaterialPlugin`].
+///
+/// Stored shadows don't notice a shader that changes its holes over time. Turn them off with
+/// [`ShadowCache::Off`](crate::ShadowCache::Off) if you use one.
+#[derive(Component, Clone, Debug, Default)]
+pub struct VoxletModelMaterials(Arc<BTreeMap<String, UntypedHandle>>);
+
+impl VoxletModelMaterials {
+    /// Uses `material` wherever the model has a material with this name. Names match
+    /// exactly, including capitals.
+    pub fn with<M: Material>(mut self, name: impl Into<String>, material: Handle<M>) -> Self {
+        self.insert(name, material);
+        self
+    }
+
+    /// Like [`Self::with`], for a component that already exists.
+    pub fn insert<M: Material>(&mut self, name: impl Into<String>, material: Handle<M>) {
+        Arc::make_mut(&mut self.0).insert(name.into(), material.untyped());
+    }
+
+    /// Returns to the model's own material.
+    pub fn remove(&mut self, name: &str) {
+        Arc::make_mut(&mut self.0).remove(name);
+    }
 }
 
-/// The Bevy materials of one model.
-struct Own {
+/// Lets parts of a [`VoxletModel`] that turn into voxels use the material `M`.
+///
+/// Triangles fade into voxels pixel by pixel. While that happens, a material must leave out
+/// the pixels that voxels draw. [`StandardMaterial`] and extensions that keep its shaders do
+/// this without your help. In any other material, call this function first in the deferred and
+/// the prepass fragment shader, then add this plugin once:
+///
+/// ```wesl
+/// import bevy_voxlets::fade::fade;
+///
+/// @fragment
+/// fn fragment(in: VertexOutput) -> FragmentOutput {
+///     fade(in);
+///     // ...
+/// }
+/// ```
+///
+/// Nothing can check that the call is really there. Without it, both the triangles and the
+/// voxels appear during the change.
+///
+/// Parts that stay triangles don't need this plugin. They also fade when they become tiny,
+/// and vanish at once instead if their material can't.
+pub struct FadingMaterialPlugin<M>(PhantomData<fn() -> M>);
+
+impl<M> Default for FadingMaterialPlugin<M> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<M: Material> Plugin for FadingMaterialPlugin<M> {
+    fn build(&self, app: &mut App) {
+        let mut fading = app.world_mut().get_resource_or_init::<FadingMaterials>();
+        fading.0.insert(TypeId::of::<M>());
+    }
+}
+
+/// Material types whose shaders call `bevy_voxlets::fade::fade`.
+#[derive(Resource, Clone, Default)]
+pub(super) struct FadingMaterials(HashSet<TypeId>);
+
+/// The materials that a model starts with.
+pub(super) struct Own {
+    id: Id,
     asset: VoxletModelAsset,
-    /// In the order of the model's materials.
-    materials: Vec<UntypedHandle>,
+    /// In the order of the model's materials. Materials that no meshlets use are missing.
+    materials: Vec<Option<UntypedHandle>>,
     pictures: Vec<Picture>,
 }
 
@@ -83,72 +151,166 @@ struct Picture {
 /// The parts of a material that select a sampler: wrapping and smoothing.
 type Sampling = ([voxlets_bake::Wrap; 2], bool);
 
+/// A model's materials after replacements. Models with equal sets can be drawn together.
+#[derive(Clone)]
+pub(super) struct MaterialSet {
+    own: Arc<Own>,
+    /// Replacements by material index, in increasing order.
+    swaps: Arc<[(usize, UntypedHandle)]>,
+}
+
+impl MaterialSet {
+    pub fn id(&self) -> Id {
+        self.own.id
+    }
+
+    fn surfaces(&self) -> &[Surface] {
+        &self.own.asset.layout().scene.materials
+    }
+
+    /// The material to draw a surface with. `None` if only voxels use it.
+    fn handle(&self, material: usize) -> Option<&UntypedHandle> {
+        let swap = self.swaps.iter().find(|(i, _)| *i == material);
+        swap.map(|(_, handle)| handle)
+            .or(self.own.materials[material].as_ref())
+    }
+
+    /// Whether both sets belong to the same version of the same model.
+    pub fn same_model(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.own, &other.own)
+    }
+}
+
+impl PartialEq for MaterialSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_model(other) && self.swaps == other.swaps
+    }
+}
+
+impl Eq for MaterialSet {}
+
+impl Hash for MaterialSet {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.own).hash(state);
+        self.swaps.hash(state);
+    }
+}
+
+/// The materials of each loaded model.
 #[derive(Resource, Clone, Default)]
-struct Made(HashMap<Id, Arc<Own>>);
+pub(super) struct Made(HashMap<Id, Arc<Own>>);
 
-/// Everything needed to draw one mesh with its Bevy material.
-pub(super) struct Look {
-    pub binding: MaterialBindingId,
-    pub kind: TypeId,
-    /// Pipelines for each kind of camera, without and with fading.
-    camera: Vec<(MeshPipelineKey, [w::RenderPipeline; 2])>,
-    shadow: [w::RenderPipeline; 2],
+/// Remembers which materials each [`VoxletModelMaterials`] selects.
+#[derive(Default)]
+pub(super) struct Choices(HashMap<[usize; 2], Choice>);
+
+struct Choice {
+    names: Arc<BTreeMap<String, UntypedHandle>>,
+    set: MaterialSet,
+    used: bool,
 }
 
-impl Look {
-    /// Returns `None` until this kind of camera's pipelines are compiled.
-    pub fn camera(&self, key: MeshPipelineKey) -> Option<&[w::RenderPipeline; 2]> {
-        let own = self.camera.iter().find(|(k, _)| *k == key);
-        own.map(|(_, pipelines)| pipelines)
+impl Choices {
+    /// Forgets the choices that no entity asked for since the last call.
+    pub fn trim(&mut self) {
+        self.0.retain(|_, choice| std::mem::take(&mut choice.used));
     }
 
-    pub fn shadow(&self) -> &[w::RenderPipeline; 2] {
-        &self.shadow
+    /// Returns `None` until the model has its own materials.
+    pub fn choose(
+        &mut self,
+        made: &Made,
+        id: Id,
+        names: Option<&VoxletModelMaterials>,
+    ) -> Option<MaterialSet> {
+        let own = made.0.get(&id)?;
+        let Some(names) = names.filter(|names| !names.0.is_empty()) else {
+            return Some(MaterialSet {
+                own: own.clone(),
+                swaps: default(),
+            });
+        };
+        // Each entry keeps both addresses alive, so they can't belong to something new.
+        let key = [Arc::as_ptr(own).addr(), Arc::as_ptr(&names.0).addr()];
+        let choice = self.0.entry(key).or_insert_with(|| Choice {
+            names: names.0.clone(),
+            set: MaterialSet::new(own, &names.0),
+            used: true,
+        });
+        debug_assert!(Arc::ptr_eq(&choice.names, &names.0));
+        choice.used = true;
+        Some(choice.set.clone())
     }
 }
 
-/// Render world state of model materials.
-#[derive(Resource)]
-struct Materials {
-    trial: MaterialTrial,
-    made: Made,
-    /// Textures handed to Bevy, by model.
-    shared: HashMap<Id, Arc<Own>>,
-    pipelines: HashMap<(ErasedMaterialPipelineKey, bool), CachedRenderPipelineId>,
-    /// The last working version of each pipeline. Bevy drops its own while it compiles a
-    /// shader again, such as after a late import or an edit.
-    compiled: HashMap<CachedRenderPipelineId, w::RenderPipeline>,
-    /// Describes our vertices to Bevy. No buffer with this layout exists.
-    vertices: MeshVertexBufferLayoutRef,
-    /// Bevy's own deferred and shadow shaders for [`StandardMaterial`].
-    standard: Option<[Handle<Shader>; 2]>,
-}
-
-impl Default for Materials {
-    fn default() -> Self {
-        let mut mesh = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::RENDER_WORLD,
-        );
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new());
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, Vec::<[f32; 2]>::new());
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, Vec::<[f32; 3]>::new());
-        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, Vec::<[f32; 4]>::new());
+impl MaterialSet {
+    fn new(own: &Arc<Own>, names: &BTreeMap<String, UntypedHandle>) -> Self {
+        let surfaces = &own.asset.layout().scene.materials;
+        for name in names.keys() {
+            if surfaces.iter().all(|s| s.name.as_ref() != Some(name)) {
+                tracing::warn!("a Voxlets model has no material named \"{name}\" to replace");
+            }
+        }
+        let swaps = surfaces.iter().enumerate().filter_map(|(i, surface)| {
+            let handle = names.get(surface.name.as_ref()?)?;
+            own.materials[i].as_ref()?;
+            let known = handle.type_id() == TypeId::of::<StandardMaterial>();
+            if !known && !surface.has_uvs() {
+                let name = title(surfaces, i);
+                tracing::info!(
+                    "the new {name} of a Voxlets model gets no texture coordinates, because the \
+                     model was baked without them. If it needs them, list it under keep_uvs in \
+                     the bake settings"
+                );
+            }
+            Some((i, handle.clone()))
+        });
         Self {
-            trial: default(),
-            made: default(),
-            shared: default(),
-            pipelines: default(),
-            compiled: default(),
-            vertices: mesh.get_mesh_vertex_buffer_layout(&mut MeshVertexBufferLayouts::default()),
-            standard: None,
+            own: own.clone(),
+            swaps: swaps.collect(),
         }
     }
+
+    /// Explains why a replacement can't work with what the model keeps of its meshes.
+    pub fn lacks(&self, materials: &Assets<StandardMaterial>) -> Option<String> {
+        self.swaps.iter().find_map(|(i, handle)| {
+            let id = handle.id().try_typed::<StandardMaterial>().ok()?;
+            let material = materials.get(id)?;
+            let surface = &self.surfaces()[*i];
+            let bumps = [&material.normal_map_texture, &material.depth_map];
+            let flat = [
+                &material.base_color_texture,
+                &material.emissive_texture,
+                &material.metallic_roughness_texture,
+                &material.occlusion_texture,
+            ];
+            let missing = if bumps.iter().any(|t| t.is_some()) && !surface.has_tangents() {
+                "tangents, which its normal map needs"
+            } else if flat.iter().any(|t| t.is_some()) && !surface.has_uvs() {
+                "texture coordinates, which its textures need"
+            } else {
+                return None;
+            };
+            let name = title(self.surfaces(), *i);
+            Some(format!(
+                "{name} was baked without {missing}. List it under keep_uvs in the bake settings"
+            ))
+        })
+    }
 }
 
-/// Does nothing but add the settings in apps without a renderer.
+/// Names a material for messages.
+fn title(surfaces: &[Surface], material: usize) -> String {
+    match &surfaces[material].name {
+        Some(name) => format!("material \"{name}\""),
+        None => format!("material {material}"),
+    }
+}
+
+/// Adds nothing but settings in apps without a renderer.
 pub(super) fn install(app: &mut App) {
-    app.init_resource::<MaterialTrial>();
+    app.init_resource::<FadingMaterials>()
+        .init_resource::<Made>();
     if app.get_sub_app(RenderApp).is_none() {
         return;
     }
@@ -176,19 +338,11 @@ pub(super) fn install(app: &mut App) {
     for (handle, shader) in shaders {
         assets.insert(handle.id(), shader).unwrap();
     }
-    app.init_resource::<Made>().add_systems(PostUpdate, make);
-}
-
-pub(super) fn install_render(app: &mut bevy::app::SubApp) {
-    use bevy::render::{ExtractSchedule, Render, RenderSystems};
-    app.init_resource::<Materials>()
-        .add_systems(ExtractSchedule, extract)
-        .add_systems(Render, prepare.in_set(RenderSystems::Queue));
+    app.add_systems(PostUpdate, make);
 }
 
 /// Creates Bevy materials for newly loaded models and drops those of removed models.
 fn make(
-    trial: Res<MaterialTrial>,
     mut made: ResMut<Made>,
     models: Query<&VoxletModel>,
     assets: Res<Assets<VoxletModelAsset>>,
@@ -197,10 +351,12 @@ fn make(
 ) {
     let current = |id: &Id, own: &Own| {
         let new = assets.get(*id);
-        trial.on && new.is_some_and(|new| Arc::ptr_eq(&new.0, &own.asset.0))
+        new.is_some_and(|new| Arc::ptr_eq(&new.0, &own.asset.0))
     };
-    made.0.retain(|id, own| current(id, own));
-    let Some(mut materials) = materials.filter(|_| trial.on) else {
+    if made.0.iter().any(|(id, own)| !current(id, own)) {
+        made.0.retain(|id, own| current(id, own));
+    }
+    let Some(mut materials) = materials else {
         return;
     };
     for model in &models {
@@ -208,7 +364,7 @@ fn make(
         let Some(asset) = assets.get(id).filter(|_| !made.0.contains_key(&id)) else {
             continue;
         };
-        let own = Own::new(id, asset, &trial, &images, &mut materials);
+        let own = Own::new(id, asset, &images, &mut materials);
         made.0.insert(id, Arc::new(own));
     }
 }
@@ -217,394 +373,71 @@ impl Own {
     fn new(
         id: Id,
         asset: &VoxletModelAsset,
-        trial: &MaterialTrial,
         images: &Assets<Image>,
         materials: &mut Assets<StandardMaterial>,
     ) -> Self {
-        let mut pictures: Vec<Picture> = vec![];
-        let own = asset.layout().scene.materials.iter().enumerate();
-        let own = own.map(|(i, material)| {
-            if let Some(handle) = trial.replace.get(&(id, i)) {
-                return handle.clone();
-            }
-            // Materials that sample a texture in the same way share its handle.
-            let sampling = (material.wrap, material.smooth);
-            let mut picture = |texture: usize| {
-                let same = |p: &&Picture| p.texture == texture && p.sampler == sampling;
-                if let Some(picture) = pictures.iter().find(same) {
-                    return picture.handle.clone();
-                }
-                let handle = images.reserve_handle();
-                pictures.push(Picture {
-                    handle: handle.clone(),
-                    texture,
-                    sampler: sampling,
-                });
-                handle
-            };
-            let [r, g, b, a] = material.color.to_array();
-            let material = StandardMaterial {
-                base_color: Color::linear_rgba(r, g, b, a),
-                base_color_texture: material.color_texture.map(&mut picture),
-                normal_map_texture: material.normal_texture.map(&mut picture),
-                normal_map_scale: material.normal_scale,
-                // Models don't store these yet. Voxels use the same values.
-                perceptual_roughness: 0.82,
-                reflectance: 0.3,
-                clearcoat_perceptual_roughness: 0.,
-                double_sided: material.double_sided,
-                cull_mode: (!material.double_sided).then_some(w::Face::Back),
-                alpha_mode: material.cutoff.map_or(AlphaMode::Opaque, AlphaMode::Mask),
-                opaque_render_method: OpaqueRendererMethod::Deferred,
-                ..default()
-            };
-            materials.add(material).untyped()
+        let layout = asset.layout();
+        let drawn = layout.lods.iter();
+        let drawn: HashSet<_> = drawn
+            .map(|lod| layout.scene.surfaces[lod.surface].material)
+            .collect();
+        let mut pictures = vec![];
+        let own = layout.scene.materials.iter().enumerate();
+        let own = own.map(|(i, surface)| {
+            let material = drawn
+                .contains(&i)
+                .then(|| standard(surface, images, &mut pictures));
+            material.map(|material| materials.add(material).untyped())
         });
-        let materials = own.collect();
         Self {
+            id,
             asset: asset.clone(),
-            materials,
+            materials: own.collect(),
             pictures,
         }
     }
 }
 
-fn extract(
-    mut materials: ResMut<Materials>,
-    trial: Extract<Res<MaterialTrial>>,
-    made: Extract<Res<Made>>,
-) {
-    materials.trial = trial.clone();
-    materials.made = made.clone();
-}
-
-/// Finds the pipelines and bindings of every loaded model's materials. Models without all of
-/// them have no entry in [`Models::looks`].
-fn prepare(
-    (mut materials, mut models): (ResMut<Materials>, ResMut<Models>),
-    mut images: ResMut<RenderAssets<GpuImage>>,
-    prepared: Res<ErasedRenderAssets<PreparedMaterial>>,
-    (cache, prepass): (Res<PipelineCache>, Option<Res<PrepassPipeline>>),
-    keys: Res<ViewKeyPrepassCache>,
-    views: Query<&ExtractedView, With<DeferredPrepass>>,
-    (device, server): (Res<RenderDevice>, Res<AssetServer>),
-) {
-    let (materials, models) = (&mut *materials, &mut *models);
-    // Until everything is found, models wait. They must not appear with the wrong shader.
-    models.looks = materials.trial.on.then(HashMap::new);
-    let Materials { made, shared, .. } = materials;
-    shared.retain(|id, own| {
-        let current = made.0.get(id).is_some_and(|new| Arc::ptr_eq(new, own));
-        if !current {
-            for picture in &own.pictures {
-                images.remove(picture.handle.id());
-            }
+/// Converts a model's material. Adds the textures it needs to `pictures`.
+fn standard(
+    surface: &Surface,
+    images: &Assets<Image>,
+    pictures: &mut Vec<Picture>,
+) -> StandardMaterial {
+    // Materials that sample a texture in the same way share its handle.
+    let sampling = (surface.wrap, surface.smooth);
+    let mut picture = |texture: usize| {
+        let same = |p: &&Picture| p.texture == texture && p.sampler == sampling;
+        if let Some(picture) = pictures.iter().find(same) {
+            return picture.handle.clone();
         }
-        current
-    });
-    let pipelines = models.shared.clone();
-    let (Some(pipelines), Some(prepass)) = (pipelines.pipelines.get(), prepass) else {
-        return;
-    };
-    if !materials.trial.on {
-        return;
-    }
-    materials.standard.get_or_insert_with(|| {
-        let shaders = [
-            StandardMaterial::deferred_fragment_shader(),
-            StandardMaterial::prepass_fragment_shader(),
-        ];
-        shaders.map(|shader| match shader {
-            ShaderRef::Path(path) => server.load(path),
-            ShaderRef::Handle(handle) => handle,
-            ShaderRef::Default => prepass.default_prepass_shader.clone(),
-        })
-    });
-    let mut cameras: Vec<_> = views
-        .iter()
-        .filter_map(|v| keys.get(&v.retained_view_entity).copied())
-        .collect();
-    cameras.sort_unstable_by_key(|key| key.bits());
-    cameras.dedup();
-
-    let mut looks = HashMap::new();
-    let world = World {
-        prepared: &prepared,
-        cache: &cache,
-        prepass: &prepass,
-        pipelines,
-        cameras: &cameras,
-    };
-    for (id, (asset, state)) in &mut models.states {
-        let State::Ready(model) = &*state else {
-            continue;
-        };
-        let own = materials.made.0.get(id);
-        let Some(own) = own.filter(|own| Arc::ptr_eq(&own.asset.0, &asset.0)) else {
-            continue;
-        };
-        let own = own.clone();
-        if !materials.shared.contains_key(id) {
-            for picture in &own.pictures {
-                if let Some(image) = picture.image(device.wgpu_device(), model) {
-                    images.insert(picture.handle.id(), image);
-                }
-            }
-            materials.shared.insert(*id, own.clone());
-        }
-        match materials.looks(&world, model, &own) {
-            Ok(Some(found)) => {
-                looks.insert(*id, Arc::new(found));
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::error!("a Voxlets model can't be drawn: {error:#}");
-                *state = State::Failed;
-            }
-        }
-    }
-    models.looks = Some(looks);
-}
-
-impl Picture {
-    fn image(&self, device: &w::Device, model: &DrawModel) -> Option<GpuImage> {
-        let view = model.textures[self.texture].as_ref()?;
-        let texture = view.texture();
-        Some(GpuImage {
-            texture_descriptor: w::TextureDescriptor {
-                label: None,
-                size: texture.size(),
-                mip_level_count: texture.mip_level_count(),
-                sample_count: 1,
-                dimension: texture.dimension(),
-                format: texture.format(),
-                usage: texture.usage(),
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            },
-            texture: texture.clone().into(),
-            texture_view: view.clone().into(),
-            sampler: sampler(device, self.sampler).into(),
-            texture_view_descriptor: None,
-            had_data: true,
-        })
-    }
-}
-
-/// The parts of Bevy's render world that material pipelines depend on.
-struct World<'a> {
-    prepared: &'a ErasedRenderAssets<PreparedMaterial>,
-    cache: &'a PipelineCache,
-    prepass: &'a PrepassPipeline,
-    pipelines: &'a Pipelines,
-    cameras: &'a [MeshPipelineKey],
-}
-
-impl Materials {
-    /// Returns one entry per mesh, or `None` while something is still loading or compiling.
-    /// Fails if a material can't be drawn this way.
-    fn looks(&mut self, world: &World, model: &DrawModel, own: &Own) -> Result<Option<Vec<Look>>> {
-        // Request everything before giving up so that pipelines compile together.
-        let looks = model.meshes.iter().map(|mesh| {
-            let id = own.materials[mesh.material].id();
-            let Some(material) = world.prepared.get(id) else {
-                return Ok(None);
-            };
-            let look = self.look(world, mesh, id, material);
-            look.map_err(|e| e.context(format!("material {} of the model", mesh.material)))
+        let handle = images.reserve_handle();
+        pictures.push(Picture {
+            handle: handle.clone(),
+            texture,
+            sampler: sampling,
         });
-        let looks = looks.collect::<Result<Vec<_>>>()?;
-        Ok(looks.into_iter().collect())
-    }
-
-    fn look(
-        &mut self,
-        world: &World,
-        mesh: &DrawMesh,
-        id: UntypedAssetId,
-        material: &PreparedMaterial,
-    ) -> Result<Option<Look>> {
-        let own = &material.properties;
-        ensure!(
-            matches!(own.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_)),
-            "blended materials aren't supported"
-        );
-        ensure!(
-            own.render_method == OpaqueRendererMethod::Deferred
-                && !own.reads_view_transmission_texture,
-            "only materials with deferred rendering are supported"
-        );
-
-        // Parts without voxels can do without a fade. They then vanish when it would end.
-        let able = [
-            (own.get_shader(DeferredFragmentShader), 0),
-            (own.get_shader(PrepassFragmentShader), 1),
-        ];
-        let able = self.trial.fades.contains(&id.type_id())
-            || self.standard.as_ref().is_some_and(|standard| {
-                able.iter()
-                    .all(|(shader, k)| shader.as_ref() == Some(&standard[*k]))
-            });
-        ensure!(
-            able || !mesh.joins,
-            "this part turns into voxels, but the material's shaders can't fade"
-        );
-        let fades = [false, mesh.kind.fades() && able];
-        let mut both = |world: &World, key: MeshPipelineKey| -> Result<_> {
-            let [plain, fading] = fades.map(|fades| self.pipeline(world, id, material, key, fades));
-            Ok(plain?.zip(fading?).map(|(plain, fading)| [plain, fading]))
-        };
-        let shadow = both(
-            world,
-            MeshPipelineKey::DEPTH_PREPASS
-                | MeshPipelineKey::VIEW_PROJECTION_ORTHOGRAPHIC
-                | MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO,
-        )?;
-        let camera = world.cameras.iter().map(|&key| {
-            let pipelines = both(world, key | MeshPipelineKey::DEFERRED_PREPASS)?;
-            Ok(pipelines.map(|pipelines| (key, pipelines)))
-        });
-        let camera = camera.collect::<Result<Vec<_>>>()?;
-        let camera: Option<Vec<_>> = camera.into_iter().collect();
-        Ok(camera.zip(shadow).map(|(camera, shadow)| Look {
-            binding: material.binding,
-            kind: id.type_id(),
-            camera,
-            shadow,
-        }))
-    }
-
-    /// Returns `None` until the pipeline is compiled for the first time.
-    fn pipeline(
-        &mut self,
-        world: &World,
-        id: UntypedAssetId,
-        material: &PreparedMaterial,
-        view: MeshPipelineKey,
-        fades: bool,
-    ) -> Result<Option<w::RenderPipeline>> {
-        let own = &material.properties;
-        let camera = view.contains(MeshPipelineKey::DEFERRED_PREPASS);
-        let mut key =
-            view | MeshPipelineKey::from_primitive_topology_and_strip_index(
-                PrimitiveTopology::TriangleList,
-                None,
-            ) | alpha_mode_pipeline_key(own.alpha_mode, &Msaa::Off);
-        if fades {
-            // Bevy leaves out the fragment stage for shadows of solid materials otherwise.
-            key |= MeshPipelineKey::MAY_DISCARD;
-        }
-        // Bevy does the same for any material with a prepass shader of its own.
-        if own.get_shader(PrepassVertexShader).is_some()
-            || own.get_shader(PrepassFragmentShader).is_some()
-        {
-            key |= MeshPipelineKey::PREPASS_READS_MATERIAL;
-        }
-        let key = ErasedMaterialPipelineKey {
-            mesh_key: ErasedMeshPipelineKey::new(key),
-            material_key: own.material_key.clone(),
-            type_id: id.type_id(),
-        };
-
-        let key = (key, fades);
-        let pipeline = match self.pipelines.get(&key) {
-            Some(&pipeline) => pipeline,
-            None => {
-                let specializer = PrepassPipelineSpecializer {
-                    pipeline: world.prepass.clone(),
-                    properties: own.clone(),
-                };
-                let mut pipeline = specializer.specialize(key.0.clone(), &self.vertices)?;
-                // Bevy fills in for a missing deferred shader with plain magenta.
-                let missing = &world.prepass.default_prepass_shader;
-                let shader = pipeline.fragment.as_ref().map(|f| &f.shader);
-                ensure!(
-                    !camera || shader.is_some_and(|s| s != missing),
-                    "the material has no shader for deferred rendering"
-                );
-                if fades {
-                    self.fade(&mut pipeline, id.type_id(), missing)?;
-                }
-                world.pipelines.adapt(&mut pipeline, camera)?;
-                let pipeline = world.cache.queue_render_pipeline(pipeline);
-                self.pipelines.insert(key, pipeline);
-                pipeline
-            }
-        };
-        if let Some(new) = world.cache.get_render_pipeline(pipeline) {
-            self.compiled.insert(pipeline, (**new).clone());
-        }
-        let compiled = self.compiled.get(&pipeline).cloned();
-        if let CachedPipelineState::Err(error) = world.cache.get_render_pipeline_state(pipeline) {
-            // Shaders can still be loading. After a bad edit, keep drawing with the old one.
-            let waits = matches!(
-                error,
-                ShaderCacheError::ShaderNotLoaded(_)
-                    | ShaderCacheError::ShaderImportNotYetAvailable
-            );
-            ensure!(
-                waits || compiled.is_some(),
-                "a pipeline failed to compile: {error}"
-            );
-        }
-        Ok(compiled)
-    }
-
-    /// Makes a pipeline with Bevy's own shader give up the pixels that voxels own. Materials
-    /// with other shaders must do this themselves. Fails if `kind` never said that it does, or
-    /// has no shader for this pass and Bevy uses `missing` instead.
-    fn fade(
-        &self,
-        pipeline: &mut RenderPipelineDescriptor,
-        kind: TypeId,
-        missing: &Handle<Shader>,
-    ) -> Result<()> {
-        let fragment = pipeline.fragment.as_mut();
-        let fragment = fragment.ok_or_else(|| anyhow!("a fading part has no fragment shader"))?;
-        let mut standard = self.standard.iter().flatten();
-        if standard.any(|s| *s == fragment.shader) {
-            fragment.shader = FADING;
-            return Ok(());
-        }
-        ensure!(
-            self.trial.fades.contains(&kind) && fragment.shader != *missing,
-            "the material's shaders can't fade"
-        );
-        Ok(())
-    }
-}
-
-impl Pipelines {
-    /// Replaces the vertex stage and geometry of one of Bevy's prepass pipelines with ours.
-    fn adapt(&self, pipeline: &mut RenderPipelineDescriptor, camera: bool) -> Result<()> {
-        // Bevy's own vertex shader reads one buffer and has no other special needs.
-        ensure!(
-            pipeline.layout.len() == 4 && pipeline.immediate_size == 0,
-            "the material changes how its objects are bound"
-        );
-        ensure!(
-            pipeline.primitive.topology == PrimitiveTopology::TriangleList
-                && pipeline.primitive.front_face == w::FrontFace::Ccw,
-            "the material changes how its triangles are read"
-        );
-
-        let entry = match (camera, self.unclipped) {
-            (true, _) => "material_corner",
-            (false, true) => "material_shadow",
-            (false, false) => "material_shadow_clamped",
-        };
-        pipeline.vertex = VertexState {
-            shader: VERTEX,
-            entry_point: Some(entry.into()),
-            ..default()
-        };
-        let group =
-            |entries: &[_]| BindGroupLayoutDescriptor::new("Voxlets material meshlets", entries);
-        pipeline.layout[1] = group(&self.shape_entries);
-        pipeline.layout[2] = group(&self.table_entries);
-        if pipeline.fragment.is_none() {
-            pipeline.layout.truncate(3);
-        }
-        Ok(())
+        handle
+    };
+    let [r, g, b, a] = surface.color.to_array();
+    let [red, green, blue] = surface.emissive.to_array();
+    StandardMaterial {
+        base_color: Color::linear_rgba(r, g, b, a),
+        base_color_texture: surface.color_texture.map(&mut picture),
+        normal_map_texture: surface.normal_texture.map(&mut picture),
+        normal_map_scale: surface.normal_scale,
+        metallic: surface.metallic,
+        perceptual_roughness: surface.roughness,
+        metallic_roughness_texture: surface.metallic_roughness_texture.map(&mut picture),
+        reflectance: surface.reflectance,
+        occlusion_texture: surface.occlusion_texture.map(&mut picture),
+        emissive: LinearRgba::rgb(red, green, blue),
+        emissive_texture: surface.emissive_texture.map(&mut picture),
+        clearcoat_perceptual_roughness: 0.,
+        double_sided: surface.double_sided,
+        cull_mode: (!surface.double_sided).then_some(w::Face::Back),
+        alpha_mode: surface.cutoff.map_or(AlphaMode::Opaque, AlphaMode::Mask),
+        opaque_render_method: OpaqueRendererMethod::Deferred,
+        ..default()
     }
 }

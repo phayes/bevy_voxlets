@@ -20,11 +20,22 @@ fn film(
     poses: &[Transform],
     mode: VoxletHandoffMode,
 ) -> Result<Pixels> {
+    film_with(check, asset, poses, mode, &default())
+}
+
+/// Like [`film`], with replacements for some of the model's materials.
+fn film_with(
+    check: &mut Check,
+    asset: &Handle<VoxletModelAsset>,
+    poses: &[Transform],
+    mode: VoxletHandoffMode,
+    materials: &VoxletModelMaterials,
+) -> Result<Pixels> {
     check.film(|world, parent| {
         for &pose in poses {
             let mut model = VoxletModel::new(asset.clone());
             (model.seed, model.mode) = (Some(SEED), mode);
-            world.spawn((model, pose, ChildOf(parent)));
+            world.spawn((model, materials.clone(), pose, ChildOf(parent)));
         }
     })
 }
@@ -119,20 +130,20 @@ fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let subjects = [("rock", rock(12, false)), ("card", card(&mut images))];
     for (name, subject) in &subjects {
-        fade(check, baker, name, subject, |_, _| {})?;
+        fade(check, baker, name, subject, &default())?;
     }
     println!("Meshlets and voxels share every pixel exactly, in the camera and in shadows.");
     Ok(())
 }
 
 /// Moves the camera away from a subject until voxels replace it, and checks which of the
-/// two every pixel comes from. Use `prepare` to change the baked model before it's drawn.
+/// two every pixel comes from. The model's triangles use `materials`.
 pub(super) fn fade(
     check: &mut Check,
     baker: &ModelBaker,
     name: &str,
     subject: &Subject,
-    prepare: impl FnOnce(&mut World, &Handle<VoxletModelAsset>),
+    materials: &VoxletModelMaterials,
 ) -> Result<()> {
     let light = Vec3::new(0.5, 0.5, 1.).normalize();
     let model = subject.bake_with(baker, &settings("both"))?;
@@ -140,7 +151,6 @@ pub(super) fn fade(
     let bounds = field.profile.occupied_bounds(0).unwrap();
     let edge = field.levels[0].grid.edge;
     let asset = check.add(model);
-    prepare(check.app.world_mut(), &asset);
     let turned = Transform::from_rotation(Quat::from_rotation_y(0.7)).with_scale(Vec3::splat(0.8));
     let mut seen = [[0; 2]; 2];
     let (mut partial, mut hidden) = (0, 0);
@@ -155,7 +165,7 @@ pub(super) fn fade(
             let outside = Transform::from_matrix(step().to_matrix().inverse() * end);
             for pose in [Transform::IDENTITY, turned, outside] {
                 let title = format!("{name}, {}, step {step_}", shot.name);
-                let mut image = |mode| film(check, &asset, &[pose], mode);
+                let mut image = |mode| film_with(check, &asset, &[pose], mode, materials);
                 let mesh = image(VoxletHandoffMode::Mesh)?;
                 let voxels = image(VoxletHandoffMode::Voxels)?;
                 let mixed = image(VoxletHandoffMode::Auto)?;

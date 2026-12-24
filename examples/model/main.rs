@@ -33,9 +33,9 @@ use bevy::{
     winit::WinitPlugin,
 };
 use bevy_voxlets::{
-    LodQuality, MaterialTrial, ShowRepresentations, SkipHiddenMeshlets, VoxletFarGroup,
-    VoxletFarMember, VoxletHandoffMode, VoxletModel, VoxletModelAsset, VoxletModelSettings,
-    VoxletModelStats, VoxletsPlugin,
+    LodQuality, ShowRepresentations, SkipHiddenMeshlets, VoxletFarGroup, VoxletFarMember,
+    VoxletHandoffMode, VoxletModel, VoxletModelAsset, VoxletModelSettings, VoxletModelStats,
+    VoxletsPlugin,
     models::{Model, ModelBaker, ModelConfig, ModelFile, ModelLayout, ModelPlan},
 };
 use clap::Parser;
@@ -138,10 +138,6 @@ fn main() -> Result<()> {
         .insert_resource(ClearColor(Color::srgb(0.76, 0.84, 0.91)))
         .insert_resource(args.clone())
         .insert_resource(args.quality())
-        .insert_resource(MaterialTrial {
-            on: std::env::var_os("VOXLETS_MATERIALS").is_some(),
-            ..default()
-        })
         .add_systems(Startup, start)
         .add_systems(Update, arrive.run_if(resource_exists::<Baking>));
     if let Some(dir) = &args.capture {

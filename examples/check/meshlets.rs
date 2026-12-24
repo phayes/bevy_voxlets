@@ -23,12 +23,17 @@ pub(crate) mod custom;
 mod far;
 mod hidden;
 mod joined;
+mod looks;
 mod quality;
 mod small;
 
 type Pixels = Vec<[u32; 16]>;
 
+/// The name of every [`Subject`]'s material.
+const NAME: &str = "Surface";
+
 /// The same triangles for Bevy and for the baker.
+#[derive(Clone)]
 struct Subject {
     mesh: Mesh,
     base: StandardMaterial,
@@ -46,15 +51,15 @@ impl Subject {
             mesh,
             base: StandardMaterial {
                 base_color: Color::linear_rgb(color.x, color.y, color.z),
-                // Match the fixed surface settings used by Voxlets.
-                perceptual_roughness: 0.82,
-                reflectance: 0.3,
+                perceptual_roughness: models::VOXEL_ROUGHNESS,
+                reflectance: models::VOXEL_REFLECTANCE,
                 clearcoat_perceptual_roughness: 0.,
                 double_sided: two_sided,
                 cull_mode: (!two_sided).then_some(w::Face::Back),
                 ..default()
             },
             material: models::Material {
+                name: Some(NAME.into()),
                 color: color.extend(1.),
                 double_sided: two_sided,
                 ..default()
@@ -628,8 +633,9 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     };
 
     type Part = fn(&mut Check, &ModelBaker) -> Result<()>;
-    let parts: [(&str, Part); 8] = [
+    let parts: [(&str, Part); 9] = [
         ("surfaces", surfaces),
+        ("looks", looks::verify),
         ("custom", custom::verify),
         ("joined", joined::verify),
         ("small", small::verify),

@@ -1,8 +1,8 @@
 //! Select and draw meshlets for a camera and its shadow maps, then recheck hidden meshlets.
 use super::{
     hidden,
-    materials::MESH_FLAGS,
-    model::{Batch, DrawModel, MATERIAL, NEW_DEPTH, PAINTED, SKIP_HIDDEN},
+    materials::{MESH_FLAGS, Pass},
+    model::{Batch, DrawModel, MATERIAL, NEW_DEPTH, PAINTED, SKIP_HIDDEN, TWO_SIDED},
     plan::{Item, Lengths, Pair, Plan},
     voxels::{self, binding_limit},
 };
@@ -291,17 +291,6 @@ impl Pipelines {
         }
     }
 
-    /// Compiles camera and shadow pipelines for a regular model before its first draw.
-    pub fn warm(&self, device: &w::Device, model: &DrawModel) {
-        for mesh in &model.meshes {
-            for shadow in [false, true] {
-                for fades in [false, mesh.kind.fades] {
-                    self.draw(device, shadow, Kind { fades, ..mesh.kind });
-                }
-            }
-        }
-    }
-
     /// Compiles the camera pipeline for far meshes before their first draw.
     pub fn warm_far(&self, device: &w::Device) {
         self.draw(device, false, Kind::far());
@@ -438,8 +427,19 @@ pub(super) struct Material {
     /// The material's slot in its bind group.
     pub slot: u32,
     pub group: w::BindGroup,
-    /// Camera and shadow pipelines, each without and with fading.
-    pub pipelines: [[w::RenderPipeline; 2]; 2],
+    pub camera: Pass,
+    /// `None` if the material casts no shadows.
+    pub shadow: Option<Pass>,
+}
+
+impl Material {
+    /// How to draw one view, where view 0 is the camera. `None` if it isn't drawn there.
+    pub fn pass(&self, view: usize) -> Option<&Pass> {
+        match view {
+            0 => Some(&self.camera),
+            _ => self.shadow.as_ref(),
+        }
+    }
 }
 
 /// Bindings that change with the view.
@@ -448,9 +448,8 @@ pub(super) struct Views<'a> {
     /// From [`bind_views`], with offsets for the camera's current and last view.
     pub own: &'a w::BindGroup,
     pub offsets: [u32; 2],
-    /// Bevy's prepass bindings for the camera and for shadow maps. Required to draw with
-    /// a [`Material`].
-    pub bevy: Option<[&'a w::BindGroup; 2]>,
+    /// Bevy's prepass bindings for the camera and for shadow maps.
+    pub bevy: [&'a w::BindGroup; 2],
     /// Offset of every shadow view.
     pub lights: &'a [u32],
 }
@@ -487,8 +486,17 @@ struct Draw {
     fades: bool,
     /// Number of item rows to test, one workgroup per row.
     items: u32,
-    /// Pipeline and bindings of the Bevy material to use, if any.
-    material: Option<(w::RenderPipeline, w::BindGroup)>,
+    shading: Shading,
+}
+
+/// What draws the pixels of a batch.
+enum Shading {
+    /// The built-in shader for far meshes and debug colours.
+    Matte,
+    /// Pipeline and bindings of a Bevy material.
+    Material(w::RenderPipeline, w::BindGroup),
+    /// The material casts no shadows, so there's nothing to draw.
+    Nothing,
 }
 
 /// Everything to draw for one camera and its shadows.
@@ -547,9 +555,15 @@ impl Frame {
                 let skip = skip && own.view == 0;
                 let view = &plan.views[&own.view];
                 let material = materials[own.model].get(own.mesh);
-                let table = if material.is_some() { MATERIAL } else { 0 };
+                let mut flags = batch.flags | if skip { hides } else { 0 } | paint;
+                if let Some(material) = material {
+                    // The app's material decides whether back faces show.
+                    let two_sided = material.pass(own.view).is_some_and(|p| p.two_sided);
+                    flags = flags & !TWO_SIDED | if two_sided { TWO_SIDED } else { 0 };
+                    flags |= MATERIAL;
+                }
                 rows.push(Batch {
-                    flags: batch.flags | if skip { hides } else { 0 } | paint | table,
+                    flags,
                     material: material.map_or(0, |m| m.slot),
                     mesh_flags: MESH_FLAGS,
                     first_item: own.items.start,
@@ -681,16 +695,29 @@ impl Frame {
             draws: plan
                 .batches
                 .iter()
-                .map(|b| Draw {
-                    model: models[b.model].clone(),
-                    mesh: b.mesh,
-                    view: b.view,
-                    fades: b.fades,
-                    items: b.items.len() as u32,
-                    material: materials[b.model].get(b.mesh).map(|m| {
-                        let pipelines = &m.pipelines[usize::from(b.view > 0)];
-                        (pipelines[usize::from(b.fades)].clone(), m.group.clone())
-                    }),
+                .map(|b| {
+                    let material = materials[b.model].get(b.mesh);
+                    let shading = match material.map(|m| (m, m.pass(b.view))) {
+                        None => Shading::Matte,
+                        Some((_, None)) => Shading::Nothing,
+                        Some((material, Some(pass))) => {
+                            let pipeline = &pass.pipelines[usize::from(b.fades)];
+                            Shading::Material(pipeline.clone(), material.group.clone())
+                        }
+                    };
+                    // Test no placements for batches that draw nothing.
+                    let items = match shading {
+                        Shading::Nothing => 0,
+                        _ => b.items.len() as u32,
+                    };
+                    Draw {
+                        model: models[b.model].clone(),
+                        mesh: b.mesh,
+                        view: b.view,
+                        fades: b.fades,
+                        items,
+                        shading,
+                    }
                 })
                 .collect(),
             rounds: plan.rounds.clone(),
@@ -795,21 +822,24 @@ impl Frame {
             let mesh = &draw.model.meshes[draw.mesh];
             let call = COUNTS * i as u64 + call;
 
-            // Bevy's materials decide the order of the bind groups.
-            if let Some((pipeline, group)) = &draw.material {
-                let Some(bevy) = views.bevy else {
+            match &draw.shading {
+                Shading::Matte => {}
+                Shading::Nothing => continue,
+                // Bevy's materials decide the order of the bind groups.
+                Shading::Material(pipeline, group) => {
+                    pass.set_pipeline(pipeline);
+                    match draw.view.checked_sub(1) {
+                        Some(light) => {
+                            pass.set_bind_group(0, views.bevy[1], &[views.lights[light]]);
+                        }
+                        None => pass.set_bind_group(0, views.bevy[0], &views.offsets),
+                    }
+                    pass.set_bind_group(1, &mesh.shape, &[]);
+                    pass.set_bind_group(2, &self.table, &[offset(i)]);
+                    pass.set_bind_group(3, group, &[]);
+                    pass.draw_indirect(&self.counts, call);
                     continue;
-                };
-                pass.set_pipeline(pipeline);
-                match draw.view.checked_sub(1) {
-                    Some(light) => pass.set_bind_group(0, bevy[1], &[views.lights[light]]),
-                    None => pass.set_bind_group(0, bevy[0], &views.offsets),
                 }
-                pass.set_bind_group(1, &mesh.shape, &[]);
-                pass.set_bind_group(2, &self.table, &[offset(i)]);
-                pass.set_bind_group(3, group, &[]);
-                pass.draw_indirect(&self.counts, call);
-                continue;
             }
 
             if !shadow {
