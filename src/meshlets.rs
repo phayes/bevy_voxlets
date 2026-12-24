@@ -32,6 +32,7 @@ use std::{
 use voxlets_model::{GpuModel, ModelBaker, ModelFile, ModelUpload};
 use wgpu as w;
 
+mod atlas;
 mod draw;
 mod far;
 mod hidden;
@@ -171,8 +172,10 @@ pub struct VoxletModelSettings {
     /// 512 MiB.
     ///
     /// When it runs out, a group gets no mesh until those of groups that need theirs less
-    /// have made room, and its models draw themselves. The last mesh can go over this, and
-    /// making one takes up to about 750 MiB more for a moment.
+    /// have made room, and its models draw themselves. The last mesh can go over this. The
+    /// buffers can take up to about twice as much, because they leave space for more meshes,
+    /// and only get smaller once no group has a mesh. Making meshes takes up to about 1.1 GiB
+    /// more for a moment.
     pub far_bytes: u64,
 }
 
@@ -556,7 +559,7 @@ fn load(
     next.waiting = waiting.filter(|o| models.ready(o.id).is_none()).count();
 
     // Continue making far meshes, now that it's known which models are ready.
-    if let Some(pipelines) = models.shared.pipelines.get() {
+    if models.shared.pipelines.get().is_some() {
         let mut update = far::Update {
             settings: scene.groups.clone(),
             most_bytes: scene.settings.far_bytes,
@@ -584,7 +587,7 @@ fn load(
             }
         }
         let gpu = (device.wgpu_device(), &**queue);
-        let totals = models.groups.update(gpu, &pipelines.far, update);
+        let totals = models.groups.update(gpu, &models.shared, update);
         next.far_ready = totals.ready;
         next.far_waiting = totals.waiting;
         next.far_failed = totals.failed;
@@ -822,7 +825,7 @@ fn draw_models(
             key: (object.entity, ready[model].id),
         });
         let objects: Vec<_> = objects.collect();
-        let shares = Shares::new(&objects, &eyes[0]);
+        let mut shares = Shares::new(&objects, &eyes[0]);
 
         // Far meshes take over voxels that have replaced their meshlets already.
         let members = placed
@@ -831,13 +834,9 @@ fn draw_models(
             .map(|(&(model, _), own)| (own.key, own.mode, &ready[model]));
         let members: Vec<_> = members.collect();
         let choice = models.groups.choose((&all[0], &eyes[0]), &members, &shares);
-        let far = models.groups.prepare(
-            (device, &queue),
-            &pipelines.far,
-            &mut uploads.far,
-            (now, before),
-            (&choice, eyes[0].phase()),
-        )?;
+        for mesh in &choice.meshes {
+            shares.add(mesh.left_out);
+        }
 
         let targets = Targets {
             view: now,
@@ -853,6 +852,8 @@ fn draw_models(
             &ready,
             targets,
         )?;
+        let far_model = ready.len();
+        ready.extend(choice.model.clone());
 
         // Find what is too small to draw. An object that keeps every detail keeps this too.
         let lens = Lens::new(&all[0]);
@@ -890,9 +891,11 @@ fn draw_models(
                 fades: &fades[own_fades],
                 gauge,
                 seed: object.seed,
+                first_group: 0,
+                first_vertex: 0,
             }
         });
-        let objects: Vec<_> = objects.collect();
+        let mut objects: Vec<_> = objects.collect();
 
         // Leave out shadow maps that show the same as before.
         let casters = placed.iter().zip(&objects);
@@ -925,6 +928,14 @@ fn draw_models(
         };
         let drawn = |view: usize| !layers[view].as_ref().is_some_and(|l| l.ready);
 
+        // Far meshes are ordinary objects that only the camera sees.
+        let first_far = placed.len();
+        for (i, mesh) in (first_far..).zip(&choice.meshes) {
+            objects.push(mesh.object(far_model, voxels.shares(i)));
+            let (world, previous) = (mesh.world, mesh.world);
+            poses.push(Pose { world, previous });
+        }
+
         let most = ENTRIES.map(|bytes| (most / bytes).max(1));
         let mut views: Vec<_> = all.iter().enumerate().filter(|(v, _)| drawn(*v)).collect();
         // The camera goes last, so that its lists stay until the voxels are drawn.
@@ -944,9 +955,11 @@ fn draw_models(
             ),
         )?;
         voxels.draw_only(drawn);
-        anyhow::Ok((voxels, far, plan, meshlets, layers))
+        let far = plan.pairs.iter().map(|pair| pair.object as usize);
+        let far_draws = far.filter(|&o| o >= first_far).count();
+        anyhow::Ok((voxels, far_draws, plan, meshlets, layers))
     })();
-    let (mut voxels, far, plan, meshlets, layers) = match prepared {
+    let (mut voxels, far_draws, plan, meshlets, layers) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             if models.too_large.insert(id) {
@@ -961,9 +974,8 @@ fn draw_models(
         Some(meshlets) if meshlets.skips() => plan.batches.iter().filter(|b| b.view == 0).count(),
         _ => 0,
     };
-    let far_draws = far.as_ref().map_or(0, far::Frame::draws);
     stats.far_draws += far_draws;
-    stats.draws += plan.batches.len() + late_draws + voxel_draws + far_draws;
+    stats.draws += plan.batches.len() + late_draws + voxel_draws;
     stats.rounds += plan.rounds.len();
 
     let canvas = Canvas {
@@ -1027,13 +1039,6 @@ fn draw_models(
         if view == 0 {
             copy_depth(encoder);
         }
-    }
-
-    if let Some(far) = &far {
-        let mut pass = canvas.begin(encoder, 0);
-        far.draw(&pipelines.far, &mut pass, offsets);
-        drop(pass);
-        copy_depth(encoder);
     }
 
     // Now that everything else is there, draw the meshlets that turn out to show.

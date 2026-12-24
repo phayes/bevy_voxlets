@@ -1,6 +1,6 @@
 //! Shaders and passes that choose and draw meshlets.
 use super::{
-    far, hidden,
+    hidden,
     model::{Batch, DrawModel, NEW_DEPTH, SKIP_HIDDEN},
     plan::{Item, Lengths, Pair, Plan},
     voxels::{self, binding_limit},
@@ -33,7 +33,7 @@ const LATE: u64 = 32;
 const STEPS: u64 = 48;
 const STEP: u64 = 16;
 /// Bytes in each entry of the lists: placements in view, groups and meshlets.
-pub(super) const ENTRIES: Lengths = [320, 8, 8];
+pub(super) const ENTRIES: Lengths = [336, 8, 8];
 /// Bytes to bind of Bevy's last view.
 pub(super) const PREVIOUS: u64 = 192;
 
@@ -44,6 +44,8 @@ pub(super) struct Kind {
     two_sided: bool,
     /// Whether some copies can share pixels with voxels.
     fades: bool,
+    /// Whether it stands for the voxels of many models. Shadow maps never show those.
+    far: bool,
 }
 
 impl Kind {
@@ -52,6 +54,17 @@ impl Kind {
             holes: material.cutoff.is_some(),
             two_sided: material.double_sided,
             fades,
+            far: false,
+        }
+    }
+
+    /// A far mesh.
+    pub fn far() -> Self {
+        Self {
+            holes: true,
+            two_sided: false,
+            fades: true,
+            far: true,
         }
     }
 }
@@ -68,8 +81,9 @@ pub(super) struct Pipelines {
     pub pick: [Stage; 4],
     plan: Stage,
     shader: w::ShaderModule,
+    far: w::ShaderModule,
     /// For a camera and for shadows, in the order of [`Kind`]'s fields.
-    draw: [[OnceLock<w::RenderPipeline>; 8]; 2],
+    draw: [[OnceLock<w::RenderPipeline>; 16]; 2],
     frame: w::BindGroupLayout,
     pub mesh: w::BindGroupLayout,
     views: w::BindGroupLayout,
@@ -79,7 +93,6 @@ pub(super) struct Pipelines {
     pub blank: w::TextureView,
     pub voxels: voxels::Pipelines,
     pub hidden: hidden::Pipelines,
-    pub far: far::Pipelines,
 }
 
 pub(super) fn buffer_entry(
@@ -225,6 +238,7 @@ impl Pipelines {
             pick: stages,
             plan: stage("plan", &[(1, WRITE), (5, READ), (6, WRITE)], false, &[]),
             shader: shader(voxlets_shaders::MESHLETS),
+            far: shader(voxlets_shaders::FAR),
             draw: Default::default(),
             frame: layout(&[
                 uniform(0, size_of::<Batch>() as u64),
@@ -247,7 +261,6 @@ impl Pipelines {
             blank: blank.create_view(&Default::default()),
             voxels: voxels::Pipelines::new(device),
             hidden: hidden::Pipelines::new(device),
-            far: far::Pipelines::new(device),
         }
     }
 
@@ -262,10 +275,15 @@ impl Pipelines {
         }
     }
 
+    /// Does the same for far meshes.
+    pub fn warm_far(&self, device: &w::Device) {
+        self.draw(device, false, Kind::far());
+    }
+
     /// Returns the pipeline that draws a kind of mesh, compiling it the first time.
     fn draw(&self, device: &w::Device, shadow: bool, kind: Kind) -> &w::RenderPipeline {
-        let bits = [kind.two_sided, kind.holes, kind.fades].map(usize::from);
-        let slot = bits[0] + 2 * bits[1] + 4 * bits[2];
+        let bits = [kind.two_sided, kind.holes, kind.fades, kind.far].map(usize::from);
+        let slot = bits[0] + 2 * bits[1] + 4 * bits[2] + 8 * bits[3];
         self.draw[usize::from(shadow)][slot].get_or_init(|| {
             let camera = [Some(&self.frame), Some(&self.mesh), Some(&self.views)];
             let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
@@ -281,7 +299,10 @@ impl Pipelines {
             ];
             let targets = formats.map(|format| Some(w::ColorTargetState::from(format)));
             let clamped = shadow && !self.unclipped;
+            debug_assert!(!(shadow && kind.far), "far meshes have no shadows");
+            let shader = if kind.far { &self.far } else { &self.shader };
             let fragment = match (shadow, clamped, kind.holes || kind.fades) {
+                _ if kind.far => Some("far"),
                 (false, _, true) => Some("camera_holes"),
                 (false, _, false) => Some("camera"),
                 (true, true, _) => Some("shadow_depth"),
@@ -290,6 +311,7 @@ impl Pipelines {
             };
             let constants = [("1", f64::from(u8::from(kind.fades)))];
             let vertex = match (shadow, clamped) {
+                _ if kind.far => "far_corner",
                 (false, _) => "camera_corner",
                 (true, false) => "shadow_corner",
                 (true, true) => "shadow_corner_clamped",
@@ -298,14 +320,14 @@ impl Pipelines {
                 label: Some("Voxlets meshlets"),
                 layout: Some(&layout),
                 vertex: w::VertexState {
-                    module: &self.shader,
+                    module: shader,
                     entry_point: Some(vertex),
                     // The same arithmetic as when choosing, so that the tests stay right.
                     compilation_options: pecania::geometry_pipeline_options(&[]),
                     buffers: &[],
                 },
                 fragment: fragment.map(|entry| w::FragmentState {
-                    module: &self.shader,
+                    module: shader,
                     entry_point: Some(entry),
                     compilation_options: w::PipelineCompilationOptions {
                         constants: &constants,
@@ -404,8 +426,6 @@ pub(super) struct Uploads {
     counts: Growing,
     steps: Growing,
     pub voxels: voxels::Uploads,
-    /// Which samples each far mesh gets.
-    pub far: Growing,
     pub shadows: super::shadow::Shadows,
     pub last: hidden::Last,
     /// Whether the camera drew models since the last check.
@@ -685,7 +705,8 @@ impl Frame {
                 pass.set_bind_group(2, views.0, &views.1);
             }
             let mesh = &draw.model.meshes[draw.mesh];
-            let fades = draw.fades;
+            // Far meshes have holes anyway, so a second pipeline wouldn't make them faster.
+            let fades = draw.fades || mesh.kind.far;
             let kind = Kind { fades, ..mesh.kind };
             pass.set_pipeline(pipelines.draw(device, shadow, kind));
             pass.set_bind_group(0, &self.bindings, &[offset(i)]);

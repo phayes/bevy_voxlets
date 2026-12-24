@@ -127,7 +127,11 @@ fn spawn(world: &mut World, file: ModelFile, args: &Args) {
     let blocks = args.copies.div_ceil(args.block);
     let groups: Vec<_> = match args.far {
         Some(pitch) => (0..blocks * blocks)
-            .map(|_| world.spawn(VoxletFarGroup::new(pitch)).id())
+            .map(|_| {
+                let mut group = VoxletFarGroup::new(pitch);
+                group.pixel_error *= args.pixel_error;
+                world.spawn(group).id()
+            })
             .collect(),
         None => vec![],
     };
@@ -228,6 +232,10 @@ fn capture(mut app: App, file: ModelFile, args: &Args, dir: &Path) -> Result<()>
     let camera = cameras.single(world)?;
     let target = RenderTarget::Image(target.into());
     world.entity_mut(camera).insert(target);
+    if let Some(&first) = args.distances.first() {
+        let view = world.resource::<Bounds>().view(first);
+        world.entity_mut(camera).insert(view);
+    }
     std::fs::create_dir_all(dir)?;
 
     let device = app.world().resource::<RenderDevice>().clone();
@@ -268,11 +276,16 @@ fn capture(mut app: App, file: ModelFile, args: &Args, dir: &Path) -> Result<()>
         app.update();
         while stats(&app).far_waiting > 0 {
             app.update();
+            // Wait for each frame, or frames would pile up faster than the GPU draws them.
+            timer.time(device, period)?;
             ensure!(
                 start.elapsed() < Duration::from_secs(120),
                 "a far mesh never appeared {:?}",
                 stats(&app)
             );
+        }
+        if args.far.is_some() {
+            println!("Waited {:.0} ms", 1e3 * start.elapsed().as_secs_f64());
         }
         let mut times = vec![];
         for frame in 0..48 {

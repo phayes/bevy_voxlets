@@ -8,6 +8,7 @@ fn proxy_shaders_validate() {
         DRAW,
         DEFERRED_DRAW,
         paint::PAINT,
+        vertices::SOURCE,
         include_str!(concat!(env!("OUT_DIR"), "/reserve.wgsl")),
         include_str!(concat!(env!("OUT_DIR"), "/reserve_subgroups.wgsl")),
         include_str!(concat!(env!("OUT_DIR"), "/paint_reference.wgsl")),
@@ -1172,4 +1173,220 @@ fn compare_bounds(
         previous = jobs;
     }
     Ok(())
+}
+
+/// Painted corners become shared vertices with the right colour, coverage and normals, turned
+/// like the tile.
+#[test]
+#[ignore = "native GPU correctness only"]
+fn vertices_keep_what_was_painted_around_them() -> Result<()> {
+    let (d, q) = open_gpu(w::Features::empty())?;
+    // Rays pass through the thin block, and stop at the surface of the solid one.
+    painted_block(&d, &q, 0.3)?;
+    painted_block(&d, &q, 8.)
+}
+
+/// Checks half of a block, red on the left and green on the right. Its normals are close to the
+/// line where y equals z.
+fn painted_block(d: &w::Device, q: &w::Queue, density: f32) -> Result<()> {
+    let grid = voxlets_core::Grid {
+        lower: Vec3::ZERO,
+        edge: 1.,
+        dims: UVec3::splat(4),
+    };
+    let solid = density > 1.;
+    let half = |a: f32, b: f32| {
+        let [a, b] = [a, b].map(|v| u32::from(half::f16::from_f32(v).to_bits()));
+        a | b << 16
+    };
+    // A triangular matrix. Multiplied by its transpose, it gives the moments below.
+    let normals = [half(0.3162, 0.), half(0., 0.6708), half(0.5217, 0.4216)];
+    let cells = (0..64).filter(|&i| grid.coords(i).z < 2).map(|i| {
+        let color = if grid.coords(i).x < 2 { 0xff } else { 0xff00 };
+        let [a, b, c] = normals;
+        (i, [color, a, b, c, density.to_bits(), 0])
+    });
+    let level = Level::pack(grid, Fit::Scalar, cells)?;
+    let mut item = [0u32; 64];
+    item[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array().map(f32::to_bits));
+    item.copy_within(..16, 16);
+    item[55] = 1f32.to_bits();
+    item[56..59].fill(4);
+    let upload = |words: &[u32]| {
+        let bytes = bytemuck::cast_slice(words);
+        filled(d, "test", bytes, w::BufferUsages::STORAGE)
+    };
+    let [instances, blocks, levels] = [&item[..], level.words(), &[1, 1, 0, 0]].map(upload);
+    let input = Resident {
+        instances: &instances,
+        blocks: &blocks,
+        levels: &levels,
+    };
+
+    // The tile's third axis points up.
+    let moved = Vec3::new(-2., -2., 6.);
+    let axes = Mat3::from_cols(Vec3::X, Vec3::NEG_Z, Vec3::Y);
+    let tile = Tile {
+        world_from_tile: Mat4::from_mat3_translation(axes, moved),
+        extent: Vec3::splat(8.),
+        cells: UVec3::splat(8),
+        first: 0,
+        count: 1,
+        seed: 5,
+        fade: 0,
+    };
+    let quality = Quality {
+        chart_side: 2,
+        bin_capacity: 4,
+        quad_budget: 512,
+        threshold: 0.01,
+        pixels_per_unit: 1.,
+        max_patch_error: 0.,
+    };
+    let view = View {
+        clip_from_world: Mat4::IDENTITY,
+        viewport: Vec4::ONE,
+        toward_sun: Vec3::Z,
+        ambient: 1.,
+        phase: 0,
+        pixel_shift: 0,
+    };
+    let target = Target {
+        color: w::TextureFormat::Rgba8Unorm,
+        depth: w::TextureFormat::Depth32Float,
+        reverse_z: false,
+        samples: 1,
+    };
+    let renderer = Renderer::new(d, target, false, view)?;
+    let painter = paint::Painter::new(d, false);
+    let colorer = Colorer::new(d);
+    let mut e = d.create_command_encoder(&Default::default());
+    let settings = paint::Settings {
+        spacing: 0.25,
+        ..Default::default()
+    };
+    let source = paint::Source::Queue;
+    let mut job =
+        painter.unpainted(d, &renderer, &mut e, tile, quality, input, source, settings)?;
+    assert!(colorer.number(d, &mut e, &job).is_err());
+    while job.completed_views() < 7 {
+        job.advance(&mut e)?;
+    }
+    let numbered = colorer.number(d, &mut e, &job)?;
+    q.submit([e.finish()]);
+    let report: Vec<u32> = download(d, q, &numbered.report)?;
+    let (corners, faces, errors, count) = (report[0], report[5], report[6], report[8]);
+    assert_eq!((errors, corners), (0, 6 * faces));
+    // As on any closed surface without holes.
+    assert_eq!(count, faces + 2);
+
+    let mut e = d.create_command_encoder(&Default::default());
+    let mesh = colorer.build(d, &mut e, &job, &numbered, (corners, count))?;
+    q.submit([e.finish()]);
+    let positions: Vec<Vec4> = download(d, q, &mesh.positions)?;
+    let values: Vec<[f32; VALUES]> = download(d, q, &mesh.values)?;
+    let packed: Vec<[u32; PACKED as usize / 4]> = download(d, q, &mesh.packed)?;
+    let indices: Vec<[u32; 3]> = download(d, q, &mesh.indices)?;
+    assert_eq!(
+        (positions.len(), values.len()),
+        (count as usize, count as usize)
+    );
+    let world = |i: u32| positions[i as usize].truncate() + moved;
+
+    // Every edge has a triangle on both sides, and all of them face outwards.
+    let mut edges = std::collections::HashSet::new();
+    let mut volume = 0.;
+    for [a, b, c] in &indices {
+        for edge in [[a, b], [b, c], [c, a]] {
+            assert!(edges.insert(edge), "two triangles on one side of {edge:?}");
+        }
+        volume += world(*a).dot(world(*b).cross(world(*c))) / 6.;
+    }
+    assert!(edges.iter().all(|&[a, b]| edges.contains(&[b, a])));
+    // The block's volume is 32. The surface lies a little inside, where rays stop on average.
+    assert!((15.0..33.).contains(&volume), "{volume}");
+
+    let mean = |k: usize, keep: &dyn Fn(Vec3) -> bool| {
+        let own = (0..count).filter(|&i| keep(world(i)));
+        let (sum, n) = own.fold((0., 0.), |(sum, n), i| {
+            (sum + values[i as usize][k], n + 1.)
+        });
+        assert!(n > 3.);
+        sum / n
+    };
+    let all = |_: Vec3| true;
+    let near = |a: f32, b: f32, most: f32, what: &str| {
+        assert!((a - b).abs() < most, "{what}: {a} instead of {b}");
+    };
+    if solid {
+        near(mean(0, &|p| p.x < 1.2), 1., 0.02, "red on the left");
+        near(mean(1, &|p| p.x < 1.2), 0., 0.02, "green on the left");
+        near(mean(0, &|p| p.x > 2.8), 0., 0.02, "red on the right");
+        near(mean(1, &|p| p.x > 2.8), 1., 0.02, "green on the right");
+    }
+
+    // The middle of each side shows the whole depth behind it.
+    let inner = |p: f32, high: f32| p > 0.9 && p < high - 0.9;
+    let through = |depth: f32| 1. - (-density * depth).exp();
+    let front = |p: Vec3| inner(p.x, 4.) && inner(p.y, 4.);
+    let side = |p: Vec3| inner(p.y, 4.) && inner(p.z, 2.);
+    near(mean(5, &front), through(2.), 0.06, "coverage along z");
+    near(mean(3, &side), through(4.), 0.06, "coverage along x");
+
+    let normals = [0.1, 0.45, 0.45, 0.35, 0., 0.];
+    for (k, expected) in normals.into_iter().enumerate() {
+        near(mean(9 + k, &all), expected, 0.03, "normals");
+    }
+
+    // The packed vertices hold the same, a little rounded.
+    for (own, (row, position)) in packed.iter().zip(values.iter().zip(&positions)) {
+        assert_eq!(
+            [own[0], own[1], own[2]],
+            [0, 1, 2].map(|k| position[k].to_bits())
+        );
+        let bytes = own[3..].iter().flat_map(|word| word.to_le_bytes());
+        let bytes: Vec<_> = bytes.collect();
+        let unorm = [0, 1, 2, 3, 4, 5, 9, 10].iter().zip(&bytes[..8]);
+        // Here the colour isn't multiplied by how much is covered.
+        let covered = (row[3] + row[4] + row[5]) / 3.;
+        for (&k, &byte) in unorm {
+            let scale = if k < 3 { covered } else { 1. };
+            near(
+                scale * f32::from(byte) / 255.,
+                row[k].clamp(0., 1.),
+                0.003,
+                "packed",
+            );
+        }
+        for (k, at, scale) in [
+            (6, 8, 1.),
+            (7, 9, 1.),
+            (8, 10, 1.),
+            (12, 12, 2.),
+            (13, 13, 2.),
+            (14, 14, 2.),
+        ] {
+            let value = f32::from(bytes[at] as i8) / 127.;
+            near(value, (scale * row[k]).clamp(-1., 1.), 0.005, "packed");
+        }
+    }
+    Ok(())
+}
+
+fn download<T: Pod>(d: &w::Device, q: &w::Queue, buffer: &w::Buffer) -> Result<Vec<T>> {
+    let staging = d.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: buffer.size(),
+        usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut e = d.create_command_encoder(&Default::default());
+    e.copy_buffer_to_buffer(buffer, 0, &staging, 0, buffer.size());
+    q.submit([e.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let slice = staging.slice(..);
+    slice.map_async(w::MapMode::Read, move |r| tx.send(r).unwrap());
+    d.poll(w::PollType::wait_indefinitely())?;
+    rx.recv()??;
+    Ok(bytemuck::pod_collect_to_vec(&slice.get_mapped_range()?))
 }

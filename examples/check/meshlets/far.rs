@@ -143,6 +143,8 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     budget(check, baker)?;
     reload(check, baker)?;
     parallel(check, baker)?;
+    simpler(check, baker)?;
+    crowd(check, baker)?;
     set(check, VoxletSampling::Temporal);
     temporal(check, baker)?;
     check.app.insert_resource(settings);
@@ -594,11 +596,12 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         }
         let stats = settle(check)?;
         ensure!(stats.far_ready == 2, "{a}, {b}: {stats:?}");
-        let both = view(check, &shot)?;
         let shown = shares.iter().filter(|&&s| s < 1.21).count();
-        ensure!(check.stats().far_draws == shown, "{a}, {b}");
         for (i, &id) in ids.iter().enumerate() {
-            // Without the other group, this side of the image stays the same.
+            // Without the other group, this side of the image stays the same. Both meshes are
+            // new each time, so they can differ slightly from the last ones.
+            let both = view(check, &shot)?;
+            ensure!(check.stats().far_draws == shown, "{a}, {b}");
             let other = take(check, ids[1 - i]);
             let alone = view(check, &shot)?;
             let own = take(check, id);
@@ -649,8 +652,8 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         .app
         .world_mut()
         .spawn(VoxletFarGroup {
-            pitch: 0.04,
             switch: 1000.,
+            ..VoxletFarGroup::new(0.04)
         })
         .id();
     models.push(spawn(check, &asset, &poses[0], &SEEDS[..2], Some(third)));
@@ -862,6 +865,258 @@ fn parallel(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     despawn(check, models);
     check.app.world_mut().despawn(id);
     println!("Far meshes look the same from any distance in an orthographic view.");
+    Ok(())
+}
+
+/// Draws only far meshes. Also returns how many meshlets the camera drew and left out.
+fn far_view(check: &mut Check, shot: &Shot) -> Result<(Pixels, [u64; 2])> {
+    check.look(shot);
+    settle(check)?;
+    let image = view(check, shot)?;
+    // The GPU's numbers can come a frame late.
+    check.app.update();
+    check.read()?;
+    let stats = check.stats();
+    ensure!(stats.camera_voxels == 0, "voxels were drawn too {stats:?}");
+    Ok((image, [stats.camera_meshlets, stats.hidden_meshlets]))
+}
+
+/// A mesh gets simpler with distance without covering less, and fades out once it is tiny.
+fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let model = rock(12, false).bake_with(baker, &settings)?;
+    let bounds = model.voxels[0].as_ref().unwrap();
+    let bounds = bounds.profile.occupied_bounds(2).unwrap();
+    let place = around([(Mat4::IDENTITY, bounds)]);
+    let asset = check.add(model);
+    let id = check.app.world_mut().spawn(VoxletFarGroup {
+        switch: f32::INFINITY,
+        fade_out: 0.,
+        ..VoxletFarGroup::new(0.02)
+    });
+    let id = id.id();
+    let pixel_error = VoxletFarGroup::new(0.02).pixel_error;
+    let models = spawn(check, &asset, &[Transform::IDENTITY], &SEEDS, Some(id));
+    let covered = |image: &Pixels| image.iter().filter(|p| p[0] != 0).count();
+
+    let mut drawn = vec![];
+    for distance in [1., 2., 4., 8.] {
+        // Chance decides about each pixel, so count them in many views from all around.
+        let mut look = |error: f32| {
+            group(check, id, |g| g.pixel_error = error);
+            let (mut pixels, mut meshlets) = (0, 0);
+            for step in 0..24 {
+                let mut shot = shots().remove(1);
+                shot.camera.translation *= distance;
+                let turn = Quat::from_rotation_y((15. * step as f32).to_radians());
+                shot.camera.rotate_around(Vec3::ZERO, turn);
+                let (image, [drawn, _]) = far_view(check, &shot)?;
+                pixels += covered(&image);
+                meshlets = meshlets.max(drawn);
+            }
+            anyhow::Ok((pixels, meshlets))
+        };
+        let ((a, all), (b, some)) = (look(0.)?, look(pixel_error)?);
+        let chance = (2. * a as f32).sqrt() as usize;
+        ensure!(
+            a.abs_diff(b) <= chance + a / 15,
+            "at {distance}: {b} pixels instead of {a}, with {some} of {all} meshlets"
+        );
+        drawn.push((all, some));
+    }
+    println!("  meshlets at different distances, in full detail and simpler: {drawn:?}");
+    ensure!(
+        drawn.windows(2).all(|d| d[1].1 <= d[0].1),
+        "more meshlets further away: {drawn:?}"
+    );
+    let ((_, first), (all, last)) = (drawn[0], drawn[3]);
+    ensure!(4 * last < first && 4 * last < all, "{drawn:?}");
+
+    // It counts as wider than a square with as many pixels, because its surface has steps.
+    let mut shot = shots().remove(1);
+    shot.camera.translation *= 1.5;
+    let (whole, _) = far_view(check, &shot)?;
+    let width = (covered(&whole) as f32).sqrt();
+    let mut lefts = vec![];
+    for step in 0..14 {
+        let size = 0.8 * 1.1f32.powi(step);
+        group(check, id, |g| g.fade_out = size * width);
+        let (own, _) = far_view(check, &shot)?;
+        let left = covered(&own) as f32 / covered(&whole) as f32;
+        lefts.push(left);
+        // What is left looks the same, or shows something behind what is gone.
+        let pairs = own.iter().zip(&whole);
+        let right = pairs.filter(|(a, b)| a == b || f32::from_bits(a[0]) < f32::from_bits(b[0]));
+        ensure!(right.count() == own.len(), "{size}: other pixels changed");
+        let draws = check.stats().far_draws;
+        // Just before it is gone, chance can leave no pixels at all.
+        ensure!(
+            draws == 1 || (draws == 0 && left == 0.),
+            "{size}: {draws} draws for {left}"
+        );
+        ensure!(step < 13 || draws == 0, "it is still drawn at the end");
+    }
+    // From start to end, the size changes by half.
+    let partly = lefts.iter().filter(|l| (0.01..0.99).contains(*l)).count();
+    ensure!(
+        lefts[0] == 1. && lefts[13] == 0. && lefts.is_sorted_by(|a, b| a >= b) && partly >= 3,
+        "{lefts:?}"
+    );
+    // Something that keeps every detail doesn't fade out.
+    let gone = 4. * width;
+    group(check, id, |g| (g.pixel_error, g.fade_out) = (0., gone));
+    let (own, _) = far_view(check, &shot)?;
+    ensure!(covered(&own) > 0, "a mesh without simpler ones faded out");
+
+    // Halfway through taking over, its half can be gone already. The voxels keep theirs.
+    let half = cell_size(&shot, place) * 0.02 / PITCH;
+    group(check, id, |g| {
+        (g.pixel_error, g.switch) = (pixel_error, half)
+    });
+    settle(check)?;
+    let own = view(check, &shot)?;
+    let stats = check.stats();
+    ensure!(stats.far_draws == 0 && stats.camera_voxels > 0, "{stats:?}");
+    for (p, pixel) in own.iter().enumerate() {
+        let voxels = owns(p as u32, 32767 << 16 | salt(id), 0);
+        ensure!(voxels || pixel[0] == 0, "a faded mesh shows at {p}");
+    }
+    let left = covered(&own) as f32 / covered(&whole) as f32;
+    ensure!((0.35..0.6).contains(&left), "{left} of the pixels are left");
+
+    // If the mesh is only half gone, it keeps half of its half.
+    let nearest = (0..lefts.len()).min_by(|&a, &b| {
+        let off = |i: usize| (lefts[i] - 0.5).abs();
+        off(a).total_cmp(&off(b))
+    });
+    let nearest = nearest.unwrap();
+    let size = 0.8 * 1.1f32.powi(nearest as i32);
+    group(check, id, |g| g.fade_out = size * width);
+    settle(check)?;
+    let own = view(check, &shot)?;
+    let mut kept = [0, 0];
+    for (p, (own, whole)) in own.iter().zip(&whole).enumerate() {
+        if whole[0] != 0 && !owns(p as u32, 32767 << 16 | salt(id), 0) {
+            kept[usize::from(own[0] != 0)] += 1;
+        }
+    }
+    let kept = kept[1] as f32 / (kept[0] + kept[1]) as f32;
+    ensure!(
+        (kept - lefts[nearest]).abs() < 0.1,
+        "the mesh keeps {kept} of its half instead of {}",
+        lefts[nearest]
+    );
+
+    despawn(check, models);
+    check.app.world_mut().despawn(id);
+    println!("Far meshes get simpler with distance, then fade out.");
+    Ok(())
+}
+
+/// Many meshes share their buffers. None of them changes when others come and go.
+fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
+    let shot = shots().remove(0);
+    let add = |check: &mut Check, place: Vec3, scale: f32, pitch: f32| {
+        let settings = VoxletFarGroup {
+            switch: f32::INFINITY,
+            ..VoxletFarGroup::new(pitch)
+        };
+        let id = check.app.world_mut().spawn(settings).id();
+        let pose = Transform::from_translation(place).with_scale(Vec3::splat(scale));
+        let models = spawn(check, &asset, &[pose], &SEEDS[..1], Some(id));
+        (id, models[0])
+    };
+    let remove = |check: &mut Check, (id, model): (Entity, Entity)| {
+        check.app.world_mut().despawn(id);
+        check.app.world_mut().despawn(model);
+    };
+
+    // Meshes of different sizes appear side by side, one after another.
+    let place = |i: usize| Vec3::new(i as f32 % 4. - 1.5, (i / 4) as f32 - 1.5, 0.) * 0.25;
+    let tile = |p: usize| {
+        let (x, y) = (p % SIDE as usize, p / SIDE as usize);
+        let side = SIDE as usize / 4;
+        x / side + 4 * (3 - y / side)
+    };
+    let mut meshes: Vec<Option<(Entity, Entity)>> = vec![None; 16];
+    let mut last: Option<Pixels> = None;
+    let mut bytes = vec![];
+    // Then each is replaced twice by one like it.
+    for step in 0..48 {
+        let i = if step < 16 { step } else { 5 * step % 16 };
+        if let Some(old) = meshes[i].take() {
+            remove(check, old);
+        }
+        let pitch = [0.02, 0.012, 0.03][i % 3];
+        meshes[i] = Some(add(check, place(i), 0.15, pitch));
+        let (image, _) = far_view(check, &shot)?;
+        let stats = check.stats();
+        let count = meshes.iter().flatten().count();
+        ensure!(
+            stats.far_ready == count && stats.far_draws == count,
+            "{step}: {stats:?}"
+        );
+        let mut own = 0;
+        for (p, pixel) in image.iter().enumerate() {
+            if tile(p) == i {
+                own += usize::from(pixel[0] != 0);
+            } else if let Some(last) = &last {
+                // The shadow map has another view, where the new model can be anywhere.
+                let mut before = last[p];
+                before[4] = pixel[4];
+                ensure!(*pixel == before, "{step}: pixel {p} of another changed");
+            }
+        }
+        ensure!(own > 100, "{step}: the new mesh covers {own} pixels");
+        last = Some(image);
+        bytes.push(stats.far_bytes);
+    }
+    ensure!(bytes[15] > bytes[0], "the buffers never grew: {bytes:?}");
+    // Without using free space again, they would need three times as much.
+    ensure!(
+        2 * bytes[47] < 3 * bytes[15],
+        "free space wasn't used: {bytes:?}"
+    );
+
+    // A rock in front of them hides most. Leaving those out doesn't change the image.
+    let door = Transform::from_xyz(0., 0., 0.6).with_scale(Vec3::new(1.2, 1.2, 0.1));
+    let solid = check.add(rock(12, false).bake_with(baker, "defaults: { use: meshlets }")?);
+    let mut model = VoxletModel::new(solid);
+    model.pixel_error = 0.;
+    let door = check.app.world_mut().spawn((model, door)).id();
+    let camera = check.camera;
+    let film = |check: &mut Check| {
+        check.wait()?;
+        far_view(check, &shot)
+    };
+    let (skipping, [drawn, hidden]) = film(check)?;
+    check
+        .app
+        .world_mut()
+        .entity_mut(camera)
+        .remove::<SkipHiddenMeshlets>();
+    let (whole, [all, none]) = film(check)?;
+    check
+        .app
+        .world_mut()
+        .entity_mut(camera)
+        .insert(SkipHiddenMeshlets);
+    ensure!(skipping == whole, "leaving out hidden meshlets shows");
+    ensure!(
+        none == 0 && drawn + hidden == all && hidden >= 8,
+        "{drawn} + {hidden} of {all} meshlets, {none}"
+    );
+
+    for mesh in meshes.into_iter().flatten() {
+        remove(check, mesh);
+    }
+    despawn(check, vec![door]);
+    check.app.update();
+    let stats = check.stats();
+    ensure!(stats.far_bytes == 0, "{stats:?}");
+    println!("Far meshes share their memory without disturbing each other.");
     Ok(())
 }
 

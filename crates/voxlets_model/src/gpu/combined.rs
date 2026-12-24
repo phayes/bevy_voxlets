@@ -126,8 +126,10 @@ impl ModelBaker {
         })
     }
 
-    /// Compresses the meshlets and copies everything back to the CPU to save it. Waits for
-    /// the GPU. `fingerprint` identifies the model and settings.
+    /// Compresses the meshlets and copies everything back to the CPU to save it.
+    /// `fingerprint` identifies the model and settings.
+    ///
+    /// This waits for the GPU. Call it on a background thread if an app is drawing.
     ///
     /// Textures become ordinary images with 8 bits per channel.
     pub fn read(&self, model: &GpuModel, fingerprint: [u8; 16]) -> Result<ModelFile> {
@@ -177,8 +179,7 @@ impl ModelBaker {
             v.map(|v| v.record_copy(device, &mut encoder))
         });
         let voxels: Vec<_> = voxels.collect();
-        shared.submit(encoder)?;
-        device.poll(w::PollType::wait_indefinitely())?;
+        wait_for(device, &shared.submit(encoder)?)?;
 
         let vertices = vertices
             .into_iter()
@@ -256,7 +257,7 @@ impl ModelBaker {
         });
         let lods = lods.collect::<Result<Vec<_>>>()?;
         let report = Readback::record(device, &mut encoder, &damaged);
-        shared.submit(encoder)?;
+        let submission = shared.submit(encoder)?;
 
         // Upload only the images that exist, then put them back in their places.
         let images = file.images().iter().flatten();
@@ -271,6 +272,7 @@ impl ModelBaker {
         });
         Ok(ModelUpload {
             device: device.clone(),
+            submission,
             report,
             model: Some(GpuModel {
                 tables: shared.tables(layout, &lods)?,
@@ -286,6 +288,8 @@ impl ModelBaker {
 /// A saved model on its way to the GPU. Dropping it cancels the work.
 pub struct ModelUpload {
     device: w::Device,
+    /// The commands that unpack the meshlets.
+    submission: w::SubmissionIndex,
     /// How many meshlets couldn't be unpacked.
     report: Readback,
     model: Option<GpuModel>,
@@ -317,13 +321,13 @@ impl ModelUpload {
         Ok(model)
     }
 
-    /// Waits for the model. Use this in tools, not in an app that is drawing.
+    /// Waits for the model. Call this on a background thread if an app is drawing.
     pub fn finish(mut self) -> Result<GpuModel> {
         loop {
             if let Some(model) = self.advance()? {
                 return Ok(model);
             }
-            self.device.poll(w::PollType::wait_indefinitely())?;
+            wait_for(&self.device, &self.submission)?;
         }
     }
 }
@@ -342,12 +346,11 @@ impl Shared {
     fn tables(&self, layout: &ModelLayout, lods: &[GpuLod]) -> Result<Vec<GpuTables>> {
         let meshes = layout.meshes.iter().map(|mesh| {
             let hierarchy = &lods[mesh.lod].meshlets.hierarchy;
-            let groups = meshlets::limited(hierarchy, mesh.keep_area);
-            let (limits, order) = MeshletLimits::new(hierarchy, &groups);
+            let tables = MeshletTables::from_valid(hierarchy, mesh.keep_area);
             Ok(GpuTables {
-                groups: self.table(&groups)?,
-                order: self.table(&order)?,
-                limits: Arc::new(limits),
+                groups: self.table(&tables.groups)?,
+                order: self.table(&tables.order)?,
+                limits: tables.limits.into(),
             })
         });
         meshes.collect()

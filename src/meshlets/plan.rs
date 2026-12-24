@@ -149,6 +149,10 @@ pub(super) struct Object<'a> {
     pub fades: &'a [Fade],
     pub gauge: Gauge,
     pub seed: u32,
+    /// Where its rows start in the model's list of groups to test, and in its vertices. Zero
+    /// unless several objects share those.
+    pub first_group: u32,
+    pub first_vertex: u32,
 }
 
 /// How much of a chunk has faded out for being too small.
@@ -183,6 +187,23 @@ impl Gauge {
             scale: lens.scale / camera.error_scale,
             pad: [0.; 3],
         }
+    }
+
+    /// Returns how much of a single mesh has faded out, from 0 to [`ALL`]. The object must not
+    /// be stretched. `center` and `width` are the mesh's, and it looks `halfway` pixels wide when
+    /// half of it is gone. The same as `faded` in `pick.wesl`.
+    pub fn faded(&self, center: Vec3, width: f32, halfway: f32) -> u32 {
+        if halfway <= 0. {
+            return 0;
+        }
+        let apart = if self.eye.w == 0. {
+            1.
+        } else {
+            center.distance(self.eye.truncate()).max(NEAREST)
+        };
+        let size = width * self.scale / apart;
+        let t = (0.5 + (1. - size / halfway) / FADE).clamp(0., 1.);
+        (ALL as f32 * t * t * (3. - 2. * t)).round() as u32
     }
 
     /// Adds how much of each chunk has faded out, for every section in turn. `limits` has a
@@ -234,7 +255,8 @@ pub(super) struct Pair {
     view_from_object: Mat4,
     last_clip_from_object: Mat4,
     threshold: f32,
-    object: u32,
+    /// The object's place in the list that the plan was made from.
+    pub object: u32,
     seed: u32,
     first_share: u32,
     gauge: Gauge,
@@ -250,6 +272,10 @@ pub(super) struct Item {
     /// Where the GPU keeps the voxels' share of the part.
     pub share: u32,
     pub fade_out: f32,
+    pub first_group: u32,
+    /// Groups to test for each placement.
+    pub groups: u32,
+    pub first_vertex: u32,
 }
 
 /// Lengths of the three lists: placements in view, groups to look into and meshlets to draw.
@@ -264,7 +290,7 @@ pub(super) struct Batch {
     /// Whether some of its pixels may be left out, for voxels or because it is fading out.
     pub fades: bool,
     pub items: Range<u32>,
-    /// Groups to test for each placement.
+    /// The most groups that any of its placements tests.
     pub tests: u32,
     /// Where its part of each list starts, and how much it can need.
     pub first: Lengths,
@@ -476,7 +502,7 @@ impl Plan {
                 }
             }
             for ((model, mesh, _), mut needs) in meshes {
-                needs.sort_by_key(|need| std::cmp::Reverse(need.tests));
+                needs.sort_by_key(|need| std::cmp::Reverse(need.item.groups));
                 plan.batch(v, model, mesh, &needs, most, &mut batches);
             }
         }
@@ -499,7 +525,7 @@ impl Plan {
         for need in needs {
             let total = open.as_ref().map(|b| add(b.most, need.lengths()));
             let fits = open.as_ref().zip(total).is_some_and(|(b, total)| {
-                let tests = total[0] * u64::from(b.tests.max(need.tests));
+                let tests = total[0] * u64::from(b.tests.max(need.item.groups));
                 fits(total, most)
                     && tests < MOST_TESTS
                     && tests - total[1] <= MOST_WASTED
@@ -513,7 +539,7 @@ impl Plan {
             match (&mut open, total) {
                 (Some(b), Some(total)) => {
                     b.most = total;
-                    b.tests = b.tests.max(need.tests);
+                    b.tests = b.tests.max(need.item.groups);
                     b.items.end = at + 1;
                 }
                 _ => {
@@ -523,7 +549,7 @@ impl Plan {
                         mesh,
                         fades: need.fades,
                         items: at..at + 1,
-                        tests: need.tests,
+                        tests: need.item.groups,
                         first: [0; 3],
                         most: need.lengths(),
                     });
@@ -569,8 +595,6 @@ fn fits(need: Lengths, most: Lengths) -> bool {
 struct Need {
     item: Item,
     fades: bool,
-    /// Groups to test for each placement.
-    tests: u32,
     /// The most meshlets each placement can pick.
     meshlets: u32,
 }
@@ -578,7 +602,11 @@ struct Need {
 impl Need {
     fn lengths(&self) -> Lengths {
         let n = u64::from(self.item.count);
-        [n, n * u64::from(self.tests), n * u64::from(self.meshlets)]
+        [
+            n,
+            n * u64::from(self.item.groups),
+            n * u64::from(self.meshlets),
+        ]
     }
 
     /// Adds this to a list, in halves if it is too much for one batch.
@@ -666,9 +694,11 @@ fn needs(
                         count: chunk.count,
                         share: object.first_share + section.part as u32,
                         fade_out: if fading { section.fade_out } else { 0. },
+                        first_group: object.first_group,
+                        groups: limits.groups(near),
+                        first_vertex: object.first_vertex,
                     },
                     fades: share != 0 || fading,
-                    tests: limits.groups(near),
                     meshlets: limits.meshlets(near, far),
                 },
             );
@@ -738,6 +768,8 @@ mod tests {
             fades: &[Fade::None; 200],
             gauge: Gauge::default(),
             seed: 0,
+            first_group: 0,
+            first_vertex: 0,
         }
     }
 
@@ -1112,7 +1144,7 @@ mod tests {
                 let object = object(&sections, limits);
                 let mut found = None;
                 needs(&lens, view_from_object, threshold, &object, |_, need| {
-                    found = Some((need.tests, need.meshlets));
+                    found = Some((need.item.groups, need.meshlets));
                 });
                 found
             };
@@ -1158,7 +1190,7 @@ mod tests {
                 1.,
                 &object,
                 |_, need| {
-                    found = Some((need.tests, need.meshlets));
+                    found = Some((need.item.groups, need.meshlets));
                 },
             );
             assert_eq!(found, Some((1, 1)), "{camera}");
@@ -1187,7 +1219,7 @@ mod tests {
             let object = object(&sections, &limits);
             let lens = Lens::new(&view(false));
             needs(&lens, view_from_object, 1., &object, |_, need| {
-                found = Some((need.tests, need.meshlets));
+                found = Some((need.item.groups, need.meshlets));
             });
             assert_eq!(found, Some((1, 1)), "{camera}");
         }

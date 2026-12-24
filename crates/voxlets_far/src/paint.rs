@@ -617,6 +617,15 @@ impl Painting {
     pub fn mesh(&self) -> &Mesh {
         &self.mesh
     }
+    pub(crate) fn evidence(&self) -> &w::Buffer {
+        &self.evidence
+    }
+    /// What the shaders need to know to combine all views so far.
+    pub(crate) fn last_planes(&self) -> impl Pod + use<> {
+        let mut last = self.planes[self.next - 1];
+        last.use_prior = 0;
+        [last; 7]
+    }
 
     fn bind(
         &self,

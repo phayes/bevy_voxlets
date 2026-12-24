@@ -46,7 +46,7 @@ models = [
 [dependencies]
 voxlets_far = { path = "crates/voxlets_far", optional = true }
 voxlets_model = { path = "crates/voxlets_model", optional = true }
-pecania = { workspace = true, optional = true }
+pecania = { workspace = true, features = ["workgroup-gpu"], optional = true }
 voxlets_bake = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
@@ -120,6 +120,12 @@ required-features = ["bake"]
 [[example]]
 name = "model"
 required-features = ["models"]
+
+# TEMPORARY: two fixes that aren't in Pecania yet. Building meshlets no longer delays
+# frames in a window, and works on Direct3D 12 with NVIDIA. Once they are, remove this and
+# move `rev` above.
+[patch."https://github.com/phayes/pecania"]
+pecania = { path = "../pecania-voxlets" }
 
 # Bevy, Pecania and Voxlets must share one copy of this wgpu fork. Cargo ignores
 # this section in dependencies, so applications need the same lines.

@@ -38,6 +38,10 @@ pub const PICK: &str = include_str!(concat!(env!("OUT_DIR"), "/pick.wgsl"));
 /// Draws the meshlets that [`PICK`] chose.
 #[cfg(feature = "meshlets")]
 pub const MESHLETS: &str = include_str!(concat!(env!("OUT_DIR"), "/meshlets.wgsl"));
+/// Draws the meshlets of far meshes that [`PICK`] chose. Each vertex takes 28 bytes, packed
+/// like `ColoredMesh::packed` in `voxlets_far`.
+#[cfg(feature = "meshlets")]
+pub const FAR: &str = include_str!(concat!(env!("OUT_DIR"), "/far.wgsl"));
 /// Compute shader that makes the smaller copies of a depth buffer with which [`PICK`] finds
 /// hidden meshlets.
 #[cfg(feature = "meshlets")]
@@ -50,6 +54,8 @@ fn shaders_validate() {
         PICK,
         #[cfg(feature = "meshlets")]
         MESHLETS,
+        #[cfg(feature = "meshlets")]
+        FAR,
         #[cfg(feature = "meshlets")]
         PYRAMID,
         TREE,

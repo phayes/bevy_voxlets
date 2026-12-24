@@ -1,39 +1,55 @@
 //! Draws the voxels of many models as one mesh when they are far away.
 use super::{
-    draw::{Growing, PREVIOUS, READ, buffer_entry, range, whole},
-    model::{DrawModel, SURFACE},
-    plan::{ALL, Lens, View, stretch},
+    Shared,
+    atlas::{Atlas, Mesh, Stored, TRIANGLES},
+    model::DrawModel,
+    plan::{ALL, Fade, Gauge, Lens, Object, Section, View, chunks, stretch},
     voxels::{Eye, Key, NONE, Shares, WIDTH},
 };
-use crate::{ProxyHandoff, VoxletHandoffMode, render::VIEW};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use crate::{ProxyHandoff, VoxletHandoffMode};
+use anyhow::{Context, Result, anyhow, ensure};
 use bevy::{
-    core_pipeline::{
-        core_3d::CORE_3D_DEPTH_FORMAT,
-        deferred::{DEFERRED_LIGHTING_PASS_ID_FORMAT, DEFERRED_PREPASS_FORMAT},
-        prepass::{MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT},
-    },
+    core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
     math::{Mat3, Mat3A, Mat4, UVec3, Vec3, Vec4},
     prelude::{Component, Entity},
     tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future},
+};
+use pecania::workgroup::{
+    MeshletLodOptions, MeshletOptions,
+    gpu::{MeshletInput, MeshletLodInput, Runtime, VertexAttributes},
 };
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet, hash_map::Entry},
     ops::Range,
+    slice::from_ref,
     sync::{Arc, Weak},
+    thread::JoinHandle,
 };
 use voxlets_bake::Readback;
 use voxlets_far::{
-    Mesh, Quality, Renderer, Resident, Target, Tile, View as BakeView, bounds, filled,
-    paint::{Fit, Painter, Painting, Settings, Source},
+    ColoredMesh, Colorer, Numbered, Quality, Renderer, Resident, Target, Tile, VALUES,
+    View as BakeView, bounds, filled,
+    paint::{Painter, Painting, Settings, Source},
 };
+use voxlets_model::{MeshletLimits, MeshletTables};
 use wgpu::{self as w, BufferUsages as U};
 
-/// Bytes between uniform rows, which every device accepts.
-const ROW: u64 = 256;
 /// Texels along each side of a face.
 const SIDE: u32 = 2;
+/// The share of its surface that a simpler mesh has to keep. Without this, small trees would
+/// shrink and then vanish long before the mesh fades out.
+const KEEP_AREA: f32 = 0.95;
+/// How much a change of one in each of a vertex's values matters when making the mesh
+/// simpler, compared with moving the surface by its own size: colours, then coverage, then
+/// normals.
+const WEIGHTS: [f32; VALUES] = {
+    let (color, covered, facing) = (0.5, 0.5, 0.25);
+    [
+        color, color, color, covered, covered, covered, covered, covered, covered, facing, facing,
+        facing, facing, facing, facing,
+    ]
+};
 /// Sides that a mesh is painted from: three along the axes and four along the diagonals.
 const SIDES: usize = 7;
 /// The most cells in a mesh.
@@ -44,6 +60,11 @@ const MOST_PAUSE: u32 = 512;
 const SCRATCH_BYTES: u64 = 512 << 20;
 /// The most memory for those lists.
 const LIST_BYTES: u64 = 64 << 20;
+/// How many meshes other threads can work on at once. Each waits for the GPU more than a
+/// hundred times, usually for a whole frame, so more of them finish much sooner together.
+const MOST_THREADS: usize = 16;
+/// Once they need this much temporary memory together, no other one starts.
+const WORKSPACE_BYTES: u64 = 256 << 20;
 /// How much a new mesh's share can grow in each frame.
 const EASE: u32 = 8192;
 /// How much larger than when it starts to show a mesh is made, so that it is ready in time.
@@ -54,8 +75,8 @@ const EARLY: f32 = 1.3;
 /// trees in one part of a forest. Give each model a [`VoxletFarMember`] that names this entity.
 ///
 /// The mesh is made in the background, on the GPU, once a camera is almost far enough away to
-/// use it. It then takes over smoothly from the voxels. Parts that are drawn only as triangles
-/// stay as they are and become simpler with distance. Shadows always come from the models.
+/// use it. It then takes over smoothly from the voxels, and becomes simpler with distance. Parts
+/// that are drawn only as triangles stay as they are. Shadows always come from the models.
 ///
 /// Group things that stay where they are. If a member moves, changes or goes away, the group
 /// goes back to drawing its members until a new mesh is ready. It keeps the old mesh while a
@@ -78,6 +99,12 @@ pub struct VoxletFarGroup {
     /// Defaults to 1.75. If the models still draw triangles in place of voxels at that size,
     /// the mesh waits until they don't.
     pub switch: f32,
+    /// How far simpler triangles may be from the original mesh, in pixels on screen. Defaults
+    /// to 0.5. Larger values draw fewer triangles, and zero keeps every detail.
+    pub pixel_error: f32,
+    /// How wide the mesh looks, in pixels, when half of it has faded out for being too small.
+    /// Defaults to 1. Zero keeps it at any distance, and so does a `pixel_error` of zero.
+    pub fade_out: f32,
 }
 
 impl VoxletFarGroup {
@@ -86,6 +113,8 @@ impl VoxletFarGroup {
         Self {
             pitch,
             switch: 1.75,
+            pixel_error: 0.5,
+            fade_out: 1.,
         }
     }
 }
@@ -174,8 +203,11 @@ fn share(size: f32, halfway: f32) -> u32 {
 
 /// A mesh that is ready to draw.
 struct Ready {
-    mesh: Mesh,
-    bindings: w::BindGroup,
+    mesh: Stored,
+    /// The mesh as the only section of an object.
+    section: Section,
+    /// Where the mesh's own origin is in the world.
+    origin: Vec3,
     recipe: Recipe,
     place: Place,
     /// The most it can cover for now. This grows in the first few frames.
@@ -198,6 +230,10 @@ struct Group {
     ready: Option<Ready>,
     /// What couldn't be made. There is no point in trying the same again.
     failed: Option<Recipe>,
+    /// Whether the GPU has already failed once to make this mesh.
+    again: bool,
+    /// How many meshlets all others had when there was no space for this mesh.
+    crowded: Option<u32>,
     /// How much a camera in the last frame needed the mesh. Below one, it didn't.
     wanted: f32,
     /// Whether the group was in view of a camera in the last frame that needed the mesh.
@@ -211,15 +247,50 @@ impl Group {
         self.seen.cmp(&other.seen).then(wanted)
     }
 
-    /// Remembers that a recipe doesn't work, and says why.
+    /// Remembers that a recipe doesn't work, and says why. After the first error from the GPU, the
+    /// group tries again later instead, because memory may only have been short for a moment.
     fn fail(&mut self, recipe: Recipe, error: &anyhow::Error) {
-        tracing::error!("a far mesh can't be made: {error:#}");
-        self.failed = Some(recipe);
+        // An older recipe has no say in how often the current one is tried.
+        let current = recipe == self.recipe;
+        if error.is::<GpuError>() && !(current && self.again) {
+            tracing::warn!("a far mesh has to be made again: {error:#}");
+            self.again |= current;
+            (self.crowded, self.calm, self.pause) = (None, 0, MOST_PAUSE);
+        } else {
+            tracing::error!("a far mesh can't be made: {error:#}");
+            self.failed = Some(recipe);
+        }
     }
 
-    /// Whether to start on its mesh now. Groups that change all the time would only waste work.
-    fn can_start(&self) -> bool {
-        self.calm > self.pause && self.waits()
+    /// Waits after there was no space for the finished mesh, while all meshes had `used` meshlets
+    /// together, with the group's old one. That one goes away, to make space for this.
+    fn wait_for_space(&mut self, used: u32, error: &anyhow::Error) {
+        if self.crowded.is_none() {
+            tracing::warn!("a far mesh has to wait: {error:#}");
+        }
+        // Making the mesh again costs a lot, so wait longer each time.
+        let pause = (2 * self.pause).clamp(MOST_PAUSE, 32 * MOST_PAUSE);
+        (self.crowded, self.calm, self.pause) = (Some(used), 0, pause);
+        (self.again, self.ready) = (false, None);
+    }
+
+    /// Whether an unfinished mesh would be out of date. The group then waits longer before the
+    /// next one, so that groups that change often don't keep others from getting their turn.
+    fn has_outgrown(&mut self, recipe: &Recipe) -> bool {
+        let old = !self.recipe.keeps(recipe);
+        if old {
+            self.pause = (2 * self.pause + 8).min(MOST_PAUSE);
+        }
+        old
+    }
+
+    /// Whether to start on its mesh now, while all other meshes have `used` meshlets. Groups that
+    /// change all the time would only waste work.
+    fn can_start(&self, used: u32) -> bool {
+        // If others went away, there may be space for this one now.
+        let freed = self.crowded.is_some_and(|crowded| used < crowded);
+        let pause = if freed { 0 } else { self.pause };
+        self.calm > pause && self.waits()
     }
 
     /// Whether a camera needs a mesh that isn't there yet.
@@ -235,6 +306,10 @@ impl Group {
 struct Tools {
     renderer: Renderer,
     painter: Painter,
+    colorer: Colorer,
+    runtime: Runtime,
+    /// Changes each time `runtime` is replaced.
+    version: u32,
 }
 
 /// A mesh on its way.
@@ -242,6 +317,7 @@ struct Baking {
     group: Entity,
     recipe: Recipe,
     place: Place,
+    origin: Vec3,
     step: Step,
 }
 
@@ -249,8 +325,36 @@ struct Baking {
 enum Step {
     /// Its shape is there. Each frame adds its colours as seen from one more side.
     Painting(Box<Painting>),
-    /// The GPU has everything, and will say whether it worked.
-    Checking(Box<Mesh>, Readback),
+    /// The GPU is counting its vertices, and will say whether everything worked.
+    Checking(Box<Painting>, Numbered, Readback),
+}
+
+/// A mesh that another thread divides into meshlets. The thread can't stop halfway, so this
+/// stays until it has finished, even if nothing needs the mesh any more.
+struct Building {
+    /// Which of the [`Tools::version`]s it uses.
+    version: u32,
+    group: Entity,
+    recipe: Recipe,
+    place: Place,
+    origin: Vec3,
+    thread: JoinHandle<Result<Mesh>>,
+    /// Memory on the GPU, which is usually more than the finished mesh needs.
+    bytes: u64,
+    /// Roughly how much more it needs for a moment.
+    workspace: u64,
+}
+
+impl Drop for Groups {
+    /// Waits for the other threads, which must not use the GPU while the app closes.
+    fn drop(&mut self) {
+        for build in self.building.drain(..) {
+            _ = build.thread.join();
+        }
+        if let Some(task) = self.starting.take() {
+            _ = block_on(task);
+        }
+    }
 }
 
 /// Numbers for the statistics.
@@ -266,7 +370,10 @@ pub(super) struct Totals {
 #[derive(Default)]
 pub(super) struct Groups {
     groups: HashMap<Entity, Group>,
+    /// Every finished mesh.
+    atlas: Atlas,
     baking: Option<Baking>,
+    building: Vec<Building>,
     tools: Option<Tools>,
     starting: Option<Task<Result<Tools>>>,
     /// Whether this device can't make any meshes.
@@ -293,14 +400,18 @@ impl Groups {
     pub fn update(
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
-        pipelines: &Pipelines,
+        shared: &Arc<Shared>,
         update: Update,
     ) -> Totals {
         let most_bytes = update.most_bytes;
         self.follow(update);
-        self.advance((device, queue), pipelines);
+        self.collect((device, queue), shared);
+        self.advance((device, queue));
         self.shrink(most_bytes);
-        self.start((device, queue), most_bytes);
+        self.start((device, queue), shared, most_bytes);
+        if self.groups.values().all(|g| g.ready.is_none()) {
+            self.atlas.clear();
+        }
         let totals = self.totals();
         // The cameras of this frame say again what they need.
         for group in self.groups.values_mut() {
@@ -352,6 +463,10 @@ impl Groups {
                     .map(|(.., model)| Arc::downgrade(model))
                     .collect();
                 group.recipe = recipe;
+                group.again = false;
+                if group.crowded.take().is_some() {
+                    group.pause = 0;
+                }
                 if !right && !own.is_empty() {
                     // Say so only once, even if a member moves in every frame.
                     let recipe = group.recipe.clone();
@@ -372,84 +487,164 @@ impl Groups {
         }
     }
 
-    /// Continues with the mesh that was started, and puts it to use once the GPU has finished.
-    fn advance(&mut self, (device, queue): (&w::Device, &w::Queue), pipelines: &Pipelines) {
-        let Some(Baking {
-            group: id,
-            recipe,
-            place,
-            step,
-        }) = self.baking.take()
-        else {
+    /// Continues with the mesh that was started, and hands it to another thread when only
+    /// making meshlets is left.
+    fn advance(&mut self, (device, queue): (&w::Device, &w::Queue)) {
+        let (Some(baking), Some(tools)) = (self.baking.take(), &self.tools) else {
             return;
         };
-        let Some(group) = self.groups.get_mut(&id) else {
+        let Some(group) = self.groups.get_mut(&baking.group) else {
             return;
         };
-        // Give up if it would be out of date. Wait longer each time, so that groups that change
-        // often don't keep others from getting their turn.
-        if !group.recipe.keeps(&recipe) {
-            group.pause = (2 * group.pause + 8).min(MOST_PAUSE);
+        if group.has_outgrown(&baking.recipe) {
             return;
         }
-        let next = match step {
-            Step::Painting(job) => guarded(device, || paint((device, queue), job)),
-            Step::Checking(mesh, mut report) => match report.take::<u32>() {
-                Ok(None) => Ok(Step::Checking(mesh, report)),
-                Ok(Some(report)) => match guarded(device, || {
-                    check(&report)?;
-                    Ok(pipelines.bind(device, &mesh))
-                }) {
-                    Ok(bindings) => {
-                        // If only new members were added, the old mesh carries straight on as
-                        // this one.
-                        let eased = group.ready.as_ref().map_or(0, |ready| ready.eased);
-                        group.pause = 0;
-                        group.ready = Some(Ready {
-                            bindings,
-                            mesh: *mesh,
-                            recipe,
-                            place,
-                            eased,
-                        });
-                        return;
+        let next = match baking.step {
+            Step::Painting(job) => guarded(device, || tools.paint((device, queue), job)),
+            Step::Checking(job, numbered, mut report) => match report.take::<u32>() {
+                Ok(None) => Ok(Step::Checking(job, numbered, report)),
+                Ok(Some(report)) => {
+                    let mesh = guarded(device, || {
+                        let counts = check(&report)?;
+                        let mesh = tools.color((device, queue), &job, &numbered, counts)?;
+                        Ok((mesh, counts))
+                    });
+                    // Start the thread only once there are no errors, so that it can't get lost.
+                    let build =
+                        mesh.and_then(|(mesh, counts)| tools.build((device, queue), mesh, counts));
+                    match build {
+                        Ok((thread, bytes, workspace)) => {
+                            self.building.push(Building {
+                                version: tools.version,
+                                group: baking.group,
+                                recipe: baking.recipe,
+                                place: baking.place,
+                                origin: baking.origin,
+                                thread,
+                                bytes,
+                                workspace,
+                            });
+                            return;
+                        }
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(error),
-                },
+                }
                 Err(error) => Err(error),
             },
         };
         match next {
-            Ok(step) => {
-                self.baking = Some(Baking {
-                    group: id,
-                    recipe,
-                    place,
-                    step,
-                });
-            }
+            Ok(step) => self.baking = Some(Baking { step, ..baking }),
             Err(error) => {
-                group.fail(recipe, &error);
+                group.fail(baking.recipe, &error);
                 self.trim();
             }
         }
     }
 
+    /// Puts meshes to use that other threads have finished.
+    fn collect(&mut self, (device, queue): (&w::Device, &w::Queue), shared: &Shared) {
+        let Some(pipelines) = shared.pipelines.get() else {
+            return;
+        };
+        let finished = |b: &mut Building| b.thread.is_finished();
+        let finished: Vec<_> = self.building.extract_if(.., finished).collect();
+        for build in finished {
+            let mesh = build.thread.join();
+            // Some calls to wgpu panic when there is no memory left.
+            let mesh =
+                mesh.unwrap_or_else(|_| Err(GpuError("a thread stopped early".into()).into()));
+            if let (Err(_), Some(tools)) = (&mesh, &mut self.tools)
+                && tools.version == build.version
+            {
+                // A shader that didn't compile would stay broken.
+                tools.runtime = Runtime::new(device);
+                tools.version += 1;
+            }
+            let Some(group) = self.groups.get_mut(&build.group) else {
+                continue;
+            };
+            if group.has_outgrown(&build.recipe) {
+                continue;
+            }
+            let mesh = match mesh {
+                Ok(mesh) => mesh,
+                Err(error) => {
+                    group.fail(build.recipe, &error);
+                    self.trim();
+                    continue;
+                }
+            };
+            let add = || self.atlas.add((device, queue), pipelines, &mesh);
+            match guarded(device, add) {
+                Ok(mesh) => {
+                    let sphere = mesh.limits.sphere;
+                    let section = Section {
+                        mesh: 0,
+                        part: 0,
+                        fade_out: 0.,
+                        chunks: chunks(&[Mat4::IDENTITY], 0, sphere),
+                    };
+                    // If only new members were added, the old mesh carries straight on as this
+                    // one.
+                    let eased = group.ready.as_ref().map_or(0, |ready| ready.eased);
+                    (group.pause, group.again, group.crowded) = (0, false, None);
+                    group.ready = Some(Ready {
+                        section,
+                        mesh,
+                        origin: build.origin,
+                        recipe: build.recipe,
+                        place: build.place,
+                        eased,
+                    });
+                }
+                Err(error) => {
+                    group.wait_for_space(self.atlas.meshlets(), &error);
+                    self.trim();
+                }
+            }
+        }
+    }
+
     /// Frees the memory for making meshes. Do this after every error, because some of that
-    /// memory may not really be there.
+    /// memory may not really be there. A mesh that is being painted keeps what it uses.
     fn trim(&mut self) {
         if let Some(tools) = &self.tools {
             tools.painter.trim();
         }
-        self.scratch = 0;
+        if self.baking.is_none() {
+            self.scratch = 0;
+        }
     }
 
     /// Starts on the mesh that is needed most, of those that there is enough memory for.
-    fn start(&mut self, (device, queue): (&w::Device, &w::Queue), most_bytes: u64) {
-        if self.baking.is_some() {
+    fn start(
+        &mut self,
+        (device, queue): (&w::Device, &w::Queue),
+        shared: &Arc<Shared>,
+        most_bytes: u64,
+    ) {
+        let threads = self.building.len();
+        if self.baking.is_some() || threads >= MOST_THREADS || self.workspace() >= WORKSPACE_BYTES {
             return;
         }
-        let waiting = self.groups.iter().filter(|(_, g)| g.can_start());
+        // One buffer can be full long before all of them use too much memory together. While a
+        // mesh waits for space, drop those that no camera needs. One in view also comes before
+        // those that aren't.
+        let crowded = self.groups.values();
+        let crowded = crowded.filter(|g| g.crowded.is_some() && g.waits());
+        let crowded = crowded.map(|g| g.seen).max();
+        let gives_way = |g: &Group| crowded == Some(true) && !g.seen;
+        if crowded.is_some() {
+            for group in self.groups.values_mut() {
+                if group.wanted <= 1. || gives_way(group) {
+                    group.ready = None;
+                }
+            }
+        }
+        let busy = |id: &Entity| self.building.iter().any(|b| b.group == *id);
+        let waiting = self.groups.iter();
+        let used = self.atlas.meshlets();
+        let waiting = waiting.filter(|(id, g)| g.can_start(used) && !gives_way(g) && !busy(id));
         let mut waiting: Vec<_> = waiting.collect();
         waiting.sort_by(|(_, a), (_, b)| b.urgency(a));
         let waiting: Vec<_> = waiting.into_iter().map(|(&id, _)| id).collect();
@@ -466,7 +661,7 @@ impl Groups {
             self.trim();
             return;
         };
-        self.prepare_tools(device);
+        self.prepare_tools(device, shared);
         let group = self.groups.get_mut(&id).unwrap();
         if self.broken {
             group.failed = Some(group.recipe.clone());
@@ -480,12 +675,13 @@ impl Groups {
         };
         let bake = || tools.bake((device, queue), &group.recipe, &models, &place, seed(id));
         match guarded(device, bake) {
-            Ok((job, bytes)) => {
+            Ok((job, origin, bytes)) => {
                 self.scratch = bytes;
                 self.baking = Some(Baking {
                     group: id,
                     recipe: group.recipe.clone(),
                     place,
+                    origin,
                     step: Step::Painting(job.into()),
                 });
             }
@@ -497,14 +693,14 @@ impl Groups {
     }
 
     /// Compiles the shaders for making meshes in the background.
-    fn prepare_tools(&mut self, device: &w::Device) {
+    fn prepare_tools(&mut self, device: &w::Device, shared: &Arc<Shared>) {
         if self.tools.is_some() || self.broken {
             return;
         }
         let task = self.starting.get_or_insert_with(|| {
-            let device = device.clone();
+            let (device, shared) = (device.clone(), shared.clone());
             AsyncComputeTaskPool::get()
-                .spawn(async move { guarded(&device, || Tools::new(&device)) })
+                .spawn(async move { guarded(&device, || Tools::new(&device, &shared)) })
         });
         match block_on(future::poll_once(task)) {
             None => return,
@@ -523,7 +719,8 @@ impl Groups {
         // A new mesh takes the place of the group's old one.
         let others = self.groups.iter().filter(|(other, _)| **other != id);
         let others = others.filter_map(|(&id, g)| Some((id, g, g.ready.as_ref()?)));
-        let mut used: u64 = others.clone().map(|(.., r)| r.mesh.bytes.display).sum();
+        let mut used: u64 = others.clone().map(|(.., r)| r.mesh.bytes).sum();
+        used += self.building.iter().map(|b| b.bytes).sum::<u64>();
 
         let next_seen = self.groups[&id].seen;
         let spare = others.filter(|(_, g, _)| g.wanted <= 1. || (next_seen && !g.seen));
@@ -534,7 +731,7 @@ impl Groups {
             if used < most_bytes {
                 break;
             }
-            used -= ready.mesh.bytes.display;
+            used -= ready.mesh.bytes;
             dropped.push(id);
         }
         if used >= most_bytes {
@@ -552,7 +749,7 @@ impl Groups {
         loop {
             let ready = self.groups.iter();
             let ready = ready.filter_map(|(&id, g)| Some((id, g, g.ready.as_ref()?)));
-            let sizes = ready.clone().map(|(.., r)| r.mesh.bytes.display);
+            let sizes = ready.clone().map(|(.., r)| r.mesh.bytes);
             let rest = sizes.clone().sum::<u64>() - sizes.max().unwrap_or(0);
             let least = ready.min_by(|(_, a, _), (_, b, _)| a.urgency(b));
             let Some((least, ..)) = least.filter(|_| rest >= most_bytes) else {
@@ -562,17 +759,20 @@ impl Groups {
         }
     }
 
+    /// Temporary memory that all other threads need together.
+    fn workspace(&self) -> u64 {
+        self.building.iter().map(|b| b.workspace).sum()
+    }
+
     fn totals(&self) -> Totals {
         let all = self.groups.values();
-        let bytes = all
-            .clone()
-            .filter_map(|g| Some(g.ready.as_ref()?.mesh.bytes));
+        let building = self.building.iter().map(|b| b.bytes);
         let failed = |g: &&Group| g.failed.as_ref() == Some(&g.recipe);
         Totals {
             ready: all.clone().filter(|g| g.ready.is_some()).count(),
             waiting: all.clone().filter(|g| g.waits()).count(),
             failed: all.filter(failed).count(),
-            bytes: self.scratch + bytes.map(|bytes| bytes.display).sum::<u64>(),
+            bytes: self.scratch + building.sum::<u64>() + self.workspace() + self.atlas.bytes(),
         }
     }
 
@@ -586,7 +786,8 @@ impl Groups {
     ) -> Choice {
         let mut choice = Choice {
             tags: vec![NONE; objects.len()],
-            draws: vec![],
+            model: None,
+            meshes: vec![],
         };
         if self.groups.is_empty() {
             return choice;
@@ -629,53 +830,37 @@ impl Groups {
             for i in members {
                 choice.tags[i] = tag;
             }
-            if sees(place) {
-                choice.draws.push((id, tag));
+            if !sees(place) {
+                continue;
             }
+            // If it is small enough to fade out, that applies to its own samples only.
+            let world = Mat4::from_translation(ready.origin);
+            let mut left_out = tag >> 16;
+            if settings.pixel_error > 0. {
+                let gauge = Gauge::new(camera, &lens, world.as_dmat4());
+                let limits = &ready.mesh.limits;
+                let center = limits.sphere.truncate();
+                let faded = gauge.faded(center, limits.width, settings.fade_out);
+                left_out += (ALL - left_out) * faded / ALL;
+            }
+            if left_out == ALL {
+                continue;
+            }
+            choice.meshes.push(Drawn {
+                limits: ready.mesh.limits.clone(),
+                section: ready.section.clone(),
+                first_group: ready.mesh.first_group,
+                first_vertex: ready.mesh.first_vertex,
+                world,
+                error: settings.pixel_error.max(0.),
+                left_out,
+                seed: ProxyHandoff::seed(seed(id), tag),
+            });
+        }
+        if !choice.meshes.is_empty() {
+            choice.model = self.atlas.model().cloned();
         }
         choice
-    }
-
-    /// Uploads what the shader needs for each mesh. `phase` is the camera's pattern of
-    /// samples.
-    pub fn prepare(
-        &self,
-        (device, queue): (&w::Device, &w::Queue),
-        pipelines: &Pipelines,
-        masks: &mut Growing,
-        (view, previous): (&w::Buffer, &w::Buffer),
-        (choice, phase): (&Choice, u32),
-    ) -> Result<Option<Frame>> {
-        if choice.draws.is_empty() {
-            return Ok(None);
-        }
-        let rows = choice.draws.iter().map(|(_, tag)| {
-            let mut row = [0u32; ROW as usize / 4];
-            row[..4].copy_from_slice(&[*tag, phase, SURFACE[0], SURFACE[1]]);
-            row
-        });
-        let rows: Vec<_> = rows.collect();
-        let bytes: &[u8] = bytemuck::cast_slice(&rows);
-        let masks = masks.fit(device, bytes.len() as u64, U::UNIFORM | U::COPY_DST)?;
-        queue.write_buffer(&masks, 0, bytes);
-        let bindings = [
-            (0, range(view, VIEW)),
-            (1, range(previous, PREVIOUS)),
-            (2, range(&masks, 16)),
-        ];
-        let bindings = bindings.map(|(binding, resource)| w::BindGroupEntry { binding, resource });
-        let meshes = choice.draws.iter().filter_map(|(id, _)| {
-            let ready = self.groups.get(id)?.ready.as_ref()?;
-            Some((ready.mesh.clone(), ready.bindings.clone()))
-        });
-        Ok(Some(Frame {
-            views: device.create_bind_group(&w::BindGroupDescriptor {
-                label: Some("Voxlets far meshes"),
-                layout: &pipelines.view,
-                entries: &bindings,
-            }),
-            meshes: meshes.collect(),
-        }))
     }
 }
 
@@ -683,30 +868,52 @@ impl Groups {
 pub(super) struct Choice {
     /// For each object, a tag for the samples that it keeps, or [`NONE`].
     pub tags: Vec<u32>,
-    /// The groups to draw, with the same tags.
-    draws: Vec<(Entity, u32)>,
+    /// What all far meshes are part of. `None` if there is nothing to draw.
+    pub model: Option<Arc<DrawModel>>,
+    pub meshes: Vec<Drawn>,
 }
 
-/// The far meshes in one camera.
-pub(super) struct Frame {
-    views: w::BindGroup,
-    meshes: Vec<(Mesh, w::BindGroup)>,
+/// A far mesh for a camera to draw.
+pub(super) struct Drawn {
+    limits: Arc<MeshletLimits>,
+    section: Section,
+    first_group: u32,
+    first_vertex: u32,
+    pub world: Mat4,
+    /// The largest error to accept, in pixels.
+    error: f32,
+    /// The share of its samples to leave out, for the models or because it is fading out, with
+    /// the pattern of this seed.
+    pub left_out: u32,
+    seed: u32,
 }
 
-impl Frame {
-    pub fn draws(&self) -> usize {
-        self.meshes.len()
-    }
-
-    /// `offsets` are those of Bevy's view and its last view.
-    pub fn draw(&self, pipelines: &Pipelines, pass: &mut w::RenderPass, offsets: [u32; 2]) {
-        pass.set_pipeline(&pipelines.draw);
-        for (i, (mesh, bindings)) in self.meshes.iter().enumerate() {
-            let row = (i as u64 * ROW) as u32;
-            pass.set_bind_group(0, &self.views, &[offsets[0], offsets[1], row]);
-            pass.set_bind_group(1, bindings, &[]);
-            pass.set_index_buffer(mesh.geometry().indices.slice(..), w::IndexFormat::Uint32);
-            pass.draw_indexed_indirect(mesh.commands(), 0);
+impl Drawn {
+    /// Describes the mesh for choosing meshlets. `model` is the number of [`Choice::model`] in
+    /// the frame. `shares` holds [`Self::left_out`], and `first_share` is where the GPU has it.
+    pub fn object<'a>(
+        &'a self,
+        model: usize,
+        (shares, first_share): (&'a [u32], u32),
+    ) -> Object<'a> {
+        let chunk = &self.section.chunks[0];
+        Object {
+            model,
+            sections: from_ref(&self.section),
+            limits: from_ref(&self.limits),
+            center: chunk.center,
+            radius: chunk.radius,
+            world: self.world.as_dmat4(),
+            previous: self.world.as_dmat4(),
+            shadows: false,
+            error: self.error,
+            shares,
+            first_share,
+            fades: &[Fade::None],
+            gauge: Gauge::default(),
+            seed: self.seed,
+            first_group: self.first_group,
+            first_vertex: self.first_vertex,
         }
     }
 }
@@ -716,8 +923,8 @@ fn seed(group: Entity) -> u32 {
     crate::entity_seed(group)
 }
 
-/// Checks what the GPU says about a mesh.
-fn check(report: &[u32]) -> Result<()> {
+/// Checks what the GPU says about a mesh. Returns its number of corners and vertices.
+fn check(report: &[u32]) -> Result<(u32, u32)> {
     let (drawn, faces, errors) = (report[1], report[5], report[6]);
     ensure!(
         errors & 1 == 0,
@@ -728,7 +935,7 @@ fn check(report: &[u32]) -> Result<()> {
         drawn == 1 && faces > 0,
         "a group's voxels are too sparse for its pitch"
     );
-    Ok(())
+    Ok((report[0], report[8]))
 }
 
 /// Returns the first cell and the number of cells for a mesh around a box. All meshes with the
@@ -754,7 +961,10 @@ fn grid(pitch: f32, low: Vec3, high: Vec3) -> Result<(Vec3, UVec3)> {
 }
 
 impl Tools {
-    fn new(device: &w::Device) -> Result<Self> {
+    /// Also compiles what draws the finished meshes, so that a failure shows here.
+    fn new(device: &w::Device, shared: &Shared) -> Result<Self> {
+        let pipelines = shared.pipelines.get().context("no shaders to draw with")?;
+        pipelines.warm_far(device);
         let target = Target {
             color: w::TextureFormat::Rgba8Unorm,
             depth: CORE_3D_DEPTH_FORMAT,
@@ -773,11 +983,14 @@ impl Tools {
         Ok(Self {
             renderer: Renderer::new(device, target, false, view)?,
             painter: Painter::new(device, false).serial(),
+            colorer: Colorer::new(device),
+            runtime: Runtime::new(device),
+            version: 0,
         })
     }
 
-    /// Sends a group's shape to the GPU. Its colours come later. Also returns how much memory
-    /// this uses.
+    /// Sends a group's shape to the GPU. Its colours come later. Also returns where the mesh
+    /// starts in the world, and how much memory this uses.
     fn bake(
         &self,
         (device, queue): (&w::Device, &w::Queue),
@@ -785,7 +998,7 @@ impl Tools {
         models: &[Arc<DrawModel>],
         place: &Place,
         seed: u32,
-    ) -> Result<(Painting, u64)> {
+    ) -> Result<(Painting, Vec3, u64)> {
         // The baker looks along the third axis of its own space, so make that point up.
         let pitch = recipe.pitch;
         let axes = Mat3::from_cols(Vec3::X, Vec3::NEG_Z, Vec3::Y);
@@ -797,8 +1010,9 @@ impl Tools {
             label: Some("Voxlets far mesh"),
         });
         let input = Input::new(device, &mut encoder, recipe, models)?;
+        let origin = axes * (start * pitch);
         let tile = Tile {
-            world_from_tile: Mat4::from_mat3_translation(axes, axes * (start * pitch)),
+            world_from_tile: Mat4::from_mat3_translation(axes, origin),
             extent: cells.as_vec3() * pitch,
             cells,
             first: 0,
@@ -836,24 +1050,103 @@ impl Tools {
         let job = job.context("use a larger pitch or smaller groups")?;
         submit(queue, encoder)?;
         let bytes = input.bytes + job.scratch + job.mesh().bytes.display;
-        Ok((job, bytes))
+        Ok((job, origin, bytes))
+    }
+
+    /// Adds what a mesh looks like from one more side. After the last one, counts its vertices.
+    fn paint(
+        &self,
+        (device, queue): (&w::Device, &w::Queue),
+        mut job: Box<Painting>,
+    ) -> Result<Step> {
+        let mut encoder = device.create_command_encoder(&w::CommandEncoderDescriptor {
+            label: Some("Voxlets far mesh"),
+        });
+        job.advance(&mut encoder)?;
+        if job.completed_views() < SIDES {
+            submit(queue, encoder)?;
+            return Ok(Step::Painting(job));
+        }
+        let numbered = self.colorer.number(device, &mut encoder, &job)?;
+        let report = Readback::record(device, &mut encoder, &numbered.report);
+        submit(queue, encoder)?;
+        Ok(Step::Checking(job, numbered, report))
+    }
+
+    /// Puts the colours on the vertices. `counts` comes from [`check`].
+    fn color(
+        &self,
+        (device, queue): (&w::Device, &w::Queue),
+        job: &Painting,
+        numbered: &Numbered,
+        counts: (u32, u32),
+    ) -> Result<ColoredMesh> {
+        let mut encoder = device.create_command_encoder(&w::CommandEncoderDescriptor {
+            label: Some("Voxlets far mesh"),
+        });
+        let mesh = self
+            .colorer
+            .build(device, &mut encoder, job, numbered, counts)?;
+        submit(queue, encoder)?;
+        Ok(mesh)
+    }
+
+    /// Starts making meshlets on another thread. Also returns how much memory that needs.
+    /// `counts` comes from [`check`].
+    ///
+    /// The thread mostly waits for the GPU, so it isn't one of Bevy's, which are few.
+    fn build(
+        &self,
+        (device, queue): (&w::Device, &w::Queue),
+        mesh: ColoredMesh,
+        counts: (u32, u32),
+    ) -> Result<(JoinHandle<Result<Mesh>>, u64, u64)> {
+        let (device, queue) = (device.clone(), queue.clone());
+        let runtime = self.runtime.clone();
+        let buffers = [&mesh.positions, &mesh.values, &mesh.packed, &mesh.indices];
+        let bytes = buffers.map(w::Buffer::size).iter().sum();
+        // While simplifying, Pecania needs 109 words for each vertex of each meshlet and 10 for
+        // each corner. Meshlets repeat vertices at their edges, so there are more of them.
+        let workspace = 4 * (2 * 109 * u64::from(counts.1) + 10 * u64::from(counts.0));
+        let build = move || guarded(&device, || simplify(&queue, &runtime, mesh, counts.0 / 3));
+        let thread = std::thread::Builder::new().name("Voxlets far mesh".into());
+        Ok((thread.spawn(build)?, bytes, workspace))
     }
 }
 
-/// Adds what a mesh looks like from one more side, and finishes it after the last one.
-fn paint((device, queue): (&w::Device, &w::Queue), mut job: Box<Painting>) -> Result<Step> {
-    let mut encoder = device.create_command_encoder(&w::CommandEncoderDescriptor {
-        label: Some("Voxlets far mesh"),
-    });
-    job.advance(&mut encoder)?;
-    if job.completed_views() < SIDES {
-        submit(queue, encoder)?;
-        return Ok(Step::Painting(job));
-    }
-    let mesh = job.snapshot(&mut encoder, Fit::Quadratic, false)?;
-    let report = Readback::record(device, &mut encoder, mesh.commands());
-    submit(queue, encoder)?;
-    Ok(Step::Checking(mesh.into(), report))
+/// Divides a mesh into meshlets, and makes simpler ones for larger distances. Waits for the GPU
+/// many times.
+fn simplify(
+    queue: &w::Queue,
+    runtime: &Runtime,
+    mesh: ColoredMesh,
+    triangles: u32,
+) -> Result<Mesh> {
+    let options = MeshletLodOptions {
+        meshlets: MeshletOptions {
+            max_vertices: TRIANGLES,
+            max_triangles: TRIANGLES,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let input = MeshletLodInput {
+        mesh: MeshletInput {
+            positions: &mesh.positions,
+            indices: &mesh.indices,
+        },
+        attributes: Some(VertexAttributes {
+            values: &mesh.values,
+            weights: &WEIGHTS,
+        }),
+        locks: None,
+    };
+    let meshlets = runtime.build_meshlet_lod(queue, input, triangles, options)?;
+    Ok(Mesh {
+        tables: MeshletTables::new(&meshlets.hierarchy, KEEP_AREA)?,
+        meshlets,
+        vertices: mesh.packed,
+    })
 }
 
 fn submit(queue: &w::Queue, encoder: w::CommandEncoder) -> Result<()> {
@@ -864,7 +1157,7 @@ fn submit(queue: &w::Queue, encoder: w::CommandEncoder) -> Result<()> {
 
 /// Turns GPU errors into ordinary ones, such as running out of memory. They would close the
 /// app otherwise.
-fn guarded<T>(device: &w::Device, run: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(super) fn guarded<T>(device: &w::Device, run: impl FnOnce() -> Result<T>) -> Result<T> {
     use w::ErrorFilter::{Internal, OutOfMemory, Validation};
     let scopes = [Validation, OutOfMemory, Internal].map(|kind| device.push_error_scope(kind));
     let result = run();
@@ -872,10 +1165,22 @@ fn guarded<T>(device: &w::Device, run: impl FnOnce() -> Result<T>) -> Result<T> 
     let errors = scopes.into_iter().rev();
     let errors: Vec<_> = errors.filter_map(|scope| block_on(scope.pop())).collect();
     match errors.first() {
-        Some(error) => bail!("{error}"),
+        Some(error) => Err(GpuError(error.to_string()).into()),
         None => result,
     }
 }
+
+/// An error that the GPU or its driver reported, which may not happen again.
+#[derive(Debug)]
+struct GpuError(String);
+
+impl std::fmt::Display for GpuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GpuError {}
 
 /// Voxels in the layout that the baker reads.
 struct Input {
@@ -993,112 +1298,6 @@ fn part_seed(seed: u32, part: usize) -> u32 {
     seed ^ (part as u32).wrapping_mul(0x9e37_79b9)
 }
 
-/// Shaders that draw far meshes.
-pub(super) struct Pipelines {
-    draw: w::RenderPipeline,
-    view: w::BindGroupLayout,
-    mesh: w::BindGroupLayout,
-}
-
-impl Pipelines {
-    pub fn new(device: &w::Device) -> Self {
-        const LABEL: Option<&str> = Some("Voxlets far meshes");
-        const BOTH: w::ShaderStages = w::ShaderStages::VERTEX_FRAGMENT;
-        const VERTEX: w::ShaderStages = w::ShaderStages::VERTEX;
-        const FRAGMENT: w::ShaderStages = w::ShaderStages::FRAGMENT;
-        let group = |entries: &[w::BindGroupLayoutEntry]| {
-            device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-                label: LABEL,
-                entries,
-            })
-        };
-        let uniform = w::BufferBindingType::Uniform;
-        let view = group(&[
-            buffer_entry(0, BOTH, uniform, Some(VIEW)),
-            buffer_entry(1, FRAGMENT, uniform, Some(PREVIOUS)),
-            buffer_entry(2, FRAGMENT, uniform, Some(16)),
-        ]);
-        let mesh = group(&[
-            buffer_entry(0, BOTH, uniform, None),
-            buffer_entry(1, VERTEX, READ, None),
-            buffer_entry(2, VERTEX, READ, None),
-            w::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: FRAGMENT,
-                ty: w::BindingType::Texture {
-                    sample_type: w::TextureSampleType::Uint,
-                    view_dimension: w::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ]);
-        let shader = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: LABEL,
-            source: w::ShaderSource::Wgsl(voxlets_far::DEFERRED_DRAW.into()),
-        });
-        let targets = [
-            DEFERRED_PREPASS_FORMAT,
-            DEFERRED_LIGHTING_PASS_ID_FORMAT,
-            NORMAL_PREPASS_FORMAT,
-            MOTION_VECTOR_PREPASS_FORMAT,
-        ];
-        let targets = targets.map(|format| Some(w::ColorTargetState::from(format)));
-        let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-            label: LABEL,
-            bind_group_layouts: &[Some(&view), Some(&mesh)],
-            immediate_size: 0,
-        });
-        let draw = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: LABEL,
-            layout: Some(&layout),
-            vertex: w::VertexState {
-                module: &shader,
-                entry_point: Some("net_vertex"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(w::FragmentState {
-                module: &shader,
-                entry_point: Some("display"),
-                compilation_options: Default::default(),
-                targets: &targets,
-            }),
-            primitive: Default::default(),
-            depth_stencil: Some(w::DepthStencilState {
-                format: CORE_3D_DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(w::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self { draw, view, mesh }
-    }
-
-    fn bind(&self, device: &w::Device, mesh: &Mesh) -> w::BindGroup {
-        let geometry = mesh.geometry();
-        let buffers = [
-            (0, mesh.grid()),
-            (1, &geometry.positions),
-            (2, &geometry.charts),
-        ];
-        let mut entries: Vec<_> = buffers.iter().map(whole).collect();
-        entries.push(w::BindGroupEntry {
-            binding: 3,
-            resource: w::BindingResource::TextureView(&geometry.material),
-        });
-        device.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("Voxlets far mesh"),
-            layout: &self.mesh,
-            entries: &entries,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1131,6 +1330,80 @@ mod tests {
             let kept_ = recipe(pitch, members).keeps(&mesh);
             assert_eq!(kept_, kept, "{pitch}, {members:?}");
         }
+    }
+
+    /// How many calm frames it takes until a group can start, while others have `used` meshlets.
+    fn frames(group: &mut Group, used: u32) -> Option<u32> {
+        (0..100_000).find(|_| {
+            group.calm += 1;
+            group.can_start(used)
+        })
+    }
+
+    fn needed() -> Group {
+        Group {
+            wanted: 2.,
+            place: Some(Place {
+                low: Vec3::ZERO,
+                high: Vec3::ONE,
+                pixels_per_unit: 1.,
+            }),
+            ..Group::default()
+        }
+    }
+
+    #[test]
+    fn a_mesh_without_space_is_made_again_later_or_once_there_is_some() {
+        let mut group = needed();
+        assert_eq!(frames(&mut group, 0), Some(0));
+
+        // It waits longer each time, also when no other mesh is there.
+        let full = anyhow!("full");
+        let mut waits = vec![];
+        for _ in 0..8 {
+            group.wait_for_space(0, &full);
+            waits.push(frames(&mut group, 0).unwrap());
+        }
+        let longer = [512, 1024, 2048, 4096, 8192, 16384, 16384, 16384];
+        assert_eq!(waits, longer);
+
+        group.wait_for_space(100, &full);
+        assert_eq!(frames(&mut group, 99), Some(0));
+        group.wait_for_space(100, &full);
+        assert_eq!(frames(&mut group, 100), Some(16384));
+    }
+
+    #[test]
+    fn only_errors_from_the_gpu_are_worth_another_try() {
+        let recipe = Recipe::default();
+        let lost = anyhow::Error::from(GpuError("no memory".into()));
+        let mut group = needed();
+        group.fail(recipe.clone(), &lost);
+        assert_eq!(frames(&mut group, 0), Some(512));
+        group.fail(recipe.clone(), &lost);
+        assert_eq!(frames(&mut group, 0), None);
+
+        // A lack of space in between shows that the GPU works again. Free space doesn't make
+        // the next try come sooner.
+        let mut group = needed();
+        group.fail(recipe.clone(), &lost);
+        group.wait_for_space(100, &anyhow!("full"));
+        group.fail(recipe.clone(), &lost);
+        assert_eq!(frames(&mut group, 0), Some(512));
+
+        // Neither does an older recipe use up the current one's second try.
+        let mut group = needed();
+        let older = Recipe {
+            pitch: 1.,
+            ..Recipe::default()
+        };
+        group.fail(older, &lost);
+        group.fail(recipe.clone(), &lost);
+        assert_eq!(frames(&mut group, 0), Some(512));
+
+        let mut group = needed();
+        group.fail(recipe, &anyhow!("too many cells"));
+        assert_eq!(frames(&mut group, 0), None);
     }
 
     #[test]

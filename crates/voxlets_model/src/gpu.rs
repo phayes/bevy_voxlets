@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use pecania::workgroup::gpu::Runtime;
 use std::{ops::Range, sync::Arc};
-use voxlets_bake::{Readback, Vertex};
+use voxlets_bake::{Readback, Vertex, wait_for};
 use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 
 mod bake;
@@ -16,7 +16,7 @@ mod textures;
 
 pub use combined::{GpuLod, GpuModel, GpuTables, ModelBaker, ModelUpload};
 pub use file::ModelFile;
-pub use meshlets::MeshletLimits;
+pub use meshlets::{MeshletLimits, MeshletTables};
 
 /// Part of a buffer, from `offset` to the end. The offset must be a multiple of the
 /// device's `min_storage_buffer_offset_alignment`, usually 256 bytes.
@@ -302,12 +302,13 @@ impl Importer {
                 .with_context(|| describe(i, mesh))?;
         }
         let read = Readback::record(&shared.device, &mut encoder, &reports.buffer);
-        shared.submit(encoder)?;
+        let submission = shared.submit(encoder)?;
         Ok(Import {
             shared: self.0.clone(),
             model,
             scene: None,
             stage: Stage::Inspect(read, reports),
+            submission,
         })
     }
 
@@ -374,6 +375,8 @@ pub struct Import {
     /// Replaces the generated description when the model came from a file.
     scene: Option<Scene>,
     stage: Stage,
+    /// The commands for this stage.
+    submission: w::SubmissionIndex,
 }
 
 enum Stage {
@@ -418,7 +421,7 @@ impl Import {
         };
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Inspect(_, reports) => {
-                self.stage = self.join(&reports.split(&words))?;
+                (self.stage, self.submission) = self.join(&reports.split(&words))?;
                 Ok(None)
             }
             Stage::Join(_, reports, pieces) => self.emit(pieces, &reports.split(&words)).map(Some),
@@ -426,18 +429,18 @@ impl Import {
         }
     }
 
-    /// Waits for the import to finish. Use this in tools, not in an app that is drawing.
+    /// Waits for the import to finish. Call this on a background thread if an app is drawing.
     pub fn finish(mut self) -> Result<GpuSource> {
         loop {
             if let Some(source) = self.advance()? {
                 return Ok(source);
             }
-            self.shared.device.poll(w::PollType::wait_indefinitely())?;
+            wait_for(&self.shared.device, &self.submission)?;
         }
     }
 
     /// Divides each mesh by material and starts joining equal vertices.
-    fn join(&self, reports: &[&[u32]]) -> Result<Stage> {
+    fn join(&self, reports: &[&[u32]]) -> Result<(Stage, w::SubmissionIndex)> {
         let shared = &self.shared;
         let device = &shared.device;
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -533,8 +536,8 @@ impl Import {
                 .with_context(|| describe(piece.mesh, mesh))?;
         }
         let read = Readback::record(device, &mut encoder, &reports.buffer);
-        shared.submit(encoder)?;
-        Ok(Stage::Join(read, reports, pieces))
+        let submission = shared.submit(encoder)?;
+        Ok((Stage::Join(read, reports, pieces), submission))
     }
 
     /// Writes the final buffers, now that their sizes are known.
@@ -717,12 +720,9 @@ fn storage(device: &w::Device, size: u64) -> w::Buffer {
 type Entry<'a> = (u32, w::BindingResource<'a>);
 
 impl Shared {
-    fn submit(&self, encoder: w::CommandEncoder) -> Result<()> {
-        ensure!(
-            self.queue.submit([encoder.finish()]).is_some(),
-            "the GPU rejected the import commands"
-        );
-        Ok(())
+    fn submit(&self, encoder: w::CommandEncoder) -> Result<w::SubmissionIndex> {
+        let submission = self.queue.submit([encoder.finish()]);
+        submission.context("the GPU rejected the import commands")
     }
 
     /// Creates a storage buffer after checking that the device allows its size.

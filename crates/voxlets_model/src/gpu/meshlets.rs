@@ -265,6 +265,39 @@ pub(super) fn limited(hierarchy: &MeshletHierarchy, keep_area: f32) -> Vec<Meshl
     groups
 }
 
+/// The tables for choosing which meshlets of one mesh to draw, before they go to the GPU as
+/// [`GpuTables`](super::GpuTables).
+#[derive(Clone, Debug)]
+pub struct MeshletTables {
+    /// The groups to use instead of the hierarchy's own.
+    pub groups: Vec<MeshletGroup>,
+    /// The number of each group, starting with the one with the largest error.
+    pub order: Vec<u32>,
+    pub limits: MeshletLimits,
+}
+
+impl MeshletTables {
+    /// Makes the tables for any mesh with levels of detail. Its triangles can become simpler
+    /// as long as they keep at least `keep_area` of the surface, from 0 to 1.
+    ///
+    /// Returns an error if the hierarchy is damaged.
+    pub fn new(hierarchy: &MeshletHierarchy, keep_area: f32) -> Result<Self> {
+        validate(hierarchy)?;
+        Ok(Self::from_valid(hierarchy, keep_area))
+    }
+
+    /// Does the same for a hierarchy that has passed [`validate`].
+    pub(super) fn from_valid(hierarchy: &MeshletHierarchy, keep_area: f32) -> Self {
+        let groups = limited(hierarchy, keep_area);
+        let (limits, order) = MeshletLimits::new(hierarchy, &groups);
+        Self {
+            groups,
+            order,
+            limits,
+        }
+    }
+}
+
 /// Tells how many meshlets a view could pick, so that lists can be made long enough before
 /// the GPU picks any.
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -145,7 +145,7 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     let flipped = flat[0].x * flat[1].y - flat[0].y * flat[1].x < 0.;
     placed[batch.first_placed + n] = Placed(
         view, flat * view_from_mesh, pair.last_clip_from_object * placements[placement],
-        pair.object, placement, u32(turned != flipped), tag,
+        pair.object, placement, u32(turned != flipped), tag, item.first_group, item.groups, item.first_vertex, 0u,
     );
 }
 
@@ -156,7 +156,9 @@ fn groups_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_in
     let place = i / batch.tests;
     if place >= min(atomicLoad(&counts[batch.row].placed), batch.most_placed) { return; }
     let at = batch.first_placed + place;
-    let g = order[i % batch.tests];
+    let own = i % batch.tests;
+    if own >= placed[at].groups { return; }
+    let g = order[placed[at].first_group + own];
     if !visits_node(placed[at].view, MeshletNode(groups[g].sphere, groups[g].error, 0u, 0u, g)) { return; }
     let n = atomicAdd(&counts[batch.row].found, 1u);
     if n >= batch.most_found {

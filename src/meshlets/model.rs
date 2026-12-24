@@ -84,10 +84,60 @@ pub(super) struct DrawModel {
     pub radius: f32,
     pub voxels: ModelVoxels,
     /// Memory for the voxels, which becomes free along with them.
-    _memory: Reserved,
+    _memory: Option<Reserved>,
+}
+
+/// What the shaders read for one mesh.
+pub(super) struct MeshBuffers<'a> {
+    pub placements: &'a w::Buffer,
+    pub groups: &'a w::Buffer,
+    pub order: &'a w::Buffer,
+    pub meshlets: &'a w::Buffer,
+    pub bounds: &'a w::Buffer,
+    /// The vertex list of every meshlet.
+    pub lists: &'a w::Buffer,
+    pub triangles: &'a w::Buffer,
+    pub vertices: &'a w::Buffer,
+    /// For far meshes, how many times its own area each meshlet stands for.
+    pub areas: Option<&'a w::Buffer>,
 }
 
 impl DrawModel {
+    /// Prepares buffers that hold many far meshes. Each is an object of its own, with its own
+    /// sections and limits, so this has none. Meshlets have at most `triangles` triangles.
+    pub fn far(
+        device: &w::Device,
+        pipelines: &Pipelines,
+        buffers: MeshBuffers,
+        triangles: u32,
+    ) -> Self {
+        // The plan leaves out those that aren't in view, so the shader needs no bounds.
+        const EVERYWHERE: f32 = 1e15;
+        let batch = Batch {
+            color: Vec4::ONE,
+            sphere: Vec3::ZERO.extend(EVERYWHERE),
+            low: Vec3::splat(-EVERYWHERE),
+            high: Vec3::splat(EVERYWHERE),
+            corners: 3 * triangles,
+            surface: SURFACE,
+            ..Zeroable::zeroed()
+        };
+        let textures = [&pipelines.blank; 2];
+        let sampler = device.create_sampler(&Default::default());
+        let textures = (textures, &sampler);
+        let mesh = DrawMesh::bind(device, pipelines, buffers, textures, batch, Kind::far());
+        Self {
+            id: next_id(),
+            sections: vec![],
+            limits: vec![],
+            meshes: vec![mesh],
+            center: Vec3::ZERO,
+            radius: 0.,
+            voxels: ModelVoxels::default(),
+            _memory: None,
+        }
+    }
+
     /// Returns an error if the model has more placements than the device can bind.
     /// `memory` is what its voxels use.
     pub fn new(
@@ -163,18 +213,23 @@ impl DrawModel {
         };
         let reach = all().map(|c| c.center.distance(center) + c.radius);
         let radius = 1.0001 * reach.fold(0., f32::max);
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            id: next_id(),
             sections,
             meshes,
             limits: model.tables.iter().map(|t| t.limits.clone()).collect(),
             center,
             radius,
             voxels,
-            _memory: memory,
+            _memory: Some(memory),
         })
     }
+}
+
+/// Returns a new [`DrawModel::id`].
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl DrawMesh {
@@ -186,11 +241,11 @@ impl DrawMesh {
         placements: &w::Buffer,
     ) -> Result<Self> {
         let layout = &model.layout;
-        let tables = &model.tables[mesh];
         let lod = &model.lods[layout.meshes[mesh].lod];
         let surface = &layout.scene.surfaces[layout.lods[layout.meshes[mesh].lod].surface];
         let material = &layout.scene.materials[surface.material];
-        let hierarchy = &lod.meshlets.hierarchy;
+        let (tables, buffers) = (&model.tables[mesh], &lod.meshlets);
+        let hierarchy = &buffers.hierarchy;
         let triangles = hierarchy.meshlets.iter().map(|m| m.triangle_count).max();
 
         // One placement must fit in the lists that the GPU fills.
@@ -216,8 +271,41 @@ impl DrawMesh {
             surface: SURFACE,
             ..Zeroable::zeroed()
         };
+        let texture = |id: Option<usize>| match id {
+            Some(id) => model.textures[id].as_ref().context("a texture is missing"),
+            None => Ok(&pipelines.blank),
+        };
+        let buffers = MeshBuffers {
+            placements,
+            groups: &tables.groups,
+            order: &tables.order,
+            meshlets: &buffers.meshlets,
+            bounds: &buffers.bounds,
+            lists: &buffers.vertices,
+            triangles: &buffers.triangles,
+            vertices: &lod.vertices,
+            areas: None,
+        };
+        let textures = [
+            texture(material.color_texture)?,
+            texture(material.normal_texture)?,
+        ];
+        let textures = (textures, &sampler(device, material));
+        let kind = Kind::new(material, fades);
+        Ok(Self::bind(
+            device, pipelines, buffers, textures, batch, kind,
+        ))
+    }
 
-        let buffers = &lod.meshlets;
+    /// Binds a mesh's buffers and its textures, which are for colours and for normals.
+    fn bind(
+        device: &w::Device,
+        pipelines: &Pipelines,
+        buffers: MeshBuffers,
+        ([colors, normals], sampler): ([&w::TextureView; 2], &w::Sampler),
+        batch: Batch,
+        kind: Kind,
+    ) -> Self {
         let bind = |layout: &w::BindGroupLayout, buffers: &[(u32, &w::Buffer)]| {
             let entries: Vec<_> = buffers.iter().map(whole).collect();
             device.create_bind_group(&w::BindGroupDescriptor {
@@ -226,39 +314,32 @@ impl DrawMesh {
                 entries: &entries,
             })
         };
-        let groups = (3, &tables.groups);
+        let groups = (3, buffers.groups);
         let pick = [
-            bind(&pipelines.pick[0].mesh, &[(2, placements)]),
-            bind(&pipelines.pick[1].mesh, &[groups, (4, &tables.order)]),
+            bind(&pipelines.pick[0].mesh, &[(2, buffers.placements)]),
+            bind(&pipelines.pick[1].mesh, &[groups, (4, buffers.order)]),
             bind(
                 &pipelines.pick[2].mesh,
-                &[groups, (5, &buffers.meshlets), (6, &buffers.bounds)],
+                &[groups, (5, buffers.meshlets), (6, buffers.bounds)],
             ),
-            bind(&pipelines.pick[3].mesh, &[(6, &buffers.bounds)]),
+            bind(&pipelines.pick[3].mesh, &[(6, buffers.bounds)]),
         ];
 
-        let texture = |id: Option<usize>| match id {
-            Some(id) => model.textures[id].as_ref().context("a texture is missing"),
-            None => Ok(&pipelines.blank),
-        };
-        let sampler = sampler(device, material);
-        let textures = [
-            (5, texture(material.color_texture)?),
-            (6, texture(material.normal_texture)?),
-        ];
+        let textures = [(5, colors), (6, normals)];
         let buffers = [
-            (0, placements),
-            (1, &buffers.meshlets),
-            (2, &buffers.vertices),
-            (3, &buffers.triangles),
-            (4, &lod.vertices),
+            // Far meshes are drawn without placements.
+            (0, buffers.areas.unwrap_or(buffers.placements)),
+            (1, buffers.meshlets),
+            (2, buffers.lists),
+            (3, buffers.triangles),
+            (4, buffers.vertices),
         ];
         let buffers = buffers.map(|(k, buffer)| (k, buffer.as_entire_binding()));
         let textures = textures.map(|(k, view)| (k, w::BindingResource::TextureView(view)));
         let entries: Vec<_> = buffers
             .into_iter()
             .chain(textures)
-            .chain([(7, w::BindingResource::Sampler(&sampler))])
+            .chain([(7, w::BindingResource::Sampler(sampler))])
             .map(|(binding, resource)| w::BindGroupEntry { binding, resource })
             .collect();
         let draw = device.create_bind_group(&w::BindGroupDescriptor {
@@ -266,12 +347,12 @@ impl DrawMesh {
             layout: &pipelines.mesh,
             entries: &entries,
         });
-        Ok(Self {
+        Self {
             batch,
-            kind: Kind::new(material, fades),
+            kind,
             pick,
             draw,
-        })
+        }
     }
 }
 

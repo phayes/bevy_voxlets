@@ -199,6 +199,7 @@ pub(super) struct FarPart<'a> {
 }
 
 /// The voxels of a loaded model.
+#[derive(Default)]
 pub(super) struct ModelVoxels {
     parts: Vec<Part>,
     /// The most levels of any part.
@@ -389,6 +390,13 @@ impl Shares {
             values.extend(object.decide(object.world.inverse(), camera));
         }
         Self { values, first }
+    }
+
+    /// Adds an object with one part and no voxels, which leaves out this share of its pixels.
+    /// It comes after all others.
+    pub fn add(&mut self, share: u32) {
+        self.first.push(self.values.len() as u32);
+        self.values.push(share);
     }
 
     /// The share of each part of an object.
@@ -837,7 +845,8 @@ impl Frame {
     /// Uploads what the GPU needs to share pixels and list voxels. The first of `eyes` is
     /// the camera, which decides for its shadows too. `views` describes the same views, and
     /// `ids` tells them apart from frame to frame. `far` holds the tag that a far mesh gives
-    /// each object, or [`NONE`].
+    /// each object, or [`NONE`]. `shares` can have more objects than `objects`, which are only
+    /// for choosing meshlets.
     ///
     /// Returns an error if there is more than the device can hold.
     pub fn new(
@@ -850,10 +859,10 @@ impl Frame {
         targets: Targets,
     ) -> Result<Self> {
         // Give up before making long lists if there are too many parts.
-        let parts: u64 = objects.iter().map(|o| o.voxels.parts.len() as u64).sum();
+        let parts = shares.values.len() as u64;
         let bytes = parts.max(1).saturating_mul(8 * (1 + eyes.len() as u64));
         check(device, bytes)?;
-        let count = shares.values.len() as u32;
+        let count = parts as u32;
 
         // Find last frame's half of the state, unless a larger buffer replaces it.
         let size = uploads.state.size();

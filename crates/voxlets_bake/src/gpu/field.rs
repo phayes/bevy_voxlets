@@ -264,23 +264,21 @@ impl GpuVoxels {
         })
     }
 
-    /// Copies the voxels back to the CPU to save them, and waits for the copy. `source`
-    /// identifies the model and settings, and is stored with the voxels.
+    /// Copies the voxels back to the CPU to save them. `source` identifies the model and
+    /// settings, and is stored with the voxels.
+    ///
+    /// This waits for the GPU. Call it on a background thread if an app is drawing.
     pub fn read(&self, baker: &GpuBaker, source: [u8; 16]) -> Result<Voxels> {
         let shared = &baker.0;
         let mut encoder = shared.device.create_command_encoder(&Default::default());
         let copy = self.record_copy(&shared.device, &mut encoder);
-        let submission = shared.submit(encoder)?;
-        shared.device.poll(w::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: None,
-        })?;
+        wait_for(&shared.device, &shared.submit(encoder)?)?;
         copy.wait(source)
     }
 
     /// Records copying the voxels back to the CPU. Use this to copy several sets of voxels
-    /// in one submission. Submit the encoder and wait for it with
-    /// [`Device::poll`](w::Device::poll), then call [`VoxelCopy::wait`].
+    /// in one submission. Submit the encoder and wait for it with [`wait_for`], then call
+    /// [`VoxelCopy::wait`].
     pub fn record_copy(&self, device: &w::Device, encoder: &mut w::CommandEncoder) -> VoxelCopy {
         let copy = |level: &GpuLevel| VoxelLevelCopy {
             grid: level.grid,

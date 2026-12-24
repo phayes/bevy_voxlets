@@ -542,26 +542,22 @@ fn gather_layer(idx:u32) {
     if !seen {atomicAdd(&stats[counter(7u)],1u);}
 }
 fn coord(i:u32)->vec2i{return vec2i(i32(i%g.width),i32(i/g.width));}
-fn fit(idx:u32,rich:bool)->vec4u {
-    let e=evidence[idx];
-    let diag_axes=array<vec3f,3>(vec3f(0.,0.,1.),vec3f(1.,0.,0.),vec3f(0.,1.,0.));
-    var prob=vec3f();var weight=vec3f();
-    var signs:array<vec3f,4>;
-    var avg=0.;var total=0.;
+// How much light the views met on average, and how much of the texel they saw.
+fn mean_coverage(e:Evidence)->vec2f {
+    var sum=vec2f();
     for(var j=0u;j<=plane.view;j++){
         let data=unpack2x16unorm(e.values[j]);
-        avg+=data.x*data.y;
-        total+=data.y;
-        if j<3u {
-            prob+=diag_axes[j]*data.x;
-            weight+=diag_axes[j]*data.y;
-        }else{
-            let k=j-3u;
-            let v=vec3f(1.,select(1.,-1.,(k&1u)!=0u),select(1.,-1.,(k&2u)!=0u));
-            signs[k]=(2./3.)*v.yzx*v.zxy;
-        }
+        sum+=vec2f(data.x,1.)*data.y;
     }
-    var prior=vec3f(avg/max(total,1e-9));
+    return vec2f(sum.x/max(sum.y,1e-9),sum.y);
+}
+// Coverage as a quadratic form in the direction toward the eye: its diagonal, then its
+// yz, zx and xy terms.
+struct Coverage { a:vec3f, off:vec3f }
+fn fit(idx:u32,rich:bool)->vec4u {
+    let e=evidence[idx];
+    let mean=mean_coverage(e);
+    var prior=vec3f(mean.x);
     var rgb=vec3f();
     var shape=0u;
     if plane.use_prior!=0u {
@@ -570,11 +566,30 @@ fn fit(idx:u32,rich:bool)->vec4u {
         prior=vec3f(v.w,unpack4x8unorm(pair.y).xy);
         rgb=v.xyz;
         shape=pair.y>>16u;
-        if total==0. {return vec4u(pair.xy,0u,0u);}
+        if mean.y==0. {return vec4u(pair.xy,0u,0u);}
     }
     if e.weight>0. {
         rgb=e.rgb/e.weight;
         shape=encode(matrix(e.diag/e.weight,e.off/e.weight));
+    }
+    let c=fit_coverage(e,rich,prior);
+    return vec4u(pack4x8unorm(vec4f(rgb,c.a.x)),pack4x8unorm(vec4f(c.a.yz,0.,0.))|(shape<<16u),
+        pack4x8snorm(vec4f(c.off,0.)),0u);
+}
+fn fit_coverage(e:Evidence,rich:bool,prior:vec3f)->Coverage {
+    let diag_axes=array<vec3f,3>(vec3f(0.,0.,1.),vec3f(1.,0.,0.),vec3f(0.,1.,0.));
+    var prob=vec3f();var weight=vec3f();
+    var signs:array<vec3f,4>;
+    for(var j=0u;j<=plane.view;j++){
+        let data=unpack2x16unorm(e.values[j]);
+        if j<3u {
+            prob+=diag_axes[j]*data.x;
+            weight+=diag_axes[j]*data.y;
+        }else{
+            let k=j-3u;
+            let v=vec3f(1.,select(1.,-1.,(k&1u)!=0u),select(1.,-1.,(k&2u)!=0u));
+            signs[k]=(2./3.)*v.yzx*v.zxy;
+        }
     }
     // Axial terms have a diagonal normal matrix. Each oblique sample
     // adds one rank-one update. Bounded gradient steps with a ridge on
@@ -597,8 +612,7 @@ fn fit(idx:u32,rich:bool)->vec4u {
             if rich {off=clamp(off-0.38*go,vec3f(-1.),vec3f(1.));}
         }
     }
-    return vec4u(pack4x8unorm(vec4f(rgb,a.x)),pack4x8unorm(vec4f(a.yz,0.,0.))|(shape<<16u),
-        pack4x8snorm(vec4f(off,0.)),0u);
+    return Coverage(a,off);
 }
 @compute @workgroup_size(64)
 fn fit_axes(@builtin(global_invocation_id) id:vec3u){

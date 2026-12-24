@@ -15,7 +15,7 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 #[cfg(feature = "gpu")]
 pub use gpu::{
     GpuBake, GpuBaker, GpuInput, GpuLevel, GpuMaterial, GpuMesh, GpuScene, GpuVoxels, Readback,
-    VoxelCopy,
+    VoxelCopy, wait_for,
 };
 use twox_hash::XxHash3_128;
 pub use voxlets_core::{Fit, Grid, Level, MAX_LEVELS, Voxels};

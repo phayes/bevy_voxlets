@@ -827,5 +827,7 @@ impl Renderer {
 pub mod bounds;
 pub mod capture;
 pub mod paint;
+mod vertices;
+pub use vertices::{ColoredMesh, Colorer, Numbered, PACKED, VALUES};
 #[cfg(test)]
 mod tests;

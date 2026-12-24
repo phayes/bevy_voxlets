@@ -28,6 +28,7 @@ fn main() {
         "proxy_deferred",
         "paint",
         "paint_reference",
+        "vertices",
     ] {
         let root = format!("package::{module}").parse().unwrap();
         let wgsl = c.compile_module(&root).unwrap_or_else(|e| panic!("{e}"));

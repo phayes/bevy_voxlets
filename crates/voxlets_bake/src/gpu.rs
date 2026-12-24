@@ -16,7 +16,7 @@ mod scene;
 mod tree;
 pub use field::{GpuLevel, GpuVoxels, VoxelCopy};
 pub use job::GpuBake;
-pub use readback::Readback;
+pub use readback::{Readback, wait_for};
 pub use scene::{GpuInput, GpuMaterial, GpuMesh, GpuScene};
 
 /// The most triangles that a cell lists before its rays search the whole scene.

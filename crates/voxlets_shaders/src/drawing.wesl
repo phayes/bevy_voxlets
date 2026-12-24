@@ -21,7 +21,7 @@ struct Batch {
     high: vec3f,
     first_placed: u32,
     most_placed: u32,
-    // Groups to test for each placement, starting with the largest errors.
+    // The most groups that any of its placements tests, starting with the largest errors.
     tests: u32,
     first_found: u32,
     most_found: u32,
@@ -92,6 +92,11 @@ struct Item {
     // How wide a placement looks to the camera, in pixels, when half of it has faded out. Zero
     // if none of these has started to fade.
     fade_out: f32,
+    // Rows of `order` to test for each placement.
+    first_group: u32,
+    groups: u32,
+    // Where the mesh's vertices start.
+    first_vertex: u32,
 }
 
 // A placement that is in view.
@@ -106,6 +111,11 @@ struct Placed {
     // The share of its pixels to leave out, for voxels or because it is fading out, and the
     // pattern to use, for `volume_pixel`.
     tag: u32,
+    // The same as in its `Item`.
+    first_group: u32,
+    groups: u32,
+    first_vertex: u32,
+    pad: u32,
 }
 
 struct Object { world: mat4x4f, previous: mat4x4f }

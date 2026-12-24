@@ -1,10 +1,37 @@
 use super::w;
 use anyhow::{Context, Result, bail};
 use bytemuck::Pod;
-use std::sync::{
-    Mutex, PoisonError,
-    mpsc::{Receiver, TryRecvError, channel},
+use std::{
+    sync::{
+        Mutex, PoisonError,
+        mpsc::{Receiver, TryRecvError, channel},
+    },
+    thread::sleep,
+    time::Duration,
 };
+
+/// How long to wait before asking the GPU again whether it is done.
+pub(super) const PAUSE: Duration = Duration::from_micros(200);
+
+/// Waits until the GPU has finished a submission. Call this on a background thread if an app
+/// is drawing. Unlike [`PollType::Wait`](w::PollType::Wait), it lets other threads show frames
+/// in a window in the meantime.
+///
+/// Returns an error if the number doesn't come from a submission to this device. Panics if the
+/// device is lost, as other waits in wgpu do.
+pub fn wait_for(device: &w::Device, submission: &w::SubmissionIndex) -> Result<()> {
+    // wgpu holds a lock during a wait, so ask without waiting.
+    let done = w::PollType::Wait {
+        submission_index: Some(submission.clone()),
+        timeout: Some(Duration::ZERO),
+    };
+    loop {
+        match device.poll(done.clone()) {
+            Err(w::PollError::Timeout) => sleep(PAUSE),
+            result => return result.map(|_| ()).context("waiting for the GPU"),
+        }
+    }
+}
 
 /// A small copy of GPU data on its way back to the CPU. Nothing here waits, so it is
 /// safe to use while an app is drawing.

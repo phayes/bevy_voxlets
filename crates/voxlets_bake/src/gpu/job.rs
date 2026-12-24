@@ -1,6 +1,7 @@
 //! Bakes in small steps, so an app can keep drawing.
 use super::*;
 use field::{GpuLevel, GpuVoxels, REPORT};
+use readback::PAUSE;
 use scene::Preparation;
 use std::{
     collections::VecDeque,
@@ -203,20 +204,19 @@ impl GpuBake {
         }
     }
 
-    /// Waits until the bake needs nothing more from the CPU, then returns the voxels. Use
-    /// this in tools, not in an app that is drawing, and never in a GPU callback. As with
+    /// Waits until the bake needs nothing more from the CPU, then returns the voxels. Call
+    /// this on a background thread if an app is drawing, and never in a GPU callback. As with
     /// [`GpuBake::advance`], the GPU may still be writing the last of them.
     pub fn finish(mut self) -> Result<GpuVoxels> {
         ensure!(!self.over, "this bake has already finished or failed");
         loop {
             match self.step()? {
                 Step::Submitted | Step::Planned => {}
-                Step::Waiting => {
-                    self.baker.0.device.poll(w::PollType::Wait {
-                        submission_index: self.running.front().cloned(),
-                        timeout: None,
-                    })?;
-                }
+                Step::Waiting => match self.running.front() {
+                    Some(submission) => wait_for(&self.baker.0.device, submission)?,
+                    // Another thread is about to pass on a result, or prepares the same model.
+                    None => std::thread::sleep(PAUSE),
+                },
                 Step::Done => return Ok(self.result()),
             }
         }
