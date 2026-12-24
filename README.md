@@ -8,9 +8,10 @@
 LODlets is a hybrid level of detail (LOD) system that combines the best of both meshlets and voxlets.  
 
  - Close up, all geometry is rendered using full meshes 
- - At middle differences, solid objects are rendered using meshlets, and sparse objects are rendered using voxlets (hierarchical voxels trees)
+ - At middle distances, it splits:
+    - solid objects are rendered using meshlets
+    - sparse objects are rendered using voxlets (hierarchical voxels trees)
  - At very far distances, voxlets are baked back into meshlets at runtime.
-
 
  --- snip: old readme ----
 
