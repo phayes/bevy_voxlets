@@ -62,7 +62,7 @@ pub(super) struct Layer {
 }
 
 impl Layer {
-    fn new(device: &w::Device, size: UVec2, scissor: [u32; 4]) -> Self {
+    fn new(device: &w::Device, format: w::TextureFormat, size: UVec2, scissor: [u32; 4]) -> Self {
         let texture = device.create_texture(&w::TextureDescriptor {
             label: Some("Voxlets model shadow layer"),
             size: w::Extent3d {
@@ -73,7 +73,7 @@ impl Layer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: w::TextureDimension::D2,
-            format: w::TextureFormat::Depth32Float,
+            format,
             usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -128,9 +128,12 @@ impl Shadows {
     /// Keep `views`, `eyes` and `ids` in the same order, camera first. Supply one viewport
     /// per shadow map, excluding the camera. Mismatched lengths can panic. Pass other
     /// cameras' cached bytes in `used`. The camera's own entry is always `None`.
+    ///
+    /// `format` must be the depth format of the pipelines that draw the shadows. Keep it the
+    /// same across calls.
     pub fn update(
         &mut self,
-        device: &w::Device,
+        (device, format): (&w::Device, w::TextureFormat),
         (views, eyes, ids): (&[View], &[Eye], &[ViewId]),
         viewports: impl Iterator<Item = UVec4>,
         objects: &[Object],
@@ -155,7 +158,8 @@ impl Shadows {
                 layer.unwrap_or_else(|| {
                     // Both dimensions of the scissor rectangle must be positive.
                     let [x, y, width, height] = scissor;
-                    Layer::new(device, size, [x, y, width.max(1), height.max(1)])
+                    let scissor = [x, y, width.max(1), height.max(1)];
+                    Layer::new(device, format, size, scissor)
                 })
             });
             if layer.is_some() {

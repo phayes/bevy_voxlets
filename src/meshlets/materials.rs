@@ -17,7 +17,7 @@ use voxlets_model::Material as Surface;
 use wgpu as w;
 
 mod looks;
-pub(super) use looks::{Looks, MESH_FLAGS, Pass, Status, install_render};
+pub(super) use looks::{Looks, Status, install_render};
 
 type Id = AssetId<VoxletModelAsset>;
 

@@ -235,7 +235,7 @@ fn field(level: Level) -> Field {
         masks,
     }
 }
-/// Follow `render::walk` and count, in order, total steps, empty blocks,
+/// Follow `voxels::walk` and count, in order, total steps, empty blocks,
 /// empty octants, empty cells and occupied cells.
 fn walk(f: &Field, o: Vec3, d: Vec3, lo: Vec3, hi: Vec3) -> [u64; 5] {
     let g = f.level.grid();

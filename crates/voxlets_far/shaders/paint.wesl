@@ -71,7 +71,7 @@ fn get_hit(p:u32,i:u32)->Crossing{
     return 0.;
 }
 // Pass a unit direction. A ray along a shared face belongs only to the cell
-// on the positive side, matching render::walk.
+// on the positive side, matching voxels::walk.
 fn slab(o:vec3f,d:vec3f,extent:vec3f)->vec2f {
     let parallel=abs(d)<vec3f(1e-8);
     if any(parallel&((o<vec3f())|(o>=extent))) {return vec2f(1.,0.);}

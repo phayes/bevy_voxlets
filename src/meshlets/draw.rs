@@ -2,7 +2,6 @@
 use super::{
     gpu::{Formats, Growing, PREVIOUS, READ, VIEW, WRITE, buffer_entry, check, range, whole},
     hidden,
-    materials::{MESH_FLAGS, Pass},
     model::{Batch, DrawModel, MATERIAL, NEW_DEPTH, PAINTED, SKIP_HIDDEN, TWO_SIDED},
     plan::{Item, Lengths, Pair, Plan},
     voxels,
@@ -358,10 +357,21 @@ impl Lists {
     }
 }
 
+/// How to draw one mesh in one kind of view.
+#[derive(Clone)]
+pub(super) struct Pass {
+    /// Without and with fading.
+    pub pipelines: [w::RenderPipeline; 2],
+    /// Whether triangles that face away are drawn too.
+    pub two_sided: bool,
+}
+
 /// A mesh's Bevy material, ready to draw.
 pub(super) struct Material {
     /// The material's slot in its bind group.
     pub slot: u32,
+    /// Flags for each of the mesh's rows in Bevy's table of drawn objects.
+    pub mesh_flags: u32,
     pub group: w::BindGroup,
     pub camera: Pass,
     /// `None` if the material casts no shadows.
@@ -501,7 +511,7 @@ impl Frame {
                 rows.push(Batch {
                     flags,
                     material: material.map_or(0, |m| m.slot),
-                    mesh_flags: MESH_FLAGS,
+                    mesh_flags: material.map_or(0, |m| m.mesh_flags),
                     first_item: own.items.start,
                     first_placed,
                     most_placed,

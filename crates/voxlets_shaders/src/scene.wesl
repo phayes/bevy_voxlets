@@ -11,7 +11,7 @@ const PAINTED_VOXELS:u32=2u;
 fn part_seed(seed:u32,part:u32)->u32 { return seed^(part*0x9e3779b9u); }
 // Use a different multiplier so equal part and placement indices don't cancel out.
 fn placement_seed(seed:u32,placement:u32)->u32 { return seed^(placement*0x85ebca6bu); }
-// Match the far mesh's pixel pattern in `owns`. Must agree with `ProxyHandoff::seed`.
+// Match the far mesh's pixel pattern in `owns`. Must agree with `far_seed` in `common.rs`.
 fn far_seed(seed:u32,tag:u32)->u32 {
     let high=(seed*0x9e3779b9u)>>16u;
     return (high<<16u)|(high^((tag>>1u)&32767u));

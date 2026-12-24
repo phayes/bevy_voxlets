@@ -368,7 +368,7 @@ struct Started {
 /// Pipelines, baker and voxel budget shared by model loading tasks and drawing.
 #[derive(Default)]
 struct Shared {
-    pipelines: OnceLock<Pipelines>,
+    pipelines: OnceLock<Arc<Pipelines>>,
     baker: OnceLock<Result<ModelBaker, String>>,
     /// Tracks voxel memory reservations across assets.
     memory: Memory,
@@ -583,7 +583,7 @@ impl Shared {
     ) -> anyhow::Result<Started> {
         let pipelines = self
             .pipelines
-            .get_or_init(|| Pipelines::new(device, FORMATS));
+            .get_or_init(|| Pipelines::new(device, FORMATS).into());
         let started = match source {
             Source::Gpu(model) => {
                 let memory = self.memory.count(model);
@@ -698,7 +698,7 @@ fn load(
     next.waiting = scene.objects.len() - scene.objects.iter().filter(ready).count();
 
     // Update far groups only after checking which members finished loading.
-    if models.shared.pipelines.get().is_some() {
+    if let Some(pipelines) = models.shared.pipelines.get() {
         let mut update = far::Update {
             settings: scene
                 .groups
@@ -731,7 +731,7 @@ fn load(
             }
         }
         let gpu = (device.wgpu_device(), &**queue);
-        let totals = models.groups.update(gpu, &models.shared, update);
+        let totals = models.groups.update(gpu, pipelines, update);
         next.far_ready = totals.ready;
         next.far_waiting = totals.waiting;
         next.far_failed = totals.failed;
@@ -1117,9 +1117,10 @@ fn draw_models(
             let viewports = lights.iter().map(|(_, view, _)| view.viewport);
             let casters: Vec<_> = casters.collect();
             let views = (&all[..], &eyes[..], &ids[..]);
+            let gpu = (device, pipelines.formats.depth);
             uploads
                 .shadows
-                .update(device, views, viewports, &casters, stored)
+                .update(gpu, views, viewports, &casters, stored)
         };
         let drawn = |view: usize| !layers[view].as_ref().is_some_and(|l| l.ready);
 

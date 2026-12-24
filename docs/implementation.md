@@ -486,11 +486,11 @@ fields fail to load. For a pine use `--edges 0.05,0.1,0.2` with either recipe.
    copy before deferred lighting.
 
 The Bevy deferred path writes one surface per pixel with `Msaa::Off`.
-A forward MSAA host can import `render::packet` from the same WESL source.
+A forward MSAA host can import `voxel_view::packet` from the same WESL source.
 It walks the centre ray once with four stratified optical thresholds.
 Pass the farthest reverse-Z limit, then depth-test each lane separately.
-Use `render::sample_normal` with the winning lane, seed and encoding flags
-to stratify SGGX directions. `render::trace` is the scalar equivalent.
+Use `voxels::sample_normal` with the winning lane, seed and encoding flags
+to stratify SGGX directions. `voxel_view::trace` is the scalar equivalent.
 `tiles::insert_rect` and `tiles::candidate` share the buffer layout in
 `voxlets_core::tiles`. A host clears the [header prefix](scene-traversal.md#tile-storage-per-view)
 before binning, reads the lists in a separate pass and falls back to direct draws when `bins[0]`

@@ -1,7 +1,8 @@
 // What our own shaders for meshlets and far meshes know about the view and its objects.
-import package::bevy::{Previous, View};
+// Don't use this together with Bevy's materials, which bind other things in group 2.
 import package::drawing::Object;
 import package::fade::volume_pixel;
+import package::view::{Previous, View};
 
 @group(0) @binding(3) var<storage, read> objects: array<Object>;
 @group(2) @binding(0) var<uniform> view: View;

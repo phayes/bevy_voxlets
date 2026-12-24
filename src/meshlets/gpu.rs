@@ -4,9 +4,9 @@ use pollster::block_on;
 use std::num::NonZeroU64;
 use wgpu::{self as w, BufferUsages as U};
 
-/// Bytes to bind of a view's data for this frame and the last. Shaders read `View` and
-/// `Previous` in `bevy.wesl` from them.
+/// Bytes to bind for a view in this frame. They must start with `View` from `view.wesl`.
 pub(super) const VIEW: u64 = 512;
+/// Bytes to bind for the camera in the last frame, laid out as `Previous` in `view.wesl`.
 pub(super) const PREVIOUS: u64 = 192;
 
 pub(super) const READ: w::BufferBindingType = w::BufferBindingType::Storage { read_only: true };

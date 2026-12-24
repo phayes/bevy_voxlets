@@ -5,7 +5,7 @@
 use super::{FADING, FadingMaterials, MaterialSet, Own, Picture, VERTEX, title};
 use crate::meshlets::{
     Models, Scene, State,
-    draw::{self, Pipelines},
+    draw::{self, Pass, Pipelines},
     model::{DrawMesh, DrawModel, sampler},
 };
 use anyhow::{Result, anyhow, ensure};
@@ -48,7 +48,7 @@ use wgpu as w;
 /// Flags that Bevy's shaders read for every drawn object: it receives shadows, and its front
 /// faces need no correction because the vertex shader already handles mirrored placements.
 /// The low half says that Bevy doesn't choose its level of detail.
-pub(crate) const MESH_FLAGS: u32 = 1 << 29 | 1 << 31 | 0xffff;
+const MESH_FLAGS: u32 = 1 << 29 | 1 << 31 | 0xffff;
 
 /// Bevy's settings for cameras and for directional shadow maps. Models only appear in cameras
 /// with all four kinds of prepass and without MSAA, so one kind of pipeline is enough.
@@ -59,15 +59,6 @@ const CAMERA: MeshPipelineKey = MeshPipelineKey::DEPTH_PREPASS
 const SHADOW: MeshPipelineKey = MeshPipelineKey::DEPTH_PREPASS
     .union(MeshPipelineKey::VIEW_PROJECTION_ORTHOGRAPHIC)
     .union(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO);
-
-/// How to draw one mesh in one kind of view.
-#[derive(Clone)]
-pub(crate) struct Pass {
-    /// Without and with fading.
-    pub pipelines: [w::RenderPipeline; 2],
-    /// Whether triangles that face away are drawn too.
-    pub two_sided: bool,
-}
 
 /// Everything needed to draw one mesh with its Bevy material.
 #[derive(Clone)]
@@ -117,6 +108,7 @@ impl Looks {
             let group = groups.get(&look.kind)?.get(look.binding.group)?;
             Some(draw::Material {
                 slot: *look.binding.slot,
+                mesh_flags: MESH_FLAGS,
                 group: (**group.bind_group()?).clone(),
                 camera: look.camera.clone(),
                 shadow: look.shadow.clone(),

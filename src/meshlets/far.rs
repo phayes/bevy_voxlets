@@ -1,7 +1,8 @@
 //! Groups nearby models so their distant voxels can share one far mesh.
 use super::{
-    Shared, ViewQuality,
+    ViewQuality,
     atlas::{Atlas, Mesh, Stored, TRIANGLES},
+    draw::Pipelines,
     gpu::{self, GpuError, guarded},
     ids::GroupId,
     model::DrawModel,
@@ -398,15 +399,15 @@ impl Groups {
     pub fn update(
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
-        shared: &Arc<Shared>,
+        pipelines: &Arc<Pipelines>,
         update: Update,
     ) -> Totals {
         let most_bytes = update.most_bytes;
         self.follow(update);
-        self.collect((device, queue), shared);
+        self.collect((device, queue), pipelines);
         self.advance((device, queue));
         self.shrink(most_bytes);
-        self.start((device, queue), shared, most_bytes);
+        self.start((device, queue), pipelines, most_bytes);
         if self.groups.values().all(|g| g.ready.is_none()) {
             self.atlas.clear();
         }
@@ -548,10 +549,7 @@ impl Groups {
     }
 
     /// Collect completed builds and add meshes that still match their groups to the atlas.
-    fn collect(&mut self, (device, queue): (&w::Device, &w::Queue), shared: &Shared) {
-        let Some(pipelines) = shared.pipelines.get() else {
-            return;
-        };
+    fn collect(&mut self, (device, queue): (&w::Device, &w::Queue), pipelines: &Pipelines) {
         let finished = |b: &mut Building| b.thread.is_finished();
         let finished: Vec<_> = self.building.extract_if(.., finished).collect();
         for build in finished {
@@ -630,7 +628,7 @@ impl Groups {
     fn start(
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
-        shared: &Arc<Shared>,
+        pipelines: &Arc<Pipelines>,
         most_bytes: u64,
     ) {
         let threads = self.building.len();
@@ -670,7 +668,7 @@ impl Groups {
             self.trim();
             return;
         };
-        self.prepare_tools(device, shared);
+        self.prepare_tools(device, pipelines);
         let group = self.groups.get_mut(&id).unwrap();
         if self.broken {
             group.failed = Some(group.recipe.clone());
@@ -702,14 +700,14 @@ impl Groups {
     }
 
     /// Start background shader compilation or check whether it has finished.
-    fn prepare_tools(&mut self, device: &w::Device, shared: &Arc<Shared>) {
+    fn prepare_tools(&mut self, device: &w::Device, pipelines: &Arc<Pipelines>) {
         if self.tools.is_some() || self.broken {
             return;
         }
         let start = || {
-            let (device, shared) = (device.clone(), shared.clone());
+            let (device, pipelines) = (device.clone(), pipelines.clone());
             let thread = std::thread::Builder::new().name("Voxlets far shaders".into());
-            thread.spawn(move || guarded(&device, || Tools::new(&device, &shared)))
+            thread.spawn(move || guarded(&device, || Tools::new(&device, &pipelines)))
         };
         let tools = match self.starting.take().map_or_else(start, Ok) {
             Ok(thread) if !thread.is_finished() => {
@@ -999,8 +997,7 @@ fn grid(pitch: f32, low: Vec3, high: Vec3) -> Result<(Vec3, UVec3)> {
 
 impl Tools {
     /// Compile the drawing shaders during setup so errors surface before baking starts.
-    fn new(device: &w::Device, shared: &Shared) -> Result<Self> {
-        let pipelines = shared.pipelines.get().context("no shaders to draw with")?;
+    fn new(device: &w::Device, pipelines: &Pipelines) -> Result<Self> {
         pipelines.warm_far(device);
         let target = Target {
             color: w::TextureFormat::Rgba8Unorm,
