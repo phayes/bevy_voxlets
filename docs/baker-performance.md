@@ -212,6 +212,53 @@ moving some of the work to the CPU.
 in alternating order. Each process baked one tree five times, and the first bake was not
 counted.
 
+## Experiment: Pecania's box trees
+
+**Not adopted. With Pecania's box trees, listing the triangles near each voxel took 42%
+less time, but building the trees took much longer than that saved.** The files were
+byte-identical.
+
+A box tree finds everything that overlaps a box. It can't trace rays, so it would be an
+extra tree. The baker still needs its own for finding which voxels to fill, and for rays,
+even with ray tracing hardware. The experiment used box trees only to list the triangles
+near each voxel of the Scots pine. The linden's 262,650 triangles are more than the 65,536
+that a box tree can hold.
+
+These are GPU times in milliseconds on an M1 Max for the whole pine, which bakes in 10
+parts. Each part builds a tree of the same 50,160 triangles.
+
+| Work | Baker's own trees | With box trees |
+| --- | ---: | ---: |
+| Build the baker's own trees | about 11 | about 11 |
+| Build the box trees | | 97–110 |
+| List the triangles near each voxel | 33.3 | 19.4 |
+| Whole bake, with ray queries | 1,060 | 1,180 |
+| Whole bake, without | 1,590 | 1,680 |
+
+The whole bake is measured on the CPU's clock and includes the meshlets. Pecania builds a
+box tree in one workgroup, including the sort. The baker's own trees are built by many
+workgroups at once.
+
+**Faster building wouldn't change much.** Listing triangles is about 3% of the pine's bake
+or less, so saving 14 of 33 ms would make it about 1% faster. For the linden, building
+trees and listing triangles take about 10 ms of 2.4 s.
+
+Some ideas came up and were not tried:
+
+- **Share one tree between the pine's parts**, which all use the same mesh. The baker's own
+  trees would take up to 10 ms less. A single box tree would take about 10 ms to build and
+  save 14 ms of searching, so it would come out slightly ahead.
+- **Use the baker's own sort for the box tree.** Only joining the sorted boxes needs a single
+  workgroup.
+- **Give the baker's trees four branches at each level** instead of two. That might keep some
+  of the faster search without an extra tree.
+
+**Conditions.** Metal on macOS, 23 December 2026, with voxels of 5, 10 and 20 cm. The
+times for listing and for whole bakes are medians of three rounds that alternated between
+the two versions, each from the second bake in a process. The step that finds
+which voxels to fill was not switched. It takes 12–15 ms for the pine. **Nothing was
+measured on the RTX 3050.**
+
 ## Why these choices
 
 Temporary pass timestamps and host timers separated the bottlenecks.
