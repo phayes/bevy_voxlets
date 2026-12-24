@@ -3,7 +3,8 @@
 // stands for many small leaves with gaps between them.
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
 import package::meshlets::{Output, batch, objects, previous, relinquished, source, view, visible};
-import package::surface::{gbuffer, screen};
+import package::drawing::PAINTED;
+import package::surface::{FAR_PAINT, gbuffer, painted, screen};
 
 // How many times its own area each meshlet stands for.
 @group(1) @binding(0) var<storage, read> areas: array<f32>;
@@ -137,6 +138,7 @@ fn far(in: Corner) -> Output {
 
     let n = seen_normal(in.facing, in.facing_across, eye, vec2f(unit(mix(random)), unit(mix(~random))));
     let motion = screen(view.stable * vec4f(in.world, 1.)) - screen(previous.stable * vec4f(in.before, 1.));
-    let color = in.color.xyz / max(in.color.w, 1e-5);
-    return Output(gbuffer(max(color, vec3f()), n, batch.surface), 1u, vec4f(n * 0.5 + 0.5, 1.), motion);
+    var color = max(in.color.xyz / max(in.color.w, 1e-5), vec3f());
+    if (batch.flags & PAINTED) != 0u { color = painted(color, FAR_PAINT); }
+    return Output(gbuffer(color, n, batch.surface), 1u, vec4f(n * 0.5 + 0.5, 1.), motion);
 }

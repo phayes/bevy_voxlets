@@ -1,0 +1,139 @@
+//! A tree made by a compute shader, which never leaves the GPU.
+use super::sample::LEAF;
+use anyhow::{Result, ensure};
+use bevy::prelude::*;
+use bevy_voxlets::models::{
+    GeneratedMesh, GeneratedModel, GeneratedPlacement, Material, ModelConfig, Region, TagPolicy,
+    TriangleCount, TriangleMaterial, Use, Vertex, VoxletSettings,
+};
+use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
+
+/// The most triangles that fit in the buffers. The tree has fewer.
+const MOST: u32 = 16_384;
+
+/// The same settings that a `.bake.yaml` file would hold.
+pub fn config() -> ModelConfig {
+    let wood = TagPolicy {
+        uses: Some(Use::Meshlets),
+        ..default()
+    };
+    let leaves = TagPolicy {
+        uses: Some(Use::Both),
+        ..default()
+    };
+    ModelConfig {
+        voxlets: VoxletSettings {
+            edges: vec![0.025, 0.05, 0.1, 0.2],
+            ..default()
+        },
+        tags: [("Wood".into(), wood), ("Leaf".into(), leaves)].into(),
+        ..default()
+    }
+}
+
+/// Runs the shader and describes what it writes. This doesn't wait for the GPU.
+pub fn tree(device: &w::Device, queue: &w::Queue) -> Result<GeneratedModel> {
+    let buffer = |label, size| {
+        device.create_buffer(&w::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: U::STORAGE,
+            mapped_at_creation: false,
+        })
+    };
+    let vertices = buffer(
+        "tree vertices",
+        3 * u64::from(MOST) * size_of::<Vertex>() as u64,
+    );
+    let materials = buffer("tree materials", 4 * u64::from(MOST));
+    let count = buffer("tree triangle count", 4);
+
+    let module = device.create_shader_module(w::include_wgsl!("grow.wgsl"));
+    let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+        label: Some("grow a tree"),
+        layout: None,
+        module: &module,
+        entry_point: Some("grow"),
+        compilation_options: default(),
+        cache: None,
+    });
+    let entries = [&vertices, &materials, &count].into_iter().enumerate();
+    let entries: Vec<_> = entries
+        .map(|(i, buffer)| w::BindGroupEntry {
+            binding: i as u32,
+            resource: buffer.as_entire_binding(),
+        })
+        .collect();
+    let bindings = device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("grow a tree"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &entries,
+    });
+    let mut encoder = device.create_command_encoder(&default());
+    let mut pass = encoder.begin_compute_pass(&default());
+    pass.set_pipeline(&pipeline);
+    pass.set_bind_group(0, &bindings, &[]);
+    pass.dispatch_workgroups(1, 1, 1);
+    drop(pass);
+    let submitted = queue.submit([encoder.finish()]);
+    ensure!(submitted.is_some(), "the GPU refused to grow the tree");
+
+    // Textures can come from the GPU as well. This one is small and simple.
+    let leaf = device.create_texture_with_data(
+        queue,
+        &w::TextureDescriptor {
+            label: Some("leaf"),
+            size: w::Extent3d {
+                width: LEAF,
+                height: LEAF,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8UnormSrgb,
+            usage: w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        },
+        default(),
+        super::sample::leaf().as_flattened(),
+    );
+
+    Ok(GeneratedModel {
+        // The shader's material numbers refer to these.
+        materials: vec![
+            Material {
+                tag: Some("Wood".into()),
+                color: Vec4::new(0.16, 0.1, 0.06, 1.),
+                ..default()
+            },
+            Material {
+                tag: Some("Leaf".into()),
+                color_texture: Some(0),
+                cutoff: Some(0.5),
+                double_sided: true,
+                ..default()
+            },
+        ],
+        textures: vec![leaf.create_view(&default())],
+        meshes: vec![GeneratedMesh {
+            name: Some("Tree".into()),
+            vertices: vertices.into(),
+            vertex_count: 3 * MOST,
+            indices: None,
+            triangles: TriangleCount::OnGpu {
+                count: Region::from(count),
+                corners: false,
+                capacity: MOST,
+            },
+            material: TriangleMaterial::PerTriangle(materials.into()),
+        }],
+        placements: vec![GeneratedPlacement {
+            mesh: 0,
+            transform: Mat4::IDENTITY,
+            name: None,
+            tag: None,
+        }],
+    })
+}

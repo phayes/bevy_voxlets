@@ -1,4 +1,4 @@
-//! Writes small `.glb` files for tests.
+//! Writes small `.glb` files for tests and examples.
 use serde_json::{Value, json};
 
 /// Data for one file. Add buffers, then finish with the scene description.

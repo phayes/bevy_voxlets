@@ -84,7 +84,7 @@ struct ObjectRow {
 }
 
 /// A camera or shadow map. Matches `Eye` in `share.wesl`, with space at the end to fill a
-/// uniform row. [`Frame::new`] fills in the last four numbers.
+/// uniform row. [`Frame::new`] fills in the choices, `first` and `count`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub(super) struct Eye {
@@ -100,9 +100,12 @@ pub(super) struct Eye {
     old_choices: u32,
     first: u32,
     count: u32,
-    pad: [u32; 30],
+    paint: u32,
+    pad: [u32; 29],
 }
 const _: () = assert!(size_of::<Eye>() as u64 == STRIDE);
+/// Matches the one in `scene.wesl`.
+const PAINTED_VOXELS: u32 = 2;
 
 impl Eye {
     /// `clip_from_world` leaves out the jitter of temporal effects. `sampling` is the pattern
@@ -133,6 +136,11 @@ impl Eye {
 
     pub fn phase(&self) -> u32 {
         self.phase
+    }
+
+    /// Shows voxels in a colour that tells them apart from meshlets.
+    pub fn paint(&mut self) {
+        self.paint = PAINTED_VOXELS;
     }
 
     /// Pixels per unit where a box in the world is nearest to the view.

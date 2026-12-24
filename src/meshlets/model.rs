@@ -22,6 +22,8 @@ const NORMAL_MAP: u32 = 4;
 pub(super) const SKIP_HIDDEN: u32 = 8;
 /// The camera's depth already shows this frame when the batch starts.
 pub(super) const NEW_DEPTH: u32 = 16;
+/// Shows what draws each surface instead of its own colour.
+pub(super) const PAINTED: u32 = 32;
 /// Two words of Bevy's G-buffer that are the same for every surface: no glow, then
 /// reflectance, metal, occlusion and coat.
 pub(super) const SURFACE: [u32; 2] = [0, 0x00ff004d];

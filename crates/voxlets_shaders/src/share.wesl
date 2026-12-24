@@ -78,6 +78,8 @@ struct Eye {
     // The rows to work through, in `objects` for `decide` and in `sights` for `fill`.
     first: u32,
     count: u32,
+    // PAINTED_VOXELS or zero.
+    paint: u32,
 }
 
 // An object in a view.
@@ -225,7 +227,7 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         items[item] = Instance(
             object.world, object.inverse, object.previous,
             select(0u, anchor(m, finest.lower), eye.anchored != 0u), bounds.nearest, bounds.rect,
-            level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL),
+            level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL) | eye.paint,
             seed, eye.phase, eye.surface,
         );
         let list = p * object.levels + k;

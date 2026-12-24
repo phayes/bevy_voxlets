@@ -179,7 +179,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -190,7 +190,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1069,7 +1069,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-time",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3085,17 +3085,7 @@ dependencies = [
 [[package]]
 name = "nibe_gpu"
 version = "0.2.0"
-source = "git+https://github.com/phayes/nibe?rev=c015cdd783b728859e7e312d8cb8f7d95479f639#c015cdd783b728859e7e312d8cb8f7d95479f639"
-dependencies = [
- "wesl",
- "wesl-core",
- "workgroup",
-]
-
-[[package]]
-name = "nibe_gpu"
-version = "0.2.0"
-source = "git+https://github.com/phayes/nibe?rev=ee8b009a3aef71d2daeff83cfe504c0b38adf30f#ee8b009a3aef71d2daeff83cfe504c0b38adf30f"
+source = "git+https://github.com/phayes/nibe?rev=802c7739b13ce2f43057d4ffd3e6c5177d372cbf#802c7739b13ce2f43057d4ffd3e6c5177d372cbf"
 dependencies = [
  "wesl",
  "wesl-core",
@@ -3580,9 +3570,9 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 [[package]]
 name = "pecania"
 version = "0.1.0"
-source = "git+https://github.com/phayes/pecania?rev=4fda23b5bd8bac73e0fd02779dd3c901b7688303#4fda23b5bd8bac73e0fd02779dd3c901b7688303"
+source = "git+https://github.com/phayes/pecania?rev=afecd252d4b228079819d66e15af09cd1c86f44d#afecd252d4b228079819d66e15af09cd1c86f44d"
 dependencies = [
- "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=ee8b009a3aef71d2daeff83cfe504c0b38adf30f)",
+ "nibe_gpu",
  "wesl",
  "wesl-core",
  "workgroup",
@@ -3961,7 +3951,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4585,7 +4575,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "half",
- "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=c015cdd783b728859e7e312d8cb8f7d95479f639)",
+ "nibe_gpu",
  "rayon",
  "twox-hash",
  "voxlets_core",
@@ -4611,7 +4601,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "half",
- "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=c015cdd783b728859e7e312d8cb8f7d95479f639)",
+ "nibe_gpu",
  "pecania",
  "voxlets_core",
  "wesl",
@@ -4623,7 +4613,7 @@ dependencies = [
 name = "voxlets_shaders"
 version = "0.1.0"
 dependencies = [
- "nibe_gpu 0.2.0 (git+https://github.com/phayes/nibe?rev=c015cdd783b728859e7e312d8cb8f7d95479f639)",
+ "nibe_gpu",
  "wesl",
  "workgroup",
 ]
@@ -5080,15 +5070,6 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets",
 ]

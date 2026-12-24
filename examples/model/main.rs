@@ -1,14 +1,23 @@
-//! Draws a combined model from a `.voxmodel` file.
+//! Draws combined models, which are triangles nearby and voxels further away.
 //!
-//! Make one with `voxlets bake tree.glb`, then run:
+//! Without a file, this makes a small tagged model of a bush and a rock and bakes it. With
+//! `--grow`, a compute shader makes a tree instead, which is baked and drawn without ever
+//! leaving the GPU.
 //!
 //! ```sh
-//! cargo run --release --example model --features models -- tree.voxmodel
+//! cargo run --release --features models --example model
+//! cargo run --release --features models --example model -- --grow
+//! cargo run --release --features models --example model -- tree.voxmodel
 //! ```
-#[path = "common/measure.rs"]
+//!
+//! Make a `.voxmodel` file with `voxlets bake tree.glb`.
+#[path = "../common/measure.rs"]
 pub mod measure;
 
-use anyhow::{Result, ensure};
+mod grow;
+mod sample;
+
+use anyhow::{Context, Result, bail, ensure};
 use bevy::{
     anti_alias::taa::TemporalAntiAliasing,
     app::PluginsState,
@@ -25,22 +34,34 @@ use bevy::{
     winit::WinitPlugin,
 };
 use bevy_voxlets::{
-    SkipHiddenMeshlets, VoxletFarGroup, VoxletFarMember, VoxletHandoffMode, VoxletModel,
-    VoxletModelAsset, VoxletModelSettings, VoxletModelStats, VoxletsPlugin, models::ModelFile,
+    ShowRepresentations, SkipHiddenMeshlets, VoxletFarGroup, VoxletFarMember, VoxletHandoffMode,
+    VoxletModel, VoxletModelAsset, VoxletModelSettings, VoxletModelStats, VoxletsPlugin,
+    models::{Model, ModelBaker, ModelConfig, ModelFile, ModelLayout, ModelPlan},
 };
 use clap::Parser;
 use std::{
     path::{Path, PathBuf},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
 
-#[derive(Parser)]
+#[derive(Parser, Resource, Clone)]
 struct Args {
-    /// A `.voxmodel` file.
-    model: PathBuf,
+    /// A `.voxmodel` file. Without one, this makes a small model of its own.
+    model: Option<PathBuf>,
+    /// Make a tree on the GPU, then bake and draw it without copying it to the CPU.
+    #[arg(long, conflicts_with = "model")]
+    grow: bool,
+    /// Save the small model to this directory as bush.glb, with its settings, and stop. Then
+    /// try `voxlets bake` on it.
+    #[arg(long, value_name = "DIRECTORY", conflicts_with_all = ["model", "grow"])]
+    save: Option<PathBuf>,
+    /// Show meshlets in orange, voxels in blue and far meshes in pink.
+    #[arg(long)]
+    show: bool,
     /// Copies to place along each side of a square.
     #[arg(long, default_value_t = 1)]
     copies: u32,
@@ -73,6 +94,14 @@ struct Args {
 struct Bounds(Vec3, Vec3);
 
 impl Bounds {
+    fn new(layout: &ModelLayout) -> Self {
+        let start = Bounds(Vec3::INFINITY, Vec3::NEG_INFINITY);
+        (0..layout.parts.len()).fold(start, |all, part| {
+            let (low, high) = layout.part_bounds(part);
+            Bounds(all.0.min(low), all.1.max(high))
+        })
+    }
+
     /// Looks at the model from this many heights away.
     fn view(self, distance: f32) -> Transform {
         let size = self.1 - self.0;
@@ -85,38 +114,116 @@ impl Bounds {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let bytes = std::fs::read(&args.model)?;
-    let file = ModelFile::from_bytes(&bytes)?;
-    let start = Bounds(Vec3::INFINITY, Vec3::NEG_INFINITY);
-    let parts = 0..file.layout().parts.len();
-    let bounds = parts.fold(start, |all, part| {
-        let (low, high) = file.layout().part_bounds(part);
-        Bounds(all.0.min(low), all.1.max(high))
-    });
+    if let Some(dir) = &args.save {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("bush.glb"), sample::file())?;
+        std::fs::write(dir.join("bush.bake.yaml"), sample::CONFIG)?;
+        println!("Saved {}", dir.join("bush.glb").display());
+        return Ok(());
+    }
 
     let mut app = App::new();
     app.insert_resource(DefaultOpaqueRendererMethod::deferred())
         .insert_resource(ClearColor(Color::srgb(0.76, 0.84, 0.91)))
-        .insert_resource(bounds);
+        .insert_resource(args.clone())
+        .add_systems(Startup, start)
+        .add_systems(Update, arrive.run_if(resource_exists::<Baking>));
     if let Some(dir) = &args.capture {
         // Make every far mesh, however many there are.
         app.insert_resource(VoxletModelSettings {
             far_bytes: u64::MAX,
             ..default()
         });
-        return capture(app, file, &args, dir);
+        return capture(app, &args, dir);
     }
-    app.add_plugins((DefaultPlugins, VoxletsPlugin));
-    spawn(app.world_mut(), file, &args);
-    app.add_systems(Update, zoom).run();
+    let exit = app
+        .add_plugins((DefaultPlugins, VoxletsPlugin))
+        .add_systems(Update, controls.run_if(resource_exists::<Bounds>))
+        .run();
+    ensure!(exit.is_success(), "the example stopped because of an error");
     Ok(())
 }
 
-fn spawn(world: &mut World, file: ModelFile, args: &Args) {
-    let bounds = *world.resource::<Bounds>();
-    let asset = world
-        .resource_mut::<Assets<VoxletModelAsset>>()
-        .add(VoxletModelAsset::from(file));
+/// A model that is being loaded or baked.
+#[derive(Resource)]
+struct Baking(Option<JoinHandle<Result<(VoxletModelAsset, Bounds)>>>);
+
+impl Drop for Baking {
+    /// Waits for the thread when the app closes, because it is still using the GPU.
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            _ = thread.join();
+        }
+    }
+}
+
+/// Loads or bakes the model on its own thread. Baking waits for the GPU many times, so doing it
+/// here would freeze the app.
+fn start(
+    mut commands: Commands,
+    args: Res<Args>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+) {
+    let (args, device, queue) = (args.clone(), device.clone(), queue.clone());
+    let thread = std::thread::spawn(move || make(&args, device.wgpu_device(), &queue));
+    commands.insert_resource(Baking(Some(thread)));
+}
+
+fn make(
+    args: &Args,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Result<(VoxletModelAsset, Bounds)> {
+    if let Some(path) = &args.model {
+        let bytes = Context::with_context(std::fs::read(path), || {
+            format!("reading {}", path.display())
+        })?;
+        let file = ModelFile::from_bytes(&bytes)?;
+        let bounds = Bounds::new(file.layout());
+        return Ok((file.into(), bounds));
+    }
+
+    let baker = ModelBaker::new(device, queue)?;
+    let start = Instant::now();
+    let (import, config) = if args.grow {
+        let tree = grow::tree(device, queue)?;
+        (baker.importer().start(tree)?, grow::config())
+    } else {
+        let model = Model::from_gltf(&sample::file(), None)?;
+        let config = ModelConfig::from_yaml(sample::CONFIG)?;
+        (baker.importer().upload(&model)?, config)
+    };
+    let source = import.finish()?;
+    let plan = ModelPlan::new(&source.scene, &config)?;
+    let model = baker.bake(&source, &plan, &config)?;
+    println!("Baked in {:.0} ms", 1e3 * start.elapsed().as_secs_f64());
+    let bounds = Bounds::new(&model.layout);
+    Ok((model.into(), bounds))
+}
+
+/// Draws the model once it is ready.
+fn arrive(world: &mut World) {
+    let mut baking = world.resource_mut::<Baking>();
+    let Some(thread) = baking.0.take_if(|thread| thread.is_finished()) else {
+        return;
+    };
+    world.remove_resource::<Baking>();
+    match thread.join().expect("baking panicked") {
+        Ok((model, bounds)) => {
+            world.insert_resource(bounds);
+            spawn(world, model, bounds);
+        }
+        Err(error) => {
+            error!("The model can't be drawn: {error:#}");
+            world.write_message(AppExit::error());
+        }
+    }
+}
+
+fn spawn(world: &mut World, model: VoxletModelAsset, bounds: Bounds) {
+    let args = &world.resource::<Args>().clone();
+    let asset = world.resource_mut::<Assets<VoxletModelAsset>>().add(model);
     let size = bounds.1 - bounds.0;
     let step = size.xz().max_element();
     let mode = match args.mode.as_str() {
@@ -175,6 +282,9 @@ fn spawn(world: &mut World, file: ModelFile, args: &Args) {
     if args.skip_hidden {
         camera.insert(SkipHiddenMeshlets);
     }
+    if args.show {
+        camera.insert(ShowRepresentations);
+    }
     camera.insert((
         Camera3d::default(),
         Hdr,
@@ -186,23 +296,60 @@ fn spawn(world: &mut World, file: ModelFile, args: &Args) {
         TemporalAntiAliasing::default(),
         bounds.view(1.5),
     ));
+
+    // Images don't need the help text.
+    if args.capture.is_none() {
+        world.spawn((
+            Text::new(
+                "W / S   Zoom     1   Meshlets     2   Voxels     3   Automatic\n\
+                 C   Show meshlets in orange, voxels in blue and far meshes in pink",
+            ),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(20),
+                top: px(16),
+                ..default()
+            },
+            TextColor(Color::BLACK),
+        ));
+    }
 }
 
-/// W and S move the camera closer and farther away.
-fn zoom(
+fn controls(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     bounds: Res<Bounds>,
-    mut camera: Single<&mut Transform, With<Camera3d>>,
+    camera: Single<(Entity, &mut Transform, Has<ShowRepresentations>), With<Camera3d>>,
+    mut models: Query<&mut VoxletModel>,
     mut distance: Local<Option<f32>>,
+    mut commands: Commands,
 ) {
-    let way = f32::from(keys.pressed(KeyCode::KeyS)) - f32::from(keys.pressed(KeyCode::KeyW));
+    use KeyCode::*;
+    let (camera, mut view, shows) = camera.into_inner();
+    let way = f32::from(keys.pressed(KeyS)) - f32::from(keys.pressed(KeyW));
     let distance = distance.get_or_insert(1.5);
     *distance = (*distance * (way * time.delta_secs()).exp()).clamp(0.01, 200.);
-    **camera = bounds.view(*distance);
+    *view = bounds.view(*distance);
+
+    if keys.just_pressed(KeyC) {
+        if shows {
+            commands.entity(camera).remove::<ShowRepresentations>();
+        } else {
+            commands.entity(camera).insert(ShowRepresentations);
+        }
+    }
+    for (key, mode) in [
+        (Digit1, VoxletHandoffMode::Mesh),
+        (Digit2, VoxletHandoffMode::Voxels),
+        (Digit3, VoxletHandoffMode::Auto),
+    ] {
+        if keys.just_pressed(key) {
+            models.iter_mut().for_each(|mut model| model.mode = mode);
+        }
+    }
 }
 
-fn capture(mut app: App, file: ModelFile, args: &Args, dir: &Path) -> Result<()> {
+fn capture(mut app: App, args: &Args, dir: &Path) -> Result<()> {
     let plugins = DefaultPlugins
         .set(RenderPlugin {
             synchronous_pipeline_compilation: true,
@@ -222,8 +369,20 @@ fn capture(mut app: App, file: ModelFile, args: &Args, dir: &Path) -> Result<()>
     app.finish();
     app.cleanup();
 
+    let start = Instant::now();
+    while !app.world().contains_resource::<Bounds>() {
+        app.update();
+        ensure!(app.should_exit().is_none(), "the model couldn't be made");
+        // The first bake can take minutes on some drivers, because it compiles the shaders.
+        if start.elapsed() > Duration::from_secs(300) {
+            // Don't wait for the thread, because it may never finish.
+            app.world_mut().resource_mut::<Baking>().0 = None;
+            bail!("making the model took too long");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
     // Draw to an image instead of a window.
-    spawn(app.world_mut(), file, args);
     let world = app.world_mut();
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let target = Image::new_target_texture(WIDTH, HEIGHT, format, None);
@@ -284,6 +443,7 @@ fn capture(mut app: App, file: ModelFile, args: &Args, dir: &Path) -> Result<()>
                 stats(&app)
             );
         }
+        ensure!(stats(&app).far_failed == 0, "a far mesh couldn't be made");
         if args.far.is_some() {
             println!("Waited {:.0} ms", 1e3 * start.elapsed().as_secs_f64());
         }

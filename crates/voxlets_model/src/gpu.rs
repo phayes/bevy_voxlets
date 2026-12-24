@@ -62,7 +62,7 @@ pub enum TriangleMaterial {
 pub struct GeneratedMesh {
     pub name: Option<String>,
     /// Vertices in the layout of [`Vertex`], 48 bytes each: position, texture position,
-    /// normal, then tangent. A zero normal gives the triangle a flat one.
+    /// normal, then tangent. A triangle whose three normals are zero looks flat.
     pub vertices: Region,
     /// How many vertices the buffer holds. Some may be unused.
     pub vertex_count: u32,

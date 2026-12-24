@@ -41,3 +41,4 @@ pub use gpu::{
 pub use layout::{ModelLayout, ModelLod, ModelMesh};
 pub use model::{Image, Material, Model, Placement, Scene, Surface};
 pub use plan::{ModelPlan, Part, TagOrigin, divide};
+pub use voxlets_bake::{Fit, Vertex, Wrap};

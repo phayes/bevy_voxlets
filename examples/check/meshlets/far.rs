@@ -1,6 +1,6 @@
 //! Checks the meshes that replace the voxels of whole groups of models.
 use super::*;
-use bevy_voxlets::{VoxletFarGroup, VoxletFarMember};
+use bevy_voxlets::{ShowRepresentations, VoxletFarGroup, VoxletFarMember};
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
 /// The width of a far mesh's cells.
@@ -145,6 +145,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     parallel(check, baker)?;
     simpler(check, baker)?;
     crowd(check, baker)?;
+    shown(check, baker)?;
     set(check, VoxletSampling::Temporal);
     temporal(check, baker)?;
     check.app.insert_resource(settings);
@@ -1117,6 +1118,72 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let stats = check.stats();
     ensure!(stats.far_bytes == 0, "{stats:?}");
     println!("Far meshes share their memory without disturbing each other.");
+    Ok(())
+}
+
+/// Showing what draws each part gives it the right colour and changes nothing else.
+fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    let settings = format!("{EDGES}\ndefaults: {{ use: both }}");
+    let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
+    let shot = shots().remove(2);
+    check.look(&shot);
+    let id = check.app.world_mut().spawn(VoxletFarGroup {
+        switch: f32::INFINITY,
+        ..VoxletFarGroup::new(PITCH)
+    });
+    let id = id.id();
+
+    // Each colour relative to its brightest channel, as stored.
+    let cases = [
+        ("meshlets", VoxletHandoffMode::Mesh, None, [1., 0.61, 0.18]),
+        ("voxels", VoxletHandoffMode::Voxels, None, [0.22, 0.57, 1.]),
+        (
+            "far mesh",
+            VoxletHandoffMode::Voxels,
+            Some(id),
+            [1., 0.41, 0.79],
+        ),
+    ];
+    // Pixels that go missing can be rare, so look at the voxels with many patterns.
+    let voxels = (0..32).map(|seed| (cases[1], seed));
+    let all = cases.iter().map(|&case| (case, SEEDS[0])).chain(voxels);
+    for ((name, mode, group, color), seed) in all {
+        let models = spawn(check, &asset, &[Transform::IDENTITY], &[seed], group);
+        let mut model = check.app.world_mut().get_mut::<VoxletModel>(models[0]);
+        model.as_mut().unwrap().mode = mode;
+        settle(check)?;
+        let plain = view(check, &shot)?;
+        let (world, camera) = (check.app.world_mut(), check.camera);
+        world.entity_mut(camera).insert(ShowRepresentations);
+        let painted = view(check, &shot)?;
+        let world = check.app.world_mut();
+        world.entity_mut(camera).remove::<ShowRepresentations>();
+        let after = view(check, &shot)?;
+        ensure!(after == plain, "{name}: the colours stayed");
+
+        let mut covered = 0;
+        for (i, (a, b)) in plain.iter().zip(&painted).enumerate() {
+            // Words 6 to 8 hold the colour, next to the roughness in the last byte.
+            ensure!(
+                a[..6] == b[..6] && a[9..] == b[9..] && a[8] >> 24 == b[8] >> 24,
+                "{name}: more than the colour of pixel {i} changed"
+            );
+            if b[0] == 0 {
+                continue;
+            }
+            covered += 1;
+            let [r, g, b, _] = b[8].to_le_bytes().map(f32::from);
+            let own = Vec3::new(r, g, b) / r.max(g).max(b);
+            ensure!(
+                own.distance(Vec3::from_array(color)) < 0.03,
+                "{name}: pixel {i} has the wrong colour {own}"
+            );
+        }
+        ensure!(covered > 1000, "{name}: only {covered} pixels");
+        despawn(check, models);
+    }
+    check.app.world_mut().despawn(id);
+    println!("Meshlets, voxels and far meshes can be told apart by colour.");
     Ok(())
 }
 

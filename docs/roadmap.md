@@ -6,9 +6,12 @@ intermediate distances and [projection-painted Surface Nets](proxy-meshes.md)
 at long range. The far mesh bakes directly from coarsest resident fields.
 It needs no intermediate 3D aggregate. Applications own group boundaries.
 
-**Next up** · Verify the [early alpha scope](early-alpha.md) in clean CI
-and on the next target backend. The public plugin first targets the mesh-to-voxel handoff.
-Keep far mesh integration and dedicated ray hardware on separate tracks.
+[Combined models](models.md) join all three in the plugin. One tagged model
+bakes into meshlets and voxlets, and groups of models get a far mesh.
+
+**Next up** · Add quality presets for combined models. Verify the
+[early alpha scope](early-alpha.md) in clean CI and on the next target backend.
+Keep dedicated ray hardware on a separate track.
 The Stage 5 quality and GPU targets remain open.
 
 | Stage | Status | Review and evidence |
@@ -267,8 +270,9 @@ original alpha-masked mesh. This path stays independent of
 - [ ] Repeat the [scheduling measurements](wooded-ridge.md#faster-projection-baking)
   after removing the extra draw, including residency and moving cameras.
   Test invalidation and reuse across client groups and overlapping views.
-- [ ] Evaluate meshlet clustering of the finished textured meshes for
-  longer ranges. Preserve coverage, chart addresses and client ownership.
+- [x] Evaluate meshlet clustering of the finished far meshes for longer ranges.
+  [Combined models](models.md#draw-many-models-as-one-mesh) keep colours on the
+  vertices instead of in textures, so meshlets can simplify with distance.
 - [ ] Measure full peak memory with in-flight uploads and acceleration
   structures. Recheck aggregate decisions on irregular, low-reuse scenes.
 - [ ] Retest coarse alpha cards at the host's actual projected sizes and

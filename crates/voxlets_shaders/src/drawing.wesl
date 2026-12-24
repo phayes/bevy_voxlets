@@ -8,6 +8,8 @@ const NORMAL_MAP: u32 = 4u;
 const SKIP_HIDDEN: u32 = 8u;
 // The camera's depth already shows this frame when the batch starts.
 const NEW_DEPTH: u32 = 16u;
+// Show what draws each surface instead of its own colour.
+const PAINTED: u32 = 32u;
 
 // One mesh in one view, drawn with one call. The CPU gives it a range in each list that is
 // long enough for everything it could pick.

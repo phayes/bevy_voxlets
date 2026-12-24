@@ -57,8 +57,8 @@ pub use far::ProxyHandoff;
 mod meshlets;
 #[cfg(feature = "models")]
 pub use meshlets::{
-    SkipHiddenMeshlets, VoxletFarGroup, VoxletFarMember, VoxletModel, VoxletModelAsset,
-    VoxletModelSettings, VoxletModelStats,
+    ShowRepresentations, SkipHiddenMeshlets, VoxletFarGroup, VoxletFarMember, VoxletModel,
+    VoxletModelAsset, VoxletModelSettings, VoxletModelStats,
 };
 /// Bakes, saves and loads the models that [`VoxletModel`] draws.
 #[cfg(feature = "models")]

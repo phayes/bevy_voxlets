@@ -77,9 +77,6 @@ impl ModelBaker {
     /// [`ModelBaker::importer`].
     ///
     /// This waits for the GPU many times. Inside an app, call it on a background thread.
-    ///
-    /// Don't bake with DirectX 12 on an NVIDIA GPU yet, because the meshlets can be damaged
-    /// without an error. Use Vulkan there.
     pub fn bake(
         &self,
         source: &GpuSource,

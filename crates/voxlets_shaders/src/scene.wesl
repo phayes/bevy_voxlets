@@ -12,6 +12,9 @@ struct Instance {
     rect:vec4f, lower:vec3f, edge:f32, dims:vec3u, flags:u32,
     seed:u32, phase:u32, material:vec2u,
 }
+// Set in the flags of a combined model's voxels to show them in `VOXEL_PAINT`. For other voxels,
+// this bit is part of the threshold for blending two levels.
+const PAINTED_VOXELS:u32=2u;
 // Gives each part of an object a seed of its own.
 fn part_seed(seed:u32,part:u32)->u32 { return seed^(part*0x9e3779b9u); }
 // Does the same for each placement in a part. The factor differs, because a placement and its

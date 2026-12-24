@@ -148,6 +148,13 @@ impl VoxletModel {
 #[extract_app(RenderApp)]
 pub struct SkipHiddenMeshlets;
 
+/// Add this to a camera to see how each part of every [`VoxletModel`] is drawn: meshlets in
+/// orange, voxels in blue and the meshes of a [`VoxletFarGroup`] in pink. Use it to check
+/// where a model changes from one to the next. It doesn't affect speed noticeably.
+#[derive(Component, ExtractComponent, Clone, Copy, Debug, Default)]
+#[extract_app(RenderApp)]
+pub struct ShowRepresentations;
+
 /// Settings for every [`VoxletModel`].
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct VoxletModelSettings {
@@ -315,7 +322,10 @@ pub(crate) fn install(app: &mut App) {
     app.init_asset::<VoxletModelAsset>()
         .init_asset_loader::<Loader>()
         .init_resource::<VoxletModelSettings>()
-        .add_plugins(ExtractComponentPlugin::<SkipHiddenMeshlets>::default());
+        .add_plugins((
+            ExtractComponentPlugin::<SkipHiddenMeshlets>::default(),
+            ExtractComponentPlugin::<ShowRepresentations>::default(),
+        ));
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         install_render(render);
     }
@@ -641,7 +651,7 @@ type CameraData = (
     &'static Msaa,
     Option<&'static MainPassResolutionOverride>,
     Option<&'static MipBias>,
-    Has<SkipHiddenMeshlets>,
+    (Has<SkipHiddenMeshlets>, Has<ShowRepresentations>),
 );
 
 /// Describes a view for choosing meshlets and voxels. `viewport` is the part of the image to
@@ -727,8 +737,19 @@ fn draw_models(
     mut ctx: RenderContext,
 ) {
     let id = camera.entity();
-    let (view, jitter, offset, depth, textures, last_offset, lights, msaa, resolution, bias, skip) =
-        camera.into_inner();
+    let (
+        view,
+        jitter,
+        offset,
+        depth,
+        textures,
+        last_offset,
+        lights,
+        msaa,
+        resolution,
+        bias,
+        (skip, paint),
+    ) = camera.into_inner();
     if *msaa != Msaa::Off || scene.objects.is_empty() {
         return;
     }
@@ -789,7 +810,10 @@ fn draw_models(
     let mut all = vec![describe(view, viewport, jitter, false)];
     let shadow_maps = lights.iter();
     all.extend(shadow_maps.map(|(_, v, _)| describe(v, v.viewport, None, true)));
-    let (mut all, eyes): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+    let (mut all, mut eyes): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+    if paint {
+        eyes[0].paint();
+    }
     let shadow_maps = lights.iter().map(|(_, view, _)| *view);
     let ids = std::iter::once(view).chain(shadow_maps);
     let ids: Vec<_> = ids.map(|view| view.retained_view_entity).collect();
@@ -952,6 +976,7 @@ fn draw_models(
                 voxels.state(),
                 bias.map_or(0., |bias| bias.0),
                 eyes[0].phase(),
+                paint,
             ),
         )?;
         voxels.draw_only(drawn);

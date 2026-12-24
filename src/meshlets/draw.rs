@@ -1,7 +1,7 @@
 //! Shaders and passes that choose and draw meshlets.
 use super::{
     hidden,
-    model::{Batch, DrawModel, NEW_DEPTH, SKIP_HIDDEN},
+    model::{Batch, DrawModel, NEW_DEPTH, PAINTED, SKIP_HIDDEN},
     plan::{Item, Lengths, Pair, Plan},
     voxels::{self, binding_limit},
 };
@@ -461,7 +461,8 @@ impl Frame {
     /// Uploads a plan. Returns `None` if there is nothing to draw, and an error if there is
     /// more than the device can hold. `models` are the ones that the plan's numbers refer
     /// to. `shares` holds the voxels' share of every part. `sharpness` is added to the
-    /// texture levels that the camera chooses, and `phase` is its pattern of samples.
+    /// texture levels that the camera chooses, and `phase` is its pattern of samples. `paint`
+    /// shows meshlets and far meshes in colours that tell them apart.
     ///
     /// The camera skips what is hidden in [`Uploads::last`], unless that has no pyramid.
     pub fn new(
@@ -471,12 +472,13 @@ impl Frame {
         plan: &Plan,
         models: &[Arc<DrawModel>],
         poses: &[Pose],
-        (shares, sharpness, phase): (&w::Buffer, f32, u32),
+        (shares, sharpness, phase, paint): (&w::Buffer, f32, u32, bool),
     ) -> Result<Option<Self>> {
         if plan.batches.is_empty() {
             return Ok(None);
         }
         let skip = uploads.last.pyramid.is_some();
+        let paint = if paint { PAINTED } else { 0 };
         let size = size_of::<Batch>() * plan.batches.len();
         check(device, size as u64)?;
         let mut rows = Vec::with_capacity(plan.batches.len());
@@ -491,7 +493,7 @@ impl Frame {
                 let skip = skip && own.view == 0;
                 let view = &plan.views[&own.view];
                 rows.push(Batch {
-                    flags: batch.flags | if skip { hides } else { 0 },
+                    flags: batch.flags | if skip { hides } else { 0 } | paint,
                     first_item: own.items.start,
                     first_placed,
                     most_placed,

@@ -33,6 +33,8 @@ struct Subject {
     material: models::Material,
     images: Vec<models::Image>,
     placements: Vec<Mat4>,
+    /// Whether the baker gets no normals. The mesh needs flat ones for Bevy.
+    flat: bool,
 }
 
 impl Subject {
@@ -57,11 +59,17 @@ impl Subject {
             },
             images: vec![],
             placements: vec![Mat4::IDENTITY],
+            flat: false,
         }
     }
 
     fn model(&self) -> Result<models::Model> {
-        let mesh = bake::mesh(&self.mesh, 0)?;
+        let mut mesh = bake::mesh(&self.mesh, 0)?;
+        if self.flat {
+            mesh.vertices.iter_mut().for_each(|v| v.normal = Vec3::ZERO);
+        }
+        let missing = mesh.vertices.iter().any(|v| v.normal == Vec3::ZERO);
+        ensure!(missing == self.flat, "some normals are missing");
         let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
         let points = mesh.vertices.iter().map(|v| v.position);
         let surface = Surface {
@@ -221,8 +229,23 @@ fn rock(detail: u32, two_sided: bool) -> Subject {
         let bump = 1. + 0.05 * (9. * x).sin() * (11. * y).cos() + 0.04 * (13. * z).sin();
         *p = [x * bump, y * bump, z * bump];
     }
-    mesh.compute_smooth_normals();
+    // Bevy ignores triangles as small as these, and would leave normals at zero.
+    let mut large = mesh.clone().scaled_by(Vec3::splat(100.));
+    large.compute_smooth_normals();
+    let normals = large.remove_attribute(Mesh::ATTRIBUTE_NORMAL).unwrap();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     Subject::plain(mesh, two_sided)
+}
+
+/// A rock with visible facets.
+fn facets() -> Subject {
+    let mut mesh = rock(12, false).mesh;
+    mesh.duplicate_vertices();
+    mesh.compute_flat_normals();
+    Subject {
+        flat: true,
+        ..Subject::plain(mesh, false)
+    }
 }
 
 /// A card with a hole and a gradient, seen from both sides.
@@ -607,6 +630,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
         ("rock", rock(12, false)),
         ("card", card(&mut images)),
         ("trunk", trunk(&mut images)?),
+        ("facets", facets()),
     ];
     for (name, subject) in &subjects {
         let model = subject.bake(&baker)?;

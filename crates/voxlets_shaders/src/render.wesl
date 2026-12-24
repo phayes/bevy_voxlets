@@ -5,8 +5,8 @@ import nibe_gpu::math::integer::wide::U64;
 import nibe_gpu::rand::sample::cosine_hemisphere_direction;
 import nibe_gpu::transforms::frame::orthonormal_basis;
 
-import package::scene::{View, Previous, Instance};
-import package::surface::{gbuffer, screen};
+import package::scene::{View, Previous, Instance, PAINTED_VOXELS};
+import package::surface::{gbuffer, painted, screen, VOXEL_PAINT};
 
 @id(2) override PACKED:bool=false;
 @id(3) override GROUPED:bool=false;
@@ -357,15 +357,20 @@ fn sample_key(item:Instance,p:vec2f,light:bool)->u32 {
 }
 // Bits 16..31 select near vs volume. Bits 1..14 encode an independent
 // cross-level threshold and bit 15 selects its complement. Bit 0 is the fit.
+// Combined models never blend levels, and use bit 1 for PAINTED_VOXELS.
 fn owns(item:Instance, p:vec2f, phase:u32)->bool {
     let salt=((item.seed ^ (item.seed>>16u))<<1u)&65534u;
     let tag=(item.flags & 0xffff0000u) | salt;
     if !volume_pixel(p,tag,phase) {return false;}
-    let cut = (item.flags >> 1u) & 16383u;
-    if cut == 0u {return true;}
-    let level_tag=(cut << 18u) | (salt ^ 0xd132u);
-    let coarse=volume_pixel(p.yx,level_tag,phase*3u);
-    return coarse == ((item.flags&32768u)!=0u);
+    @if(!voxlet_model) {
+        let cut = (item.flags >> 1u) & 16383u;
+        if cut != 0u {
+            let level_tag=(cut << 18u) | (salt ^ 0xd132u);
+            let coarse=volume_pixel(p.yx,level_tag,phase*3u);
+            return coarse == ((item.flags&32768u)!=0u);
+        }
+    }
+    return true;
 }
 struct Output {
     @builtin(frag_depth) z:f32, @location(0) g:vec4u,
@@ -392,7 +397,8 @@ fn material(item:Instance,hit:Hit,seed:u32,field:u32)->Surface {
     if PACKED { flags=word(field); }
     let n=sample_normal(hit,item,seed,flags,0u);
     let color=select(hit.offset,field+1u,PACKED&&(flags&1u)!=0u);
-    let base=unpack4x8unorm(word(color)).xyz;
+    var base=unpack4x8unorm(word(color)).xyz;
+    @if(voxlet_model) if (item.flags&PAINTED_VOXELS)!=0u {base=painted(base,VOXEL_PAINT);}
     return Surface(gbuffer(base,n,item.material),1u,vec4f(n*0.5+0.5,1.));
 }
 @fragment fn camera(v:Vertex)->Output {

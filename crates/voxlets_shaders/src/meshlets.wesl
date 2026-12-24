@@ -1,10 +1,10 @@
 // Draws the meshlets that `pick.wesl` chose. One instance per meshlet.
-import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX, corner_vertex};
+import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX, corner_vertex, triangle_vertices};
 import pecania::meshlets::layout::Meshlet;
-import package::drawing::{Batch, COLOR_MAP, NORMAL_MAP, Object, Placed, TWO_SIDED};
+import package::drawing::{Batch, COLOR_MAP, NORMAL_MAP, Object, PAINTED, Placed, TWO_SIDED};
 import package::fade::volume_pixel;
 import package::scene::{Previous, View};
-import package::surface::{gbuffer, screen};
+import package::surface::{MESHLET_PAINT, gbuffer, painted, screen};
 
 @group(0) @binding(0) var<uniform> batch: Batch;
 @group(0) @binding(1) var<storage, read> placed: array<Placed>;
@@ -35,17 +35,31 @@ struct Corner {
 }
 
 // A corner of the mesh and where it belongs.
-struct Source { own: Placed, vertex: u32 }
+struct Source { own: Placed, vertex: u32, meshlet: u32 }
 
 fn source(instance: u32, corner: u32) -> Source {
     let own = visible[batch.first_visible + instance];
     // Swap two corners where a mirror turned the triangle round.
     var k = corner;
     if placed[own.x].mirrored != 0u && k % 3u != 0u { k = 3u * (k / 3u) + 3u - k % 3u; }
-    return Source(placed[own.x], corner_vertex(&lists, &triangles, meshlets[own.y], k));
+    return Source(placed[own.x], corner_vertex(&lists, &triangles, meshlets[own.y], k), own.y);
 }
 
 fn vec3_at(i: u32) -> vec3f { return vec3f(vertices[i], vertices[i + 1u], vertices[i + 2u]); }
+fn largest(v: vec3f) -> f32 { return max(abs(v.x), max(abs(v.y), abs(v.z))); }
+
+// Which way a triangle faces in its mesh. The length has no meaning.
+fn facing(meshlet: u32, triangle: u32) -> vec3f {
+    var corners = 12u * triangle_vertices(&lists, &triangles, meshlets[meshlet], triangle);
+    // Saving a model can turn its triangles round, so always start with the same corner.
+    let first = min(corners.x, min(corners.y, corners.z));
+    if corners.y == first { corners = corners.yzx; } else if corners.z == first { corners = corners.zxy; }
+    let a = vec3_at(corners.x);
+    let x = vec3_at(corners.y) - a;
+    let y = vec3_at(corners.z) - a;
+    // The product of two very short sides would be too small for a float.
+    return cross(x / max(largest(x), 1e-37), y / max(largest(y), 1e-37));
+}
 
 @vertex
 fn camera_corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) corner: u32) -> Corner {
@@ -64,7 +78,10 @@ fn camera_corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) 
     let m = object.world * placement;
     let sides = mat3x3f(cross(m[1].xyz, m[2].xyz), cross(m[2].xyz, m[0].xyz), cross(m[0].xyz, m[1].xyz));
     let mirror = select(1., -1., dot(m[0].xyz, sides[0]) < 0.);
-    let normal = normalize(mirror * (sides * vec3_at(at + 5u)));
+    var own = vec3_at(at + 5u);
+    // Meshes without normals have flat triangles.
+    if dot(own, own) <= 1e-20 { own = facing(from_.meshlet, corner / 3u); }
+    let normal = normalize(mirror * (sides * own));
     let along = (m * vec4f(vec3_at(at + 8u), 0.)).xyz;
     let tangent = along / max(length(along), 1e-30);
     return Corner(
@@ -153,7 +170,8 @@ fn surface(in: Corner, front: bool, color: vec4f, mapped: vec3f) -> Output {
     // Effects such as ambient occlusion use the surface without its small bumps.
     let plain = side * normalize(in.normal);
     let motion = screen(view.stable * vec4f(in.world, 1.)) - screen(previous.stable * vec4f(in.before, 1.));
-    return Output(gbuffer(color.xyz, n, batch.surface), 1u, vec4f(plain * 0.5 + 0.5, 1.), motion);
+    let shown = select(color.xyz, painted(color.xyz, MESHLET_PAINT), (batch.flags & PAINTED) != 0u);
+    return Output(gbuffer(shown, n, batch.surface), 1u, vec4f(plain * 0.5 + 0.5, 1.), motion);
 }
 
 @fragment

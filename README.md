@@ -32,7 +32,23 @@ from view, you can still see patches of sky between the branches.
 a good choice for solid objects like a carved statue or a stone arch,
 where you want to keep a crisp outline.
 
+**One model can use both.** Tag its parts, and the trunk of a tree stays
+meshlets while its leaves turn into voxlets. Far away, the voxlets of many
+trees can become a single mesh. See [combined models](docs/models.md).
+
 ## Getting started
+
+### Try a combined model
+
+```sh
+cargo run --release --features models --example model
+```
+
+This makes a small bush and a rock, bakes them and draws them. Zoom out with **S**
+and press **C** to see where meshlets change to voxlets. Add `-- --grow` for a tree
+made by a compute shader, whose triangles never leave the GPU. To use your own models, [bake a
+tagged glTF file](docs/models.md#bake-a-tagged-model) or
+[geometry already on the GPU](docs/models.md#bake-a-model-already-on-the-gpu).
 
 ### Try a rock and a leafy sprig
 
