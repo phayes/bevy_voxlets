@@ -769,6 +769,7 @@ fn bake_both(
     let edges = &config.voxlets.edges;
     let settings = Settings {
         fit: part.policy.fit,
+        solid: part.policy.solid,
         ..Default::default()
     };
     let expected = part.source(model, config).unwrap().prepare().unwrap();
@@ -816,7 +817,9 @@ fn a_grown_tree_bakes_like_the_same_tree_from_a_file() {
     let model = Model::from_gltf(&file, None, &ModelConfig::default()).unwrap();
     let config = ModelConfig::from_yaml(
         "voxlets: { edges: [0.05, 0.1, 0.2] }
-tags: { Wood: { use: voxlets }, Leaf: { use: both, fit: directional, split: 1 } }",
+tags:
+  Wood: { use: voxlets }
+  Leaf: { use: both, fit: directional, split: 1, solid: true }",
     )
     .unwrap();
     let plan = ModelPlan::new(&source.scene, &config).unwrap();

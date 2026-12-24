@@ -16,7 +16,10 @@ pub(super) struct Params {
     pub stride: u32,
     pub start: u32,
     pub slot: u32,
-    pub pad: [u32; 2],
+    pub edge: f32,
+    pub seed: u32,
+    pub solid: u32,
+    pub pad: [u32; 3],
 }
 
 /// Shaders that turn baked cells into finished levels.

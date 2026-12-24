@@ -4,8 +4,10 @@
 // filled cells in block order.
 //
 // Run `rank` on the marked cells, then `list` them for baking. After baking, run `keep` to
-// drop the cells that turned out empty, `rank` again, and `pack`. Finish with `jump_x`,
-// `jump_y` and `jump_z`.
+// drop the cells that turned out empty and some of a solid field's thin ones. Then `rank` again
+// and `pack`. Finish with `jump_x`, `jump_y` and `jump_z`.
+import package::half::pack_nearest;
+import package::jitter::jitter;
 import package::sum::running_sum;
 
 struct Params {
@@ -17,6 +19,12 @@ struct Params {
     start: u32,
     // Word offset of this field's report.
     slot: u32,
+    // Width of a cell.
+    edge: f32,
+    // Decides which cells a solid field keeps. Pass a different seed for each field.
+    seed: u32,
+    // Whether to make some cells opaque and drop the others.
+    solid: u32,
 }
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read_write> headers: array<u32>;
@@ -66,6 +74,40 @@ fn list(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
 struct Cell { rgb: u32, ab: u32, ce: u32, fg: u32, k: u32, z: u32 }
 @group(0) @binding(5) var<storage, read> records: array<Cell>;
 
+// The next two functions must match `solid` in `cpu.rs`.
+
+// Scales the density that decides how many cells a solid field keeps.
+const SHARE: f32 = 0.55;
+// Optical depth across an opaque cell.
+const OPAQUE: f32 = 1000.;
+
+// Whether the field keeps a baked cell. Pass the cell's index in the grid.
+fn stays(cell: Cell, id: u32) -> bool {
+    if (cell.k | cell.z) == 0u { return false; }
+    if params.solid == 0u { return true; }
+    var density = bitcast<f32>(cell.k);
+    if params.stride == 6u {
+        let k = vec3f(unpack2x16float(cell.k), unpack2x16float(cell.z).x);
+        density = sqrt(dot(k, k) / 3.);
+    }
+    // Keep dense cells more often.
+    let chance = 1. - exp(-SHARE * density * params.edge);
+    return jitter(params.seed ^ (id * 0x9e3779b9u)) < chance;
+}
+
+// The final version of a cell that stays.
+fn finished(cell: Cell) -> Cell {
+    if params.solid == 0u { return cell; }
+    var own = cell;
+    let opaque = min(OPAQUE / params.edge, 65504.);
+    own.k = bitcast<u32>(opaque);
+    if params.stride == 6u {
+        own.k = pack_nearest(vec2f(opaque));
+        own.z = pack_nearest(vec2f(opaque, 0.));
+    }
+    return own;
+}
+
 var<workgroup> bits: array<atomic<u32>, 2>;
 var<workgroup> problems: atomic<u32>;
 var<workgroup> least: array<atomic<u32>, 4>;
@@ -100,7 +142,7 @@ fn check(cell: Cell) -> u32 {
     return result;
 }
 
-// Mark nonempty baked cells and collect validation flags, colour ranges and bounds.
+// Mark the baked cells that stay and collect validation flags, colour ranges and bounds.
 @compute @workgroup_size(64)
 fn keep(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
     let block = params.start + group.x;
@@ -110,8 +152,9 @@ fn keep(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     }
     workgroupBarrier();
     if at.filled {
-        let cell = records[at.index];
-        if (cell.k | cell.z) != 0u {
+        let baked = records[at.index];
+        if stays(baked, 64u * block + lane) {
+            let cell = finished(baked);
             atomicOr(&bits[lane / 32u], 1u << (lane % 32u));
             atomicOr(&problems, check(cell));
             let row = block / params.dims.x;
@@ -153,7 +196,7 @@ fn pack(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     if lane < 3u { field[3u * block + lane] = header[lane]; }
     let to = place(header, lane);
     if !to.filled { return; }
-    let cell = records[place(marked_header(block), lane).index];
+    let cell = finished(records[place(marked_header(block), lane).index]);
     let base = 3u * block_count() + params.stride * to.index;
     field[base] = cell.rgb;
     field[base + 1u] = cell.ab;

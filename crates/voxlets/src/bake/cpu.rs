@@ -13,6 +13,40 @@ fn jitter(mut x: u32) -> f32 {
     ((x & 0xffff) as f32 + 0.5) / 65536.
 }
 
+/// Makes a baked cell opaque, or sets its densities to zero to leave it out. Denser cells stay
+/// more often. Pass the grid's [`Settings::solid_seed`] and the cell's index in the grid. Must
+/// match `stays` and `finished` in `field.wesl`.
+pub(super) fn solid(grid: Grid, fit: Fit, seed: u32, id: u32, mut record: [u32; 6]) -> [u32; 6] {
+    /// Scales the density that decides how many cells to keep.
+    const SHARE: f32 = 0.55;
+    /// Optical depth across an opaque cell.
+    const OPAQUE: f32 = 1000.;
+
+    let half = |word: u32| f16::from_bits(word as u16).to_f32();
+    let density = match fit {
+        Fit::Scalar => f32::from_bits(record[4]),
+        Fit::Directional => {
+            let k = Vec3::new(half(record[4]), half(record[4] >> 16), half(record[5]));
+            (k.length_squared() / 3.).sqrt()
+        }
+    };
+
+    let chance = 1. - (-SHARE * density * grid.edge).exp();
+    let opaque = (OPAQUE / grid.edge).min(65504.);
+    let stays = jitter(seed ^ id.wrapping_mul(0x9e3779b9)) < chance;
+    let [first, second] = match (stays, fit) {
+        (false, _) => [0; 2],
+        (true, Fit::Scalar) => [opaque.to_bits(), 0],
+        (true, Fit::Directional) => {
+            let one = u32::from(f16::from_f32(opaque).to_bits());
+            [one | one << 16, one]
+        }
+    };
+    record[4] = first;
+    record[5] = second;
+    record
+}
+
 #[derive(Clone, Copy)]
 struct Ray {
     o: Vec3,

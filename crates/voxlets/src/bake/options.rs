@@ -39,6 +39,8 @@ pub struct BakeOptions {
     /// A square grid of strata per axis, for 3 × samples_per_axis² rays per cell.
     pub samples_per_axis: u32,
     pub seed: u32,
+    /// Make every voxel opaque and leave out some of the thin ones. See [`Settings::solid`].
+    pub solid: bool,
     pub defaults: TagOptions,
     pub tags: BTreeMap<String, TagOptions>,
 }
@@ -50,6 +52,7 @@ impl Default for BakeOptions {
             edges: vec![],
             samples_per_axis: settings.samples,
             seed: settings.seed,
+            solid: settings.solid,
             defaults: TagOptions::default(),
             tags: BTreeMap::new(),
         }
@@ -135,6 +138,7 @@ impl BakeOptions {
             },
             samples: self.samples_per_axis,
             seed: self.seed,
+            solid: self.solid,
         };
         let prepared = Prepared::build(source, Some((&fits, settings.fit)))?;
         let plan = BakePlan {

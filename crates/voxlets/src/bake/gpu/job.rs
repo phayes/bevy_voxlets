@@ -49,7 +49,8 @@ enum Task {
     List,
     /// Traces rays through a range of a level's listed cells.
     Trace(usize, Range<u32>),
-    /// Discards empty cells and counts the remaining cells separately for each level.
+    /// Discards empty cells, and some of the thin ones if the voxels are solid. Then counts the
+    /// remaining cells separately for each level.
     Keep,
     /// Packs the occupied cells into the final buffers.
     Pack,
@@ -498,12 +499,16 @@ impl GpuBake {
     }
 
     fn packing(&self, id: usize) -> field::Params {
+        let grid = self.levels[id].grid;
         field::Params {
-            blocks: self.levels[id].grid.dims / 4,
+            blocks: grid.dims / 4,
             stride: self.settings.fit.stride() as u32,
             start: 0,
             slot: (id * REPORT) as u32,
-            pad: [0; 2],
+            edge: grid.edge,
+            seed: self.settings.solid_seed(grid),
+            solid: self.settings.solid.into(),
+            pad: [0; 3],
         }
     }
 }

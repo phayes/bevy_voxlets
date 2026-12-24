@@ -9,6 +9,7 @@ import nibe_gpu::geom::box::Box_3d_f32;
 @if(voxlet_ray) import nibe_gpu::geom::box::box_ray_interval_conservative_3d;
 import nibe_gpu::geom::triangle::triangle_ray_intersection;
 import package::half::pack_nearest;
+import package::jitter::jitter;
 
 struct Params {
     lower: vec3f, edge: f32,
@@ -317,13 +318,6 @@ fn closest(o:vec3f,d:vec3f,reversed:bool,len:f32)->Closest {
     return best;
 }
 
-fn jitter(key:u32)->f32 {
-    var x=key;
-    x=(x^(x>>16u))*0x7feb352du;
-    x=(x^(x>>15u))*0x846ca68bu;
-    x=x^(x>>16u);
-    return (f32(x&65535u)+0.5)/65536.;
-}
 struct Accum { hits:vec3u, weight:f32, color:vec3f, diag:vec3f, off:vec3f, directional:u32 }
 var<workgroup> sums: array<Accum,64>;
 fn rate(n:u32,total:u32)->f32 {

@@ -57,6 +57,124 @@ fn settings() -> Settings {
         ..Default::default()
     }
 }
+/// Returns numbers from 0 to 1 that are the same in every run.
+fn random() -> impl FnMut() -> f32 {
+    let mut state = 7u32;
+    move || {
+        state = state.wrapping_mul(747796405).wrapping_add(2891336453);
+        let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277803737);
+        ((word >> 22) ^ word) as f32 / 4294967296.
+    }
+}
+
+/// Fills a cube with small leaves that face every way.
+fn leaves() -> Source {
+    let mut next = random();
+    let (mut vertices, mut faces) = (vec![], vec![]);
+    for _ in 0..3000 {
+        let mut point = || Vec3::from_array(std::array::from_fn(|_| next()));
+        let center = point();
+        let [side, up] = [point(), point()].map(|p| 0.03 * (p - 0.5).normalize());
+        let first = vertices.len() as u32;
+        vertices.extend(
+            [center - side, center + side, center + up].map(|position| Vertex {
+                position,
+                normal: side.cross(up).normalize(),
+                uv: Vec2::ZERO,
+                tangent: Vec4::ZERO,
+            }),
+        );
+        faces.push([first, first + 1, first + 2]);
+    }
+    Source::single(vertices, faces, Material::opaque(Vec3::ONE))
+}
+
+#[test]
+fn similar_parts_keep_different_solid_voxels() {
+    // Bake the same leaves in two places.
+    let mut source = leaves();
+    let baked = [Vec3::ZERO, Vec3::X].map(|at| {
+        source.placements[0].transform = Mat4::from_translation(at);
+        let source = source.prepare().unwrap();
+        let grid = source.grid(1. / 16.).unwrap();
+        [false, true].map(|solid| {
+            let settings = Settings {
+                solid,
+                ..settings()
+            };
+            source.cpu_level(grid, settings).unwrap()
+        })
+    });
+    let [[near, solid_near], [far, solid_far]] = &baked;
+    assert_eq!(near.grid().dims, far.grid().dims);
+
+    // Without solid voxels, nearly every voxel appears in both.
+    let differ = |a: &Level, b: &Level| {
+        let [a, b] = [a, b].map(|level| level.occupied_cells());
+        let a: std::collections::HashSet<_> = a.into_iter().collect();
+        let b: std::collections::HashSet<_> = b.into_iter().collect();
+        a.symmetric_difference(&b).count() as f32 / a.union(&b).count() as f32
+    };
+    let (before, after) = (differ(near, far), differ(solid_near, solid_far));
+    eprintln!("{before} of the voxels differ, and {after} of the solid ones");
+    assert!(before < 0.01);
+    assert!(after > 0.2);
+}
+
+#[test]
+fn solid_voxels_block_about_as_much_light() {
+    let source = leaves().prepare().unwrap();
+    let grid = source.grid(1. / 16.).unwrap();
+
+    for fit in [Fit::Scalar, Fit::Directional] {
+        let bake = |solid| {
+            let settings = Settings {
+                fit,
+                solid,
+                ..settings()
+            };
+            source.cpu_level(grid, settings).unwrap()
+        };
+        let [translucent, solid] = [false, true].map(bake);
+
+        // The voxels that remain keep their colour and shape, and no light gets through them.
+        for cell in solid.occupied_cells() {
+            let [old, new] = [&translucent, &solid].map(|l| &l.record(cell).unwrap()[..4]);
+            assert_eq!(old, new);
+            assert!(solid.rate(cell, Vec3::X) * grid.edge > 500.);
+        }
+        assert!(solid.occupied() < translucent.occupied());
+
+        // Follow random rays through the cube in short steps.
+        let mut next = random();
+        let mut blocked = [0.; 2];
+        let count = 2000;
+        for _ in 0..count {
+            let mut point = || Vec3::from_array(std::array::from_fn(|_| next()));
+            let (middle, along) = (point(), (point() - 0.5).normalize());
+            let depths = [&translucent, &solid].map(|level| {
+                let depth = |i: i32| {
+                    let at = middle + along * (i as f32 * grid.edge / 8.);
+                    let cell = ((at - grid.lower) / grid.edge).floor();
+                    let inside = cell.cmpge(Vec3::ZERO).all();
+                    match inside && cell.cmplt(grid.dims.as_vec3()).all() {
+                        true => level.rate(cell.as_uvec3(), along) * grid.edge / 8.,
+                        false => 0.,
+                    }
+                };
+                (-240..240).map(depth).sum::<f32>()
+            });
+            for (sum, depth) in blocked.iter_mut().zip(depths) {
+                *sum += (1. - (-depth).exp()) / count as f32;
+            }
+        }
+        let [translucent, solid] = blocked;
+        eprintln!("{fit:?}: translucent voxels block {translucent}, solid ones {solid}");
+        assert!((0.2..0.8).contains(&translucent));
+        assert!((0.75..1.).contains(&(solid / translucent)));
+    }
+}
+
 #[test]
 fn masked_holes_pass_through_to_a_second_surface() {
     let mut s = cards(false, false);
@@ -388,8 +506,9 @@ fn gpu_matches_cpu() {
 
 #[cfg(feature = "gpu")]
 fn matches_cpu(gpu: &GpuBaker) {
-    let (options, tags) = recipe();
-    for x in [0., 1.] {
+    let (mut options, tags) = recipe();
+    for (x, solid) in [(0., false), (0., true), (1., false), (1., true)] {
+        options.solid = solid;
         let mut src = cards(true, false);
         src.placements[1].transform = Mat4::from_translation(Vec3::X * x);
         let plan = options.prepare(&src, &tags).unwrap();
@@ -422,12 +541,22 @@ fn matches_cpu(gpu: &GpuBaker) {
     });
     for src in [cards(false, false), cards(true, false), rotated] {
         let p = src.prepare().unwrap();
-        for fit in [Fit::Scalar, Fit::Directional] {
-            let s = Settings { fit, ..settings() };
+        for (fit, solid) in [
+            (Fit::Scalar, false),
+            (Fit::Scalar, true),
+            (Fit::Directional, false),
+            (Fit::Directional, true),
+        ] {
+            let s = Settings {
+                fit,
+                solid,
+                ..settings()
+            };
             for g in [grid(), p.grid(0.14).unwrap()] {
                 let cpu = p.cpu_level(g, s).unwrap();
                 let device = gpu.level(&p, g, s).unwrap();
-                assert!(cpu.occupied() > 0);
+                // The large grid has few voxels, and solid voxels can leave out all of them.
+                assert!(cpu.occupied() > 0 || solid && g == grid());
                 assert_eq!(cpu.occupied(), device.occupied());
                 for i in 0..g.cells() {
                     let c = g.coords(i);
@@ -511,6 +640,12 @@ fn inclusion_filters_bounds_materials_and_cache_keys() {
         .bake(&options.edges, settings())
         .unwrap();
     assert_eq!(direct, baked);
+    let solid = Settings {
+        solid: true,
+        ..settings()
+    };
+    let solid = src.prepare().unwrap().bake(&options.edges, solid).unwrap();
+    assert_ne!(solid.source_hash(), baked.source_hash());
     assert!(options.prepare(&src, &tags).is_err());
     assert!(options.prepare(&src, &BakeTags::default()).is_err());
 }

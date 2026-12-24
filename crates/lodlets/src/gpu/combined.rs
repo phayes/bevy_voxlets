@@ -108,6 +108,7 @@ impl ModelBaker {
                 fit: part.policy.fit,
                 samples: config.voxlets.samples_per_axis,
                 seed: config.voxlets.seed,
+                solid: part.policy.solid,
             };
             let job = self.voxels.start(&scene, &config.voxlets.edges, settings)?;
             job.finish().map(Some)

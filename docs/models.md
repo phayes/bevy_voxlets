@@ -73,7 +73,7 @@ voxlets:
   edges: [0.05, 0.10, 0.20]    # voxel sizes, in the model's units
 tags:
   Wood:    { use: meshlets }
-  Foliage: { use: both }
+  Foliage: { use: both, solid: true }
 ```
 
 `use` is the setting that matters most:
@@ -97,6 +97,7 @@ The other settings have defaults that suit most models:
 | `fade_out` | How soon something drawn only as triangles fades out once it is tiny. `2` starts when it looks twice as large, and `0` never fades. | `1` |
 | `split` | The most mesh placements in one part, such as twigs on a tree. Larger parts are divided by position, and the pieces change separately. | not divided |
 | `fit` | `scalar`, or `directional` for flat cards that look different from each side. | `scalar` |
+| `solid` | Whether to make every voxel opaque, and leave out some of the thin ones so that light still gets through. They draw faster, take less space and flicker less. Good for leaves, needles and grass. Closed surfaces such as rocks would get holes, and thin things only a few voxels wide could disappear. | `false` |
 | `compact` | Whether to save the voxels in a smaller format. They then usually need half to two thirds of the memory, but their shading and density are rounded a little. | `false` |
 | `normal_weight`, `uv_weight` | How strongly to protect shading and textures while simplifying. | `0.5`, `1` |
 | `far` | Whether the voxels join a far mesh. | `true` |

@@ -156,6 +156,10 @@ pub struct Settings {
     /// Strata per axis. Each cell receives 3 × samples² rays.
     pub samples: u32,
     pub seed: u32,
+    /// Whether to make every voxel opaque and leave out some of the thin ones, chosen at random.
+    /// This draws faster, takes less space and flickers less, but looks coarser up close.
+    /// A thin object that is only a few voxels wide can disappear.
+    pub solid: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -163,6 +167,7 @@ impl Default for Settings {
             fit: Fit::Scalar,
             samples: 8,
             seed: 1,
+            solid: false,
         }
     }
 }
@@ -178,6 +183,17 @@ impl Settings {
             ensure!(peak <= 65504., "extinction would overflow half precision");
         }
         Ok(())
+    }
+
+    /// Returns the seed that decides which cells of a solid grid stay. It depends on the grid's
+    /// position and cell size, so similar parts don't all lose the same cells.
+    fn solid_seed(self, grid: Grid) -> u32 {
+        let mut key = XxHash3_128::new();
+        key.write(&self.seed.to_le_bytes());
+        for value in [grid.edge, grid.lower.x, grid.lower.y, grid.lower.z] {
+            key.write(&value.to_le_bytes());
+        }
+        key.finish_128() as u32
     }
 }
 
@@ -242,7 +258,7 @@ impl Prepared {
         let mut key = XxHash3_128::new();
         key.write(b"bevy_voxlets/bake/2");
         key.write(&self.hash);
-        for word in [s.fit as u32, s.samples, s.seed]
+        for word in [s.fit as u32, s.samples, s.seed, s.solid.into()]
             .into_iter()
             .chain(edges.iter().map(|e| e.to_bits()))
         {
@@ -252,13 +268,15 @@ impl Prepared {
     }
     fn pack(grid: Grid, s: Settings, ids: &[u32], records: &[[u32; 6]]) -> Result<Level> {
         ensure!(ids.len() == records.len(), "incomplete bake result");
-        Ok(Level::pack(
-            grid,
-            s.fit,
-            ids.iter()
-                .copied()
-                .zip(records.iter().copied())
-                .filter(|(_, w)| w[4] != 0 || w[5] != 0),
-        )?)
+        let seed = s.solid_seed(grid);
+        let cells = ids.iter().zip(records).map(|(&id, &record)| {
+            let record = match s.solid {
+                true => cpu::solid(grid, s.fit, seed, id, record),
+                false => record,
+            };
+            (id, record)
+        });
+        let filled = cells.filter(|(_, w)| w[4] != 0 || w[5] != 0);
+        Ok(Level::pack(grid, s.fit, filled)?)
     }
 }

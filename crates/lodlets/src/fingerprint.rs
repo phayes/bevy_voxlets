@@ -70,11 +70,12 @@ mod tests {
         assert_eq!(first, base.clone().fingerprint(b"tree 1").unwrap());
         assert_ne!(first, base.fingerprint(b"tree 2").unwrap());
 
-        let changes: [fn(&mut ModelConfig); 8] = [
+        let changes: [fn(&mut ModelConfig); 9] = [
             |c| c.defaults.grow = Some(0.9),
             |c| c.keep_uvs.extend(["Bark".into()]),
             |c| c.voxlets.edges[0] = 2.,
             |c| c.voxlets.seed = 2,
+            |c| c.defaults.solid = Some(true),
             |c| c.meshlets.group_size = 8,
             |c| c.defaults.keep_area = Some(0.5),
             |c| c.tags.get_mut("Leaf").unwrap().uv_weight = Some(0.),
