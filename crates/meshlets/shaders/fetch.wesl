@@ -1,8 +1,9 @@
 // Read the vertices of the meshlets that `pick.wesl` selected. Any vertex shader that draws
 // them can use this.
 import pecania::meshlets::draw::{corner_vertex, triangle_vertices};
+import pecania::meshlets::indices::unpack_index;
 import pecania::meshlets::layout::Meshlet;
-import package::drawing::{Batch, Placed};
+import package::drawing::{Batch, INDEXED, LEFT_OUT, Placed};
 
 @if(!materials) @group(0) @binding(0) public var<uniform> batch: Batch;
 @if(!materials) @group(0) @binding(1) var<storage, read> placed: array<Placed>;
@@ -19,14 +20,26 @@ import package::drawing::{Batch, Placed};
 @group(1) @binding(4) public var<storage, read> vertices: array<f32>;
 
 // Placement, its row in `placed`, vertex index and meshlet index for one triangle corner.
-public struct Source { own: Placed, place: u32, vertex: u32, meshlet: u32 }
+// `triangle` is only known if one of the meshlet's vertices has no normal.
+public struct Source { own: Placed, place: u32, vertex: u32, meshlet: u32, triangle: u32 }
 
-public fn source(instance: u32, corner: u32) -> Source {
-    let own = visible[batch.first_visible + instance];
+// Pass the vertex shader's instance index and vertex index.
+public fn source(instance: u32, index: u32) -> Source {
+    if (index & INDEXED) != 0u {
+        // The index buffer already names a vertex that several triangles can share.
+        let at = unpack_index(index & ~INDEXED);
+        let own = visible[batch.first_visible + at.slot];
+        let vertex = lists[meshlets[own.y].first_vertex + at.vertex];
+        return Source(placed[own.x], own.x, vertex, own.y, 0u);
+    }
+    let first = select(batch.first_visible, batch.first_left_out, (index & LEFT_OUT) != 0u);
+    let own = visible[first + instance];
+    let corner = index & ~LEFT_OUT;
     // Swap the last two corners to restore front faces after a reflection.
     var k = corner;
     if placed[own.x].mirrored != 0u && k % 3u != 0u { k = 3u * (k / 3u) + 3u - k % 3u; }
-    return Source(placed[own.x], own.x, corner_vertex(&lists, &triangles, meshlets[own.y], k), own.y);
+    let vertex = corner_vertex(&lists, &triangles, meshlets[own.y], k);
+    return Source(placed[own.x], own.x, vertex, own.y, corner / 3u);
 }
 
 public fn vec3_at(i: u32) -> vec3f { return vec3f(vertices[i], vertices[i + 1u], vertices[i + 2u]); }

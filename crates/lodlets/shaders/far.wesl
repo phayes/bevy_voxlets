@@ -3,7 +3,7 @@
 // different directions so gaps between leaves can still show through.
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
 import meshlets::drawing::PAINTED;
-import meshlets::fetch::{batch, source, visible};
+import meshlets::fetch::{batch, source};
 import meshlets::mesh_view::{objects, previous, relinquished, view};
 import lodlets_core::surface::{FAR_PAINT, Surface, matte, painted, screen};
 
@@ -50,7 +50,7 @@ public fn far_corner(instance: u32, index: u32) -> FarCorner {
     out.color = vec4f(weight * a.xyz, weight);
     // Increase coverage to compensate for area lost during simplification.
     // Values above one keep every sample.
-    let area = areas[visible[batch.first_visible + instance].y];
+    let area = areas[from_.meshlet];
     out.covered = area * vec3f(a.w, b.xy);
     out.covered_across = area * unpack4x8snorm(packed[at + 5u]).xyz;
     out.facing = vec3f(b.zw, 1. - b.z - b.w);

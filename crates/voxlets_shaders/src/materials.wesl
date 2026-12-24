@@ -42,7 +42,7 @@ fn material_corner(@builtin(instance_index) instance: u32, @builtin(vertex_index
     let mirror = select(1., -1., dot(turned[0], sides[0]) < 0.);
     var own = vec3_at(at + 5u);
     // Use the face normal for flat shading when a vertex has no normal.
-    if dot(own, own) <= 1e-20 { own = facing(from_.meshlet, corner / 3u); }
+    if dot(own, own) <= 1e-20 { own = facing(from_.meshlet, from_.triangle); }
     let along = vec4f(vec3_at(at + 8u), 0.) * m;
 
     out.clip = from_.own.clip_from_mesh * position;

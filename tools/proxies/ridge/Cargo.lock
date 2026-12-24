@@ -3694,7 +3694,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 [[package]]
 name = "pecania"
 version = "0.1.0"
-source = "git+https://github.com/phayes/pecania?rev=dbc174b1cbf5b40fa3f2517ce02716713c8215f8#dbc174b1cbf5b40fa3f2517ce02716713c8215f8"
+source = "git+https://github.com/phayes/pecania?rev=df934d6e18769ad20c68754550561d7cc7f2d220#df934d6e18769ad20c68754550561d7cc7f2d220"
 dependencies = [
  "bytemuck",
  "futures-channel",

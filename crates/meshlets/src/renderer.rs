@@ -258,6 +258,7 @@ impl Renderer {
                 // Discard reports that can't be read.
                 Err(_) => false,
             });
+        totals.iter().for_each(|own| self.lists.learn(own));
         totals
     }
 }

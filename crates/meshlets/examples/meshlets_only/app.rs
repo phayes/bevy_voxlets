@@ -87,10 +87,16 @@ pub fn copies(places: &[Mat4]) -> Vec<Object> {
 
 impl App {
     /// Prepares the mesh and draws it with this shader from [`program`] or [`compile`].
-    pub fn new(
+    pub fn new(gpu: (&w::Device, &w::Queue), program: Program, size: UVec2) -> Result<Self> {
+        Self::with_mesh(gpu, program, size, knot())
+    }
+
+    /// The same for a mesh of your own. Pass its vertices and triangles.
+    pub fn with_mesh(
         (device, queue): (&w::Device, &w::Queue),
         program: Program,
         size: UVec2,
+        (vertices, faces): (Vec<Vertex>, Vec<[u32; 3]>),
     ) -> Result<Self> {
         let formats = Formats {
             colors: vec![COLOR],
@@ -105,7 +111,6 @@ impl App {
 
         // Divide the mesh into meshlets, with simpler ones for greater distances. An app would
         // do this ahead of time.
-        let (vertices, faces) = knot();
         let positions: Vec<_> = vertices.iter().map(|v| v.position.extend(0.)).collect();
         let buffer = |contents, usage| {
             device.create_buffer_init(&w::util::BufferInitDescriptor {
@@ -318,7 +323,7 @@ pub fn extent(size: UVec2) -> w::Extent3d {
 }
 
 /// Makes a tube that is tied into a knot, about 2 units wide.
-fn knot() -> (Vec<Vertex>, Vec<[u32; 3]>) {
+pub fn knot() -> (Vec<Vertex>, Vec<[u32; 3]>) {
     const AROUND: u32 = 48;
     const ALONG: u32 = 768;
     let turn = |k: u32, count: u32| std::f32::consts::TAU * k as f32 / count as f32;

@@ -12,6 +12,16 @@ const NEW_DEPTH: u32 = 16u;
 public const PAINTED: u32 = 32u;
 // Fill a `Row` for every visible placement, for a material with its own pipelines.
 const MATERIAL: u32 = 64u;
+// Never draw these meshlets with an index buffer.
+const UNINDEXED: u32 = 128u;
+
+// Added to a meshlet's first triangle if one of its vertices has no normal. Such a vertex takes
+// the normal of its triangle, so triangles can't share it.
+const FLAT: u32 = 0x80000000u;
+// Marks a vertex index that names a meshlet in the visible list and a vertex of that meshlet.
+public const INDEXED: u32 = 0x80000000u;
+// Marks a vertex index whose meshlet is in the list of those that the index buffer left out.
+public const LEFT_OUT: u32 = 0x40000000u;
 
 // One draw call for one mesh in one view. Each list reserves enough space for the
 // largest possible selection.
@@ -61,8 +71,10 @@ public struct Batch {
     roughness: f32,
     metallic: f32,
     reflectance: f32,
-    pad0: u32,
-    pad1: u32,
+    // Where the mesh's triangles start in the table that it shares with others.
+    mesh_triangles: u32,
+    // Where to list the meshlets that the index buffer leaves out, in the visible list.
+    first_left_out: u32,
     // Fills the space between two dynamic offsets.
     pad2: vec4u,
 }
@@ -104,8 +116,12 @@ struct Run {
     // The run's part of `hidden`.
     first_hidden: u32,
     most_hidden: u32,
+    // The round that this run belongs to.
+    round: u32,
+    // The number of triangles that fit in the index buffer.
+    most_triangles: u32,
     // Fills the space between two dynamic offsets.
-    @size(220) pad: u32,
+    @size(212) pad: u32,
 }
 
 // Camera and shadow views use the same camera scale to estimate placement size.

@@ -28,7 +28,7 @@ public struct Corner {
 }
 
 public fn corner(instance: u32, index: u32) -> Corner {
-    return corner_from(source(instance, index), index, vec3f(0.), vec3f(0.), vec3f(0.));
+    return corner_from(source(instance, index), vec3f(0.), vec3f(0.), vec3f(0.));
 }
 
 // A vertex before your shader moves it. See `rest`.
@@ -40,7 +40,6 @@ public struct Rest {
     last_world: vec3f,
     last_root: vec3f,
     own: Source,
-    index: u32,
 }
 
 // Reads a vertex that you want to move, for example in the wind. Work out how far it moves, then
@@ -51,11 +50,11 @@ public struct Rest {
 // cracks. Set the object's `reach` too, because without it nothing moves.
 public fn rest(instance: u32, index: u32) -> Rest {
     let own = source(instance, index);
-    if own.vertex == NO_VERTEX { return Rest(vec3f(0.), vec3f(0.), vec3f(0.), vec3f(0.), own, index); }
+    if own.vertex == NO_VERTEX { return Rest(vec3f(0.), vec3f(0.), vec3f(0.), vec3f(0.), own); }
     let inside = placements[own.own.placement] * vec4f(vec3_at(12u * own.vertex), 1.);
     let object = objects[own.own.object];
     return Rest(
-        (object.world * inside).xyz, own.own.root, (object.previous * inside).xyz, own.own.last_root, own, index,
+        (object.world * inside).xyz, own.own.root, (object.previous * inside).xyz, own.own.last_root, own,
     );
 }
 
@@ -65,7 +64,7 @@ public fn rest(instance: u32, index: u32) -> Rest {
 public fn moved_corner(at: Rest, now: vec3f, last: vec3f) -> Corner {
     let own = at.own.own;
     let offset = offset_now(own, now);
-    return corner_from(at.own, at.index, in_mesh(own, offset), offset, offset_before(own, last));
+    return corner_from(at.own, in_mesh(own, offset), offset, offset_before(own, last));
 }
 
 fn in_mesh(own: Placed, offset: vec3f) -> vec3f {
@@ -74,7 +73,7 @@ fn in_mesh(own: Placed, offset: vec3f) -> vec3f {
 }
 
 // Pass one offset in mesh space, then the same one in world space, then the last frame's.
-fn corner_from(from_: Source, index: u32, inner: vec3f, now: vec3f, last: vec3f) -> Corner {
+fn corner_from(from_: Source, inner: vec3f, now: vec3f, last: vec3f) -> Corner {
     if from_.vertex == NO_VERTEX {
         return Corner(NO_POSITION, vec3f(0.), vec3f(0.), vec2f(0.), vec3f(0.), vec4f(0.), 0u);
     }
@@ -91,7 +90,7 @@ fn corner_from(from_: Source, index: u32, inner: vec3f, now: vec3f, last: vec3f)
     let mirror = select(1., -1., dot(m[0].xyz, sides[0]) < 0.);
     var own = vec3_at(at + 5u);
     // Use the face normal for flat shading when a vertex has no normal.
-    if dot(own, own) <= 1e-20 { own = facing(from_.meshlet, index / 3u); }
+    if dot(own, own) <= 1e-20 { own = facing(from_.meshlet, from_.triangle); }
     let normal = normalize(mirror * (sides * own));
     let along = (m * vec4f(vec3_at(at + 8u), 0.)).xyz;
     let tangent = along / max(length(along), 1e-30);

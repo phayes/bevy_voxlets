@@ -1,15 +1,15 @@
 //! Select and draw meshlets for a camera and its shadow maps, then recheck hidden meshlets.
 use crate::{
-    PICK, hidden,
-    meshes::{Batch, MATERIAL, Meshes, NEW_DEPTH, PAINTED, SKIP_HIDDEN, TWO_SIDED},
+    MARK, PICK, hidden,
+    meshes::{Batch, MATERIAL, Meshes, NEW_DEPTH, PAINTED, SKIP_HIDDEN, TWO_SIDED, UNINDEXED},
     plan::{Item, Lengths, Pair, Plan},
 };
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, UVec4};
 use lodlets_core::gpu::{
-    Bindings, Formats, Growing, PREVIOUS, READ, Resources, VIEW, WRITE, buffer_entry, check, range,
-    whole,
+    Bindings, Formats, Growing, PREVIOUS, READ, Resources, VIEW, WRITE, binding_limit,
+    buffer_entry, check, range, whole,
 };
 use std::{
     borrow::Cow,
@@ -18,17 +18,27 @@ use std::{
 };
 use wgpu::{self as w, BufferUsages as U};
 
-/// Bytes per batch in `counts`, including both indirect draw commands.
-const COUNTS: u64 = 64;
-/// Byte offset within a row for drawing meshlets that passed the second visibility check.
-const LATE: u64 = 32;
+/// Bytes per batch in `counts`.
+const COUNTS: u64 = 48;
+/// Bytes per batch in `calls`, which starts with the indexed draw.
+const CALLS: u64 = 64;
+/// Byte offset within a row of `calls` for drawing without the index buffer.
+const PLAIN: u64 = 32;
 /// Bytes per run in `steps`. Each dispatch occupies `STEP` bytes.
-const STEPS: u64 = 48;
+const STEPS: u64 = 64;
 const STEP: u64 = 16;
 /// Most workgroups in one row of a dispatch. Must match `pick.wesl`.
 const ROW: u32 = 32768;
-/// Bytes per entry for visible placements, groups and meshlets, in that order.
-pub const ENTRIES: Lengths = [400, 8, 8];
+/// Bytes per entry for visible placements, groups and meshlets, in that order. The list of
+/// meshlets has room for each of them twice, because the index buffer can leave some out.
+pub const ENTRIES: Lengths = [400, 8, 16];
+/// Bytes per meshlet that may be hidden.
+const HIDDEN: u64 = 8;
+/// Bytes per triangle in the index buffer.
+const TRIANGLE: u64 = 12;
+/// Smallest and largest index buffer. Meshlets that don't fit are drawn without it, which takes
+/// longer.
+const INDEX_BYTES: [u64; 2] = [4 << 20, 128 << 20];
 /// Bytes per row in the table of placements for materials with their own pipelines.
 const TABLE_ROW: u64 = 176;
 
@@ -136,11 +146,14 @@ pub struct Stage {
 
 pub struct Pipelines {
     pub formats: Formats,
-    /// Test placements, groups and meshlets in order, then recheck hidden meshlets.
-    pub pick: [Stage; 4],
-    /// Set the sizes of the next step after each of the first three stages. The last one is for
-    /// the fourth stage.
-    plan: [Stage; 4],
+    /// Marks a new mesh's meshlets that can't be drawn with an index buffer.
+    pub mark: w::ComputePipeline,
+    /// Test placements, groups and meshlets in order. The fourth stage rechecks hidden meshlets.
+    /// The last one writes the index buffer, after the third stage and after the fourth.
+    pub pick: [Stage; 5],
+    /// Set the sizes of the next step after each of the first three stages, then those of the
+    /// fourth stage and of the draws after it.
+    plan: [Stage; 5],
     /// Draws meshes that have no material.
     pub matte: Arc<Shader>,
     frame: w::BindGroupLayout,
@@ -247,14 +260,54 @@ impl Pipelines {
                 "hidden_in_view",
                 &[(1, WRITE), (2, WRITE), (4, WRITE), (10, WRITE)],
                 true,
-                &[6],
+                &[5, 6],
+            ),
+            stage(
+                "write_indices",
+                &[
+                    (1, WRITE),
+                    (2, WRITE),
+                    (4, WRITE),
+                    (12, WRITE),
+                    (15, WRITE),
+                    (16, WRITE),
+                ],
+                false,
+                &[5, 7],
             ),
         ];
 
-        // These share a bind group, so list the buffers of all four.
-        let buffers = [(1, WRITE), (5, READ), (6, WRITE), (12, WRITE), (14, READ)];
-        let plan = ["plan_groups", "plan_meshlets", "plan_draws", "plan_hidden"];
+        // These share a bind group, so list the buffers of all of them.
+        let buffers = [
+            (1, WRITE),
+            (5, READ),
+            (6, WRITE),
+            (12, WRITE),
+            (14, READ),
+            (15, WRITE),
+            (17, WRITE),
+        ];
+        let plan = [
+            "plan_groups",
+            "plan_meshlets",
+            "plan_draws",
+            "plan_hidden",
+            "plan_late",
+        ];
         let plan = plan.map(|entry| stage(entry, &buffers, false, &[]));
+
+        let mark = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("LODlets mark meshlets"),
+            source: w::ShaderSource::Wgsl(MARK.into()),
+        });
+        let mark = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            label: Some("LODlets mark meshlets"),
+            layout: None,
+            module: &mark,
+            entry_point: Some("mark_flat"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
         let vertex = |k| buffer_entry(k, w::ShaderStages::VERTEX, READ, None);
         let texture = |binding| w::BindGroupLayoutEntry {
@@ -297,6 +350,7 @@ impl Pipelines {
         ];
         Self {
             formats,
+            mark,
             pick: stages,
             plan,
             matte: Shader::new(device, matte).into(),
@@ -420,13 +474,23 @@ pub struct Lists {
     hidden: Growing,
     /// One row per visible placement, for each [`PipelineMaterial`].
     table: Growing,
+    /// The index buffer.
+    indices: Growing,
+    /// The most triangles that a frame had, among those reported so far.
+    triangles: u64,
 }
 
 impl Lists {
+    /// Makes room for as many triangles as an earlier frame had. Without these reports, large
+    /// scenes take longer to draw.
+    pub fn learn(&mut self, totals: &Totals) {
+        self.triangles = self.triangles.max(totals.triangles);
+    }
+
     /// Total allocated bytes across all lists.
     pub fn bytes(&self) -> u64 {
         let own = self.own.iter().map(Growing::size).sum::<u64>();
-        own + self.hidden.size() + self.table.size()
+        own + self.hidden.size() + self.table.size() + self.indices.size()
     }
 }
 
@@ -498,8 +562,10 @@ pub struct Uploads {
     items: Growing,
     poses: Growing,
     counts: Growing,
+    calls: Growing,
     steps: Growing,
     starts: Growing,
+    asked: Growing,
     pub last: hidden::Last,
 }
 
@@ -527,8 +593,10 @@ struct Run {
     most_found: u32,
     first_hidden: u32,
     most_hidden: u32,
+    round: u32,
+    most_triangles: u32,
     /// Fills the space between two dynamic offsets.
-    pad: [u32; 55],
+    pad: [u32; 53],
 }
 const _: () = assert!(size_of::<Run>() == size_of::<Batch>());
 
@@ -538,12 +606,13 @@ struct Round {
     runs: Range<usize>,
 }
 
-/// Splits each round into runs. Shadow maps and the camera never share one.
-fn split(plan: &Plan, models: &[Arc<Meshes>]) -> (Vec<Run>, Vec<Round>) {
+/// Splits each round into runs. Shadow maps and the camera never share one. Pass the number of
+/// triangles that fit in the index buffer.
+fn split(plan: &Plan, models: &[Arc<Meshes>], most_triangles: u32) -> (Vec<Run>, Vec<Round>) {
     let mut runs = vec![];
     let tables =
         |b: &crate::plan::Batch| (b.view == 0, b.model, models[b.model].list[b.mesh].tables);
-    let rounds = plan.rounds.iter().map(|round| {
+    let rounds = plan.rounds.iter().zip(0..).map(|(round, number)| {
         let first_run = runs.len();
         let mut start = round.start;
         for own in plan.batches[round.clone()].chunk_by(|a, b| tables(a) == tables(b)) {
@@ -560,7 +629,9 @@ fn split(plan: &Plan, models: &[Arc<Meshes>]) -> (Vec<Run>, Vec<Round>) {
                 most_found: most(1),
                 first_hidden: first.first[2] as u32,
                 most_hidden: most(2),
-                pad: [0; 55],
+                round: number,
+                most_triangles,
+                pad: [0; 53],
             });
             start += own.len();
         }
@@ -609,9 +680,14 @@ pub struct Frame {
     runs: Vec<Run>,
     rounds: Vec<Round>,
     counts: w::Buffer,
+    /// Indirect draw commands. Each round overwrites those of its batches for the second check.
+    calls: w::Buffer,
     steps: w::Buffer,
+    indices: w::Buffer,
+    /// Triangles that each round asked room for in the index buffer.
+    asked: w::Buffer,
     /// Frame bindings in the same order as [`Pipelines::pick`].
-    pick: [w::BindGroup; 4],
+    pick: [w::BindGroup; 5],
     plan: w::BindGroup,
     bindings: w::BindGroup,
     /// The same for a [`PipelineMaterial`].
@@ -699,6 +775,7 @@ impl Frame {
                     tests: own.tests,
                     first_visible,
                     most_visible,
+                    first_left_out: plan.lengths[2] as u32 + first_visible,
                     sharpness,
                     phase,
                     clip_from_view: view.clip_from_view,
@@ -714,7 +791,23 @@ impl Frame {
         }
         let count = rows.len() as u64;
 
-        let (runs, rounds) = split(plan, models);
+        // Make room for a few more triangles than earlier frames had, but not for more than the
+        // largest round could draw.
+        let triangles = |b: &Batch| match b.flags & UNINDEXED {
+            0 => u64::from(b.most_visible) * u64::from(b.corners / 3),
+            _ => 0,
+        };
+        let longest = plan.rounds.iter();
+        let longest = longest.map(|round| rows[round.clone()].iter().map(triangles).sum::<u64>());
+        let longest = longest.max().unwrap_or(0).max(1);
+        let [least, most] = INDEX_BYTES;
+        let expected = TRIANGLE * (lists.triangles + lists.triangles / 4);
+        let bytes = (TRIANGLE * longest).min(expected.clamp(least, most));
+        let bytes = bytes.min(binding_limit(device));
+        let indices = lists.indices.fit(device, bytes, U::INDEX)?;
+        let most_triangles = (indices.size() / TRIANGLE) as u32;
+
+        let (runs, rounds) = split(plan, models, most_triangles);
 
         let upload = |buffer: &mut Growing, bytes: &[u8], usage| -> Result<_> {
             let buffer = buffer.fit(device, bytes.len() as u64, usage | U::COPY_DST)?;
@@ -730,8 +823,12 @@ impl Frame {
         let items: &[Item] = &plan.items;
         let items = upload(&mut uploads.items, bytemuck::cast_slice(items), U::empty())?;
         let poses = upload(&mut uploads.poses, bytemuck::cast_slice(poses), U::empty())?;
-        let usage = U::INDIRECT | U::COPY_DST | U::COPY_SRC;
+        let usage = U::COPY_DST | U::COPY_SRC;
         let counts = uploads.counts.fit(device, COUNTS * count, usage)?;
+        let calls = uploads.calls.fit(device, CALLS * count, U::INDIRECT)?;
+        // Each round asks once before and once after the second check.
+        let size = 2 * 4 * rounds.len() as u64;
+        let asked = uploads.asked.fit(device, size, U::COPY_DST)?;
         let size = STEPS * runs.len() as u64;
         let steps = uploads.steps.fit(device, size, U::INDIRECT)?;
         let starts = uploads.starts.fit(device, 4 * count, U::empty())?;
@@ -742,7 +839,7 @@ impl Frame {
         let (placed, found, visible) = (list(0)?, list(1)?, list(2)?);
         let own = plan.batches.iter().filter(|b| skip && b.view == 0);
         let longest = own.map(|b| b.first[2] + b.most[2]).max().unwrap_or(1);
-        let bytes = longest.max(1) * ENTRIES[2];
+        let bytes = longest.max(1) * HIDDEN;
         let hidden = lists.hidden.fit(device, bytes, U::empty())?;
         let own = plan.batches.iter();
         let own = own.filter(|b| {
@@ -781,7 +878,8 @@ impl Frame {
         let pyramid = Some(pyramid.map_or(&pipelines.blank, |p| &p.all));
         let own = [(1, &counts), (2, &placed), (3, &found), (4, &visible)];
         let (rows, starts, hidden) = ((5, &batches), (12, &starts), (10, &hidden));
-        let stages: [(&[_], _); 4] = [
+        let commands = (15, &calls);
+        let stages: [(&[_], _); 5] = [
             (
                 &[
                     own[0],
@@ -797,6 +895,10 @@ impl Frame {
             (&[own[0], own[1], own[2], rows, starts], None),
             (&[own[0], own[1], own[2], own[3], hidden], pyramid),
             (&[own[0], own[1], own[3], hidden], pyramid),
+            (
+                &[own[0], own[1], own[3], starts, commands, (16, &indices)],
+                None,
+            ),
         ];
         Ok(Some(Self {
             pick: std::array::from_fn(|k| {
@@ -806,7 +908,15 @@ impl Frame {
             plan: bind(
                 &run_rows,
                 &pipelines.plan[0].frame,
-                &[own[0], rows, (6, &steps), starts, (14, &run_rows)],
+                &[
+                    own[0],
+                    rows,
+                    (6, &steps),
+                    starts,
+                    (14, &run_rows),
+                    commands,
+                    (17, &asked),
+                ],
                 None,
             ),
             bindings: bind(
@@ -838,7 +948,10 @@ impl Frame {
             rounds,
             skip: skip && plan.batches.iter().any(|b| b.view == 0),
             counts,
+            calls,
             steps,
+            indices,
+            asked,
         }))
     }
 
@@ -860,6 +973,7 @@ impl Frame {
         see: impl Fn(&mut w::CommandEncoder),
     ) {
         encoder.clear_buffer(&self.counts, 0, None);
+        encoder.clear_buffer(&self.asked, 0, None);
         for (r, round) in self.rounds.iter().enumerate() {
             self.choose(pipelines, encoder, round);
             let mut start = round.batches.start;
@@ -869,7 +983,7 @@ impl Frame {
                 let rows = start..start + own.len();
                 start = rows.end;
                 let mut pass = target(encoder, own[0].view, own[0].moves);
-                self.draw(device, pipelines, &mut pass, rows, views, 0);
+                self.draw(device, pipelines, &mut pass, rows, views);
             }
 
             // Recheck hidden meshlets before the next round overwrites the lists.
@@ -920,16 +1034,19 @@ impl Frame {
             timestamp_writes: None,
         });
         let rows = self.camera(round);
-        let runs = round.runs.clone();
-        let own = runs.filter(|&r| rows.contains(&(self.runs[r].first_batch as usize)));
-        self.stage(pipelines, &mut pass, 3, own);
+        // The camera's runs come last.
+        let shadows = round.runs.clone();
+        let shadows = shadows.filter(|&r| (self.runs[r].first_batch as usize) < rows.start);
+        let runs = round.runs.start + shadows.count()..round.runs.end;
+        self.stage(pipelines, &mut pass, 3, runs.clone());
+        self.plan(pipelines, &mut pass, 4, &runs);
+        self.stage(pipelines, &mut pass, 4, runs);
         drop(pass);
         let mut pass = target(encoder, 0, false);
-        self.draw(device, pipelines, &mut pass, rows, views, LATE);
+        self.draw(device, pipelines, &mut pass, rows, views);
     }
 
-    /// Draws one view's batches. Pass byte offset zero for the first draw or `LATE`
-    /// for meshlets that passed the second check.
+    /// Draws one view's batches.
     fn draw(
         &self,
         device: &w::Device,
@@ -937,13 +1054,20 @@ impl Frame {
         pass: &mut w::RenderPass,
         rows: Range<usize>,
         views: Views,
-        call: u64,
     ) {
+        pass.set_index_buffer(self.indices.slice(..), w::IndexFormat::Uint32);
         for i in rows {
             let draw = &self.draws[i];
             let shadow = draw.view > 0;
             let mesh = &draw.model.list[draw.mesh];
-            let call = COUNTS * i as u64 + call;
+            // One of these has nothing to draw, unless some meshlets don't fit in the index buffer.
+            let call = |pass: &mut w::RenderPass| {
+                let row = CALLS * i as u64;
+                if mesh.batch.flags & UNINDEXED == 0 {
+                    pass.draw_indexed_indirect(&self.calls, row);
+                }
+                pass.draw_indirect(&self.calls, row + PLAIN);
+            };
 
             let shader = match &draw.shading {
                 Shading::Nothing => continue,
@@ -961,7 +1085,7 @@ impl Frame {
                     pass.set_bind_group(1, &mesh.shape, &[]);
                     pass.set_bind_group(2, &self.table, &[offset(i)]);
                     pass.set_bind_group(3, group, &[]);
-                    pass.draw_indirect(&self.counts, call);
+                    call(pass);
                     continue;
                 }
             };
@@ -979,8 +1103,22 @@ impl Frame {
             if let Some(own) = &shader.program.resources {
                 pass.set_bind_group(3, &own.group, &[]);
             }
-            pass.draw_indirect(&self.counts, call);
+            call(pass);
         }
+    }
+
+    /// Runs planning stage `k` for the specified runs.
+    fn plan(
+        &self,
+        pipelines: &Pipelines,
+        pass: &mut w::ComputePass,
+        k: usize,
+        runs: &Range<usize>,
+    ) {
+        pass.set_pipeline(&pipelines.plan[k].pipeline);
+        pass.set_bind_group(0, &self.plan, &[offset(runs.start)]);
+        pass.set_bind_group(1, &self.empty, &[]);
+        pass.dispatch_workgroups(runs.len() as u32, 1, 1);
     }
 
     /// Runs selection stage `k` for the specified runs.
@@ -1017,11 +1155,18 @@ impl Frame {
         (&self.counts, COUNTS * self.draws.len() as u64)
     }
 
-    /// One flag per batch in the order of [`Plan::batches`], false for batches that draw nothing
-    /// because their material casts no shadows.
-    pub fn drawn(&self) -> impl Iterator<Item = bool> {
-        let nothing = |draw: &Draw| matches!(draw.shading, Shading::Nothing);
-        self.draws.iter().map(move |draw| !nothing(draw))
+    /// The number of draw calls for each batch, in the order of [`Plan::batches`]. It is zero for
+    /// batches that draw nothing because their material casts no shadows.
+    pub fn draw_calls(&self) -> impl Iterator<Item = usize> {
+        self.draws.iter().map(|draw| {
+            if matches!(draw.shading, Shading::Nothing) {
+                return 0;
+            }
+            // Draw with the index buffer and without it, and again after the second check.
+            let flags = draw.model.list[draw.mesh].batch.flags;
+            let parts = if flags & UNINDEXED == 0 { 2 } else { 1 };
+            parts * if self.skip && draw.view == 0 { 2 } else { 1 }
+        })
     }
 
     /// One flag per batch in the order of [`Self::counts`], true for shadow maps.
@@ -1035,21 +1180,13 @@ impl Frame {
             label: Some("LODlets choose meshlets"),
             timestamp_writes: None,
         });
-        let plan = |pass: &mut w::ComputePass, k: usize, count: usize| {
-            pass.set_pipeline(&pipelines.plan[k].pipeline);
-            pass.set_bind_group(0, &self.plan, &[offset(round.runs.start)]);
-            pass.set_bind_group(1, &self.empty, &[]);
-            pass.dispatch_workgroups(count as u32, 1, 1);
-        };
-        for (k, count) in [round.runs.len(), round.runs.len(), round.batches.len()]
-            .into_iter()
-            .enumerate()
-        {
+        for k in 0..3 {
             self.stage(pipelines, &mut pass, k, round.runs.clone());
-            plan(&mut pass, k, count);
+            self.plan(pipelines, &mut pass, k, &round.runs);
         }
+        self.stage(pipelines, &mut pass, 4, round.runs.clone());
         if self.skip {
-            plan(&mut pass, 3, round.runs.len());
+            self.plan(pipelines, &mut pass, 3, &round.runs);
         }
     }
 }
@@ -1105,6 +1242,11 @@ pub struct Totals {
     pub late: u64,
     /// Entries dropped because the selection lists were full.
     pub missed: u64,
+    /// Triangles in all the meshlets drawn.
+    pub triangles: u64,
+    /// Those that came from an index buffer, which draws large scenes faster. The first frames
+    /// of a large scene use it for fewer triangles.
+    pub indexed: u64,
 }
 
 impl Totals {
@@ -1115,11 +1257,13 @@ impl Totals {
         let (rows, rest) = words.split_at(WORDS * shadows.len());
         let mut totals = Self::default();
         for (row, &shadow) in rows.as_chunks::<WORDS>().0.iter().zip(shadows) {
-            let [instances, missed, late, hidden] = [1, 7, 9, 12].map(|i| u64::from(row[i]));
-            totals.drawn[usize::from(shadow)] += instances + late;
+            let [drawn, missed, hidden, late] = [0, 4, 5, 6].map(|i| u64::from(row[i]));
+            totals.drawn[usize::from(shadow)] += drawn + late;
             totals.hidden += hidden;
             totals.late += late;
             totals.missed += missed;
+            totals.triangles += u64::from(row[7]) + u64::from(row[8]);
+            totals.indexed += u64::from(row[9]);
         }
         // The first batch of a run counts the hidden meshlets of the others too.
         totals.hidden -= totals.late;

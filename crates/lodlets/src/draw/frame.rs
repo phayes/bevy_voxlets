@@ -7,7 +7,7 @@ use super::{
     hidden::Pyramid,
     ids::{Key, ObjectId, ViewId},
     model::{DrawModel, Pipelines},
-    plan::{Batch, Fades, Movement, Object as MeshObject, Plan},
+    plan::{Fades, Movement, Object as MeshObject, Plan},
     report::{Report, Totals},
     shadow::{self, Layer, Shadows},
     streamer::Wants,
@@ -150,6 +150,9 @@ impl Renderer {
             // Discard reports that can't be read.
             Err(_) => false,
         });
+        totals
+            .iter()
+            .for_each(|own| self.lists.learn(&own.meshlets));
         self.uploads.retain(|&view, _| exists(view));
         // A report can arrive after its camera has stopped drawing.
         let uploads = &self.uploads;
@@ -416,9 +419,6 @@ impl Renderer {
         )?;
         voxels.draw_only(drawn);
 
-        // The camera's batches are drawn twice when some of their meshlets may be hidden.
-        let late = meshlets.as_ref().is_some_and(draw::Frame::skips);
-        let calls = |batch: &Batch| if late && batch.view == 0 { 2 } else { 1 };
         let far = plan.pairs.iter().map(|pair| pair.object as usize);
         let mut counts = Counts {
             draws: (0..all.len()).map(|v| voxels.draws(v)).sum(),
@@ -426,10 +426,9 @@ impl Renderer {
             rounds: plan.rounds.len(),
             ..Default::default()
         };
-        let drawn = meshlets.iter().flat_map(draw::Frame::drawn);
-        for (batch, _) in plan.batches.iter().zip(drawn).filter(|(_, drawn)| *drawn) {
+        let calls = meshlets.iter().flat_map(draw::Frame::draw_calls);
+        for (batch, calls) in plan.batches.iter().zip(calls) {
             let material = materials[batch.model].get(batch.mesh);
-            let calls = calls(batch);
             counts.draws += calls;
             counts.material_draws += if material.is_some() { calls } else { 0 };
         }

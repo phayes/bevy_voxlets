@@ -1,43 +1,62 @@
-// Run `places`, `groups_in_view` and `meshlets_in_view` in that order, once for every run of
-// batches. After each, prepare the next step with `plan_groups`, `plan_meshlets`, or
-// `plan_draws` and `plan_hidden`. Draw the visible meshlets before `hidden_in_view` rechecks the
-// ones initially hidden against this frame's depth.
+// Run `places`, `groups_in_view`, `meshlets_in_view` and `write_indices` in that order, once for
+// every run of batches. After each of the first three, prepare the next step with `plan_groups`,
+// `plan_meshlets`, or `plan_draws` and `plan_hidden`. Draw the visible meshlets before
+// `hidden_in_view` rechecks the ones initially hidden against this frame's depth. Then run
+// `plan_late` and `write_indices` again and draw those that turned out to be visible.
 import pecania::meshlets::bounds::MeshletBounds;
 import pecania::meshlets::cull::{
     hides_meshlet_reversed, in_view, meshlet_view, picks_meshlet, sees_meshlet, visits_node,
 };
+import pecania::meshlets::indices::{IndexedDraw, NO_ROOM, reserve_triangles, triangle_indices};
 import pecania::meshlets::layout::{Meshlet, MeshletGroup, MeshletNode, NO_GROUP};
 import package::drawing::{
-    Batch, Item, MATERIAL, NEW_DEPTH, Pair, Placed, Row, Run, SKIP_HIDDEN, TWO_SIDED,
+    Batch, FLAT, INDEXED, Item, LEFT_OUT, MATERIAL, NEW_DEPTH, Pair, Placed, Row, Run, SKIP_HIDDEN,
+    TWO_SIDED, UNINDEXED,
 };
 import lodlets_core::scene::{part_seed, placement_seed};
 import nibe_gpu::geom::plane::Plane;
 
-// Per-batch counts. The first four words must match the indirect draw arguments.
+// Per-batch counts.
 struct Counts {
-    corners: u32,
-    instances: u32,
-    first_corner: u32,
-    first_instance: u32,
+    // Meshlets drawn before the second check.
+    drawn: u32,
     placed: atomic<u32>,
     // Groups for a whole run. Only its first batch counts them.
     found: atomic<u32>,
     visible: atomic<u32>,
     // Entries dropped because a list exceeded its CPU allocation. Expect zero.
     missed: atomic<u32>,
-    // Second draw arguments for meshlets that passed the new depth check.
-    late_corners: u32,
-    late: atomic<u32>,
-    first_late_corner: u32,
-    first_late: u32,
     // Meshlets left out at first, for a whole run. Only its first batch counts them.
     hidden: atomic<u32>,
+    // Meshlets that passed the second check.
+    late: atomic<u32>,
+    // Triangles in the visible meshlets, before and after the second check.
+    triangles: atomic<u32>,
+    late_triangles: atomic<u32>,
+    // Triangles in the index buffer, in total.
+    indexed: atomic<u32>,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
 }
-// A run's workgroups for `groups_in_view`, `meshlets_in_view` and `hidden_in_view`.
-struct Steps { groups: vec4u, meshlets: vec4u, hidden: vec4u }
+// A run's workgroups for `groups_in_view`, `meshlets_in_view`, `hidden_in_view` and
+// `write_indices`.
+struct Steps { groups: vec4u, meshlets: vec4u, hidden: vec4u, indices: vec4u }
+// How to draw one batch, first with the index buffer and then without it. Each part starts with
+// indirect draw arguments. The second check overwrites them after the first draw.
+struct Draw {
+    indexed: IndexedDraw,
+    // Copies of the batch's values for `write_indices`.
+    first_visible: u32,
+    corners: u32,
+    instances: atomic<u32>,
+    first_corner: u32,
+    first_instance: u32,
+    first_left_out: u32,
+    mesh_triangles: u32,
+    // Entries in the visible list.
+    listed: u32,
+    pad0: u32,
+}
 
 // The run to work on. The plan entry points take the first run of a round.
 @group(0) @binding(0) var<uniform> run: Run;
@@ -59,11 +78,16 @@ struct Steps { groups: vec4u, meshlets: vec4u, hidden: vec4u }
 // Farthest depth per image region. Use this frame's pyramid for NEW_DEPTH and
 // `hidden_in_view`. Other checks use the previous frame.
 @group(0) @binding(11) var pyramid: texture_2d<f32>;
-// The first workgroup of `groups_in_view` that tests each batch, counted within its run.
+// The first workgroup of `groups_in_view`, and later of `write_indices`, that works on each
+// batch, counted within its run.
 @group(0) @binding(12) var<storage, read_write> starts: array<u32>;
 // Rows for Bevy's materials, with the same indices as `placed`.
 @group(0) @binding(13) var<storage, read_write> table: array<Row>;
 @group(0) @binding(14) var<storage, read> runs: array<Run>;
+@group(0) @binding(15) var<storage, read_write> draws: array<Draw>;
+@group(0) @binding(16) var<storage, read_write> indices: array<u32>;
+// Triangles that each round asked room for in `indices`, before and after the second check.
+@group(0) @binding(17) var<storage, read_write> asked: array<atomic<u32>>;
 
 @group(1) @binding(2) var<storage, read> placements: array<mat4x4f>;
 @group(1) @binding(3) var<storage, read> groups: array<MeshletGroup>;
@@ -71,6 +95,7 @@ struct Steps { groups: vec4u, meshlets: vec4u, hidden: vec4u }
 @group(1) @binding(4) var<storage, read> order: array<u32>;
 @group(1) @binding(5) var<storage, read> meshlets: array<Meshlet>;
 @group(1) @binding(6) var<storage, read> bounds: array<MeshletBounds>;
+@group(1) @binding(7) var<storage, read> triangles: array<u32>;
 
 const THREADS: u32 = 64u;
 // Threads that share a group's meshlets in `meshlets_in_view`.
@@ -117,13 +142,138 @@ fn plan_meshlets(@builtin(workgroup_id) id: vec3u) {
     steps[row].meshlets = rows(min(atomicLoad(&counts[runs[row].first_batch].found), runs[row].most_found));
 }
 
-// One workgroup per batch sets the sizes of its draws within the list limits.
-@compute @workgroup_size(1)
-fn plan_draws(@builtin(workgroup_id) id: vec3u) {
-    let row = run.first_batch + id.x;
-    counts[row].corners = batches[row].corners;
-    counts[row].instances = min(atomicLoad(&counts[row].visible), batches[row].most_visible);
-    counts[row].late_corners = batches[row].corners;
+// The smallest number of visible meshlets for which a run uses the index buffer.
+const FEWEST_INDEXED: u32 = 512u;
+
+// One workgroup per run sets the sizes of its draws within the list limits.
+@compute @workgroup_size(THREADS)
+fn plan_draws(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
+    plan_run(run.row + id.x, thread, false);
+}
+
+// The same for the meshlets that passed the second check.
+@compute @workgroup_size(THREADS)
+fn plan_late(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
+    plan_run(run.row + id.x, thread, true);
+}
+
+fn listed(b: u32, late: bool) -> u32 {
+    if late { return atomicLoad(&counts[b].late); }
+    return min(atomicLoad(&counts[b].visible), batches[b].most_visible);
+}
+
+fn plan_run(row: u32, thread: u32, late: bool) {
+    let count = runs[row].batches;
+    let share = (count + THREADS - 1u) / THREADS;
+    let first = runs[row].first_batch + min(thread * share, count);
+    let end = runs[row].first_batch + min((thread + 1u) * share, count);
+
+    // Add up this thread's meshlets, then the ones of earlier threads and of all threads.
+    var sum = 0u;
+    for (var b = first; b < end; b++) { sum += listed(b, late); }
+    sums[thread] = sum;
+    workgroupBarrier();
+    var before = 0u;
+    var all = 0u;
+    for (var t = 0u; t < THREADS; t++) {
+        if t < thread { before += sums[t]; }
+        all += sums[t];
+    }
+    let indexed = all >= FEWEST_INDEXED && (batches[runs[row].first_batch].flags & UNINDEXED) == 0u;
+
+    for (var b = first; b < end; b++) {
+        let n = listed(b, late);
+        if !late { counts[b].drawn = n; }
+        starts[b] = before;
+        before += n;
+
+        // Give each batch exactly the room that its triangles need, as long as there is any.
+        var start = 0u;
+        var room = 0u;
+        if indexed && n > 0u {
+            var needed = 0u;
+            if late { needed = atomicLoad(&counts[b].late_triangles); }
+            else { needed = atomicLoad(&counts[b].triangles); }
+            let most = runs[row].most_triangles;
+            start = min(atomicAdd(&asked[2u * runs[row].round + u32(late)], needed), most);
+            room = min(needed, most - start);
+        }
+        atomicStore(&draws[b].indexed.index_count, 0u);
+        draws[b].indexed.instance_count = 1u;
+        draws[b].indexed.first_index = 3u * start;
+        draws[b].indexed.base_vertex = 0;
+        draws[b].indexed.first_instance = 0u;
+        atomicStore(&draws[b].indexed.reserved, 0u);
+        draws[b].indexed.capacity = room;
+
+        // `write_indices` lists what it leaves out. Without it, draw the whole list.
+        draws[b].first_visible = batches[b].first_visible;
+        draws[b].corners = batches[b].corners;
+        atomicStore(&draws[b].instances, select(n, 0u, indexed));
+        draws[b].first_corner = select(0u, LEFT_OUT, indexed);
+        draws[b].first_instance = 0u;
+        draws[b].first_left_out = batches[b].first_left_out;
+        draws[b].mesh_triangles = batches[b].mesh_triangles;
+        draws[b].listed = n;
+    }
+    if thread == THREADS - 1u { steps[row].indices = rows(select(0u, all, indexed)); }
+}
+
+// The number of triangles before this workgroup's meshlet in its draw, or `NO_ROOM`.
+var<workgroup> reserved: u32;
+
+// One workgroup adds one visible meshlet to the index buffer, or lists it as left out.
+@compute @workgroup_size(THREADS)
+fn write_indices(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
+    let workgroup_index = id.y * ROW + id.x;
+    let row = batch_at(workgroup_index);
+    let slot = workgroup_index - starts[row];
+    // The last row of workgroups can be longer than the list.
+    let exists = slot < draws[row].listed;
+    let own = visible[draws[row].first_visible + select(0u, slot, exists)];
+    var meshlet = meshlets[placed[own.x].mesh_meshlets + own.y];
+    meshlet.first_triangle += draws[row].mesh_triangles;
+
+    if thread == 0u {
+        var place = NO_ROOM;
+        if exists {
+            // The slot shares its bits with `INDEXED`.
+            if (triangles[meshlet.first_triangle] & FLAT) == 0u && slot < (INDEXED >> 8u) - 1u {
+                place = reserve_triangles(&draws[row].indexed, meshlet.triangle_count);
+            }
+            if place == NO_ROOM {
+                let n = atomicAdd(&draws[row].instances, 1u);
+                visible[draws[row].first_left_out + n] = own;
+            } else {
+                atomicAdd(&counts[row].indexed, meshlet.triangle_count);
+            }
+        }
+        reserved = place;
+    }
+    // Every thread has to get here.
+    let start = workgroupUniformLoad(&reserved);
+    if start == NO_ROOM { return; }
+
+    // Swap the last two corners to restore front faces after a reflection.
+    let mirrored = placed[own.x].mirrored != 0u;
+    for (var t = thread; t < meshlet.triangle_count; t += THREADS) {
+        let corners = triangle_indices(&triangles, meshlet, t, slot) | vec3u(INDEXED);
+        let first = draws[row].indexed.first_index + 3u * (start + t);
+        indices[first] = corners.x;
+        indices[first + 1u] = select(corners.y, corners.z, mirrored);
+        indices[first + 2u] = select(corners.z, corners.y, mirrored);
+    }
+}
+
+// Finds the last batch of the run that starts at or before a workgroup.
+fn batch_at(workgroup_index: u32) -> u32 {
+    var row = run.first_batch;
+    var end = row + run.batches;
+    while end - row > 1u {
+        let middle = (row + end) / 2u;
+        if starts[middle] <= workgroup_index { row = middle; } else { end = middle; }
+    }
+    return row;
 }
 
 // One workgroup per run.
@@ -243,15 +393,8 @@ fn table_row(row: u32, world: mat4x4f, previous: mat4x4f, tag: u32) -> Row {
 // One thread checks whether a group in a placement needs a closer look.
 @compute @workgroup_size(THREADS)
 fn groups_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
-    // Find the last batch that starts at or before this workgroup.
     let workgroup_index = id.y * ROW + id.x;
-    var row = run.first_batch;
-    var end = row + run.batches;
-    while end - row > 1u {
-        let middle = (row + end) / 2u;
-        if starts[middle] <= workgroup_index { row = middle; } else { end = middle; }
-    }
-
+    let row = batch_at(workgroup_index);
     let i = (workgroup_index - starts[row]) * THREADS + thread;
     let tests = batches[row].tests;
     let place = i / tests;
@@ -278,7 +421,6 @@ fn meshlet_at(mesh_groups: u32, m: u32) -> Meshlet {
 }
 
 // One workgroup checks each surviving group's meshlets for detail and visibility.
-// It reads the view from its buffer for each test. A local copy is much slower on Apple GPUs.
 @compute @workgroup_size(MESHLET_THREADS)
 fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
     let i = id.y * ROW + id.x;
@@ -316,6 +458,7 @@ fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_
             continue;
         }
         visible[placed[own.x].first_visible + n] = vec2u(own.x, first + k);
+        atomicAdd(&counts[row].triangles, meshlet.triangle_count);
     }
 }
 
@@ -331,7 +474,8 @@ fn hidden_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_in
     let i = (id.y * ROW + id.x) * THREADS + thread;
     if i >= min(atomicLoad(&counts[run.first_batch].hidden), run.most_hidden) { return; }
     let own = hidden[run.first_hidden + i];
-    let now = grown(bounds[placed[own.x].mesh_meshlets + own.y], placed[own.x].grow);
+    let m = placed[own.x].mesh_meshlets + own.y;
+    let now = grown(bounds[m], placed[own.x].grow);
     if hides_meshlet_reversed(pyramid, placed[own.x].clip_from_mesh, now, 0.) { return; }
     let row = placed[own.x].batch;
     let n = atomicAdd(&counts[row].late, 1u);
@@ -342,4 +486,5 @@ fn hidden_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_in
         return;
     }
     visible[placed[own.x].first_visible + n] = own;
+    atomicAdd(&counts[row].late_triangles, meshlets[m].triangle_count);
 }

@@ -20,14 +20,14 @@ fn main() {
         .build_artifact()
         .expect("write the shader package");
 
-    // The compute shaders that select meshlets.
+    // The compute shaders that prepare and select meshlets.
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut resolver = StandardResolver::new("shaders");
     for package in once(core).chain(pecania::shader_packages()) {
         resolver.add_package(package);
     }
     let compiler = Compiler::new(Default::default()).with_resolver(resolver);
-    for name in ["pick", "pyramid"] {
+    for name in ["mark", "pick", "pyramid"] {
         let module = format!("package::{name}").parse().unwrap();
         let wgsl = compiler
             .compile_module(&module)

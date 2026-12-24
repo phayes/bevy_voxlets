@@ -4,7 +4,7 @@
 #[path = "../examples/meshlets_only/app.rs"]
 mod app;
 
-use app::{App, COLOR, DEPTH, compile, copies, program};
+use app::{App, COLOR, DEPTH, Mesh, compile, copies, knot, program};
 use glam::{
     DMat4, DVec3, Mat4, UVec2, Vec3, camera::rh::proj::directx::perspective_infinite_reverse,
     dcamera::rh::view::look_at_mat4,
@@ -198,6 +198,101 @@ fn meshlets_look_like_the_original_triangles() {
     }
     // Permitting an error of a pixel saves most of the work.
     assert!(3 * drawn[1] < drawn[0]);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn meshlets_that_miss_the_index_buffer_are_drawn_without_it() {
+    let (device, queue) = open();
+    let mut app = App::new((&device, &queue), program().unwrap(), SIZE).unwrap();
+    let camera = camera(DVec3::new(0., 3., 6.));
+    let places = (0..16).map(|i| {
+        let place = Vec3::new((i % 4) as f32 - 1.5, 0., (i / 4) as f32 - 2.);
+        let mirror = Vec3::new(if i % 2 == 0 { 1. } else { -1. }, 1., 1.);
+        Mat4::from_translation(1.5 * place)
+            * Mat4::from_rotation_y(i as f32)
+            * Mat4::from_scale(mirror)
+    });
+    let places: Vec<_> = places.collect();
+    let settings = Settings {
+        error: 0.,
+        ..Default::default()
+    };
+
+    // The index buffer starts with room for 349,525 triangles.
+    let first = app.draw(camera, &copies(&places), &settings).unwrap();
+    let small = read(&device, &queue, &app);
+    let second = app.draw(camera, &copies(&places), &settings).unwrap();
+    let large = read(&device, &queue, &app);
+    eprintln!("{first:?}, {second:?}");
+    assert!(first.indexed > 200_000 && first.indexed <= 349_525);
+    assert!(first.triangles > first.indexed + 100_000);
+    assert_eq!(second.triangles, first.triangles);
+    assert_eq!(second.indexed, second.triangles);
+
+    plain(&device, &queue, &app, &camera, &places);
+    let expected = read(&device, &queue, &app);
+    for own in [small, large] {
+        let [covered, wrong] = compare(&expected, &own);
+        eprintln!("{wrong} of {covered} pixels differ");
+        assert!(covered > 50_000 && 1000 * wrong < covered);
+    }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn triangles_without_normals_stay_flat() {
+    let (device, queue) = open();
+    // Leave out the normals along half of the tube.
+    let (mut vertices, faces) = knot();
+    let half = vertices.len() / 2;
+    vertices[half..]
+        .iter_mut()
+        .for_each(|v| v.normal = Vec3::ZERO);
+    let mesh = (vertices.clone(), faces.clone());
+    let mut app = App::with_mesh((&device, &queue), program().unwrap(), SIZE, mesh).unwrap();
+    let camera = camera(DVec3::new(0., 1.5, 2.));
+    let places = [Mat4::IDENTITY, Mat4::from_translation(Vec3::X)];
+    let settings = Settings {
+        error: 0.,
+        ..Default::default()
+    };
+    let totals = app.draw(camera, &copies(&places), &settings).unwrap();
+    let own = read(&device, &queue, &app);
+    eprintln!("{totals:?}");
+    // Only triangles that share smooth vertices can use the index buffer.
+    let share = totals.indexed as f32 / totals.triangles as f32;
+    assert!((0.3..0.55).contains(&share), "{share}");
+
+    // Give every triangle vertices of its own, and the missing ones the triangle's normal.
+    let corners = faces.iter().flat_map(|face| {
+        let own = face.map(|i| vertices[i as usize]);
+        let [a, b, c] = own.map(|v| v.position);
+        let flat = (b - a).cross(c - a).normalize();
+        own.map(|v| match v.normal == Vec3::ZERO {
+            true => Vertex { normal: flat, ..v },
+            false => v,
+        })
+    });
+    let corners: Vec<_> = corners.collect();
+    let indices: Vec<_> = (0..corners.len() as u32).collect();
+    let buffer = |contents, usage| {
+        device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            contents,
+            usage,
+        })
+    };
+    app.mesh = Mesh {
+        vertices: buffer(bytemuck::cast_slice(&corners), w::BufferUsages::VERTEX),
+        indices: buffer(bytemuck::cast_slice(&indices), w::BufferUsages::INDEX),
+        triangles: faces.len() as u32,
+    };
+    plain(&device, &queue, &app, &camera, &places);
+    let expected = read(&device, &queue, &app);
+    let [covered, wrong] = compare(&expected, &own);
+    eprintln!("{wrong} of {covered} pixels differ");
+    assert!(covered > 50_000 && 1000 * wrong < covered);
 }
 
 #[test]

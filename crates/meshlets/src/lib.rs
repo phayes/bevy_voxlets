@@ -50,6 +50,9 @@ pub fn shader_packages() -> impl Iterator<Item = &'static wesl_core::StaticPacka
         .chain(pecania::shader_packages())
 }
 
+/// Marks meshlets whose triangles can't share vertices, once for each new mesh.
+#[cfg(any(feature = "gpu", test))]
+const MARK: &str = include_str!(concat!(env!("OUT_DIR"), "/mark.wgsl"));
 /// Selects visible meshlets and checks previously hidden ones again after the first draw.
 #[cfg(any(feature = "gpu", test))]
 const PICK: &str = include_str!(concat!(env!("OUT_DIR"), "/pick.wgsl"));
@@ -60,7 +63,7 @@ const PYRAMID: &str = include_str!(concat!(env!("OUT_DIR"), "/pyramid.wgsl"));
 
 #[test]
 fn shaders_validate() {
-    for source in [PICK, PYRAMID] {
+    for source in [MARK, PICK, PYRAMID] {
         let shader = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         let flags = naga::valid::ValidationFlags::all();

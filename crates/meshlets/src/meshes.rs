@@ -26,6 +26,8 @@ pub const PAINTED: u32 = 32;
 /// Fill the table of placements that a [`PipelineMaterial`](crate::draw::PipelineMaterial)
 /// reads.
 pub const MATERIAL: u32 = 64;
+/// Never draw these meshlets with an index buffer.
+pub const UNINDEXED: u32 = 128;
 
 /// Must match `Batch` in `drawing.wesl`. Keep the padding for 256-byte uniform alignment.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -61,7 +63,9 @@ pub struct Batch {
     pub roughness: f32,
     pub metallic: f32,
     pub reflectance: f32,
-    pub pad: [u32; 6],
+    pub mesh_triangles: u32,
+    pub first_left_out: u32,
+    pub pad: [u32; 4],
 }
 const _: () = assert!(size_of::<Batch>() == 256);
 
@@ -185,9 +189,9 @@ pub struct DrawMesh {
 pub struct Meshes {
     pub sections: Vec<Section>,
     pub list: Vec<DrawMesh>,
-    /// Bindings in selection order for placements, groups, meshlets and hidden meshlets.
-    /// Meshes that share them are selected together.
-    pub tables: Vec<[w::BindGroup; 4]>,
+    /// Bindings for each stage of [`Pipelines::pick`]. Meshes that share them are selected
+    /// together.
+    pub tables: Vec<[w::BindGroup; 5]>,
     /// Per-mesh bounds on the number of groups and meshlets a view may select.
     pub limits: Vec<Arc<MeshletLimits>>,
     /// Centre of the sphere enclosing all placements in object coordinates.
@@ -216,6 +220,8 @@ impl Meshes {
             sphere: Vec3::ZERO.extend(EVERYWHERE),
             low: Vec3::splat(-EVERYWHERE),
             high: Vec3::splat(EVERYWHERE),
+            // New meshes can arrive at any time, and nothing checks them for missing normals.
+            flags: UNINDEXED,
             corners: 3 * triangles,
             words: pipelines.formats.words,
             ..Zeroable::zeroed()
@@ -223,8 +229,8 @@ impl Meshes {
         let textures = [&pipelines.blank; 2];
         let sampler = device.create_sampler(&Default::default());
         let textures = (textures, &sampler);
-        let meshlets = buffers.meshlets.as_entire_binding();
-        let bound = DrawMesh::bind(device, pipelines, (buffers, meshlets), extra, textures);
+        let own = [buffers.meshlets, buffers.triangles].map(w::Buffer::as_entire_binding);
+        let bound = DrawMesh::bind(device, pipelines, (buffers, own), extra, textures);
         let mesh = DrawMesh {
             batch,
             kind: Kind::TESTED,
@@ -239,6 +245,7 @@ impl Meshes {
             buffers.order,
             buffers.meshlets,
             buffers.bounds,
+            buffers.triangles,
         ];
         Self {
             sections: vec![],
@@ -250,8 +257,11 @@ impl Meshes {
         }
     }
 
-    /// Copies the groups, order, meshlets and bounds of every mesh, so you can drop those buffers.
-    /// They need `COPY_SRC` usage, and anything that writes them must be submitted already.
+    /// Copies every buffer of every mesh except `lists` and `vertices`, so you can drop the
+    /// others. They need `COPY_SRC` usage.
+    ///
+    /// Submit anything that writes to a mesh's buffers before you call this, including `lists` and
+    /// `vertices`. Don't add or remove normals afterwards, or surfaces can get the wrong shading.
     ///
     /// Returns an error if placement or meshlet lists exceed device limits. Panics if a
     /// placement refers to a missing mesh.
@@ -358,6 +368,7 @@ impl DrawMesh {
             high: mesh.bounds.1,
             mesh_groups: own.groups,
             mesh_meshlets: own.meshlets,
+            mesh_triangles: own.triangles,
             cutoff: surface.cutoff.unwrap_or(0.),
             normal_scale: surface.normal_scale,
             flags: set(surface.double_sided, TWO_SIDED)
@@ -375,7 +386,7 @@ impl DrawMesh {
         let textures = [surface.color_map, surface.normal_map];
         let textures = textures.map(|map| map.unwrap_or(&pipelines.blank));
         let textures = (textures, &surface.sampler);
-        let buffers = (&mesh.buffers, own.binding());
+        let buffers = (&mesh.buffers, own.bindings());
         let (draw, shape) = Self::bind(device, pipelines, buffers, placements, textures);
         Ok(DrawMesh {
             batch,
@@ -388,12 +399,12 @@ impl DrawMesh {
         })
     }
 
-    /// Returns [`Self::draw`] and [`Self::shape`]. Pass the mesh's own meshlets, the buffer for
-    /// drawing's binding 0, and the colour map before the normal map.
+    /// Returns [`Self::draw`] and [`Self::shape`]. Pass the mesh's own meshlets and triangles, the
+    /// buffer for drawing's binding 0, and the colour map before the normal map.
     fn bind(
         device: &w::Device,
         pipelines: &Pipelines,
-        (buffers, meshlets): (&MeshBuffers, w::BindingResource),
+        (buffers, [meshlets, triangles]): (&MeshBuffers, [w::BindingResource; 2]),
         first: &w::Buffer,
         ([colors, normals], sampler): ([&w::TextureView; 2], &w::Sampler),
     ) -> (w::BindGroup, w::BindGroup) {
@@ -408,7 +419,7 @@ impl DrawMesh {
         let shape = [
             (1, meshlets),
             (2, buffers.lists.as_entire_binding()),
-            (3, buffers.triangles.as_entire_binding()),
+            (3, triangles),
             (4, buffers.vertices.as_entire_binding()),
         ]
         .map(entry);

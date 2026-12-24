@@ -316,9 +316,10 @@ fn ghosts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         solid.iter().any(|p| p[4] != 0) && ghost.iter().all(|p| p[4] == 0),
         "the shadows are wrong"
     );
-    // There is one shadow map, so exactly one draw call must be gone.
+    // There is one shadow map, so exactly one mesh must be gone. It takes two draw calls, with and
+    // without the index buffer.
     ensure!(
-        casts.shadow_meshlets > 0 && none.shadow_meshlets == 0 && none.draws + 1 == casts.draws,
+        casts.shadow_meshlets > 0 && none.shadow_meshlets == 0 && none.draws + 2 == casts.draws,
         "{casts:?} {none:?}"
     );
     // Word 4 holds the shadow map's depth.
