@@ -5,14 +5,15 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, UVec3, Vec2, Vec3, Vec4};
 use lodlets_core::{
     gpu::{
-        Formats, Growing, PREVIOUS, READ, VIEW, WRITE, binding_limit, buffer_entry, check, range,
-        whole,
+        Formats, Growing, PREVIOUS, READ, Resources, Targets, VIEW, WRITE, binding_limit,
+        buffer_entry, check, range, whole,
     },
     ids::{Key, ViewId},
     rules::pixel_scale,
-    view::{Lens, View},
+    view::{FrameView, Lens, Pattern, View},
 };
 use std::{
+    borrow::Cow,
     collections::{BinaryHeap, HashMap},
     ops::Range,
     sync::{Arc, Mutex, PoisonError},
@@ -79,7 +80,7 @@ pub struct Eye {
     clip_from_world: Mat4,
     viewport: Vec4,
     origin: Vec4,
-    surface: [u32; 2],
+    words: [u32; 2],
     phase: u32,
     anchored: u32,
     bias: f32,
@@ -97,37 +98,30 @@ const _: () = assert!(size_of::<Eye>() as u64 == STRIDE);
 const PAINTED_VOXELS: u32 = 2;
 
 impl Eye {
-    /// Pass `clip_from_world` without temporal jitter and `viewport` as x, y, width and height
-    /// in pixels. `sampling` pairs the phase with whether samples stay anchored to each object.
-    /// `bias` scales the projected voxel size for level selection. `voxel_switch` scales the
-    /// pixel size at which parts switch to voxels and must be positive. `surface` comes from
-    /// [`Formats::surface`].
+    /// `shadow_scale` is how much coarser voxels may be in shadow maps than for cameras.
+    /// `voxel_switch` scales the pixel size at which parts switch to voxels. Both must be
+    /// positive. `words` comes from [`Formats::words`].
     pub fn new(
-        view: &View,
-        (clip_from_world, viewport): (Mat4, Vec4),
-        sampling: (u32, bool),
-        (bias, voxel_switch): (f32, f32),
-        surface: [u32; 2],
+        view: &FrameView,
+        (shadow_scale, voxel_switch): (f32, f32),
+        words: [u32; 2],
     ) -> Self {
-        let lens = Lens::new(view);
-        let origin = view.view_from_world.inverse();
+        let camera = &view.camera;
+        let lens = Lens::new(&view.view(shadow_scale));
+        let origin = camera.view_from_world.inverse();
         let origin = origin.transform_point3(lens.eye.as_dvec3()).as_vec3();
         Self {
-            clip_from_world,
-            viewport,
+            clip_from_world: camera.clip_from_world,
+            viewport: camera.viewport.as_vec4(),
             origin: origin.extend(if lens.perspective { 1. } else { 0. }),
-            surface,
-            phase: sampling.0,
-            anchored: sampling.1.into(),
-            bias,
-            shadow: view.shadow.into(),
+            words,
+            phase: view.pattern.phase(),
+            anchored: (view.pattern == Pattern::Object).into(),
+            bias: view.bias(shadow_scale),
+            shadow: camera.shadow.into(),
             voxel_switch,
             ..Zeroable::zeroed()
         }
-    }
-
-    pub fn phase(&self) -> u32 {
-        self.phase
     }
 
     /// Multiplier for the projected voxel size at the transition midpoint.
@@ -298,6 +292,11 @@ impl ModelVoxels {
             center: 0.5 * (low + high),
             radius: 0.5001 * (high - low).length(),
         }
+    }
+
+    /// Number of parts, including those without voxels.
+    pub fn parts(&self) -> usize {
+        self.parts.len()
     }
 
     /// Returns `None` if the part has no voxels to draw. Panics if there is no such part.
@@ -485,16 +484,21 @@ impl Order {
     }
 }
 
-/// WGSL that draws selected voxels with the bindings in [`Pipelines`], and the names of its
-/// entry points.
-#[derive(Clone, Copy)]
+/// A shader of your own that draws voxels, and the names of its entry points.
+///
+/// Write it in WESL with the functions in `voxlets::hits`, and compile it to WGSL with
+/// [`shader_packages`](crate::shader_packages).
+#[derive(Clone)]
 pub struct Program {
-    pub source: &'static str,
+    /// WGSL source.
+    pub source: Cow<'static, str>,
     pub vertex: &'static str,
     /// Pixel shaders that stop rays at surfaces already drawn and that don't, in that order.
     pub camera: [&'static str; 2],
     /// Pixel shader for shadow maps, which only writes depth.
     pub shadow: &'static str,
+    /// Textures, buffers and samplers of your own, if the shader needs any.
+    pub resources: Option<Resources>,
 }
 
 /// Pipelines for selecting levels and drawing voxels.
@@ -505,6 +509,10 @@ pub struct Pipelines {
     /// Camera with depth clipping, camera without clipping and shadow maps, in that order.
     draw: [w::RenderPipeline; 3],
     views: [w::BindGroupLayout; 2],
+    /// Bind group 3 of the app's shader.
+    own: Option<w::BindGroup>,
+    /// The app's [`Formats::words`].
+    pub(crate) words: [u32; 2],
 }
 
 impl Pipelines {
@@ -554,13 +562,16 @@ impl Pipelines {
         let field = group(&[buffer_entry(0, FRAGMENT, READ, None)]);
         let shader = device.create_shader_module(w::ShaderModuleDescriptor {
             label: LABEL,
-            source: w::ShaderSource::Wgsl(program.source.into()),
+            source: w::ShaderSource::Wgsl(program.source),
         });
         let targets = formats.targets();
+        let own = program.resources.as_ref().map(|own| &own.layout);
         let draw = |entry: &str, view: &w::BindGroupLayout, targets: &[_]| {
+            let groups = [Some(view), Some(&field), None, own];
+            let used = if own.is_some() { 4 } else { 2 };
             let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: LABEL,
-                bind_group_layouts: &[Some(view), Some(&field)],
+                bind_group_layouts: &groups[..used],
                 immediate_size: 0,
             });
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -601,6 +612,8 @@ impl Pipelines {
             tables,
             field,
             views,
+            own: program.resources.map(|own| own.group),
+            words: formats.words,
         }
     }
 
@@ -797,13 +810,6 @@ pub struct Frame {
     base: u32,
     forgot: bool,
     history: History,
-}
-
-/// Bevy view uniforms and the depth texture that stops voxel rays.
-pub struct Targets<'a> {
-    pub view: &'a w::Buffer,
-    pub previous: &'a w::Buffer,
-    pub depth: &'a w::TextureView,
 }
 
 impl Frame {
@@ -1062,9 +1068,12 @@ impl Frame {
         uploads.history = std::mem::take(&mut self.history);
     }
 
-    /// Draw voxels for one view. Pass Bevy's current and previous view uniform offsets
-    /// in bytes. Only the camera uses the previous offset and `clip`, which stops rays
-    /// at surfaces already in the depth buffer.
+    /// Draw voxels for one view. Pass the byte offsets of its [`ViewUniform`] and of the
+    /// camera's [`PreviousUniform`]. Only the camera uses the second one and `clip`, which
+    /// stops rays at surfaces already in the depth buffer.
+    ///
+    /// [`ViewUniform`]: lodlets_core::view::ViewUniform
+    /// [`PreviousUniform`]: lodlets_core::view::PreviousUniform
     pub fn draw(
         &self,
         pipelines: &Pipelines,
@@ -1079,6 +1088,9 @@ impl Frame {
             (true, false) => &pipelines.draw[1],
             (false, _) => &pipelines.draw[2],
         });
+        if let Some(own) = &pipelines.own {
+            pass.set_bind_group(3, own, &[]);
+        }
         for draw in self.draws.iter().filter(|d| d.view == view) {
             let start = (draw.start as u64 * STRIDE) as u32;
             if camera {

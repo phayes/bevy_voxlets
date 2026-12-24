@@ -33,8 +33,8 @@ use bevy::{
     winit::WinitPlugin,
 };
 use bevy_lodlets::{
-    HandoffMode, LodGroup, LodMember, LodModel, LodModelAsset, LodModelSettings, LodModelStats,
-    LodQuality, LodletsPlugin, ShowRepresentations, SkipHiddenMeshlets,
+    HandoffMode, LodFarGroup, LodFarMember, LodModel, LodModelAsset, LodModelSettings,
+    LodModelStats, LodQuality, LodletsPlugin, ShowRepresentations, SkipHiddenMeshlets,
     models::{Model, ModelBaker, ModelConfig, ModelFile, ModelLayout, ModelPlan},
 };
 use clap::Parser;
@@ -245,7 +245,7 @@ fn spawn(world: &mut World, model: LodModelAsset, bounds: Bounds) {
     let blocks = args.copies.div_ceil(args.block);
     let groups: Vec<_> = match args.far {
         Some(pitch) => (0..blocks * blocks)
-            .map(|_| world.spawn(LodGroup::new(pitch)).id())
+            .map(|_| world.spawn(LodFarGroup::new(pitch)).id())
             .collect(),
         None => vec![],
     };
@@ -263,7 +263,7 @@ fn spawn(world: &mut World, model: LodModelAsset, bounds: Bounds) {
         ));
         let block = x / args.block + z / args.block * blocks;
         if let Some(&group) = groups.get(block as usize) {
-            model.insert(LodMember(group));
+            model.insert(LodFarMember(group));
         }
     }
 

@@ -15,7 +15,6 @@ use bevy::{
         prepass::{PreviousViewUniformOffset, PreviousViewUniforms, ViewPrepassTextures},
     },
     diagnostic::FrameCount,
-    math::DMat4,
     pbr::{
         LATE_SHADOW_PASS, PrepassViewBindGroup, ShadowView, ViewLightEntities, per_view_shadow_pass,
     },
@@ -35,24 +34,17 @@ use bevy::{
     tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future},
 };
 use lodlets::{
-    GpuModel, ModelFile, ModelLayout, ViewQuality,
+    GpuModel, ModelFile, ModelLayout,
     draw::{
-        Bindings, Canvas, DrawModel, FarGroup, FrameSettings, FrameView, Loader, Loading, Look,
-        Member, Object, Programs, Renderer, Source, Update,
+        self, Bindings, Canvas, DrawModel, FarGroup, Formats, FrameSettings, FrameView, GroupId,
+        Loader, Loading, Look, Member, Object, ObjectId, Pattern, Program, Programs, Renderer,
+        ShadowProgram, Source, Targets, Update, ViewId,
     },
 };
-use lodlets_core::{
-    gpu::Formats,
-    ids::{GroupId, ObjectId, ViewId},
-    rules,
-    view::View,
-};
-use meshlets::draw::{self, Program, ShadowProgram};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
-use voxlets::draw::{self as voxels, Eye, Targets};
 use wgpu as w;
 
 mod materials;
@@ -64,38 +56,45 @@ pub use quality::{CameraQuality, LodQuality};
 
 /// What Bevy's cameras draw to. In the last field, the first word disables glow. The second
 /// packs reflectance, metallic strength, occlusion and coat.
-const FORMATS: Formats = Formats {
-    colors: TARGETS,
-    depth: CORE_3D_DEPTH_FORMAT,
-    surface: [0, 0x00ff004d],
-};
+fn formats() -> Formats {
+    Formats {
+        colors: TARGETS.to_vec(),
+        depth: CORE_3D_DEPTH_FORMAT,
+        words: [0, 0x00ff004d],
+    }
+}
 
 /// Shaders that fill Bevy's G-buffer and shadow maps. Meshlets without a material get a plain
 /// matte surface.
-const PROGRAMS: Programs = Programs {
-    meshlets: Program {
-        source: voxlets_shaders::MESHLETS,
-        camera: ["camera_corner", "camera", "camera_holes"],
-        shadow: Some(ShadowProgram {
-            vertex: "shadow_corner",
-            holes: "shadow_holes",
-            clamped: ["shadow_corner_clamped", "shadow_depth"],
-        }),
-        always_fades: false,
-    },
-    far: Program {
-        source: voxlets_shaders::FAR,
-        camera: ["far_corner", "far", "far"],
-        shadow: None,
-        always_fades: true,
-    },
-    voxels: voxels::Program {
-        source: voxlets_shaders::MODEL,
-        vertex: "model_bounds",
-        camera: ["clipped", "camera"],
-        shadow: "model_shadow",
-    },
-};
+fn programs() -> Programs {
+    Programs {
+        meshlets: Program {
+            source: voxlets_shaders::MESHLETS.into(),
+            camera: ["camera_corner", "camera", "camera_holes"],
+            shadow: Some(ShadowProgram {
+                vertex: "shadow_only",
+                holes: "shadow_holes",
+                clamped: ["shadow_clamped", "shadow_depth"],
+            }),
+            always_fades: false,
+            resources: None,
+        },
+        far: Program {
+            source: voxlets_shaders::FAR.into(),
+            camera: ["corner", "far", "far"],
+            shadow: None,
+            always_fades: true,
+            resources: None,
+        },
+        voxels: draw::VoxelProgram {
+            source: voxlets_shaders::MODEL.into(),
+            vertex: "corner",
+            camera: ["clipped", "camera"],
+            shadow: "shadow",
+            resources: None,
+        },
+    }
+}
 
 /// A combined model shared by any number of [`LodModel`] entities. Load a
 /// `.lodlets` file or convert a [`ModelFile`] or [`GpuModel`] with `.into()`.
@@ -161,15 +160,16 @@ pub struct LodModel {
     pub asset: Handle<LodModelAsset>,
     /// Whether the model casts shadows from directional lights. Defaults to true.
     pub cast_shadows: bool,
-    /// Multiplies [`ViewQuality::triangle_error`]. Increase it to draw fewer triangles.
+    /// Multiplies [`ViewQuality::triangle_error`](crate::ViewQuality::triangle_error). Increase it to draw fewer triangles.
     /// Zero disables triangle simplification and fading of tiny placements. Defaults to 1.
     pub error_scale: f32,
-    /// Multiplies [`ViewQuality::voxel_size`]. Lower values favour finer voxels down
-    /// to the smallest loaded size. Defaults to 1.
+    /// Multiplies [`ViewQuality::voxel_size`](crate::ViewQuality::voxel_size). Lower values
+    /// favour finer voxels down to the smallest loaded size. Defaults to 1.
     pub voxel_scale: f32,
     /// Affects only parts baked with both triangles and voxels. By default they switch
-    /// to voxels with distance, according to [`ViewQuality::voxel_switch`] and the tag's
-    /// `switch` setting.
+    /// to voxels with distance, according to
+    /// [`ViewQuality::voxel_switch`](crate::ViewQuality::voxel_switch) and the tag's `switch`
+    /// setting.
     pub mode: HandoffMode,
     /// Seed for voxel sampling and fades. Set it for repeatable patterns across runs.
     /// The default, `None`, derives a seed from the entity ID.
@@ -190,21 +190,21 @@ impl LodModel {
 }
 
 /// Draws the voxels of nearby models as one mesh in the distance. Put this component on
-/// a group entity and give each [`LodModel`] a [`LodMember`] pointing to that entity.
+/// a group entity and give each [`LodModel`] a [`LodFarMember`] pointing to that entity.
 ///
 /// See [`FarGroup`] for how to choose groups and their settings. Set the memory budget with
 /// [`LodModelSettings::far_bytes`].
 ///
 /// ```
-/// use bevy_lodlets::{FarGroup, LodGroup};
+/// use bevy_lodlets::{FarGroup, LodFarGroup};
 ///
 /// // Cells one and a half units wide, switching later than usual.
-/// let group = LodGroup(FarGroup { switch_scale: 0.8, ..FarGroup::new(1.5) });
+/// let group = LodFarGroup(FarGroup { switch_scale: 0.8, ..FarGroup::new(1.5) });
 /// ```
 #[derive(Component, Deref, DerefMut, Clone, Copy, Debug, PartialEq)]
-pub struct LodGroup(pub FarGroup);
+pub struct LodFarGroup(pub FarGroup);
 
-impl LodGroup {
+impl LodFarGroup {
     /// Creates a group with cell width `pitch` in world units and the default quality scales.
     pub fn new(pitch: f32) -> Self {
         Self(FarGroup::new(pitch))
@@ -212,9 +212,9 @@ impl LodGroup {
 }
 
 /// Add this to a [`LodModel`] and pass the group entity.
-/// It has no effect if that entity lacks [`LodGroup`].
+/// It has no effect if that entity lacks [`LodFarGroup`].
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LodMember(pub Entity);
+pub struct LodFarMember(pub Entity);
 
 /// Add this to a camera to skip hidden meshlets without changing the image.
 ///
@@ -229,7 +229,7 @@ pub struct LodMember(pub Entity);
 pub struct SkipHiddenMeshlets;
 
 /// Add this to a camera to check when each [`LodModel`] changes detail. Meshlets
-/// appear orange, voxels blue and the far meshes of a [`LodGroup`] pink.
+/// appear orange, voxels blue and the far meshes of a [`LodFarGroup`] pink.
 #[derive(Component, ExtractComponent, Clone, Copy, Debug, Default)]
 #[extract_app(RenderApp)]
 pub struct ShowRepresentations;
@@ -260,7 +260,7 @@ pub struct LodModelSettings {
     /// the coarsest size cannot fit, only triangles remain and voxel-only parts disappear.
     /// Models made from a [`GpuModel`] count toward the budget and keep all their voxels.
     pub voxel_bytes: u64,
-    /// Target bytes for all [`LodGroup`] meshes together. Defaults to 512 MiB.
+    /// Target bytes for all [`LodFarGroup`] meshes together. Defaults to 512 MiB.
     ///
     /// Groups without room for a mesh draw their members separately until lower-priority
     /// groups free space. The last mesh can exceed the target. Buffers reserve room for
@@ -327,7 +327,7 @@ pub struct LodModelStats {
     /// The paired `shadow_voxels` count covers its shadow views.
     pub camera_voxels: u64,
     pub shadow_voxels: u64,
-    /// Groups with a far mesh ready to draw. See [`LodGroup`].
+    /// Groups with a far mesh ready to draw. See [`LodFarGroup`].
     pub far_ready: usize,
     /// Groups waiting for a new far mesh. They keep drawing the old mesh or individual models.
     pub far_waiting: usize,
@@ -386,7 +386,7 @@ struct Scene {
     sets: Vec<MaterialSet>,
     /// For each set, why the model's meshes can't be drawn with it.
     lacks: Vec<Option<String>>,
-    groups: HashMap<Entity, LodGroup>,
+    groups: HashMap<Entity, LodFarGroup>,
     /// Where each entity was in the last frame, and the materials it had.
     last: HashMap<(Entity, Id), (Mat4, Option<MaterialSet>)>,
     settings: LodModelSettings,
@@ -411,7 +411,7 @@ struct Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
-            loader: Loader::new(FORMATS, PROGRAMS),
+            loader: Loader::new(formats(), programs()),
             composite: default(),
         }
     }
@@ -470,7 +470,7 @@ type Instances<'w, 's> = Query<
         &'static LodModel,
         &'static GlobalTransform,
         &'static InheritedVisibility,
-        Option<&'static LodMember>,
+        Option<&'static LodFarMember>,
         Option<&'static LodModelMaterials>,
     ),
 >;
@@ -494,7 +494,7 @@ type Settings<'w> = (
 fn extract(
     (mut scene, mut models): (ResMut<Scene>, ResMut<Models>),
     items: Extract<Instances>,
-    groups: Extract<Query<(Entity, &LodGroup)>>,
+    groups: Extract<Query<(Entity, &LodFarGroup)>>,
     sources: Extract<Sources>,
     mut choices: Local<Choices>,
     settings: Extract<Settings>,
@@ -551,7 +551,7 @@ fn extract(
             error_scale: item.error_scale,
             voxel_scale: item.voxel_scale,
             mode: item.mode,
-            seed: item.seed.unwrap_or_else(|| rules::seed(entity.to_bits())),
+            seed: item.seed.unwrap_or_else(|| draw::seed(entity.to_bits())),
             group: member.map(|m| m.0),
             set,
             worn,
@@ -754,36 +754,32 @@ fn describe(
     viewport: UVec4,
     jitter: Option<&TemporalJitter>,
     shadow: bool,
-    (settings, quality): (VoxletSettings, &ViewQuality),
+    settings: VoxletSettings,
     frame: u32,
 ) -> FrameView {
-    let image = viewport.zw().as_vec2();
     let mut clip_from_view = view.clip_from_view;
     if let Some(jitter) = jitter {
-        jitter.jitter_projection(&mut clip_from_view, image);
+        jitter.jitter_projection(&mut clip_from_view, viewport.zw().as_vec2());
     }
-    let world_from_view: DMat4 = view.world_from_view.to_matrix().as_dmat4();
-    let coarser = if shadow { quality.shadow_scale } else { 1. };
-    let bias = settings.lod_scale(shadow) / coarser;
-    let own = View {
-        view_from_world: world_from_view.inverse(),
-        clip_from_view,
-        last: None,
-        image,
-        shadow,
-        error_scale: 1. / bias,
-    };
+    let world_from_view = view.world_from_view.to_matrix().as_dmat4();
+    let view_from_world = world_from_view.inverse();
     let steady = view
         .clip_from_world
-        .unwrap_or_else(|| view.clip_from_view * own.view_from_world.as_mat4());
-    let sampling = sample_mode(settings, shadow, jitter.is_some(), frame);
-    let place = (steady, viewport.as_vec4());
-    let bias = (bias, quality.voxel_switch);
+        .unwrap_or_else(|| view.clip_from_view * view_from_world.as_mat4());
     FrameView {
-        eye: Eye::new(&own, place, sampling, bias, FORMATS.surface),
-        view: own,
         id: view_id(&view.retained_view_entity),
-        viewport,
+        camera: draw::Camera {
+            view_from_world,
+            clip_from_view,
+            clip_from_world: steady,
+            viewport,
+            shadow,
+        },
+        detail: settings.lod_scale(shadow),
+        pattern: match sample_mode(settings, shadow, jitter.is_some(), frame) {
+            (_, true) => Pattern::Object,
+            (number, false) => Pattern::Frame(number),
+        },
     }
 }
 
@@ -933,8 +929,7 @@ fn draw_models(
     let quality = quality.checked();
     let viewport = view.main_pass_viewport(resolution);
     let describe = |view: &ExtractedView, viewport, jitter, shadow| {
-        let settings = (scene.voxlets, &quality);
-        describe(view, viewport, jitter, shadow, settings, number.0)
+        describe(view, viewport, jitter, shadow, scene.voxlets, number.0)
     };
     let mut all = vec![describe(view, viewport, jitter, false)];
     let shadow_maps = lights.iter();
@@ -958,7 +953,7 @@ fn draw_models(
     let frame = models.renderer.prepare(
         (device, &queue),
         pipelines,
-        all,
+        &all,
         &settings,
         (looks, &objects),
         targets,
@@ -991,7 +986,7 @@ fn draw_models(
     let bindings = Bindings {
         offsets: [offset.offset, last_offset.offset],
         lights: &light_offsets,
-        bevy: [bevy_camera, bevy_light],
+        materials: Some([bevy_camera, bevy_light]),
     };
     let clip = scene.voxlets.opaque_depth_clipping;
     let encoder = ctx.command_encoder();

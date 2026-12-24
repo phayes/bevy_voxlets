@@ -3,7 +3,7 @@ use super::{
     draw::{self, Program, Shader},
     gpu::Formats,
     handoff::{self, FarPart, Handoff},
-    meshes::{MeshBuffers, MeshSource, Meshes, PartSource, Surface},
+    meshes::{MeshSource, Meshes, PartSource, Surface},
     voxels::{self, ModelVoxels, Reserved, VoxelSource},
 };
 use crate::{GpuModel, Wrap};
@@ -16,7 +16,7 @@ use std::sync::{
 use wgpu as w;
 
 /// The shaders that give models their look.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Programs {
     /// Draws meshlets that have no material.
     pub meshlets: Program,
@@ -135,36 +135,24 @@ fn source<'a>(
     let surface = &layout.scene.surfaces[layout.lods[lod].surface];
     let material = &layout.scene.materials[surface.material];
     let (tables, lod) = (&model.tables[mesh], &model.lods[lod]);
-    let hierarchy = &lod.meshlets.hierarchy;
-    let triangles = hierarchy.meshlets.iter().map(|m| m.triangle_count).max();
     let texture = |id: Option<usize>| {
         let view = id.map(|id| model.textures[id].as_ref().context("a texture is missing"));
         view.transpose()
     };
-    let source = MeshSource {
-        buffers: MeshBuffers {
-            groups: &tables.groups,
-            order: &tables.order,
-            meshlets: &lod.meshlets.meshlets,
-            bounds: &lod.meshlets.bounds,
-            lists: &lod.meshlets.vertices,
-            triangles: &lod.meshlets.triangles,
-            vertices: &lod.vertices,
-        },
-        limits: tables.limits.clone(),
-        bounds: surface.bounds,
-        counts: [hierarchy.meshlets.len(), hierarchy.groups.len()],
-        triangles: triangles.context("a mesh has no meshlets")?,
-        surface: Surface {
-            color: material.color,
-            cutoff: material.cutoff,
-            normal_scale: material.normal_scale,
-            double_sided: material.double_sided,
-            color_map: texture(material.color_texture)?,
-            normal_map: texture(material.normal_texture)?,
-            sampler: sampler(device, (material.wrap, material.smooth)),
-        },
+    let look = Surface {
+        color: material.color,
+        cutoff: material.cutoff,
+        normal_scale: material.normal_scale,
+        roughness: material.roughness,
+        metallic: material.metallic,
+        reflectance: material.reflectance,
+        glow: material.emissive,
+        double_sided: material.double_sided,
+        color_map: texture(material.color_texture)?,
+        normal_map: texture(material.normal_texture)?,
+        sampler: sampler(device, (material.wrap, material.smooth)),
     };
+    let source = MeshSource::new(&lod.meshlets, tables, &lod.vertices, surface.bounds, look)?;
     Ok((source, surface.material))
 }
 

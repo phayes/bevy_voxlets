@@ -1,13 +1,14 @@
 //! Prepare mesh placements, bounds and GPU bindings for drawing a set of meshes.
 use crate::{
-    MeshletLimits,
+    GpuTables, MeshletLimits,
     draw::{ENTRIES, Kind, Pipelines, Shader},
     plan::{Section, chunks},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use lodlets_core::gpu::{binding_limit, whole};
+use pecania::workgroup::gpu::MeshletLod;
 use std::sync::Arc;
 use wgpu::{self as w, util::DeviceExt};
 
@@ -21,7 +22,8 @@ pub const SKIP_HIDDEN: u32 = 8;
 pub const NEW_DEPTH: u32 = 16;
 /// Draw in debug colours.
 pub const PAINTED: u32 = 32;
-/// Fill Bevy's table of drawn objects while selecting meshlets.
+/// Fill the table of placements that a [`PipelineMaterial`](crate::draw::PipelineMaterial)
+/// reads.
 pub const MATERIAL: u32 = 64;
 
 /// Must match `Batch` in `drawing.wesl`. Keep the padding for 256-byte uniform alignment.
@@ -46,7 +48,7 @@ pub struct Batch {
     pub normal_scale: f32,
     pub flags: u32,
     pub corners: u32,
-    pub surface: [u32; 2],
+    pub words: [u32; 2],
     pub sharpness: f32,
     pub phase: u32,
     pub clip_from_view: Mat4,
@@ -54,10 +56,14 @@ pub struct Batch {
     pub near: f32,
     pub shadow: u32,
     pub width: f32,
-    /// Slot of the Bevy material in its bind group, and Bevy's flags for the object.
+    /// `slot` and `mesh_flags` of a [`PipelineMaterial`](crate::draw::PipelineMaterial).
     pub material: u32,
     pub mesh_flags: u32,
-    pub pad: [u32; 9],
+    pub roughness: f32,
+    pub glow: Vec3,
+    pub metallic: f32,
+    pub reflectance: f32,
+    pub pad: [u32; 3],
 }
 const _: () = assert!(size_of::<Batch>() == 256);
 
@@ -70,16 +76,25 @@ pub struct MeshBuffers<'a> {
     /// Vertex indices grouped by meshlet.
     pub lists: &'a w::Buffer,
     pub triangles: &'a w::Buffer,
+    /// Tightly packed [`Vertex`](crate::Vertex) values.
     pub vertices: &'a w::Buffer,
 }
 
-/// How the built-in matte shader draws a mesh.
+/// What a mesh is made of. Shaders read this with `surface` from `meshlets::corner`.
 pub struct Surface<'a> {
     /// Multiplies the colour map, if there is one.
     pub color: Vec4,
     /// Leave out pixels with a lower alpha. `None` draws every pixel.
     pub cutoff: Option<f32>,
     pub normal_scale: f32,
+    /// From 0 for a mirror to 1 for a completely matte surface.
+    pub roughness: f32,
+    /// From 0 for materials such as wood and stone to 1 for bare metal.
+    pub metallic: f32,
+    /// How much a surface that isn't metal reflects when seen head-on. 0.5 reflects 4%.
+    pub reflectance: f32,
+    /// Linear colour of the light that the surface gives off.
+    pub glow: Vec3,
     pub double_sided: bool,
     pub color_map: Option<&'a w::TextureView>,
     pub normal_map: Option<&'a w::TextureView>,
@@ -98,6 +113,41 @@ pub struct MeshSource<'a> {
     /// Largest number of triangles in one meshlet.
     pub triangles: u32,
     pub surface: Surface<'a>,
+}
+
+impl<'a> MeshSource<'a> {
+    /// Describes a mesh that Pecania has divided into meshlets. Make the tables from
+    /// `lod.hierarchy` with [`MeshletTables`](crate::MeshletTables). `vertices` holds one
+    /// [`Vertex`](crate::Vertex) for each position that Pecania got. `bounds` are opposite
+    /// corners of the box around them.
+    ///
+    /// Returns an error if there are no meshlets.
+    pub fn new(
+        lod: &'a MeshletLod,
+        tables: &'a GpuTables,
+        vertices: &'a w::Buffer,
+        bounds: (Vec3, Vec3),
+        surface: Surface<'a>,
+    ) -> Result<Self> {
+        let hierarchy = &lod.hierarchy;
+        let triangles = hierarchy.meshlets.iter().map(|m| m.triangle_count).max();
+        Ok(Self {
+            buffers: MeshBuffers {
+                groups: &tables.groups,
+                order: &tables.order,
+                meshlets: &lod.meshlets,
+                bounds: &lod.bounds,
+                lists: &lod.vertices,
+                triangles: &lod.triangles,
+                vertices,
+            },
+            limits: tables.limits.clone(),
+            bounds,
+            counts: [hierarchy.meshlets.len(), hierarchy.groups.len()],
+            triangles: triangles.context("a mesh has no meshlets")?,
+            surface,
+        })
+    }
 }
 
 /// Placements that belong together, such as all the leaves of a tree.
@@ -124,7 +174,7 @@ pub struct DrawMesh {
     /// Bindings in selection order for placements, groups, meshlets and hidden meshlets.
     pub pick: [w::BindGroup; 4],
     pub draw: w::BindGroup,
-    /// Bindings for drawing with a Bevy material.
+    /// Bind group 1 of a [`PipelineMaterial`](crate::draw::PipelineMaterial).
     pub shape: w::BindGroup,
 }
 
@@ -161,7 +211,7 @@ impl Meshes {
             low: Vec3::splat(-EVERYWHERE),
             high: Vec3::splat(EVERYWHERE),
             corners: 3 * triangles,
-            surface: pipelines.formats.surface,
+            words: pipelines.formats.words,
             ..Zeroable::zeroed()
         };
         let textures = [&pipelines.blank; 2];
@@ -304,7 +354,11 @@ impl DrawMesh {
                 | set(surface.normal_map.is_some(), NORMAL_MAP),
             width: limits.width,
             corners: 3 * mesh.triangles,
-            surface: pipelines.formats.surface,
+            words: pipelines.formats.words,
+            roughness: surface.roughness,
+            glow: surface.glow,
+            metallic: surface.metallic,
+            reflectance: surface.reflectance,
             ..Zeroable::zeroed()
         };
         let textures = [surface.color_map, surface.normal_map];

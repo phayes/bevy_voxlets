@@ -10,13 +10,13 @@ description = "Bakes models into meshlets and voxels, and draws them together wi
 default = ["gpu"]
 # Bake and draw on the GPU.
 gpu = [
-    "dep:bytemuck", "dep:half", "dep:image", "dep:meshlets", "dep:tracing", "dep:wgpu",
-    "lodlets_core/gpu", "pecania/workgroup-gpu", "voxlets/gpu"
+    "dep:bytemuck", "dep:half", "dep:image", "dep:tracing", "dep:wgpu", "lodlets_core/gpu",
+    "meshlets/gpu", "pecania/workgroup-gpu", "voxlets/gpu"
 ]
 
 [dependencies]
 lodlets_core.workspace = true
-meshlets = { workspace = true, features = ["gpu"], optional = true }
+meshlets.workspace = true
 voxlets = { workspace = true, features = ["bake", "serde"] }
 nibe_gpu.workspace = true
 pecania.workspace = true
@@ -41,6 +41,7 @@ yaml_serde = "0.10.7"
 
 [build-dependencies]
 lodlets_core.workspace = true
+meshlets.workspace = true
 nibe_gpu.workspace = true
 pecania.workspace = true
 voxlets.workspace = true
@@ -53,3 +54,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 naga = { version = "=31.0.0", features = ["wgsl-in"] }
 pollster.workspace = true
 voxlets = { workspace = true, features = ["aggregate-study"] }
+wesl = { version = "=0.6.0", features = ["naga-ext"] }
+
+[[example]]
+name = "lodlets_renderer"
+required-features = ["gpu"]

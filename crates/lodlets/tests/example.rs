@@ -1,0 +1,556 @@
+//! Compares the example with an ordinary renderer that draws the triangles before the bake.
+//! These tests require a GPU. Run them with `--ignored`.
+#![cfg(feature = "gpu")]
+#[path = "../examples/lodlets_renderer/app.rs"]
+mod app;
+#[path = "../examples/lodlets_renderer/screen.rs"]
+mod screen;
+#[path = "../examples/lodlets_renderer/tree.rs"]
+mod tree;
+
+use app::{App, Scene, programs, settings, shadow_camera};
+use glam::{
+    DVec2, DVec3, Mat4, UVec2, Vec3, Vec4Swizzles,
+    camera::rh::proj::directx::perspective_infinite_reverse, dcamera::rh::view::look_at_mat4,
+};
+use lodlets::{
+    Vertex, ViewQuality,
+    draw::{Camera, HandoffMode, Program, Totals, VoxelProgram},
+};
+use screen::{COLORS, Screen, depth};
+use wgpu::{self as w, util::DeviceExt};
+
+const SIZE: UVec2 = UVec2::new(1024, 576);
+/// The tree fills most of a shadow map that shows this much, so its leaves are sharp.
+const REACH: f32 = 5.5;
+/// Width in pixels of the squares to average before comparing voxels with triangles.
+const SQUARE: usize = 16;
+
+/// Draws nothing, in place of the example's shaders for leaves or for voxels.
+const NOTHING: &str = "
+@id(1) override FADES: bool = false;
+struct Output { @location(0) color: vec4f, @location(1) normal: vec4f, @location(2) motion: vec2f }
+@vertex fn vertex() -> @builtin(position) vec4f { return vec4f(0., 0., 0., 1.); }
+@fragment fn camera() -> Output { return Output(vec4f(), vec4f(), vec2f()); }
+@fragment fn shadow() {}
+";
+
+/// Opens a device without optional features.
+fn open() -> (w::Device, w::Queue) {
+    open_with(w::Features::empty()).unwrap()
+}
+
+/// Returns `None` if the device lacks one of the features.
+fn open_with(features: w::Features) -> Option<(w::Device, w::Queue)> {
+    let options = w::InstanceDescriptor::new_without_display_handle_from_env();
+    let instance = w::Instance::new(options);
+    let adapter = w::util::initialize_adapter_from_env_or_default(&instance, None);
+    let adapter = pollster::block_on(adapter).unwrap();
+    eprintln!("{:?}", adapter.get_info());
+    let mut options = voxlets::bake::GpuBaker::device_options(&adapter, false);
+    options.required_features |= features;
+    let able = adapter.features().contains(features);
+    able.then(|| pollster::block_on(adapter.request_device(&options)).unwrap())
+}
+
+/// Starts the example with its own tree and shaders.
+fn start(device: &w::Device, queue: &w::Queue) -> App {
+    let source = tree::bake((device, queue)).unwrap();
+    App::new((device, queue), programs(device).unwrap(), &source, SIZE).unwrap()
+}
+
+/// Copies a texture with four bytes per pixel to the CPU.
+fn read<T: bytemuck::Pod>(device: &w::Device, queue: &w::Queue, texture: &w::Texture) -> Vec<T> {
+    let row = 4 * texture.width();
+    assert!(row.is_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT));
+    let buffer = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: u64::from(row * texture.height()),
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let layout = w::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(row),
+        rows_per_image: None,
+    };
+    let target = w::TexelCopyBufferInfo {
+        buffer: &buffer,
+        layout,
+    };
+    encoder.copy_texture_to_buffer(texture.as_image_copy(), target, texture.size());
+    queue.submit([encoder.finish()]);
+    buffer.map_async(w::MapMode::Read, .., |result| result.unwrap());
+    device.poll(w::PollType::wait_indefinitely()).unwrap();
+    bytemuck::pod_collect_to_vec(&buffer.get_mapped_range(..).unwrap())
+}
+
+/// What one frame drew.
+struct Shot {
+    color: Vec<[u8; 4]>,
+    normal: Vec<[u8; 4]>,
+    /// Two half-precision numbers per pixel.
+    motion: Vec<[u16; 2]>,
+    depth: Vec<f32>,
+    shadow: Vec<f32>,
+}
+
+impl Shot {
+    fn new(device: &w::Device, queue: &w::Queue, screen: &Screen) -> Self {
+        Self {
+            color: read(device, queue, &screen.colors[0]),
+            normal: read(device, queue, &screen.colors[1]),
+            motion: read(device, queue, &screen.colors[2]),
+            depth: read(device, queue, &screen.depth),
+            shadow: read(device, queue, &screen.shadow),
+        }
+    }
+
+    /// Whether a pixel shows a leaf. Leaves are the only things that let light through.
+    fn leaf(&self, pixel: usize) -> bool {
+        self.normal[pixel][3] > 0
+    }
+
+    /// How many pixels of the shadow map have something in them.
+    fn shadowed(&self) -> usize {
+        self.shadow.iter().filter(|&&d| d > 0.).count()
+    }
+
+    /// Finds the place in the world that each leaf pixel shows, and checks its motion vector
+    /// against where the last camera saw that place.
+    fn check_motion(&self, now: &Camera, last: &Camera) {
+        let size = SIZE.as_dvec2();
+        let world_from_clip = now.clip_from_world.as_dmat4().inverse();
+        let (mut count, mut wrong, mut total) = (0, 0, 0.);
+        for i in (0..self.depth.len()).filter(|&i| self.leaf(i)) {
+            let pixel = UVec2::new(i as u32 % SIZE.x, i as u32 / SIZE.x);
+            let here = (pixel.as_dvec2() + 0.5) / size;
+            let clip = (here - 0.5) * DVec2::new(2., -2.);
+            let place = world_from_clip * clip.extend(f64::from(self.depth[i])).extend(1.);
+            let before = last.clip_from_world.as_dmat4() * (place / place.w);
+            let before = before.xy() / before.w * DVec2::new(0.5, -0.5) + 0.5;
+            let own = self.motion[i].map(|n| f64::from(half::f16::from_bits(n)));
+
+            // Compare in pixels.
+            let expected = (here - before) * size;
+            count += 1;
+            total += expected.length();
+            wrong += usize::from((DVec2::from(own) * size - expected).length() > 0.1);
+        }
+        let average = total / count as f64;
+        eprintln!("motion: {wrong} of {count} pixels are wrong, and {average} pixels on average");
+        assert!(count > 1000 && average > 2.);
+        assert!(1000 * wrong < count);
+    }
+
+    /// Averages colours and normals over squares, with zero for pixels that show no leaf. Also
+    /// counts the pixels that do.
+    fn leaves(&self) -> (Vec<Vec3>, Vec<Vec3>, usize) {
+        let (width, height) = (SIZE.x as usize, SIZE.y as usize);
+        let zeros = vec![Vec3::ZERO; width / SQUARE * (height / SQUARE)];
+        let (mut colors, mut normals, mut count) = (zeros.clone(), zeros, 0);
+        for (i, (color, normal)) in self.color.iter().zip(&self.normal).enumerate() {
+            if !self.leaf(i) {
+                continue;
+            }
+            count += 1;
+            let square = i / width / SQUARE * (width / SQUARE) + i % width / SQUARE;
+            let part = |own: &[u8; 4]| {
+                Vec3::from_array([own[0], own[1], own[2]].map(f32::from)) / (SQUARE * SQUARE) as f32
+            };
+            colors[square] += part(color);
+            normals[square] += part(normal);
+        }
+        (colors, normals, count)
+    }
+
+    /// Compares the leaves with those in another shot. Returns the ratio of the pixels they
+    /// cover, and how much the average colour and normal of a square differ, out of 255.
+    fn compare(&self, right: &Self) -> [f32; 3] {
+        let (own, right) = (self.leaves(), right.leaves());
+        let differ = |a: &[Vec3], b: &[Vec3]| {
+            let pairs = a.iter().zip(b).filter(|(_, b)| **b != Vec3::ZERO);
+            let sum: Vec3 = pairs.clone().map(|(a, b)| (*a - *b).abs()).sum();
+            sum.max_element() / pairs.count() as f32
+        };
+        [
+            own.2 as f32 / right.2 as f32,
+            differ(&own.0, &right.0),
+            differ(&own.1, &right.1),
+        ]
+    }
+}
+
+/// Draws every triangle of one tree at the origin, without the ground.
+fn plain(device: &w::Device, queue: &w::Queue, camera: &Camera, sun: Vec3) -> Shot {
+    let screen = Screen::new(device, SIZE);
+    let shader = device.create_shader_module(w::include_wgsl!("plain.wgsl"));
+    let attribute = |format, offset: usize, shader_location| w::VertexAttribute {
+        format,
+        offset: offset as u64,
+        shader_location,
+    };
+    let (two, three) = (w::VertexFormat::Float32x2, w::VertexFormat::Float32x3);
+    let attributes = [
+        attribute(three, std::mem::offset_of!(Vertex, position), 0),
+        attribute(two, std::mem::offset_of!(Vertex, uv), 1),
+        attribute(three, std::mem::offset_of!(Vertex, normal), 2),
+    ];
+    let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[0, 1].map(|binding| w::BindGroupLayoutEntry {
+            binding,
+            visibility: w::ShaderStages::VERTEX_FRAGMENT,
+            ty: w::BindingType::Buffer {
+                ty: w::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }),
+    });
+    let together = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = |entry: Option<&str>, targets: &[_], cull_mode| {
+        device.create_render_pipeline(&w::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&together),
+            vertex: w::VertexState {
+                module: &shader,
+                entry_point: Some("corner"),
+                compilation_options: Default::default(),
+                buffers: &[Some(w::VertexBufferLayout {
+                    array_stride: size_of::<Vertex>() as u64,
+                    step_mode: w::VertexStepMode::Vertex,
+                    attributes: &attributes,
+                })],
+            },
+            fragment: entry.map(|entry| w::FragmentState {
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets,
+            }),
+            primitive: w::PrimitiveState {
+                cull_mode,
+                ..Default::default()
+            },
+            depth_stencil: Some(depth()),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let colors = COLORS.map(|format| Some(format.into()));
+    let back = Some(w::Face::Back);
+    // In the order of the tree's materials, for the camera and then for the shadow map.
+    let pipelines = [
+        [
+            pipeline(Some("wood"), &colors, back),
+            pipeline(Some("leaf"), &colors, None),
+        ],
+        [
+            pipeline(None, &[], back),
+            pipeline(Some("leaf_shadow"), &[], None),
+        ],
+    ];
+
+    // Put all placements into one list of triangles for each material.
+    let model = tree::tree();
+    let buffer = |contents: &[u8], usage| {
+        device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            contents,
+            usage,
+        })
+    };
+    let lists = [0, 1].map(|material| {
+        let mut corners: Vec<Vertex> = vec![];
+        for placement in &model.scene.placements {
+            let mesh = &model.meshes[placement.surface];
+            if mesh.material != material {
+                continue;
+            }
+            let place = placement.transform;
+            corners.extend(mesh.faces.as_flattened().iter().map(|&i| {
+                let own = mesh.vertices[i as usize];
+                Vertex {
+                    position: place.transform_point3(own.position),
+                    // Placements only turn and move.
+                    normal: place.transform_vector3(own.normal),
+                    ..own
+                }
+            }));
+        }
+        let bytes = bytemuck::cast_slice(&corners);
+        (corners.len() as u32, buffer(bytes, w::BufferUsages::VERTEX))
+    });
+
+    let light = shadow_camera(sun, REACH, screen.shadow_size());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    drop(screen.clear(&mut encoder));
+    for (view, camera) in [camera, &light].into_iter().enumerate() {
+        let eye = camera.view_from_world.inverse().w_axis.as_vec4();
+        let uniforms = [
+            bytemuck::bytes_of(&camera.clip_from_world),
+            bytemuck::bytes_of(&eye),
+        ]
+        .map(|bytes| buffer(bytes, w::BufferUsages::UNIFORM));
+        let entries = [0, 1].map(|k| w::BindGroupEntry {
+            binding: k as u32,
+            resource: uniforms[k].as_entire_binding(),
+        });
+        let group = device.create_bind_group(&w::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &entries,
+        });
+        let mut pass = lodlets::draw::Canvas::begin(&screen, &mut encoder, view);
+        pass.set_bind_group(0, &group, &[]);
+        for (pipeline, (count, corners)) in pipelines[view].iter().zip(&lists) {
+            pass.set_pipeline(pipeline);
+            pass.set_vertex_buffer(0, corners.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+    }
+    queue.submit([encoder.finish()]);
+    Shot::new(device, queue, &screen)
+}
+
+fn sun() -> Vec3 {
+    Vec3::new(0.5, 0.7, 0.35).normalize()
+}
+
+/// Looks at the middle of the tree.
+fn camera(distance: f64) -> Camera {
+    camera_at(distance, 0.)
+}
+
+/// Moves the camera and what it looks at to one side.
+fn camera_at(distance: f64, side: f64) -> Camera {
+    let target = DVec3::new(side, 2.6, 0.);
+    let eye = target + distance * DVec3::new(0.3, 0.2, 0.9).normalize();
+    let shape = SIZE.x as f32 / SIZE.y as f32;
+    let lens = perspective_infinite_reverse(0.8, shape, 0.1);
+    Camera::new(look_at_mat4(eye, target, DVec3::Y), lens, SIZE)
+}
+
+/// Draws one tree with the example.
+fn tree_at(app: &mut App, camera: Camera, mode: HandoffMode, triangle_error: f32) -> Totals {
+    let scene = Scene {
+        camera,
+        sun: sun(),
+        shadow_reach: REACH,
+        trees: &[Mat4::IDENTITY],
+        mode,
+        settings: settings(ViewQuality {
+            triangle_error,
+            ..ViewQuality::HIGH
+        }),
+        far: None,
+    };
+    app.draw(&scene).unwrap().0.expect("a report")
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn triangles_look_like_the_model() {
+    let (device, queue) = open();
+    triangles_look_right(&device, &queue);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn triangles_look_the_same_with_unclipped_shadows() {
+    // Devices with this feature use other shaders for shadow maps.
+    match open_with(w::Features::DEPTH_CLIP_CONTROL) {
+        Some((device, queue)) => triangles_look_right(&device, &queue),
+        None => eprintln!("skipped, because this device lacks the feature"),
+    }
+}
+
+fn triangles_look_right(device: &w::Device, queue: &w::Queue) {
+    let mut app = start(device, queue);
+    // Close up, the leaf's picture is as sharp as the formula in the ordinary renderer.
+    let camera = camera(3.2);
+    let totals = tree_at(&mut app, camera, HandoffMode::Mesh, 0.);
+    assert_eq!((totals.voxels, totals.meshlets.missed), ([0, 0], 0));
+    let own = Shot::new(device, queue, &app.screen);
+    let expected = plain(device, queue, &camera, sun());
+
+    let far = |a: [u8; 4], b: [u8; 4]| (0..4).any(|k| a[k].abs_diff(b[k]) > 12);
+    // The last number says how many out of 1000 pixels may differ.
+    for (leaves, name, most) in [(false, "wood", 1), (true, "leaves", 20)] {
+        let shows = |shot: &Shot, i: usize| shot.depth[i] > 0. && shot.leaf(i) == leaves;
+        let pixels: Vec<_> = (0..expected.depth.len())
+            .filter(|&i| shows(&expected, i))
+            .collect();
+        // The edges of leaves can differ slightly, and then something else shows there.
+        let (same, other): (Vec<_>, Vec<_>) = pixels.iter().partition(|&&i| shows(&own, i));
+        let count = |wrong: &dyn Fn(usize) -> bool| same.iter().filter(|&&i| wrong(i)).count();
+        let wrong = [
+            count(&|i| (own.depth[i] / expected.depth[i] - 1.).abs() > 1e-3),
+            count(&|i| far(own.color[i], expected.color[i])),
+            count(&|i| far(own.normal[i], expected.normal[i])),
+        ];
+        let (all, other) = (pixels.len(), other.len());
+        eprintln!(
+            "{name}: of {all} pixels, {other} show something else and {wrong:?} differ in \
+             depth, colour and normal"
+        );
+        assert!(all > 10_000);
+        assert!(100 * other < 4 * all);
+        assert!(wrong.iter().all(|&n| 1000 * n < most * all));
+    }
+
+    let casters = expected.shadowed();
+    let pairs = own.shadow.iter().zip(&expected.shadow);
+
+    // Depth here goes from 1 to 0 over 120 units.
+    let wrong = pairs.filter(|(a, b)| (**a - **b).abs() > 1e-4).count();
+    eprintln!("shadow map: {wrong} of {casters} pixels differ");
+    assert!(casters > 100_000 && 100 * wrong < 4 * casters);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn leaves_keep_their_look_when_they_turn_into_voxels() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    // At about 16 units, triangles draw half of each leaf and voxels the other half. The finest
+    // voxels in the nearest leaves are then as wide as a pixel.
+    for (distance, mode) in [
+        (14., HandoffMode::Voxels),
+        (16., HandoffMode::Auto),
+        (28., HandoffMode::Auto),
+    ] {
+        let camera = camera(distance);
+        let totals = tree_at(&mut app, camera, mode, 1.);
+        let own = Shot::new(&device, &queue, &app.screen);
+        let expected = plain(&device, &queue, &camera, sun());
+        let [area, color, normal] = own.compare(&expected);
+        let shadow = own.shadowed() as f32 / expected.shadowed() as f32;
+        eprintln!(
+            "{distance} {mode:?}: {area} of the area, {color} colour, {normal} normal, {shadow} of \
+             the shadow"
+        );
+        assert_eq!((totals.voxels, totals.meshlets.missed), ([1, 1], 0));
+        assert!((area - 1.).abs() < 0.08 && color < 8. && normal < 15.);
+        assert!((shadow - 1.).abs() < 0.08);
+    }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn each_pixel_of_a_leaf_is_drawn_once_while_it_changes() {
+    let (device, queue) = open();
+    let source = tree::bake((&device, &queue)).unwrap();
+    // Draw both, then only the triangles of leaves, then only their voxels.
+    let shots = [[true, true], [true, false], [false, true]].map(|[triangles, voxels]| {
+        let (mut programs, mut leaf) = programs(&device).unwrap();
+        if !triangles {
+            leaf = Program {
+                source: NOTHING.into(),
+                camera: ["vertex", "camera", "camera"],
+                shadow: None,
+                always_fades: false,
+                resources: None,
+            };
+        }
+        if !voxels {
+            programs.voxels = VoxelProgram {
+                source: NOTHING.into(),
+                vertex: "vertex",
+                camera: ["camera", "camera"],
+                shadow: "shadow",
+                resources: None,
+            };
+        }
+        let mut app = App::new((&device, &queue), (programs, leaf), &source, SIZE).unwrap();
+        tree_at(&mut app, camera(16.), HandoffMode::Auto, 1.);
+        Shot::new(&device, &queue, &app.screen)
+    });
+
+    let count = |own: &dyn Fn([bool; 3]) -> bool| {
+        let pixels = 0..shots[0].depth.len();
+        let shows = pixels.map(|i| shots.each_ref().map(|shot| shot.leaf(i)));
+        shows.filter(|&shows| own(shows)).count()
+    };
+    let [both, triangles, voxels] = [0, 1, 2].map(|k| count(&|shows| shows[k]));
+    let twice = count(&|[_, triangles, voxels]| triangles && voxels);
+    let lost = count(&|[both, triangles, voxels]| both != (triangles || voxels));
+    eprintln!("{both} pixels: {triangles} triangles, {voxels} voxels, {twice} twice, {lost} lost");
+    assert!(5 * triangles.min(voxels) > both && both > 10_000);
+    assert_eq!((twice, lost), (0, 0));
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn motion_vectors_follow_the_camera() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    for (distance, mode) in [(3.2, HandoffMode::Mesh), (14., HandoffMode::Voxels)] {
+        let (last, now) = (
+            camera(distance),
+            camera_at(1.02 * distance, 0.02 * distance),
+        );
+        tree_at(&mut app, last, mode, 1.);
+        tree_at(&mut app, now, mode, 1.);
+        Shot::new(&device, &queue, &app.screen).check_motion(&now, &last);
+    }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn far_meshes_look_like_the_trees() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    // All of these stand on the same square of ground, so they share one far mesh.
+    let trees: Vec<_> = (0..36)
+        .map(|i| {
+            let (x, z) = ((i % 6) as f32, (i / 6) as f32);
+            Mat4::from_translation(Vec3::new(5. * x + 2., 0., 5. * z + 2.))
+        })
+        .collect();
+    let mut scene = Scene {
+        camera: camera(130.),
+        sun: sun(),
+        shadow_reach: 24.,
+        trees: &trees,
+        mode: HandoffMode::Auto,
+        settings: settings(ViewQuality::LOW),
+        far: None,
+    };
+    let (alone, _) = app.draw(&scene).unwrap();
+    let expected = Shot::new(&device, &queue, &app.screen);
+    let alone = alone.expect("a report");
+    assert!(alone.voxels[0] >= 36);
+
+    // Making the mesh takes several frames, and then it fades in over several more.
+    scene.far = Some(0.3);
+    let (mut totals, mut done) = (alone, 0);
+    for _ in 0..3000 {
+        let (next, far) = app.draw(&scene).unwrap();
+        assert_eq!(far.failed, 0);
+        (totals, done) = (next.unwrap_or(totals), done + far.ready);
+        if done == 32 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(done, 32, "the far mesh takes too long");
+    let own = Shot::new(&device, &queue, &app.screen);
+    let [area, color, normal] = own.compare(&expected);
+    eprintln!("far mesh: {area} of the area, {color} colour, {normal} normal");
+    assert_eq!(totals.voxels[0], 0);
+    assert!((area - 1.).abs() < 0.08 && color < 8. && normal < 15.);
+
+    let last = std::mem::replace(&mut scene.camera, camera_at(130., 2.));
+    app.draw(&scene).unwrap();
+    let own = Shot::new(&device, &queue, &app.screen);
+    own.check_motion(&scene.camera, &last);
+}

@@ -11,9 +11,9 @@ import lodlets_core::scene::Instance;
 @id(2) public override PACKED:bool=false;
 @id(3) public override GROUPED:bool=false;
 @group(0) @binding(2) public var<storage,read> items:array<Instance>;
-@if(!voxlet_model) @group(0) @binding(3) var<storage,read> blocks:array<u32>;
-// Group 1 keeps a combined model's voxel data bound across frames.
-@if(voxlet_model) @group(1) @binding(0) var<storage,read> blocks:array<u32>;
+// The voxels' data. The original `Voxlet` renderer and the bakers bind it with everything else.
+@if(voxlet_field) @group(0) @binding(3) var<storage,read> blocks:array<u32>;
+@if(!voxlet_field) @group(1) @binding(0) var<storage,read> blocks:array<u32>;
 
 // The timed and production shaders compile without the counter binding.
 @if(voxlet_counts) @group(0) @binding(6) var<storage,read_write> counts:array<atomic<u32>,8>;
@@ -307,7 +307,7 @@ public fn owns(item:Instance, p:vec2f, phase:u32)->bool {
     let salt=((item.seed ^ (item.seed>>16u))<<1u)&65534u;
     let tag=(item.flags & 0xffff0000u) | salt;
     if !volume_pixel(p,tag,phase) {return false;}
-    @if(!voxlet_model) {
+    @if(voxlet_field) {
         let cut = (item.flags >> 1u) & 16383u;
         if cut != 0u {
             let level_tag=(cut << 18u) | (salt ^ 0xd132u);

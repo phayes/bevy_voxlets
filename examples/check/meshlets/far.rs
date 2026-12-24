@@ -1,6 +1,6 @@
 //! Check how a group of models switches from individual voxels to a shared far mesh.
 use super::*;
-use bevy_lodlets::{FarGroup, LodGroup, LodMember, ShowRepresentations, ViewQuality};
+use bevy_lodlets::{FarGroup, LodFarGroup, LodFarMember, ShowRepresentations, ViewQuality};
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
 /// Far mesh cell width in world units.
@@ -21,7 +21,7 @@ fn spawn(
         model.seed = Some(seed);
         let mut entity = world.spawn((model, pose));
         if let Some(group) = group {
-            entity.insert(LodMember(group));
+            entity.insert(LodFarMember(group));
         }
         entity.id()
     });
@@ -36,14 +36,14 @@ fn despawn(check: &mut Check, entities: Vec<Entity>) {
 }
 
 /// Pass infinity as `switch_scale` to use the mesh at any distance.
-pub(super) fn far_group(pitch: f32, switch_scale: f32) -> LodGroup {
-    LodGroup(FarGroup {
+pub(super) fn far_group(pitch: f32, switch_scale: f32) -> LodFarGroup {
+    LodFarGroup(FarGroup {
         switch_scale,
         ..FarGroup::new(pitch)
     })
 }
 
-fn group(check: &mut Check, group: Entity, change: impl FnOnce(&mut LodGroup)) {
+fn group(check: &mut Check, group: Entity, change: impl FnOnce(&mut LodFarGroup)) {
     let mut own = check.app.world_mut().get_mut(group).unwrap();
     change(&mut own);
 }
@@ -349,7 +349,7 @@ fn ungrouped(check: &mut Check, id: Entity, shot: &Shot, name: &str) -> Result<(
     let own = view(check, shot)?;
     let stats = check.stats();
     let settings = check.app.world_mut().entity_mut(id).take();
-    let settings: LodGroup = settings.unwrap();
+    let settings: LodFarGroup = settings.unwrap();
     let plain = view(check, shot)?;
     check.app.world_mut().entity_mut(id).insert(settings);
     let apart = own.iter().zip(&plain).filter(|(a, b)| a != b).count();
@@ -395,13 +395,13 @@ fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             world.get_mut::<LodModel>(model).unwrap().seed = Some(99);
         }),
         ("left the group", |world, model, _| {
-            world.entity_mut(model).remove::<LodMember>();
+            world.entity_mut(model).remove::<LodFarMember>();
         }),
         ("joined the group", |world, model, group| {
-            world.entity_mut(model).insert(LodMember(group));
+            world.entity_mut(model).insert(LodFarMember(group));
         }),
         ("another pitch", |world, _, group| {
-            world.get_mut::<LodGroup>(group).unwrap().pitch = 0.04;
+            world.get_mut::<LodFarGroup>(group).unwrap().pitch = 0.04;
         }),
     ];
     for (name, change) in cases {
@@ -422,7 +422,7 @@ fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         }
         // Compare with individual draws to catch missing or duplicated models.
         let taken = check.app.world_mut().entity_mut(id).take();
-        let settings: LodGroup = taken.unwrap();
+        let settings: LodFarGroup = taken.unwrap();
         check.app.update();
         let plain = check.read()?;
         check.app.world_mut().entity_mut(id).insert(settings);
@@ -621,7 +621,7 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         .map(|x| [0.2, -0.2].map(|y| Transform::from_xyz(x, y, 0.).with_scale(Vec3::splat(0.45))));
     let mut models = vec![];
     let ids = poses.map(|poses| {
-        let id = check.app.world_mut().spawn(LodGroup::new(PITCH)).id();
+        let id = check.app.world_mut().spawn(LodFarGroup::new(PITCH)).id();
         models.push(spawn(check, &asset, &poses, &SEEDS[..2], Some(id)));
         id
     });
@@ -632,7 +632,7 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let mut model = check.app.world_mut().get_mut::<LodModel>(models[0]);
         model.as_mut().unwrap().seed = Some(seed);
     };
-    let take = |check: &mut Check, id: Entity| -> LodGroup {
+    let take = |check: &mut Check, id: Entity| -> LodFarGroup {
         check.app.world_mut().entity_mut(id).take().unwrap()
     };
     for (a, b) in [(0.7, 1.05), (1.05, 0.9), (0.95, 0.7), (0.9, 1.3)] {
@@ -989,7 +989,7 @@ fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let bounds = bounds.profile.occupied_bounds(2).unwrap();
     let place = around([(Mat4::IDENTITY, bounds)]);
     let asset = check.add(model);
-    let settings = LodGroup(FarGroup {
+    let settings = LodFarGroup(FarGroup {
         switch_scale: f32::INFINITY,
         fade_scale: 0.,
         ..FarGroup::new(0.02)

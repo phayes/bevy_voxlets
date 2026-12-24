@@ -33,6 +33,8 @@ mod layout;
 mod model;
 mod plan;
 mod quality;
+#[cfg(any(feature = "gpu", test))]
+mod shaders;
 mod tangents;
 mod textures;
 
@@ -50,23 +52,27 @@ pub use model::{
 };
 pub use plan::{ModelPlan, Part, TagOrigin, divide};
 pub use quality::{FarQuality, Quality, ViewQuality};
-pub use voxlets::bake::{Fit, Vertex, Wrap};
+/// Used by this crate's own tests.
+#[cfg(any(feature = "gpu", test))]
+#[doc(hidden)]
+pub use shaders::SPLIT;
+#[cfg(any(feature = "gpu", test))]
+use shaders::{GATHER, SHARE, SHRINK, TEXELS, UNPACKED};
+pub use voxlets::bake::{Fit, Mesh, Vertex, Wrap};
 
 wesl_core::wesl_pkg!(pub lodlets);
 
-/// Splits pixels between meshlets and voxels. Run `decide` once per camera before
-/// `voxlets::LEVELS`. Both use the same bindings.
-pub const SHARE: &str = include_str!(concat!(env!("OUT_DIR"), "/share.wgsl"));
-/// Checks generated triangles and groups them into surfaces by material.
-pub const GATHER: &str = include_str!(concat!(env!("OUT_DIR"), "/gather.wgsl"));
-/// Separates positions from other vertex attributes before simplifying triangles.
-pub const SPLIT: &str = include_str!(concat!(env!("OUT_DIR"), "/split.wgsl"));
-/// Counts meshlets that failed to decode or contain invalid indices.
-pub const UNPACKED: &str = include_str!(concat!(env!("OUT_DIR"), "/unpacked.wgsl"));
-/// Copies a texture at full size or filters it to the next smaller mip level.
-pub const SHRINK: &str = include_str!(concat!(env!("OUT_DIR"), "/shrink.wgsl"));
-/// Combines colour and normal maps into pixels for the voxel baker.
-pub const TEXELS: &str = include_str!(concat!(env!("OUT_DIR"), "/texels.wgsl"));
+/// The WESL packages that a shader needs to import from `lodlets`, `meshlets` and `voxlets`.
+///
+/// ```
+/// let mut resolver = wesl::resolver::StandardResolver::new("my_shaders");
+/// for package in lodlets::shader_packages() {
+///     resolver.add_package(package);
+/// }
+/// ```
+pub fn shader_packages() -> impl Iterator<Item = &'static wesl_core::StaticPackage> {
+    std::iter::once(&lodlets::PACKAGE).chain(lodlets::PACKAGE.dependencies.iter().copied())
+}
 
 #[test]
 fn shaders_validate() {

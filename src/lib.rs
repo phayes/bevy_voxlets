@@ -46,7 +46,7 @@
 //!
 //! Enable `models` to draw a combined model from a `.lodlets` file or GPU buffers.
 //! Tags decide which parts of a `LodModel` change from triangles to voxels.
-//! A `LodGroup` can draw the voxels of many distant models as one mesh.
+//! A `LodFarGroup` can draw the voxels of many distant models as one mesh.
 #[cfg(feature = "bake")]
 pub mod bake;
 pub use lodlets_core::rules::HandoffMode;
@@ -67,7 +67,7 @@ pub use lodlets::{FarQuality, Quality, ViewQuality, draw::FarGroup};
 pub use meshlets::MatteMeshlets;
 #[cfg(feature = "models")]
 pub use meshlets::{
-    CameraQuality, FadingMaterialPlugin, LodGroup, LodMember, LodModel, LodModelAsset,
+    CameraQuality, FadingMaterialPlugin, LodFarGroup, LodFarMember, LodModel, LodModelAsset,
     LodModelMaterials, LodModelSettings, LodModelStats, LodQuality, ShowRepresentations,
     SkipHiddenMeshlets,
 };

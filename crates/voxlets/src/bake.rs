@@ -18,25 +18,8 @@ pub use gpu::{
     GpuBake, GpuBaker, GpuInput, GpuLevel, GpuMaterial, GpuMesh, GpuScene, GpuVoxels, Readback,
     VoxelCopy, wait_for,
 };
+pub use lodlets_core::Vertex;
 use twox_hash::XxHash3_128;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-#[repr(C)]
-pub struct Vertex {
-    pub position: Vec3,
-    pub uv: Vec2,
-    /// Zero selects the geometric normal.
-    pub normal: Vec3,
-    pub tangent: Vec4,
-}
-impl Vertex {
-    pub fn at(position: Vec3) -> Self {
-        Self {
-            position,
-            ..Default::default()
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]

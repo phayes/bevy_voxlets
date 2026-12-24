@@ -14,6 +14,9 @@ Triangles are drawn as *meshlets*, small groups that are left out or simplified 
 The far mesh is optional. It draws the voxels of many models, such as the trees in one part
 of a forest, as a single mesh.
 
+This guide uses Bevy. To draw the same models without it, see
+[build your own renderer](renderer.md).
+
 There are two ways to make a combined model. Both use the same settings and give the same
 result.
 
@@ -268,15 +271,15 @@ objects. Put nearby models in a group to draw their voxels as one mesh there.
 
 ```rust
 use bevy::prelude::*;
-use bevy_lodlets::{LodGroup, LodMember, LodModel};
+use bevy_lodlets::{LodFarGroup, LodFarMember, LodModel};
 
 fn plant(mut commands: Commands, assets: Res<AssetServer>) {
     let pine = assets.load("pine.lodlets");
-    let group = commands.spawn(LodGroup::new(1.5)).id();
+    let group = commands.spawn(LodFarGroup::new(1.5)).id();
     for i in 0..64 {
         commands.spawn((
             LodModel::new(pine.clone()),
-            LodMember(group),
+            LodFarMember(group),
             Transform::from_xyz(8. * (i % 8) as f32, 0., 8. * (i / 8) as f32),
         ));
     }
@@ -335,7 +338,7 @@ voxels and fewer triangles, and simplify shadows more. You can also change singl
   new meshes are made in the background, and the old ones stay until then. If there isn't
   enough memory for finer ones, some of the old ones stay longer.
 
-Settings of a tag, a `LodModel` or a `LodGroup` multiply these. A part whose tag has
+Settings of a tag, a `LodModel` or a `LodFarGroup` multiply these. A part whose tag has
 `switch: 2` changes sooner than others at every quality.
 
 ## What to expect

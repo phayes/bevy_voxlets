@@ -2,41 +2,50 @@
 //!
 //! [`Voxels`] holds the same model at several voxel sizes and can be saved to a `.voxlets`
 //! file. Distance uses object-space units and extinction uses their inverse.
+//!
+//! To draw them:
+//!
+//! 1. Bake a mesh with [`GpuBaker`](bake::GpuBaker), or upload saved voxels.
+//! 2. Write a shader with the functions in the WESL module `voxlets::hits`, and compile it with
+//!    [`shader_packages`].
+//! 3. Bind the voxels with [`ModelVoxels`](draw::ModelVoxels) and draw them with a
+//!    [`Renderer`](renderer::Renderer).
+//!
+//! The example `voxlets_only` does all of this. To draw nearby objects as triangles, use the
+//! `lodlets` crate instead.
 #[cfg(feature = "bake")]
 pub mod bake;
 mod clusters;
 #[cfg(feature = "gpu")]
 pub mod draw;
 pub mod encoding;
+#[cfg(feature = "gpu")]
+pub mod renderer;
+#[cfg(any(feature = "gpu", test))]
+mod shaders;
 pub mod stream;
 pub mod tiles;
 pub use clusters::cluster_grid;
 use glam::{UVec3, Vec3};
 use half::f16;
+#[cfg(any(feature = "gpu", test))]
+use shaders::*;
 use std::io::{Cursor, Read, Write};
 use thiserror::Error;
 
 wesl_core::wesl_pkg!(pub voxlets);
 
-/// Compute shader that groups triangles into a tree for faster ray searches.
-pub const TREE: &str = include_str!(concat!(env!("OUT_DIR"), "/tree.wgsl"));
-/// Sorts items by key. Use `nibe_gpu::plan::SortPlan` to schedule the dispatches.
-pub const SORT: &str = include_str!(concat!(env!("OUT_DIR"), "/sort.wgsl"));
-/// Use the first value as the workgroup size for planning and the second as
-/// pipeline constants for [`SORT`].
-pub const SORT_CONSTANTS: (u32, &[(&str, f64)]) =
-    include!(concat!(env!("OUT_DIR"), "/sort_constants.rs"));
-/// Packs baked voxels for drawing.
-pub const FIELD: &str = include_str!(concat!(env!("OUT_DIR"), "/field.wgsl"));
-/// Converts a packed voxel field to a more compact format.
-pub const ENCODE: &str = include_str!(concat!(env!("OUT_DIR"), "/encode.wgsl"));
-/// Baking shader that searches a tree built by [`TREE`] to find triangle hits.
-pub const BAKE: &str = include_str!(concat!(env!("OUT_DIR"), "/bake.wgsl"));
-/// Baking shader that uses hardware ray queries to find triangle hits.
-pub const BAKE_RAYS: &str = include_str!(concat!(env!("OUT_DIR"), "/bake_rays.wgsl"));
-/// Chooses a voxel size for every part. Run `fill` for a camera and each of its shadow maps
-/// to list the voxels to draw.
-pub const LEVELS: &str = include_str!(concat!(env!("OUT_DIR"), "/levels.wgsl"));
+/// The WESL packages that a shader needs to import from `voxlets`.
+///
+/// ```
+/// let mut resolver = wesl::resolver::StandardResolver::new("my_shaders");
+/// for package in voxlets::shader_packages() {
+///     resolver.add_package(package);
+/// }
+/// ```
+pub fn shader_packages() -> impl Iterator<Item = &'static wesl_core::StaticPackage> {
+    std::iter::once(&voxlets::PACKAGE).chain(voxlets::PACKAGE.dependencies.iter().copied())
+}
 
 const MAGIC: &[u8; 8] = b"VOXLETS\x01";
 pub const MAX_LEVELS: usize = 32;

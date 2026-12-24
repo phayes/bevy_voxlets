@@ -41,9 +41,11 @@ fn main() {
         compiler.options.features.set("voxlet_ray", query);
         compiler.options.features.set("voxlet_index", index);
         compiler.options.features.set("voxlet_counts", counted);
-        let model = name == "model";
-        compiler.options.features.set("voxlet_model", model);
-        let root = if counted || index || cuts || hierarchy || model {
+        compiler
+            .options
+            .features
+            .set("voxlet_field", name != "model");
+        let root = if counted || index || cuts || hierarchy {
             "render"
         } else {
             name

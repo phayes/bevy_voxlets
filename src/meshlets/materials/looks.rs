@@ -34,11 +34,8 @@ use bevy::{
     },
     shader::{ShaderCacheError, ShaderDefVal, ShaderRef},
 };
-use lodlets::draw::{DrawModel, sampler};
-use meshlets::{
-    draw::{self, Pass, Pipelines},
-    meshes::DrawMesh,
-};
+use lodlets::draw::{DrawModel, Material as MeshMaterial, Pass, PipelineMaterial, sampler};
+use meshlets::{draw::Pipelines, meshes::DrawMesh};
 use std::{
     any::TypeId,
     collections::{HashMap, HashSet},
@@ -104,16 +101,16 @@ impl Look {
 
 impl Looks {
     /// What to draw each mesh with. Returns `None` if Bevy hasn't bound a material yet.
-    pub fn materials(&self, groups: &MaterialBindGroupAllocators) -> Option<Vec<draw::Material>> {
+    pub fn materials(&self, groups: &MaterialBindGroupAllocators) -> Option<Vec<MeshMaterial>> {
         let meshes = self.meshes.iter().map(|look| {
             let group = groups.get(&look.kind)?.get(look.binding.group)?;
-            Some(draw::Material {
+            Some(MeshMaterial::Pipelines(PipelineMaterial {
                 slot: *look.binding.slot,
                 mesh_flags: MESH_FLAGS,
                 group: (**group.bind_group()?).clone(),
                 camera: look.camera.clone(),
                 shadow: look.shadow.clone(),
-            })
+            }))
         });
         meshes.collect()
     }

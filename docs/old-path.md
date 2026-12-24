@@ -76,7 +76,7 @@ come from an Apple M1 Max unless they name another GPU.
 | `Diameter`, adjustable fade width, hard switches, reading the switch on the CPU | Remove | Only examples use them |
 | `HandoffMode` | Keep | Both paths use it |
 | Keeping the near mesh while voxels load | Replace | Something usable is always drawn |
-| `ProxyHandoff`, `far-mesh`, the Ridge far mesh tool | Replace | `LodGroup`, and Ridge as a `lodlets` example |
+| `ProxyHandoff`, `far-mesh`, the Ridge far mesh tool | Replace | `LodFarGroup`, and Ridge as a `lodlets` example |
 
 ## Shadows and sampling
 

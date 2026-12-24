@@ -31,4 +31,11 @@ pecania.workspace = true
 wesl = { version = "=0.6.0", features = ["naga-ext", "package"] }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 naga = { version = "=31.0.0", features = ["wgsl-in"] }
+pollster.workspace = true
+wesl = { version = "=0.6.0", features = ["naga-ext"] }
+
+[[example]]
+name = "meshlets_only"
+required-features = ["gpu"]

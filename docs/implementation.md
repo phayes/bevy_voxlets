@@ -644,7 +644,8 @@ with fresh dependency resolution, first with plugin defaults and then with
 `gpu-bake`. No window, GPU or tree files are needed. The host uses Bevy's
 default features, including audio and windowing. For the Linux packages see
 the [downstream CI job](../.github/workflows/ci.yml). Pass `--rev` followed
-by a public commit or release tag to verify that Git dependency.
+by a public commit or release tag to verify that Git dependency. It must
+contain the `bevy_lodlets` package, so `v0.0.1` and older ones don't work.
 
 Run the following checks in the workspace.
 
@@ -663,6 +664,7 @@ both RAMI fixtures.
 ```sh
 cargo run --release --locked --all-features --example check
 cargo test --locked -p voxlets --features gpu --test contract -- --ignored
+cargo test --locked -p meshlets -p voxlets -p lodlets --all-features --test example -- --ignored
 cargo test --release --locked -p voxlets_reference --lib -- --ignored
 ```
 

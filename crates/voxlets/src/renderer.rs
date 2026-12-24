@@ -1,0 +1,182 @@
+//! Draws voxels for one camera and its shadow maps.
+use crate::draw::{self, Eye, ModelVoxels, NONE, Pipelines, Shares, Uploads};
+use anyhow::Result;
+use glam::Mat4;
+pub use lodlets_core::{
+    gpu::{Bindings, Canvas, Formats, Resources, Targets},
+    ids::{ObjectId, ViewId},
+    view::{Camera, FrameView, Pattern, PreviousUniform, ViewUniform},
+};
+use lodlets_core::{readback::Readback, rules::ALL};
+use std::sync::Arc;
+use wgpu as w;
+
+/// How to draw a camera's voxels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    /// Allowed width of a voxel in pixels. Voxels get larger than this only close up, when a
+    /// model has none that are small enough. The default is 1.
+    pub voxel_size: f32,
+    /// Multiplies `voxel_size` in shadow maps. Must be positive. The default is 1.
+    pub shadow_scale: f32,
+    /// Tint voxels. Off by default.
+    pub paint: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            voxel_size: 1.,
+            shadow_scale: 1.,
+            paint: false,
+        }
+    }
+}
+
+/// Something placed in the world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Object {
+    /// Keep this the same from frame to frame. Pick a new number when the object changes to
+    /// another model.
+    pub id: ObjectId,
+    /// Index into the list of models.
+    pub model: usize,
+    /// Must be finite and invertible. Leave out objects with a scale of zero.
+    pub world: Mat4,
+    /// Where the object was in the last frame.
+    pub previous: Mat4,
+    /// Varies the pattern of soft edges between objects.
+    pub seed: u32,
+    pub shadows: bool,
+}
+
+/// One camera's buffers, kept from frame to frame. Use a renderer for each camera.
+#[derive(Default)]
+pub struct Renderer {
+    uploads: Uploads,
+    reports: Vec<(Readback, Vec<(usize, bool)>)>,
+}
+
+/// One frame, uploaded and ready to record.
+pub struct Frame {
+    voxels: draw::Frame,
+    views: usize,
+}
+
+impl Renderer {
+    /// Uploads what a frame needs. Pass the camera first in `views`, then its shadow maps, and
+    /// then the result to [`Self::record`]. Prepare one frame per submission, because the next
+    /// one overwrites the same buffers.
+    ///
+    /// Returns an error if a list is too long for the device. Panics without a camera, or if
+    /// an object's model doesn't exist.
+    pub fn prepare(
+        &mut self,
+        (device, queue): (&w::Device, &w::Queue),
+        pipelines: &Pipelines,
+        views: &[FrameView],
+        settings: &Settings,
+        (models, objects): (&[Arc<ModelVoxels>], &[Object]),
+        targets: Targets,
+    ) -> Result<Frame> {
+        let (mut all, mut eyes, mut ids) = (vec![], vec![], vec![]);
+        for view in views {
+            all.push(view.view(settings.shadow_scale));
+            eyes.push(Eye::new(view, (settings.shadow_scale, 1.), pipelines.words));
+            ids.push(view.id);
+        }
+        if settings.paint {
+            eyes[0].paint();
+        }
+
+        // Voxels own every pixel.
+        let mut shares = Shares::default();
+        for object in objects {
+            shares.push((0..models[object.model].parts()).map(|_| ALL));
+        }
+        let placed = objects.iter().map(|object| draw::Object {
+            model: object.model,
+            voxels: &models[object.model],
+            world: object.world,
+            previous: object.previous,
+            seed: object.seed,
+            voxel_size: settings.voxel_size.max(0.),
+            shadows: object.shadows,
+            key: (object.id, 0),
+        });
+        let voxels = draw::Frame::new(
+            (device, queue),
+            pipelines,
+            &mut self.uploads,
+            (&all, &eyes, &ids),
+            (
+                &placed.collect::<Vec<_>>(),
+                shares,
+                &vec![NONE; objects.len()],
+            ),
+            models.to_vec(),
+            targets,
+        )?;
+        Ok(Frame {
+            voxels,
+            views: views.len(),
+        })
+    }
+
+    /// Records the frame's draws. Pass the pipelines given to [`Self::prepare`].
+    ///
+    /// Set `clip` to stop voxel rays at surfaces that are already drawn, which is faster.
+    /// Before this, [`Targets::depth`] must contain the depth of everything your app has
+    /// drawn in this frame.
+    ///
+    /// Panics if [`Bindings::lights`] has fewer entries than there are shadow maps.
+    pub fn record(
+        &mut self,
+        (device, pipelines): (&w::Device, &Pipelines),
+        encoder: &mut w::CommandEncoder,
+        frame: &mut Frame,
+        (bindings, clip): (Bindings, bool),
+        canvas: &impl Canvas,
+    ) {
+        let voxels = &mut frame.voxels;
+        voxels.choose((pipelines, None), encoder, &mut self.uploads);
+        for view in 0..frame.views {
+            if voxels.draws(view) == 0 {
+                continue;
+            }
+            let offsets = match view.checked_sub(1) {
+                Some(light) => [bindings.lights[light], 0],
+                None => bindings.offsets,
+            };
+            let mut pass = canvas.begin(encoder, view);
+            voxels.draw(pipelines, &mut pass, view, offsets, clip);
+        }
+
+        // A buffer can't be empty.
+        let (counts, bytes) = voxels.counts();
+        let read = Readback::record_with(device, encoder, bytes.max(4), |encoder, staging| {
+            if bytes > 0 {
+                encoder.copy_buffer_to_buffer(counts, 0, staging, 0, bytes);
+            }
+        });
+        self.reports.push((read, voxels.rows()));
+    }
+
+    /// Returns how many boxes of voxels earlier frames drew for the camera and for shadows,
+    /// usually a few frames late. Call this once per frame. The device must be polled in
+    /// between, which presenting a frame does.
+    pub fn collect(&mut self) -> Vec<[u64; 2]> {
+        let mut totals = vec![];
+        self.reports
+            .retain_mut(|(read, rows)| match read.take::<u32>() {
+                Ok(None) => true,
+                Ok(Some(words)) => {
+                    totals.push(draw::drawn(&words, rows));
+                    false
+                }
+                // Discard reports that can't be read.
+                Err(_) => false,
+            });
+        totals
+    }
+}

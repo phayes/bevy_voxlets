@@ -2,7 +2,17 @@
 //!
 //! A meshlet is a small group of neighbouring triangles. Every frame, the GPU picks the
 //! meshlets that are in view and detailed enough for their size on screen, and skips those
-//! hidden behind others. Build them from a mesh with Pecania.
+//! hidden behind others. Your own shader then draws them.
+//!
+//! 1. Split each mesh into meshlets with Pecania's `Runtime::build_meshlet_lod`, and upload
+//!    [`MeshletTables`] for it.
+//! 2. Write a shader with the functions in the WESL module `meshlets::corner`, and compile it
+//!    with [`shader_packages`].
+//! 3. Bind the meshes with [`Meshes`](meshes::Meshes) and draw them with a
+//!    [`Renderer`](renderer::Renderer).
+//!
+//! The example `meshlets_only` does all of this. To draw distant objects as voxels too, use the
+//! `lodlets` crate instead.
 #[cfg(feature = "gpu")]
 pub mod draw;
 #[cfg(feature = "gpu")]
@@ -14,15 +24,37 @@ pub mod meshes;
 #[cfg(feature = "gpu")]
 pub mod plan;
 #[cfg(feature = "gpu")]
-pub use limits::{MeshletLimits, MeshletTables, validate};
+pub mod renderer;
+#[cfg(feature = "gpu")]
+pub use limits::{GpuTables, MeshletLimits, MeshletTables, validate};
+pub use lodlets_core::Vertex;
+/// Splits meshes into meshlets. Use this version, because its types appear in this crate's
+/// functions.
+pub use pecania;
 
 wesl_core::wesl_pkg!(pub meshlets);
 
+/// The WESL packages that a shader needs to import from `meshlets`.
+///
+/// ```
+/// let mut resolver = wesl::resolver::StandardResolver::new("my_shaders");
+/// for package in meshlets::shader_packages() {
+///     resolver.add_package(package);
+/// }
+/// ```
+pub fn shader_packages() -> impl Iterator<Item = &'static wesl_core::StaticPackage> {
+    [&lodlets_core::lodlets_core::PACKAGE, &meshlets::PACKAGE]
+        .into_iter()
+        .chain(pecania::shader_packages())
+}
+
 /// Selects visible meshlets and checks previously hidden ones again after the first draw.
-pub const PICK: &str = include_str!(concat!(env!("OUT_DIR"), "/pick.wgsl"));
+#[cfg(any(feature = "gpu", test))]
+const PICK: &str = include_str!(concat!(env!("OUT_DIR"), "/pick.wgsl"));
 /// Builds smaller depth maps for [`PICK`] to detect hidden meshlets. Supply reversed
 /// depth, with 1 at the near plane and 0 in the distance.
-pub const PYRAMID: &str = include_str!(concat!(env!("OUT_DIR"), "/pyramid.wgsl"));
+#[cfg(any(feature = "gpu", test))]
+const PYRAMID: &str = include_str!(concat!(env!("OUT_DIR"), "/pyramid.wgsl"));
 
 #[test]
 fn shaders_validate() {

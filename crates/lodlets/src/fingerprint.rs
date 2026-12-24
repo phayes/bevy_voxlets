@@ -88,7 +88,7 @@ mod tests {
 
     #[test]
     fn a_model_includes_the_files_it_uses() {
-        let dir = std::env::temp_dir().join(format!("voxlets-identity-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lodlets-identity-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let model = dir.join("rock.gltf");
         let json = |name: &str| {

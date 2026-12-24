@@ -10,7 +10,7 @@ const SKIP_HIDDEN: u32 = 8u;
 const NEW_DEPTH: u32 = 16u;
 // Tint surfaces to identify meshlets, voxels and far meshes.
 public const PAINTED: u32 = 32u;
-// Fill a `Row` for every visible placement, for drawing with a Bevy material.
+// Fill a `Row` for every visible placement, for a material with its own pipelines.
 const MATERIAL: u32 = 64u;
 
 // One draw call for one mesh in one view. Each list reserves enough space for the
@@ -40,9 +40,9 @@ public struct Batch {
     flags: u32,
     // Corners to draw for every meshlet.
     corners: u32,
-    // Two shared surface words for the G-buffer. Keep these in the uniform because
-    // Metal can write incorrect values when they are shader constants.
-    surface: vec2u,
+    // Two numbers that the app chose in `Formats::words`. Use them for constants in integer
+    // targets, because Metal can write incorrect values when those are shader constants.
+    words: vec2u,
     // Camera texture level bias. Negative values sharpen the image.
     sharpness: f32,
     // Camera sampling pattern for this frame. Shadows use zero.
@@ -56,11 +56,17 @@ public struct Batch {
     shadow: u32,
     // Mesh width in local units.
     width: f32,
-    // Slot of the Bevy material within its bind group, and Bevy's flags for the object.
+    // Copied to each `Row`, for materials with their own pipelines.
     material: u32,
     mesh_flags: u32,
+    // The rest of the mesh's own material, without its texture maps.
+    roughness: f32,
+    glow: vec3f,
+    metallic: f32,
+    reflectance: f32,
     pad0: u32,
-    pad: array<vec4u, 2>,
+    pad1: u32,
+    pad2: u32,
 }
 // An object in a view.
 struct Pair {
@@ -122,8 +128,8 @@ public struct Placed {
 
 public struct Object { world: mat4x4f, previous: mat4x4f }
 
-// What Bevy's material shaders read about one drawn object. The layout must match `Mesh` in
-// Bevy's `mesh_types.wesl`.
+// What the shaders of a material with its own pipelines read about one placement. The layout
+// must match `Mesh` in Bevy's `mesh_types.wesl`.
 public struct Row {
     // Rows of the transforms from mesh space to world space, now and in the last frame.
     world: mat3x4f,

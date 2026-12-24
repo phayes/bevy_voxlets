@@ -1,15 +1,14 @@
 //! WESL modules linked with a pinned Nibe revision at compile time.
-/// Draws the combined model's voxels using the list from `voxlets::LEVELS`.
+/// Draws a combined model's voxels into Bevy's G-buffer.
 pub const MODEL: &str = include_str!(concat!(env!("OUT_DIR"), "/model.wgsl"));
 
-/// Draws one instance per meshlet selected by `meshlets::PICK`.
+/// Draws a combined model's meshlets into Bevy's G-buffer with a plain matte surface.
 #[cfg(feature = "meshlets")]
 pub const MESHLETS: &str = include_str!(concat!(env!("OUT_DIR"), "/meshlets.wgsl"));
-/// Vertex shaders that draw the meshlets selected by `meshlets::PICK` with Bevy's materials.
+/// Vertex shaders that draw meshlets with Bevy's materials.
 #[cfg(feature = "meshlets")]
 pub const MATERIALS: &str = include_str!(concat!(env!("OUT_DIR"), "/materials.wgsl"));
-/// Draws far meshes selected by `meshlets::PICK`. Supply 28 bytes per vertex in the layout
-/// of `lodlets::far::ColoredMesh::packed`.
+/// Draws far meshes into Bevy's G-buffer.
 #[cfg(feature = "meshlets")]
 pub const FAR: &str = include_str!(concat!(env!("OUT_DIR"), "/far.wgsl"));
 /// Draws a far mesh before simplification in Bevy's deferred prepass.

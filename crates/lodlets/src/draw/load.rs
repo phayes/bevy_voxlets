@@ -74,9 +74,10 @@ impl Loader {
         (device, queue): (&w::Device, &w::Queue),
         voxel_bytes: u64,
     ) -> Result<Loading> {
-        let pipelines = self
-            .pipelines
-            .get_or_init(|| Pipelines::new(device, self.formats, self.programs).into());
+        let pipelines = self.pipelines.get_or_init(|| {
+            let (formats, programs) = (self.formats.clone(), self.programs.clone());
+            Pipelines::new(device, formats, programs).into()
+        });
         let file = match source {
             Source::Gpu(model) => {
                 let memory = self.memory.count(model.voxels.iter().flatten());

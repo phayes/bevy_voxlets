@@ -59,8 +59,8 @@ public struct Eye {
     viewport: vec4f,
     // Ray origin in world space. A zero w indicates parallel rays.
     origin: vec4f,
-    // Two G-buffer words shared by all surfaces.
-    surface: vec2u,
+    // Two numbers that the app chose in `Formats::words`.
+    words: vec2u,
     phase: u32,
     // Keeps the pattern of samples fixed to the object instead of the screen.
     anchored: u32,
@@ -200,7 +200,7 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
             object.world, object.inverse, object.previous,
             select(0u, anchor(m, finest.lower), eye.anchored != 0u), bounds.nearest, bounds.rect,
             level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL) | eye.paint,
-            seed, eye.phase, eye.surface,
+            seed, eye.phase, eye.words,
         );
         let list = p * object.levels + k;
         let n = atomicAdd(&counts[4u * (sight.first_count + list) + 1u], 1u);

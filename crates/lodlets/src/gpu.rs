@@ -14,9 +14,9 @@ mod file;
 mod lods;
 mod textures;
 
-pub use combined::{GpuLod, GpuModel, GpuTables, ModelBaker, ModelUpload};
+pub use combined::{GpuLod, GpuModel, ModelBaker, ModelUpload};
 pub use file::ModelFile;
-pub use meshlets::MeshletLimits;
+pub use meshlets::{GpuTables, MeshletLimits};
 
 /// Start of a mesh's data in a buffer. The byte offset must be a multiple of the
 /// device's `min_storage_buffer_offset_alignment`, usually 256 bytes.

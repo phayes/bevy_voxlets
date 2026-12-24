@@ -1,7 +1,184 @@
 //! Describes cameras and shadow maps, and bounds what they can see.
-use glam::{DMat3, DMat4, DVec3, Mat3A, Mat4, Vec2, Vec3, Vec3A, Vec4};
+use crate::ids::ViewId;
+use bytemuck::{Pod, Zeroable};
+use glam::{DMat3, DMat4, DVec3, Mat3A, Mat4, UVec2, UVec4, Vec2, Vec3, Vec3A, Vec4, Vec4Swizzles};
 
-/// A camera or shadow map.
+/// A camera or shadow map, as an app describes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub view_from_world: DMat4,
+    /// Must reverse depth, so that it's 1 at the near plane and falls towards 0 with distance.
+    /// `glam` has [`perspective_infinite_reverse`] for this. For a parallel projection, swap the
+    /// near and far distances. Include any jitter for temporal anti-aliasing.
+    ///
+    /// [`perspective_infinite_reverse`]:
+    ///     glam::camera::rh::proj::directx::perspective_infinite_reverse
+    pub clip_from_view: Mat4,
+    /// World space to clip space, without jitter.
+    pub clip_from_world: Mat4,
+    /// The pixels to draw to, as left, top, width and height.
+    pub viewport: UVec4,
+    /// Set this for a shadow map. Anything between the light and its near plane then casts
+    /// shadows too.
+    pub shadow: bool,
+}
+
+impl Camera {
+    /// A camera without jitter that fills an image of this size in pixels.
+    pub fn new(view_from_world: DMat4, clip_from_view: Mat4, size: UVec2) -> Self {
+        Self {
+            view_from_world,
+            clip_from_view,
+            clip_from_world: clip_from_view * view_from_world.as_mat4(),
+            viewport: UVec4::new(0, 0, size.x, size.y),
+            shadow: false,
+        }
+    }
+
+    /// A shadow map of this size in pixels.
+    pub fn shadow(view_from_world: DMat4, clip_from_view: Mat4, size: UVec2) -> Self {
+        Self {
+            shadow: true,
+            ..Self::new(view_from_world, clip_from_view, size)
+        }
+    }
+
+    /// Describes the camera for choosing detail. `error_scale` multiplies the error that each
+    /// object permits.
+    pub fn view(&self, error_scale: f32) -> View {
+        View {
+            view_from_world: self.view_from_world,
+            clip_from_view: self.clip_from_view,
+            last: None,
+            image: self.viewport.zw().as_vec2(),
+            shadow: self.shadow,
+            error_scale,
+        }
+    }
+}
+
+/// Which pixels to leave out of something that is only partly covered. Voxels do this at soft
+/// edges, and triangles while they fade.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pattern {
+    /// The pattern is the same in every frame. Use it for shadow maps, and for cameras without
+    /// temporal anti-aliasing. For voxels, it also moves with the object.
+    #[default]
+    Object,
+    /// The pattern depends on this number. Pass the number of the frame if temporal
+    /// anti-aliasing then averages the frames.
+    Frame(u32),
+}
+
+impl Pattern {
+    /// The number that shaders mix into the pattern.
+    pub fn phase(self) -> u32 {
+        match self {
+            Self::Object => 0,
+            Self::Frame(number) => number,
+        }
+    }
+}
+
+/// A camera or one of its shadow maps, and how much detail it needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameView {
+    pub id: ViewId,
+    pub camera: Camera,
+    /// Raise this to draw smaller triangles and voxels than the quality settings ask for.
+    /// Must be positive. [`Self::new`] sets it to 1.
+    pub detail: f32,
+    pub pattern: Pattern,
+}
+
+impl FrameView {
+    pub fn new(id: ViewId, camera: Camera) -> Self {
+        Self {
+            id,
+            camera,
+            detail: 1.,
+            pattern: Pattern::Object,
+        }
+    }
+
+    /// Scales sizes on screen before choosing a level of detail. `shadow_scale` is how much
+    /// coarser shadow maps may be than cameras.
+    pub fn bias(&self, shadow_scale: f32) -> f32 {
+        let coarser = if self.camera.shadow { shadow_scale } else { 1. };
+        self.detail / coarser
+    }
+
+    /// Describes the view for choosing detail.
+    pub fn view(&self, shadow_scale: f32) -> View {
+        self.camera.view(1. / self.bias(shadow_scale))
+    }
+}
+
+/// What shaders read about a camera or shadow map. Put these in a uniform buffer, each at a
+/// multiple of 512 bytes. Matches `View` in `view.wesl`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct ViewUniform {
+    clip_from_world: Mat4,
+    unjittered_clip_from_world: Mat4,
+    world_from_clip: Mat4,
+    world_from_view: Mat4,
+    view_from_world: Mat4,
+    clip_from_view: Mat4,
+    view_from_clip: Mat4,
+    position: Vec3,
+    exposure: f32,
+    image: Vec4,
+    viewport: Vec4,
+    pad: Vec4,
+}
+
+impl ViewUniform {
+    pub fn new(camera: &Camera) -> Self {
+        let clip_from_view = camera.clip_from_view.as_dmat4();
+        let clip_from_world = clip_from_view * camera.view_from_world;
+        let world_from_view = camera.view_from_world.inverse();
+        let viewport = camera.viewport.as_vec4();
+        Self {
+            clip_from_world: clip_from_world.as_mat4(),
+            unjittered_clip_from_world: camera.clip_from_world,
+            world_from_clip: clip_from_world.inverse().as_mat4(),
+            world_from_view: world_from_view.as_mat4(),
+            view_from_world: camera.view_from_world.as_mat4(),
+            clip_from_view: camera.clip_from_view,
+            view_from_clip: clip_from_view.inverse().as_mat4(),
+            position: world_from_view.w_axis.truncate().as_vec3(),
+            exposure: 1.,
+            image: viewport,
+            viewport,
+            pad: Vec4::ZERO,
+        }
+    }
+}
+
+/// What shaders read about the camera in the last frame, for motion vectors. Matches
+/// `Previous` in `view.wesl`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct PreviousUniform {
+    view_from_world: Mat4,
+    clip_from_world: Mat4,
+    unjittered_clip_from_world: Mat4,
+}
+
+impl PreviousUniform {
+    /// Pass the camera of the last frame. In the first frame, pass the current one.
+    pub fn new(camera: &Camera) -> Self {
+        let view_from_world = camera.view_from_world.as_mat4();
+        Self {
+            view_from_world,
+            clip_from_world: camera.clip_from_view * view_from_world,
+            unjittered_clip_from_world: camera.clip_from_world,
+        }
+    }
+}
+
+/// What a camera or shadow map needs for choosing detail.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     pub view_from_world: DMat4,

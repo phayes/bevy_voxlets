@@ -6,6 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=wesl.toml");
     let packages = [
         &lodlets_core::lodlets_core::PACKAGE,
+        &meshlets::meshlets::PACKAGE,
         &nibe_gpu::nibe_gpu::PACKAGE,
         &pecania::pecania::PACKAGE,
         &voxlets::voxlets::PACKAGE,
@@ -28,6 +29,8 @@ fn main() {
         resolver.add_package(package);
     }
     let mut compiler = Compiler::new(Default::default()).with_resolver(resolver);
+    // The far mesh bakers read whole fields of voxels.
+    compiler.options.features.set("voxlet_field", true);
     compiler.options.features.set("voxlet_proxy", true);
     for name in [
         // Imports models from the GPU.

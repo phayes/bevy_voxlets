@@ -204,3 +204,17 @@ pub struct Last {
     /// World-to-camera and camera-to-clip matrices, in that order.
     pub view: Option<(DMat4, Mat4)>,
 }
+
+impl Last {
+    /// Gets ready for the next frame. Forgets the last one if the viewport changed. Pass
+    /// `None` to stop checking for hidden meshlets.
+    pub fn fit(&mut self, device: &w::Device, pipelines: &Pipelines, viewport: Option<UVec4>) {
+        let viewport = viewport.filter(|v| v.z > 0 && v.w > 0);
+        if self.pyramid.as_ref().map(Pyramid::viewport) != viewport {
+            *self = Self {
+                pyramid: viewport.map(|v| Pyramid::new(device, pipelines, v)),
+                view: None,
+            };
+        }
+    }
+}

@@ -2,7 +2,8 @@
 public struct Instance {
     model:mat4x4f, inv:mat4x4f, old:mat3x4f, shift:u32, nearest:f32,
     rect:vec4f, lower:vec3f, edge:f32, dims:vec3u, flags:u32,
-    seed:u32, phase:u32, material:vec2u,
+    // Two numbers of the app's choice come last.
+    seed:u32, phase:u32, words:vec2u,
 }
 // Show a combined model's voxels in `VOXEL_PAINT`. Standalone voxels use this bit
 // for blending between voxel sizes.

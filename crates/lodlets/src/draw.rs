@@ -16,11 +16,19 @@ mod model;
 mod report;
 mod shadow;
 
-pub use frame::{
-    Bindings, Canvas, Counts, Frame, FrameSettings, FrameView, Look, Object, Renderer,
-};
+pub use frame::{Counts, Frame, FrameSettings, Look, Object, Renderer};
 pub use groups::{FarGroup, FarTotals, Groups, Member, Update};
 pub use load::{Loader, Loading, Source};
+pub use lodlets_core::{
+    gpu::{Bindings, Canvas, Formats, Resources, Targets},
+    ids::{GroupId, ObjectId, ViewId},
+    rules::{HandoffMode, seed},
+    view::{Camera, FrameView, Pattern, PreviousUniform, ViewUniform},
+};
+pub use meshlets::draw::{
+    Kind, Material, Pass, PipelineMaterial, Program, Shader, ShadowProgram, begin,
+};
 pub use model::{DrawModel, Pipelines, Programs, sampler};
 pub use report::Totals;
 pub use shadow::Layer;
+pub use voxlets::draw::Program as VoxelProgram;

@@ -1,32 +1,87 @@
-//! Small helpers for buffers, bindings and GPU errors.
+//! What an app and the renderers pass to each other, and small helpers for buffers.
+use crate::view::{PreviousUniform, ViewUniform};
 use anyhow::{Result, ensure};
 use pollster::block_on;
 use std::num::NonZeroU64;
 use wgpu::{self as w, BufferUsages as U};
 
-/// Bytes to bind for a view in this frame. They must start with `View` from `view.wesl`.
-pub const VIEW: u64 = 512;
-/// Bytes to bind for the camera in the last frame, laid out as `Previous` in `view.wesl`.
-pub const PREVIOUS: u64 = 192;
+/// Bytes to bind for a view in this frame.
+pub const VIEW: u64 = size_of::<ViewUniform>() as u64;
+/// Bytes to bind for the camera in the last frame.
+pub const PREVIOUS: u64 = size_of::<PreviousUniform>() as u64;
 
 pub const READ: w::BufferBindingType = w::BufferBindingType::Storage { read_only: true };
 pub const WRITE: w::BufferBindingType = w::BufferBindingType::Storage { read_only: false };
 
-/// Formats of what a camera draws to. Shadow maps use the same depth format.
-#[derive(Clone, Copy, Debug)]
+/// What cameras and shadow maps draw to.
+#[derive(Clone, Debug)]
 pub struct Formats {
-    /// Normals, motion vectors, surface properties and lighting pass.
-    pub colors: [w::TextureFormat; 4],
+    /// The colour targets of a camera, in the order of your pixel shaders' output locations.
+    pub colors: Vec<w::TextureFormat>,
+    /// Used by cameras and shadow maps. Depth is reversed, so it's 1 at the near plane and
+    /// falls towards 0 with distance. Clear it to 0.
     pub depth: w::TextureFormat,
-    /// Two words that the built-in shaders write for every matte surface: its glow, then its
-    /// other packed properties.
-    pub surface: [u32; 2],
+    /// Two numbers of your choice for your shaders, such as packed values that are the same
+    /// for every surface. Meshlets and far meshes read them as `batch.words`, and voxels as
+    /// `items[in.item].words`.
+    pub words: [u32; 2],
 }
 
 impl Formats {
-    pub fn targets(&self) -> [Option<w::ColorTargetState>; 4] {
-        self.colors.map(|format| Some(format.into()))
+    /// Describes [`Self::colors`] for a render pipeline without blending.
+    pub fn targets(&self) -> Vec<Option<w::ColorTargetState>> {
+        let colors = self.colors.iter();
+        colors.map(|&format| Some(format.into())).collect()
     }
+}
+
+/// Textures, buffers and samplers of your own. Your shader sees them in bind group 3.
+///
+/// The vertex shaders for meshlets and far meshes already read eight storage buffers, which is
+/// wgpu's default limit. To show them one of yours as well, raise
+/// [`max_storage_buffers_per_shader_stage`](w::Limits::max_storage_buffers_per_shader_stage)
+/// or use a uniform buffer.
+#[derive(Clone, Debug)]
+pub struct Resources {
+    pub layout: w::BindGroupLayout,
+    /// Must match `layout` and have no dynamic offsets.
+    pub group: w::BindGroup,
+}
+
+/// Buffers that describe the camera and its shadow maps, and the camera's depth so far.
+#[derive(Clone, Copy)]
+pub struct Targets<'a> {
+    /// One [`ViewUniform`] for the camera and one for every shadow map, at offsets that you
+    /// pass in [`Bindings`].
+    pub view: &'a w::Buffer,
+    /// The camera's [`PreviousUniform`].
+    pub previous: &'a w::Buffer,
+    /// A copy of the camera's depth buffer, because shaders can't read the one that they draw
+    /// to. [`Canvas::copy_depth`] updates it.
+    pub depth: &'a w::TextureView,
+}
+
+/// Where each view's data starts in the buffers of [`Targets`], in bytes.
+#[derive(Clone, Copy)]
+pub struct Bindings<'a> {
+    /// The camera's entries in [`Targets::view`] and [`Targets::previous`].
+    pub offsets: [u32; 2],
+    /// The entry of each shadow map in [`Targets::view`], in the order of the views.
+    pub lights: &'a [u32],
+    /// Bind group 0 of materials that bring their own pipelines, for cameras and for shadow
+    /// maps. It's bound with the offsets above. Only needed if there are such materials.
+    pub materials: Option<[&'a w::BindGroup; 2]>,
+}
+
+/// What a renderer draws to.
+pub trait Canvas {
+    /// Starts a pass that keeps what is already there. Set the pass's viewport to the view's
+    /// [`Camera::viewport`](crate::view::Camera::viewport). View 0 is the camera, followed by
+    /// its shadow maps. Can be called several times for each view.
+    fn begin<'e>(&self, encoder: &'e mut w::CommandEncoder, view: usize) -> w::RenderPass<'e>;
+
+    /// Copies the camera's depth to [`Targets::depth`].
+    fn copy_depth(&self, encoder: &mut w::CommandEncoder);
 }
 
 /// Describes a buffer binding. Pass the bound size as `offset` for one with a dynamic offset.

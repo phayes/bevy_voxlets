@@ -1,6 +1,9 @@
 //! Limit how much surface area meshlets can lose, and bound how many a view may select.
 use anyhow::{Result, bail, ensure};
+use lodlets_core::gpu::check;
 use pecania::workgroup::{Meshlet, MeshletGroup, MeshletHierarchy};
+use std::sync::Arc;
+use wgpu as w;
 
 /// Checks the hierarchy, areas, bounds and group order required for drawing.
 pub fn validate(hierarchy: &MeshletHierarchy) -> Result<()> {
@@ -87,6 +90,43 @@ impl MeshletTables {
             limits,
         }
     }
+
+    /// Copies the tables to the GPU. Commands in the next submission can read them. Returns
+    /// an error if a table is too large for the device.
+    pub fn upload(&self, device: &w::Device, queue: &w::Queue) -> Result<GpuTables> {
+        let table = |bytes: &[u8], row: usize| -> Result<_> {
+            // A binding can't be empty.
+            let size = bytes.len().max(row) as u64;
+            check(device, size)?;
+            let buffer = device.create_buffer(&w::BufferDescriptor {
+                label: Some("LODlets meshlet tables"),
+                size,
+                usage: w::BufferUsages::STORAGE
+                    | w::BufferUsages::COPY_DST
+                    | w::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, bytes);
+            Ok(buffer)
+        };
+        let group = size_of::<MeshletGroup>();
+        Ok(GpuTables {
+            groups: table(bytemuck::cast_slice(&self.groups), group)?,
+            order: table(bytemuck::cast_slice(&self.order), 4)?,
+            limits: self.limits.clone().into(),
+        })
+    }
+}
+
+/// [`MeshletTables`] in GPU buffers, ready for drawing. You can also copy from the buffers.
+#[derive(Clone, Debug)]
+pub struct GpuTables {
+    /// One [`MeshletGroup`] per group.
+    pub groups: w::Buffer,
+    /// Group indices in decreasing order of simplification error. Test only the first
+    /// [`MeshletLimits::groups`] entries for the view's error limit.
+    pub order: w::Buffer,
+    pub limits: Arc<MeshletLimits>,
 }
 
 /// Upper bounds for sizing a view's draw lists before the GPU selects meshlets.

@@ -371,7 +371,7 @@ tags:
 
     #[test]
     fn the_nearest_settings_file_wins() {
-        let dir = std::env::temp_dir().join(format!("voxlets-config-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lodlets-config-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let model = dir.join("old.pine.glb");
         let size = |path: &Path| ModelConfig::for_model(path).unwrap().0.meshlets.group_size;

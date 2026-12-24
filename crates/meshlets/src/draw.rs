@@ -8,9 +8,11 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, UVec4};
 use lodlets_core::gpu::{
-    Formats, Growing, PREVIOUS, READ, VIEW, WRITE, buffer_entry, check, range, whole,
+    Bindings, Formats, Growing, PREVIOUS, READ, Resources, VIEW, WRITE, buffer_entry, check, range,
+    whole,
 };
 use std::{
+    borrow::Cow,
     ops::Range,
     sync::{Arc, OnceLock},
 };
@@ -25,7 +27,7 @@ const STEPS: u64 = 48;
 const STEP: u64 = 16;
 /// Bytes per entry for visible placements, groups and meshlets, in that order.
 pub const ENTRIES: Lengths = [336, 8, 8];
-/// Bytes per row in Bevy's table of drawn objects.
+/// Bytes per row in the table of placements for materials with their own pipelines.
 const TABLE_ROW: u64 = 176;
 
 /// Mesh properties that select a drawing pipeline.
@@ -54,16 +56,27 @@ impl Kind {
         }
     }
 
+    /// Every kind there is, for [`Pipelines::warm`].
+    pub fn all() -> [Self; 8] {
+        [0, 1, 2, 3, 4, 5, 6, 7].map(|k| Self::new(k & 1 != 0, k & 2 != 0, k & 4 != 0))
+    }
+
     pub fn fades(&self) -> bool {
         self.fades
     }
 }
 
-/// WGSL that draws selected meshlets with the bindings in [`Pipelines`], and the names of its
-/// entry points. It must have an override with ID 1 that turns on fading.
-#[derive(Clone, Copy)]
+/// A shader of your own that draws meshlets, and the names of its entry points.
+///
+/// Write it in WESL with the functions in `meshlets::corner`, and compile it to WGSL with
+/// [`shader_packages`](crate::shader_packages). Every pixel shader in [`Self::camera`] and
+/// [`Self::shadow`] that tests its pixels must call `given_away` or `casts_no_shadow`. A shader
+/// that never calls them can only draw objects that don't fade. For others, creating the
+/// pipeline fails with a validation error.
+#[derive(Clone)]
 pub struct Program {
-    pub source: &'static str,
+    /// WGSL source.
+    pub source: Cow<'static, str>,
     /// Vertex shader, then the pixel shaders for solid triangles and for those that need a
     /// test for every pixel.
     pub camera: [&'static str; 3],
@@ -71,6 +84,8 @@ pub struct Program {
     pub shadow: Option<ShadowProgram>,
     /// Test every pixel, even in objects that aren't fading.
     pub always_fades: bool,
+    /// Textures, buffers and samplers of your own, if the shader needs any.
+    pub resources: Option<Resources>,
 }
 
 /// Entry points for shadow maps.
@@ -84,7 +99,7 @@ pub struct ShadowProgram {
     pub clamped: [&'static str; 2],
 }
 
-/// A compiled [`Program`].
+/// A compiled [`Program`]. Use it with only one [`Pipelines`].
 pub struct Shader {
     module: w::ShaderModule,
     program: Program,
@@ -97,11 +112,16 @@ impl Shader {
         Self {
             module: device.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("LODlets meshlets"),
-                source: w::ShaderSource::Wgsl(program.source.into()),
+                source: w::ShaderSource::Wgsl(program.source.clone()),
             }),
             program,
             made: Default::default(),
         }
+    }
+
+    /// Whether anything drawn with this casts shadows.
+    pub fn casts_shadows(&self) -> bool {
+        self.program.shadow.is_some()
     }
 }
 
@@ -122,10 +142,10 @@ pub struct Pipelines {
     frame: w::BindGroupLayout,
     pub mesh: w::BindGroupLayout,
     views: w::BindGroupLayout,
-    /// Mesh and frame bindings for drawing with Bevy's materials, and their entries. Keep them
-    /// small: with Bevy's own, a vertex shader may read only eight storage buffers.
+    /// Bind groups 1 and 2 of a [`PipelineMaterial`], and their entries. Their vertex shader
+    /// reads seven storage buffers, and some devices allow only eight.
     pub shape: w::BindGroupLayout,
-    table: w::BindGroupLayout,
+    pub table: w::BindGroupLayout,
     pub shape_entries: [w::BindGroupLayoutEntry; 4],
     pub table_entries: [w::BindGroupLayoutEntry; 4],
     /// Whether the device can draw shadow casters beyond the near plane without clipping.
@@ -298,9 +318,13 @@ impl Pipelines {
         }
     }
 
-    /// Compiles a shader's camera pipeline before the first draw of this kind.
+    /// Compiles a shader's pipelines for the camera and for shadow maps before the first draw
+    /// of this kind. Otherwise that draw waits for them.
     pub fn warm(&self, device: &w::Device, shader: &Shader, kind: Kind) {
         self.draw(device, shader, false, kind);
+        if shader.casts_shadows() {
+            self.draw(device, shader, true, kind);
+        }
     }
 
     /// Compiles each pipeline on first use. Panics if `shadow` is true for a shader that casts
@@ -317,10 +341,13 @@ impl Pipelines {
         let bits = [kind.two_sided, kind.holes, fades].map(usize::from);
         let slot = bits[0] + 2 * bits[1] + 4 * bits[2];
         shader.made[usize::from(shadow)][slot].get_or_init(|| {
-            let camera = [Some(&self.frame), Some(&self.mesh), Some(&self.views)];
+            let views = (!shadow).then_some(&self.views);
+            let own = program.resources.as_ref().map(|own| &own.layout);
+            let groups = [Some(&self.frame), Some(&self.mesh), views, own];
+            let used = groups.iter().rposition(Option::is_some).unwrap_or(0);
             let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("LODlets meshlets"),
-                bind_group_layouts: if shadow { &camera[..2] } else { &camera },
+                bind_group_layouts: &groups[..=used],
                 immediate_size: 0,
             });
             let targets = self.formats.targets();
@@ -335,7 +362,8 @@ impl Pipelines {
                 let [vertex, solid, holes] = program.camera;
                 (vertex, Some(if tested { holes } else { solid }))
             };
-            let constants = [("1", f64::from(u8::from(fades)))];
+            // Shaders that never fade don't declare this constant.
+            let constants: &[_] = if fades { &[("1", 1.)] } else { &[] };
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some("LODlets meshlets"),
                 layout: Some(&layout),
@@ -350,7 +378,7 @@ impl Pipelines {
                     module: &shader.module,
                     entry_point: Some(entry),
                     compilation_options: w::PipelineCompilationOptions {
-                        constants: &constants,
+                        constants,
                         ..Default::default()
                     },
                     targets: if shadow { &[] } else { &targets },
@@ -381,7 +409,7 @@ pub struct Lists {
     own: [Growing; 3],
     /// Candidates for a second visibility check. Batch offsets match the visible list.
     hidden: Growing,
-    /// Bevy's table of drawn objects, with one row per visible placement.
+    /// One row per visible placement, for each [`PipelineMaterial`].
     table: Growing,
 }
 
@@ -402,21 +430,33 @@ pub struct Pass {
     pub two_sided: bool,
 }
 
-/// A mesh's Bevy material, ready to draw.
-pub struct Material {
-    /// The material's slot in its bind group.
+/// What to draw one mesh with.
+pub enum Material {
+    /// Your own shader. The mesh decides whether its back faces show and whether it has holes.
+    Shader(Arc<Shader>),
+    /// Pipelines from somewhere else, such as a game engine's material system.
+    Pipelines(PipelineMaterial),
+}
+
+/// A material that brings its own pipelines.
+///
+/// Their vertex shader reads the mesh from bind group 1, and the placements and visible
+/// meshlets from group 2. Get the layouts from [`Pipelines::shape`] and [`Pipelines::table`].
+/// Group 0 comes from [`Bindings::materials`].
+pub struct PipelineMaterial {
+    /// A number for the shaders, such as the material's place in its bind group.
     pub slot: u32,
-    /// Flags for each of the mesh's rows in Bevy's table of drawn objects.
+    /// Flags for the shaders, copied to each of the mesh's rows in the table of placements.
     pub mesh_flags: u32,
+    /// Bind group 3.
     pub group: w::BindGroup,
     pub camera: Pass,
     /// `None` if the material casts no shadows.
     pub shadow: Option<Pass>,
 }
 
-impl Material {
-    /// How to draw one view, where view 0 is the camera. `None` if it isn't drawn there.
-    pub fn pass(&self, view: usize) -> Option<&Pass> {
+impl PipelineMaterial {
+    fn pass(&self, view: usize) -> Option<&Pass> {
         match view {
             0 => Some(&self.camera),
             _ => self.shadow.as_ref(),
@@ -427,13 +467,9 @@ impl Material {
 /// Bindings that change with the view.
 #[derive(Clone, Copy)]
 pub struct Views<'a> {
-    /// From [`bind_views`], with offsets for the camera's current and last view.
+    /// From [`bind_views`].
     pub own: &'a w::BindGroup,
-    pub offsets: [u32; 2],
-    /// Bevy's prepass bindings for the camera and for shadow maps.
-    pub bevy: [&'a w::BindGroup; 2],
-    /// Offset of every shadow view.
-    pub lights: &'a [u32],
+    pub bindings: Bindings<'a>,
 }
 
 /// Where an object is now and where it was in the last frame. Matches `drawing.wesl`.
@@ -469,12 +505,32 @@ struct Draw {
 
 /// What draws the pixels of a batch.
 enum Shading {
-    /// The mesh's own [`Shader`].
-    Own,
-    /// Pipeline and bindings of a Bevy material.
-    Material(w::RenderPipeline, w::BindGroup),
+    Shader(Arc<Shader>),
+    /// The pipeline and bind group 3 of a [`PipelineMaterial`].
+    Pipeline(w::RenderPipeline, w::BindGroup),
     /// The material casts no shadows, so there's nothing to draw.
     Nothing,
+}
+
+impl Shading {
+    /// Pass the shader of the mesh for when there is no material.
+    fn new(material: Option<&Material>, own: &Arc<Shader>, view: usize, fades: bool) -> Self {
+        let shader = |shader: &Arc<Shader>| match view == 0 || shader.casts_shadows() {
+            true => Self::Shader(shader.clone()),
+            false => Self::Nothing,
+        };
+        match material {
+            None => shader(own),
+            Some(Material::Shader(own)) => shader(own),
+            Some(Material::Pipelines(own)) => match own.pass(view) {
+                Some(pass) => {
+                    let pipeline = &pass.pipelines[usize::from(fades)];
+                    Self::Pipeline(pipeline.clone(), own.group.clone())
+                }
+                None => Self::Nothing,
+            },
+        }
+    }
 }
 
 /// Everything to draw for one camera and its shadows.
@@ -487,7 +543,7 @@ pub struct Frame {
     pick: [w::BindGroup; 4],
     plan: w::BindGroup,
     bindings: w::BindGroup,
-    /// The same for drawing with Bevy's materials.
+    /// The same for a [`PipelineMaterial`].
     table: w::BindGroup,
     empty: w::BindGroup,
     /// Whether the camera defers potentially hidden meshlets for a second check.
@@ -534,8 +590,12 @@ impl Frame {
                 let view = &plan.views[&own.view];
                 let material = materials[own.model].get(own.mesh);
                 let mut flags = batch.flags | if skip { hides } else { 0 } | paint;
+                let material = match material {
+                    Some(Material::Pipelines(own)) => Some(own),
+                    _ => None,
+                };
                 if let Some(material) = material {
-                    // The app's material decides whether back faces show.
+                    // The pipelines decide whether back faces show.
                     let two_sided = material.pass(own.view).is_some_and(|p| p.two_sided);
                     flags = flags & !TWO_SIDED | if two_sided { TWO_SIDED } else { 0 };
                     flags |= MATERIAL;
@@ -594,7 +654,10 @@ impl Frame {
         let bytes = longest.max(1) * ENTRIES[2];
         let hidden = lists.hidden.fit(device, bytes, U::empty())?;
         let own = plan.batches.iter();
-        let own = own.filter(|b| !materials[b.model].is_empty());
+        let own = own.filter(|b| {
+            let material = materials[b.model].get(b.mesh);
+            matches!(material, Some(Material::Pipelines(_)))
+        });
         let longest = own.map(|b| b.first[0] + b.most[0]).max().unwrap_or(1);
         let table = lists
             .table
@@ -675,14 +738,8 @@ impl Frame {
                 .iter()
                 .map(|b| {
                     let material = materials[b.model].get(b.mesh);
-                    let shading = match material.map(|m| (m, m.pass(b.view))) {
-                        None => Shading::Own,
-                        Some((_, None)) => Shading::Nothing,
-                        Some((material, Some(pass))) => {
-                            let pipeline = &pass.pipelines[usize::from(b.fades)];
-                            Shading::Material(pipeline.clone(), material.group.clone())
-                        }
-                    };
+                    let own = &models[b.model].list[b.mesh].shader;
+                    let shading = Shading::new(material, own, b.view, b.fades);
                     // Test no placements for batches that draw nothing.
                     let items = match shading {
                         Shading::Nothing => 0,
@@ -708,9 +765,10 @@ impl Frame {
     /// Records camera and shadow draws. If [`Self::skips`] is true, draw the remaining
     /// objects that can hide meshlets, update depth, then call [`Self::record_hidden`].
     ///
-    /// Let `target` open a render pass for the
-    /// requested view, possibly several times. Use `see` to refresh [`Uploads::last`]
-    /// with the depth drawn so far.
+    /// Let `target` open a render pass for the requested view, possibly several times. Use
+    /// `see` to refresh [`Uploads::last`] with the depth drawn so far.
+    ///
+    /// Panics if something has a [`PipelineMaterial`] but [`Bindings::materials`] is `None`.
     pub fn record(
         &self,
         (device, pipelines): (&w::Device, &Pipelines),
@@ -800,17 +858,18 @@ impl Frame {
             let mesh = &draw.model.list[draw.mesh];
             let call = COUNTS * i as u64 + call;
 
-            match &draw.shading {
-                Shading::Own => {}
+            let shader = match &draw.shading {
                 Shading::Nothing => continue,
-                // Bevy's materials decide the order of the bind groups.
-                Shading::Material(pipeline, group) => {
+                Shading::Shader(shader) => shader,
+                Shading::Pipeline(pipeline, group) => {
+                    let first = views.bindings.materials;
+                    let first = first.expect("these materials need `Bindings::materials`");
                     pass.set_pipeline(pipeline);
                     match draw.view.checked_sub(1) {
                         Some(light) => {
-                            pass.set_bind_group(0, views.bevy[1], &[views.lights[light]]);
+                            pass.set_bind_group(0, first[1], &[views.bindings.lights[light]]);
                         }
-                        None => pass.set_bind_group(0, views.bevy[0], &views.offsets),
+                        None => pass.set_bind_group(0, first[0], &views.bindings.offsets),
                     }
                     pass.set_bind_group(1, &mesh.shape, &[]);
                     pass.set_bind_group(2, &self.table, &[offset(i)]);
@@ -818,18 +877,21 @@ impl Frame {
                     pass.draw_indirect(&self.counts, call);
                     continue;
                 }
-            }
+            };
 
             if !shadow {
-                pass.set_bind_group(2, views.own, &views.offsets);
+                pass.set_bind_group(2, views.own, &views.bindings.offsets);
             }
             let kind = Kind {
                 fades: draw.fades,
                 ..mesh.kind
             };
-            pass.set_pipeline(pipelines.draw(device, &mesh.shader, shadow, kind));
+            pass.set_pipeline(pipelines.draw(device, shader, shadow, kind));
             pass.set_bind_group(0, &self.bindings, &[offset(i)]);
             pass.set_bind_group(1, &mesh.draw, &[]);
+            if let Some(own) = &shader.program.resources {
+                pass.set_bind_group(3, &own.group, &[]);
+            }
             pass.draw_indirect(&self.counts, call);
         }
     }
@@ -861,6 +923,13 @@ impl Frame {
     /// pass them to [`Totals::read`].
     pub fn counts(&self) -> (&w::Buffer, u64) {
         (&self.counts, COUNTS * self.draws.len() as u64)
+    }
+
+    /// One flag per batch in the order of [`Plan::batches`], false for batches that draw nothing
+    /// because their material casts no shadows.
+    pub fn drawn(&self) -> impl Iterator<Item = bool> {
+        let nothing = |draw: &Draw| matches!(draw.shading, Shading::Nothing);
+        self.draws.iter().map(move |draw| !nothing(draw))
     }
 
     /// One flag per batch in the order of [`Self::counts`], true for shadow maps.
@@ -900,7 +969,8 @@ fn offset(batch: usize) -> u32 {
     (batch * size_of::<Batch>()) as u32
 }
 
-/// Binds Bevy's uniforms for the camera's current and last view.
+/// Binds the camera's current and last view. Pass the buffers of
+/// [`Targets`](lodlets_core::gpu::Targets).
 pub fn bind_views(
     device: &w::Device,
     pipelines: &Pipelines,

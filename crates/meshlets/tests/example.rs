@@ -1,0 +1,267 @@
+//! Compares the example with an ordinary renderer that draws the same triangles.
+//! These tests require a GPU. Run them with `--ignored`.
+#![cfg(feature = "gpu")]
+#[path = "../examples/meshlets_only/app.rs"]
+mod app;
+
+use app::{App, COLOR, DEPTH};
+use glam::{
+    DVec3, Mat4, UVec2, Vec3, camera::rh::proj::directx::perspective_infinite_reverse,
+    dcamera::rh::view::look_at_mat4,
+};
+use meshlets::{
+    Vertex,
+    draw::{Kind, Pipelines, Program},
+    renderer::{Camera, Formats, Settings},
+};
+use wgpu::{self as w, util::DeviceExt};
+
+const SIZE: UVec2 = UVec2::new(1024, 576);
+
+fn open() -> (w::Device, w::Queue) {
+    let options = w::InstanceDescriptor::new_without_display_handle_from_env();
+    let instance = w::Instance::new(options);
+    let adapter = w::util::initialize_adapter_from_env_or_default(&instance, None);
+    let adapter = pollster::block_on(adapter).unwrap();
+    eprintln!("{:?}", adapter.get_info());
+    pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+}
+
+fn camera(eye: DVec3) -> Camera {
+    let view = look_at_mat4(eye, DVec3::ZERO, DVec3::Y);
+    let shape = SIZE.x as f32 / SIZE.y as f32;
+    Camera::new(view, perspective_infinite_reverse(0.8, shape, 0.1), SIZE)
+}
+
+/// Copies the example's colours to the CPU.
+fn read(device: &w::Device, queue: &w::Queue, app: &App) -> Vec<[u8; 4]> {
+    let row = 4 * SIZE.x;
+    assert!(row.is_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT));
+    let buffer = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: u64::from(row * SIZE.y),
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let layout = w::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(row),
+        rows_per_image: None,
+    };
+    let target = w::TexelCopyBufferInfo {
+        buffer: &buffer,
+        layout,
+    };
+    let texture = &app.screen.color;
+    encoder.copy_texture_to_buffer(texture.as_image_copy(), target, texture.size());
+    queue.submit([encoder.finish()]);
+    buffer.map_async(w::MapMode::Read, .., |result| result.unwrap());
+    device.poll(w::PollType::wait_indefinitely()).unwrap();
+    let bytes = buffer.get_mapped_range(..).unwrap();
+    bytes.as_chunks::<4>().0.to_vec()
+}
+
+/// Draws every triangle of every copy to the example's screen.
+fn plain(device: &w::Device, queue: &w::Queue, app: &App, camera: &Camera, places: &[Mat4]) {
+    let shader = device.create_shader_module(w::include_wgsl!("plain.wgsl"));
+    let attributes = [
+        w::VertexAttribute {
+            format: w::VertexFormat::Float32x3,
+            offset: std::mem::offset_of!(Vertex, position) as u64,
+            shader_location: 0,
+        },
+        w::VertexAttribute {
+            format: w::VertexFormat::Float32x3,
+            offset: std::mem::offset_of!(Vertex, normal) as u64,
+            shader_location: 1,
+        },
+    ];
+    let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: None,
+        layout: None,
+        vertex: w::VertexState {
+            module: &shader,
+            entry_point: Some("corner"),
+            compilation_options: Default::default(),
+            buffers: &[Some(w::VertexBufferLayout {
+                array_stride: size_of::<Vertex>() as u64,
+                step_mode: w::VertexStepMode::Vertex,
+                attributes: &attributes,
+            })],
+        },
+        fragment: Some(w::FragmentState {
+            module: &shader,
+            entry_point: Some("color"),
+            compilation_options: Default::default(),
+            targets: &[Some(COLOR.into())],
+        }),
+        // The knot is closed, so its back faces are always behind its front faces.
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(w::CompareFunction::GreaterEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let buffer = |contents: &[u8], usage| {
+        device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            contents,
+            usage,
+        })
+    };
+    let view = buffer(
+        bytemuck::bytes_of(&camera.clip_from_world),
+        w::BufferUsages::UNIFORM,
+    );
+    let rows = places.iter().map(|&m| [m, m.inverse().transpose()]);
+    let rows: Vec<_> = rows.collect();
+    let rows = buffer(bytemuck::cast_slice(&rows), w::BufferUsages::STORAGE);
+    let group = device.create_bind_group(&w::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            w::BindGroupEntry {
+                binding: 0,
+                resource: view.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 1,
+                resource: rows.as_entire_binding(),
+            },
+        ],
+    });
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    app.screen.clear(&mut encoder);
+    {
+        let keep = (w::LoadOp::Load, w::LoadOp::Load);
+        let mut pass = app.screen.pass(&mut encoder, keep.0, keep.1);
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.set_vertex_buffer(0, app.mesh.vertices.slice(..));
+        pass.set_index_buffer(app.mesh.indices.slice(..), w::IndexFormat::Uint32);
+        pass.draw_indexed(0..3 * app.mesh.triangles, 0, 0..places.len() as u32);
+    }
+    queue.submit([encoder.finish()]);
+}
+
+/// Counts pixels that show a knot in `a`, and pixels that clearly differ between the two.
+fn compare(a: &[[u8; 4]], b: &[[u8; 4]]) -> [usize; 2] {
+    // Nothing is drawn in the corner.
+    let sky = a[0];
+    let differs = |(a, b): &(&[u8; 4], &[u8; 4])| (0..4).any(|k| a[k].abs_diff(b[k]) > 12);
+    [
+        a.iter().filter(|&&own| own != sky).count(),
+        a.iter().zip(b).filter(differs).count(),
+    ]
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn meshlets_look_like_the_original_triangles() {
+    let (device, queue) = open();
+    let mut app = App::new(&device, &queue, SIZE).unwrap();
+    let camera = camera(DVec3::new(0., 3., 5.));
+    let places = (0..9).map(|i| {
+        let place = Vec3::new((i % 3) as f32 - 1., 0., (i / 3) as f32 - 2.);
+        // Turn and stretch the copies, and mirror some of them.
+        let size = Vec3::new(if i % 2 == 0 { 1. } else { -1. }, 1. + 0.1 * i as f32, 1.);
+        Mat4::from_translation(1.7 * place)
+            * Mat4::from_rotation_y(i as f32)
+            * Mat4::from_scale(size)
+    });
+    let places: Vec<_> = places.collect();
+
+    let mut drawn = vec![];
+    for (error, most) in [(0., 0.001), (1., 0.02)] {
+        let settings = Settings {
+            error,
+            ..Default::default()
+        };
+        let totals = app.draw(camera, &places, &settings).unwrap();
+        assert!(totals.drawn[0] > 100 && totals.missed == 0, "{totals:?}");
+        let own = read(&device, &queue, &app);
+        plain(&device, &queue, &app, &camera, &places);
+        let expected = read(&device, &queue, &app);
+        let [covered, wrong] = compare(&expected, &own);
+        eprintln!("error {error}: {wrong} of {covered} pixels differ, {totals:?}");
+        assert!(covered > 50_000);
+        assert!((wrong as f32) < most * covered as f32);
+        drawn.push(totals.drawn[0]);
+    }
+    // Permitting an error of a pixel saves most of the work.
+    assert!(3 * drawn[1] < drawn[0]);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn solid_things_need_no_shader_that_fades() {
+    let (device, _) = open();
+    let program = Program {
+        source: "
+            @vertex fn vertex() -> @builtin(position) vec4f { return vec4f(0., 0., 0., 1.); }
+            @fragment fn solid() -> @location(0) vec4f { return vec4f(1.); }
+        "
+        .into(),
+        camera: ["vertex", "solid", "solid"],
+        shadow: None,
+        always_fades: false,
+        resources: None,
+    };
+    let formats = Formats {
+        colors: vec![COLOR],
+        depth: DEPTH,
+        words: [0; 2],
+    };
+    // An invalid pipeline panics.
+    let pipelines = Pipelines::new(&device, formats, program);
+    pipelines.warm(&device, &pipelines.matte, Kind::new(false, false, false));
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn skipping_hidden_meshlets_keeps_the_image() {
+    let (device, queue) = open();
+    let mut app = App::new(&device, &queue, SIZE).unwrap();
+    // A large copy close to the camera hides much of the crowd behind it.
+    let crowd = (0..400).map(|i| {
+        let place = Vec3::new((i % 20) as f32 - 9.5, 0., -(i / 20) as f32);
+        Mat4::from_translation(place)
+    });
+    let front = Mat4::from_scale_rotation_translation(
+        Vec3::splat(3.),
+        glam::Quat::from_rotation_x(1.5),
+        Vec3::new(0., 0., 3.),
+    );
+    let places: Vec<_> = crowd.chain([front]).collect();
+
+    let mut hidden = 0;
+    // Move the camera so that meshlets come out from behind the front copy.
+    for step in 0..6 {
+        let camera = camera(DVec3::new(0.4 * f64::from(step), 1., 9.));
+        let mut settings = Settings {
+            skip_hidden: true,
+            ..Default::default()
+        };
+        let some = app.draw(camera, &places, &settings).unwrap();
+        let own = read(&device, &queue, &app);
+        hidden += some.hidden;
+
+        // Draw everything for comparison, with a renderer that has no earlier frame.
+        settings.skip_hidden = false;
+        let mut other = App::new(&device, &queue, SIZE).unwrap();
+        let all = other.draw(camera, &places, &settings).unwrap();
+        assert_eq!(some.drawn[0] + some.hidden, all.drawn[0]);
+        let expected = read(&device, &queue, &other);
+        assert!(own == expected, "the image changed in step {step}");
+        eprintln!("step {step}: {some:?}");
+    }
+    assert!(hidden > 500);
+}

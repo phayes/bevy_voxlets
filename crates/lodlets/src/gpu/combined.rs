@@ -1,7 +1,7 @@
 //! Bake combined models on the GPU and transfer them to and from saved model files.
 use super::*;
 use crate::{Image, ModelConfig, ModelLayout, ModelPlan, gpu::file::FileLod};
-use meshlets::MeshletTables;
+use meshlets::{GpuTables, MeshletTables};
 use pecania::workgroup::gpu::{EncodedMeshlets, MeshletLists, MeshletLod};
 use voxlets::bake::{GpuBaker, GpuVoxels, Settings};
 
@@ -14,17 +14,6 @@ pub struct GpuLod {
     /// Use [`GpuTables`] to select meshlets for drawing. The groups and nodes here ignore
     /// the minimum surface area each part must keep.
     pub meshlets: Arc<MeshletLod>,
-}
-
-/// Selects meshlets for drawing while enforcing the part's `keep_area` setting.
-#[derive(Clone, Debug)]
-pub struct GpuTables {
-    /// One [`MeshletGroup`](pecania::workgroup::MeshletGroup) per group.
-    pub groups: w::Buffer,
-    /// Group indices in decreasing order of simplification error. Test only the first
-    /// [`MeshletLimits::groups`] entries for the view's error limit.
-    pub order: w::Buffer,
-    pub limits: Arc<MeshletLimits>,
 }
 
 /// A combined model in GPU buffers, ready to draw.
@@ -353,11 +342,7 @@ impl Shared {
         let meshes = layout.meshes.iter().map(|mesh| {
             let hierarchy = &lods[mesh.lod].meshlets.hierarchy;
             let tables = MeshletTables::from_valid(hierarchy, mesh.keep_area);
-            Ok(GpuTables {
-                groups: self.table(&tables.groups)?,
-                order: self.table(&tables.order)?,
-                limits: tables.limits.into(),
-            })
+            tables.upload(&self.device, &self.queue)
         });
         meshes.collect()
     }

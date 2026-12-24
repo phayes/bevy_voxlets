@@ -1,0 +1,76 @@
+// Draw voxels with a shader of your own. Every part of a model is drawn as one box. Call
+// `box_corner` in the vertex shader and `camera_hit` in the pixel shader, which traces a ray
+// through the voxels inside. Shadow maps use `shadow_hit`.
+import lodlets_core::scene::{Instance, PAINTED_VOXELS};
+import lodlets_core::surface::{Surface, VOXEL_PAINT, matte, painted};
+import package::voxel_view::{full_bounds, local_ray, motion, trace, view, world};
+import package::voxels::{EMPTY, Events, Ray, items, owns, sample_key, sample_normal, walk, word};
+
+@group(0) @binding(4) var depth_before: texture_depth_2d;
+// Each draw uses a list of indices into `items`. The first word gives the list offset.
+@group(0) @binding(18) var<storage, read> lists: array<u32>;
+@group(0) @binding(19) var<uniform> list_start: vec4u;
+
+public struct Box {
+    @builtin(position) at: vec4f,
+    // Index into `items`.
+    @location(0) @interpolate(flat) item: u32,
+}
+
+public fn box_corner(instance: u32, index: u32) -> Box {
+    let corners = array<vec2f, 6>(
+        vec2f(0., 0.), vec2f(1., 0.), vec2f(0., 1.), vec2f(0., 1.), vec2f(1., 0.), vec2f(1., 1.),
+    );
+    let item = lists[list_start.x + instance];
+    let rect = items[item].rect;
+    return Box(vec4f(mix(rect.xy, rect.zw, corners[index]), 0., 1.), item);
+}
+
+public struct VoxelHit {
+    // Write this as the pixel's depth.
+    depth: f32,
+    world: vec3f,
+    // How far this point moved across the image since the last frame, as a fraction of its size.
+    motion: vec2f,
+    surface: Surface,
+}
+
+// The depth of what was drawn before the voxels, for `camera_hit`.
+public fn drawn_depth(in: Box) -> f32 { return textureLoad(depth_before, vec2i(in.at.xy), 0); }
+
+// Discards the pixel if the ray misses or something else draws the pixel. Rays stop at the
+// depth `stop`, which saves time where something is in front. Pass 0 to trace all the way.
+public fn camera_hit(in: Box, stop: f32) -> VoxelHit {
+    let item = items[in.item];
+    if !owns(item, in.at.xy, item.phase) { discard; }
+    let seed = sample_key(item, in.at.xy, false);
+    let hit = trace(in.item, item, in.at.xy, seed, stop, 0u);
+    if hit.offset == EMPTY { discard; }
+    let place = item.model * vec4f(hit.pos, 1.);
+    let clip = view.clip * place;
+    if clip.z < 0. || clip.z > clip.w { discard; }
+
+    let velocity = motion(item, hit, place);
+    let normal = sample_normal(hit, item, seed, 0u, 0u);
+    var color = unpack4x8unorm(word(hit.offset)).xyz;
+    if (item.flags & PAINTED_VOXELS) != 0u { color = painted(color, VOXEL_PAINT); }
+    return VoxelHit(clip.z / clip.w, place.xyz, velocity, matte(color, normal));
+}
+
+// The depth to write to a shadow map. Discards the pixel if nothing casts a shadow there.
+// Includes voxels between the light and its near plane, as for meshlets.
+public fn shadow_hit(in: Box) -> f32 {
+    let item = items[in.item];
+    let pixel = in.at.xy;
+    if !owns(item, pixel, 0u) { discard; }
+    let start = world(pixel, max(1., item.nearest));
+    let along = world(pixel, 0.25) - start;
+    let ray = Ray((item.inv * vec4f(start, 1.)).xyz, normalize((item.inv * vec4f(along, 0.)).xyz));
+    var unused: Events;
+    let bounds = full_bounds(item, pixel, ray, 0.);
+    let hit = walk(in.item, item, ray, bounds, sample_key(item, pixel, true), 0u, false, &unused);
+    if hit.offset == EMPTY { discard; }
+    let clip = view.clip * item.model * vec4f(hit.pos, 1.);
+    if clip.z < 0. { discard; }
+    return min(clip.z / clip.w, 1.);
+}

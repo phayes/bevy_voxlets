@@ -217,6 +217,47 @@ impl Gauge {
     }
 }
 
+/// How visible the small placements of several objects are to a camera.
+pub struct Fades {
+    states: Vec<Fade>,
+    /// The gauge of each object, and which entries of `states` belong to it.
+    objects: Vec<(Gauge, Range<usize>)>,
+}
+
+impl Fades {
+    /// Each object has its sections and limits, its object-to-world transform and whether its
+    /// placements may fade. See [`Gauge::new`] for `fade_out`.
+    pub fn new<'a>(
+        camera: &View,
+        fade_out: f32,
+        objects: impl IntoIterator<Item = (&'a [Section], &'a [Arc<MeshletLimits>], DMat4, bool)>,
+    ) -> Self {
+        let lens = Lens::new(camera);
+        let mut states = vec![];
+        let objects = objects
+            .into_iter()
+            .map(|(sections, limits, world, fading)| {
+                let start = states.len();
+                let gauge = Gauge::new(camera, &lens, world, fade_out);
+                if fading {
+                    gauge.fades((camera, &lens), world, sections, limits, &mut states);
+                } else {
+                    let chunks = sections.iter().map(|s| s.chunks.len()).sum::<usize>();
+                    states.resize(start + chunks, Fade::None);
+                }
+                (gauge, start..states.len())
+            });
+        let objects = objects.collect();
+        Self { states, objects }
+    }
+
+    /// Returns [`Object::gauge`] and [`Object::fades`]. Panics if there is no such object.
+    pub fn of(&self, object: usize) -> (Gauge, &[Fade]) {
+        let (gauge, own) = &self.objects[object];
+        (*gauge, &self.states[own.clone()])
+    }
+}
+
 /// Matches `Pair` in `drawing.wesl`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]

@@ -1,15 +1,10 @@
 // Draw voxels in camera and shadow views, into Bevy's G-buffer.
 import package::bevy::{DepthOutput, SurfaceOutput, gbuffer};
-import lodlets_core::scene::{Instance, PAINTED_VOXELS};
-import lodlets_core::surface::{painted, VOXEL_PAINT};
+import lodlets_core::scene::Instance;
 import package::tiles::{bins, TILE, bucket, candidate, tile_grid};
-import voxlets::voxel_view::{full_bounds, local_ray, motion, trace, view, world};
-import voxlets::voxels::{EMPTY, Events, Hit, PACKED, Ray, items, owns, sample_key, sample_normal, walk, word};
+import voxlets::voxel_view::{local_ray, motion, trace, view, world};
+import voxlets::voxels::{EMPTY, Hit, PACKED, items, owns, sample_key, sample_normal, word};
 @if(voxlet_counts) import voxlets::voxels::{record, visits};
-
-// Each draw uses a list of indices into `items`. The first word gives the list offset.
-@if(voxlet_model) @group(0) @binding(18) var<storage,read> lists:array<u32>;
-@if(voxlet_model) @group(0) @binding(19) var<uniform> list_start:vec4u;
 
 @group(0) @binding(4) var previous_depth:texture_depth_2d;
 
@@ -23,11 +18,6 @@ fn quad(r:vec4f,i:u32)->vec4f {
     return vec4f(mix(r.xy,r.zw,corner[i]),0.,1.);
 }
 @vertex fn bounds(@builtin(vertex_index) i:u32,@builtin(instance_index) id:u32)->Vertex {
-    return Vertex(quad(items[id].rect,i),id,0u);
-}
-@if(voxlet_model) @vertex
-fn model_bounds(@builtin(vertex_index) i:u32,@builtin(instance_index) n:u32)->Vertex {
-    let id=lists[list_start.x+n];
     return Vertex(quad(items[id].rect,i),id,0u);
 }
 fn shade(item:Instance,hit:Hit,seed:u32,field:u32)->DepthOutput {
@@ -45,9 +35,8 @@ fn material(item:Instance,hit:Hit,seed:u32,field:u32)->SurfaceOutput {
     if PACKED { flags=word(field); }
     let n=sample_normal(hit,item,seed,flags,0u);
     let color=select(hit.offset,field+1u,PACKED&&(flags&1u)!=0u);
-    var base=unpack4x8unorm(word(color)).xyz;
-    @if(voxlet_model) if (item.flags&PAINTED_VOXELS)!=0u {base=painted(base,VOXEL_PAINT);}
-    return SurfaceOutput(gbuffer(base,n,item.material),1u,vec4f(n*0.5+0.5,1.));
+    let base=unpack4x8unorm(word(color)).xyz;
+    return SurfaceOutput(gbuffer(base,n,item.words),1u,vec4f(n*0.5+0.5,1.));
 }
 @fragment fn camera(v:Vertex)->DepthOutput {
     let item=items[v.id];
@@ -74,22 +63,6 @@ fn light_depth(item:Instance,hit:Hit)->f32 {
     let clip=view.clip*item.model*vec4f(hit.pos,1.);
     if clip.z<0. || clip.z>clip.w {discard;}
     return clip.z/clip.w;
-}
-// Include shadow casters between the light and its near plane, as for meshlets.
-@if(voxlet_model) @fragment
-fn model_shadow(v:Vertex)->@builtin(frag_depth) f32 {
-    let item=items[v.id];
-    if !owns(item,v.p.xy,0u) {discard;}
-    let start=world(v.p.xy,max(1.,item.nearest));
-    let along=world(v.p.xy,0.25)-start;
-    let ray=Ray((item.inv*vec4f(start,1.)).xyz,normalize((item.inv*vec4f(along,0.)).xyz));
-    var unused:Events;
-    let bounds=full_bounds(item,v.p.xy,ray,0.);
-    let hit=walk(v.id,item,ray,bounds,sample_key(item,v.p.xy,true),0u,false,&unused);
-    if hit.offset==EMPTY {discard;}
-    let clip=view.clip*item.model*vec4f(hit.pos,1.);
-    if clip.z<0. {discard;}
-    return min(clip.z/clip.w,1.);
 }
 
 // The ray path uses compact active tiles. GPU lists keep one bucket

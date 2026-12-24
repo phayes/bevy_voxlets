@@ -1,33 +1,24 @@
 //! Draws every model for one camera and its shadow maps.
 use super::{
     draw::{self, ENTRIES, Lists, Material, Pose},
-    gpu::binding_limit,
+    gpu::{Bindings, Canvas, Targets, binding_limit},
     groups::Groups,
     handoff,
     hidden::Pyramid,
     ids::{Key, ObjectId, ViewId},
     model::{DrawModel, Pipelines},
-    plan::{Batch, Fade, Gauge, Object as MeshObject, Plan},
+    plan::{Batch, Fades, Object as MeshObject, Plan},
     report::{Report, Totals},
     shadow::{self, Layer, Shadows},
-    view::{Lens, View},
-    voxels::{self, Eye, Targets},
+    view::FrameView,
+    voxels::{self, Eye},
 };
 use crate::ViewQuality;
 use anyhow::Result;
-use glam::{DMat4, Mat4, UVec4};
+use glam::{DMat4, Mat4};
 use lodlets_core::rules::HandoffMode;
 use std::{collections::HashMap, sync::Arc};
 use wgpu as w;
-
-/// A camera or one of its shadow maps.
-pub struct FrameView {
-    pub view: View,
-    pub eye: Eye,
-    pub id: ViewId,
-    /// Left, top, width and height in pixels.
-    pub viewport: UVec4,
-}
 
 /// How to draw a camera's models.
 #[derive(Clone, Copy, Debug)]
@@ -72,28 +63,6 @@ pub struct Object {
     pub error_scale: f32,
     /// Multiplies [`ViewQuality::voxel_size`].
     pub voxel_scale: f32,
-}
-
-/// What a [`Renderer`] draws to.
-pub trait Canvas {
-    /// Starts a pass that keeps what is already there. Set the pass's viewport to the view's
-    /// [`FrameView::viewport`]. View 0 is the camera, followed by its shadow maps. Can be
-    /// called several times for each view.
-    fn begin<'e>(&self, encoder: &'e mut w::CommandEncoder, view: usize) -> w::RenderPass<'e>;
-
-    /// Copies the camera's depth to [`Targets::depth`].
-    fn copy_depth(&self, encoder: &mut w::CommandEncoder);
-}
-
-/// Bindings that change with the view.
-#[derive(Clone, Copy)]
-pub struct Bindings<'a> {
-    /// Offsets of the camera's current and last view in the buffers of [`Targets`].
-    pub offsets: [u32; 2],
-    /// Offset of each shadow view, in the order of the views given to [`Renderer::prepare`].
-    pub lights: &'a [u32],
-    /// Bevy's prepass bindings for the camera and for shadow maps, used by materials.
-    pub bevy: [&'a w::BindGroup; 2],
 }
 
 /// How much a frame draws.
@@ -147,7 +116,7 @@ pub struct Frame {
 
 impl Renderer {
     /// Returns what the GPU reported about earlier frames, usually a few frames late. Call this
-    /// once per frame before [`Self::prepare`].
+    /// once per frame.
     ///
     /// Frees the buffers of cameras for which `exists` is false, and the stored shadows of
     /// cameras that drew no models since the last call.
@@ -201,7 +170,7 @@ impl Renderer {
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
         pipelines: &Pipelines,
-        views: Vec<FrameView>,
+        views: &[FrameView],
         settings: &FrameSettings,
         (looks, objects): (Vec<Look>, &[Object]),
         targets: Targets,
@@ -224,12 +193,14 @@ impl Renderer {
         }
         let key = |object: &Object| -> Key { (object.id, models[object.look].id) };
 
+        let phase = views[0].pattern.phase();
         let (mut all, mut eyes, mut ids, mut viewports) = (vec![], vec![], vec![], vec![]);
         for view in views {
-            all.push(view.view);
-            eyes.push(view.eye);
+            let sizes = (quality.shadow_scale, quality.voxel_switch);
+            all.push(view.view(quality.shadow_scale));
+            eyes.push(Eye::new(view, sizes, pipelines.meshlets.formats.words));
             ids.push(view.id);
-            viewports.push(view.viewport);
+            viewports.push(view.camera.viewport);
         }
         if settings.paint {
             eyes[0].paint();
@@ -240,14 +211,9 @@ impl Renderer {
         let stored = others.map(|(_, uploads)| uploads.shadows.bytes()).sum();
         let uploads = self.uploads.entry(camera).or_default();
 
-        // Reuse previous depth only if the camera still uses the same viewport.
         let last = &mut uploads.meshlets.last;
-        let skip = settings.skip_hidden && viewport.z > 0 && viewport.w > 0;
-        if last.pyramid.as_ref().map(Pyramid::viewport) != skip.then_some(viewport) {
-            *last = Default::default();
-            let hidden = &pipelines.meshlets.hidden;
-            last.pyramid = skip.then(|| Pyramid::new(device, hidden, viewport));
-        }
+        let checked = settings.skip_hidden.then_some(viewport);
+        last.fit(device, &pipelines.meshlets.hidden, checked);
         all[0].last = last.view;
         let seen = (all[0].view_from_world, all[0].clip_from_view);
 
@@ -299,26 +265,21 @@ impl Renderer {
         materials.resize_with(meshes.len(), Vec::new);
 
         // Fade tiny triangle placements unless the model requests full detail.
-        let lens = Lens::new(&all[0]);
-        let mut fades = vec![];
-        let gauges = objects.iter().map(|object| {
-            let (model, world) = (&meshes[object.look], object.world.as_dmat4());
-            let start = fades.len();
-            let gauge = Gauge::new(&all[0], &lens, world, quality.fade_out);
-            if error(object) > 0. {
-                let camera = (&all[0], &lens);
-                gauge.fades(camera, world, &model.sections, &model.limits, &mut fades);
-            } else {
-                let chunks = model.sections.iter().map(|s| s.chunks.len()).sum::<usize>();
-                fades.resize(start + chunks, Fade::None);
-            }
-            (gauge, start..fades.len())
+        let faders = objects.iter().map(|object| {
+            let model = &meshes[object.look];
+            let world = object.world.as_dmat4();
+            (
+                &model.sections[..],
+                &model.limits[..],
+                world,
+                error(object) > 0.,
+            )
         });
-        let gauges: Vec<_> = gauges.collect();
+        let fades = Fades::new(&all[0], quality.fade_out, faders);
 
         let placed = objects.iter().enumerate().map(|(i, object)| {
             let (shares, first_share) = voxels.shares(i);
-            let (gauge, own_fades) = gauges[i].clone();
+            let (gauge, fades) = fades.of(i);
             let model = &meshes[object.look];
             MeshObject {
                 model: object.look,
@@ -332,7 +293,7 @@ impl Renderer {
                 error: error(object),
                 shares,
                 first_share,
-                fades: &fades[own_fades],
+                fades,
                 gauge,
                 seed: object.seed,
                 first_group: 0,
@@ -394,12 +355,7 @@ impl Renderer {
             &plan,
             (&meshes, &materials),
             &poses,
-            (
-                voxels.state(),
-                settings.sharpness,
-                eyes[0].phase(),
-                settings.paint,
-            ),
+            (voxels.state(), settings.sharpness, phase, settings.paint),
         )?;
         voxels.draw_only(drawn);
 
@@ -413,13 +369,10 @@ impl Renderer {
             rounds: plan.rounds.len(),
             ..Default::default()
         };
-        for batch in &plan.batches {
-            // Materials without shadows draw nothing in shadow maps.
+        let drawn = meshlets.iter().flat_map(draw::Frame::drawn);
+        for (batch, _) in plan.batches.iter().zip(drawn).filter(|(_, drawn)| *drawn) {
             let material = materials[batch.model].get(batch.mesh);
-            let calls = match material {
-                Some(material) if material.pass(batch.view).is_none() => 0,
-                _ => calls(batch),
-            };
+            let calls = calls(batch);
             counts.draws += calls;
             counts.material_draws += if material.is_some() { calls } else { 0 };
         }
@@ -477,9 +430,7 @@ impl Renderer {
         };
         let views = draw::Views {
             own: &frame.views,
-            offsets: bindings.offsets,
-            bevy: bindings.bevy,
-            lights: bindings.lights,
+            bindings,
         };
         if let Some(meshlets) = meshlets {
             meshlets.record(

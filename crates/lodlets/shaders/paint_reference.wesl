@@ -26,7 +26,7 @@ struct Pixel { @builtin(frag_depth) depth:f32, @location(0) rgba:vec4f }
     let ray=Ray((item.inv*vec4f(eye.start,1.)).xyz,normalize(d));
     let bound=RayBounds(vec3f(),item.edge*vec3f(item.dims),eye.stop*length(d));
     let seed=sample_seed(px,item.seed);
-    let h=packet_ray(in.id,item,ray,bound,seed,item.material.x);
+    let h=packet_ray(in.id,item,ray,bound,seed,item.words.x);
     let offset=h.offsets[lane];
     if offset==EMPTY {discard;}
     let hit=Hit(ray.o+h.distances[lane]*ray.d,offset,ray.d);

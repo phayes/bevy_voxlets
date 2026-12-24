@@ -7,7 +7,7 @@ import package::drawing::{Batch, Placed};
 @if(!materials) @group(0) @binding(0) public var<uniform> batch: Batch;
 @if(!materials) @group(0) @binding(1) var<storage, read> placed: array<Placed>;
 @if(!materials) @group(0) @binding(2) public var<storage, read> visible: array<vec2u>;
-// Bevy's materials use groups 0 and 3 themselves.
+// Materials with their own pipelines use groups 0 and 3 themselves.
 @if(materials) @group(2) @binding(1) public var<uniform> batch: Batch;
 @if(materials) @group(2) @binding(2) var<storage, read> placed: array<Placed>;
 @if(materials) @group(2) @binding(3) public var<storage, read> visible: array<vec2u>;

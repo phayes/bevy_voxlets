@@ -3,7 +3,7 @@ use super::{
     far::{Look, cell_size, far_group, settle, view},
     *,
 };
-use bevy_lodlets::{CameraQuality, FarQuality, LodGroup, LodMember, LodQuality, ViewQuality};
+use bevy_lodlets::{CameraQuality, FarQuality, LodFarGroup, LodFarMember, LodQuality, ViewQuality};
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
 /// Far mesh cell width in world units.
@@ -66,7 +66,7 @@ fn spawn(check: &mut Check, assets: &[Handle<LodModelAsset>; 3]) -> Rocks {
     });
     let [both, solid, far] = std::array::from_fn(|_| rocks.next().unwrap());
     drop(rocks);
-    world.entity_mut(far).insert(LodMember(group));
+    world.entity_mut(far).insert(LodFarMember(group));
     Rocks {
         both,
         solid,
@@ -173,11 +173,17 @@ fn counterparts(
     };
     let change = |world: &mut World| {
         asset(world, rocks.solid, &sooner[1]);
-        world.get_mut::<LodGroup>(rocks.group).unwrap().fade_scale = 4.;
+        world
+            .get_mut::<LodFarGroup>(rocks.group)
+            .unwrap()
+            .fade_scale = 4.;
     };
     let undo = |world: &mut World| {
         asset(world, rocks.solid, &assets[1]);
-        world.get_mut::<LodGroup>(rocks.group).unwrap().fade_scale = 1.;
+        world
+            .get_mut::<LodFarGroup>(rocks.group)
+            .unwrap()
+            .fade_scale = 1.;
     };
     same(check, shot, "fade out", own, change, undo)?;
 
@@ -189,7 +195,7 @@ fn counterparts(
         for entity in [rocks.both, rocks.solid] {
             world.get_mut::<LodModel>(entity).unwrap().error_scale = scale;
         }
-        let mut group = world.get_mut::<LodGroup>(rocks.group).unwrap();
+        let mut group = world.get_mut::<LodFarGroup>(rocks.group).unwrap();
         group.error_scale = 0.5 * scale;
     };
     let change = |world: &mut World| scale(world, 6.);
@@ -225,7 +231,7 @@ fn counterparts(
     // Doubling the threshold should move the far mesh from invisible to halfway visible.
     let start = cell_size(shot, bounds(check, rocks.far)) / HIGH.far_switch / 2.;
     let scale = |world: &mut World, scale: f32| {
-        let mut group = world.get_mut::<LodGroup>(rocks.group).unwrap();
+        let mut group = world.get_mut::<LodFarGroup>(rocks.group).unwrap();
         group.switch_scale = scale;
     };
     scale(check.app.world_mut(), start);
@@ -371,7 +377,7 @@ fn remade(check: &mut Check, shot: &Shot, rocks: &Rocks) -> Result<()> {
     let size = cell_size(shot, bounds(check, rocks.far));
     let scale = |check: &mut Check, scale| {
         let world = check.app.world_mut();
-        let mut group = world.get_mut::<LodGroup>(rocks.group).unwrap();
+        let mut group = world.get_mut::<LodFarGroup>(rocks.group).unwrap();
         group.switch_scale = scale;
     };
     scale(check, size / ViewQuality::HIGH.far_switch / 0.7);
