@@ -22,11 +22,13 @@ use wgpu::{self as w, BufferUsages as U};
 const COUNTS: u64 = 64;
 /// Byte offset within a row for drawing meshlets that passed the second visibility check.
 const LATE: u64 = 32;
-/// Bytes per batch in `steps`. Each dispatch occupies `STEP` bytes.
+/// Bytes per run in `steps`. Each dispatch occupies `STEP` bytes.
 const STEPS: u64 = 48;
 const STEP: u64 = 16;
+/// Most workgroups in one row of a dispatch. Must match `pick.wesl`.
+const ROW: u32 = 32768;
 /// Bytes per entry for visible placements, groups and meshlets, in that order.
-pub const ENTRIES: Lengths = [384, 8, 8];
+pub const ENTRIES: Lengths = [400, 8, 8];
 /// Bytes per row in the table of placements for materials with their own pipelines.
 const TABLE_ROW: u64 = 176;
 
@@ -136,7 +138,9 @@ pub struct Pipelines {
     pub formats: Formats,
     /// Test placements, groups and meshlets in order, then recheck hidden meshlets.
     pub pick: [Stage; 4],
-    plan: Stage,
+    /// Set the sizes of the next step after each of the first three stages. The last one is for
+    /// the fourth stage.
+    plan: [Stage; 4],
     /// Draws meshes that have no material.
     pub matte: Arc<Shader>,
     frame: w::BindGroupLayout,
@@ -218,10 +222,10 @@ impl Pipelines {
                 &[
                     (1, WRITE),
                     (2, WRITE),
+                    (5, READ),
                     (7, READ),
                     (8, READ),
                     (9, READ),
-                    (12, READ),
                     (13, WRITE),
                 ],
                 false,
@@ -229,7 +233,7 @@ impl Pipelines {
             ),
             stage(
                 "groups_in_view",
-                &[(1, WRITE), (2, WRITE), (3, WRITE)],
+                &[(1, WRITE), (2, WRITE), (3, WRITE), (5, READ), (12, WRITE)],
                 false,
                 &[3, 4],
             ),
@@ -246,6 +250,11 @@ impl Pipelines {
                 &[6],
             ),
         ];
+
+        // These share a bind group, so list the buffers of all four.
+        let buffers = [(1, WRITE), (5, READ), (6, WRITE), (12, WRITE), (14, READ)];
+        let plan = ["plan_groups", "plan_meshlets", "plan_draws", "plan_hidden"];
+        let plan = plan.map(|entry| stage(entry, &buffers, false, &[]));
 
         let vertex = |k| buffer_entry(k, w::ShaderStages::VERTEX, READ, None);
         let texture = |binding| w::BindGroupLayoutEntry {
@@ -289,7 +298,7 @@ impl Pipelines {
         Self {
             formats,
             pick: stages,
-            plan: stage("plan", &[(1, WRITE), (5, READ), (6, WRITE)], false, &[]),
+            plan,
             matte: Shader::new(device, matte).into(),
             frame: layout(&[
                 uniform(0, size_of::<Batch>() as u64),
@@ -484,11 +493,13 @@ pub struct Pose {
 #[derive(Default)]
 pub struct Uploads {
     batches: Growing,
+    runs: Growing,
     pairs: Growing,
     items: Growing,
     poses: Growing,
     counts: Growing,
     steps: Growing,
+    starts: Growing,
     pub last: hidden::Last,
 }
 
@@ -499,9 +510,67 @@ struct Draw {
     view: usize,
     fades: bool,
     moves: bool,
-    /// Number of item rows to test, one workgroup per row.
-    items: u32,
     shading: Shading,
+}
+
+/// Neighbouring batches whose meshes share their tables. They are selected together. Matches
+/// `Run` in `drawing.wesl`.
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct Run {
+    row: u32,
+    first_item: u32,
+    items: u32,
+    first_batch: u32,
+    batches: u32,
+    first_found: u32,
+    most_found: u32,
+    first_hidden: u32,
+    most_hidden: u32,
+    /// Fills the space between two dynamic offsets.
+    pad: [u32; 55],
+}
+const _: () = assert!(size_of::<Run>() == size_of::<Batch>());
+
+/// The rows of one entry of [`Plan::rounds`].
+struct Round {
+    batches: Range<usize>,
+    runs: Range<usize>,
+}
+
+/// Splits each round into runs. Shadow maps and the camera never share one.
+fn split(plan: &Plan, models: &[Arc<Meshes>]) -> (Vec<Run>, Vec<Round>) {
+    let mut runs = vec![];
+    let tables =
+        |b: &crate::plan::Batch| (b.view == 0, b.model, models[b.model].list[b.mesh].tables);
+    let rounds = plan.rounds.iter().map(|round| {
+        let first_run = runs.len();
+        let mut start = round.start;
+        for own in plan.batches[round.clone()].chunk_by(|a, b| tables(a) == tables(b)) {
+            // The items and list entries of neighbouring batches follow each other.
+            let (first, last) = (&own[0], &own[own.len() - 1]);
+            let most = |k: usize| (last.first[k] + last.most[k] - first.first[k]) as u32;
+            runs.push(Run {
+                row: runs.len() as u32,
+                first_item: first.items.start,
+                items: last.items.end - first.items.start,
+                first_batch: start as u32,
+                batches: own.len() as u32,
+                first_found: first.first[1] as u32,
+                most_found: most(1),
+                first_hidden: first.first[2] as u32,
+                most_hidden: most(2),
+                pad: [0; 55],
+            });
+            start += own.len();
+        }
+        Round {
+            batches: round.clone(),
+            runs: first_run..runs.len(),
+        }
+    });
+    let rounds = rounds.collect();
+    (runs, rounds)
 }
 
 /// What draws the pixels of a batch.
@@ -537,7 +606,8 @@ impl Shading {
 /// Everything to draw for one camera and its shadows.
 pub struct Frame {
     draws: Vec<Draw>,
-    rounds: Vec<Range<usize>>,
+    runs: Vec<Run>,
+    rounds: Vec<Round>,
     counts: w::Buffer,
     steps: w::Buffer,
     /// Frame bindings in the same order as [`Pipelines::pick`].
@@ -578,14 +648,33 @@ impl Frame {
         let paint = if paint { PAINTED } else { 0 };
         let size = size_of::<Batch>() * plan.batches.len();
         check(device, size as u64)?;
+        let draws = plan.batches.iter().map(|b| {
+            let material = materials[b.model].get(b.mesh);
+            let own = &models[b.model].list[b.mesh].shader;
+            Draw {
+                model: models[b.model].clone(),
+                mesh: b.mesh,
+                view: b.view,
+                fades: b.fades,
+                moves: b.moves,
+                shading: Shading::new(material, own, b.view, b.fades),
+            }
+        });
+        let draws: Vec<_> = draws.collect();
+
         let mut rows = Vec::with_capacity(plan.batches.len());
         // After the first camera round, later rounds can use this frame's depth.
         let mut hides = SKIP_HIDDEN;
         for round in &plan.rounds {
             for i in round.clone() {
                 let own = &plan.batches[i];
-                let [first_placed, first_found, first_visible] = own.first.map(|n| n as u32);
-                let [most_placed, most_found, most_visible] = own.most.map(|n| n as u32);
+                let [first_placed, _, first_visible] = own.first.map(|n| n as u32);
+                // Batches that draw nothing get no room, so the GPU skips their placements.
+                let most = match draws[i].shading {
+                    Shading::Nothing => [0; 3],
+                    _ => own.most,
+                };
+                let [most_placed, _, most_visible] = most.map(|n| n as u32);
                 let batch = models[own.model].list[own.mesh].batch;
                 let skip = skip && own.view == 0;
                 let view = &plan.views[&own.view];
@@ -605,16 +694,11 @@ impl Frame {
                     flags,
                     material: material.map_or(0, |m| m.slot),
                     mesh_flags: material.map_or(0, |m| m.mesh_flags),
-                    first_item: own.items.start,
                     first_placed,
                     most_placed,
                     tests: own.tests,
-                    first_found,
-                    most_found,
                     first_visible,
                     most_visible,
-                    row: i as u32,
-                    together: round.len() as u32,
                     sharpness,
                     phase,
                     clip_from_view: view.clip_from_view,
@@ -630,6 +714,8 @@ impl Frame {
         }
         let count = rows.len() as u64;
 
+        let (runs, rounds) = split(plan, models);
+
         let upload = |buffer: &mut Growing, bytes: &[u8], usage| -> Result<_> {
             let buffer = buffer.fit(device, bytes.len() as u64, usage | U::COPY_DST)?;
             queue.write_buffer(&buffer, 0, bytes);
@@ -637,6 +723,8 @@ impl Frame {
         };
         let batches = bytemuck::cast_slice(&rows);
         let batches = upload(&mut uploads.batches, batches, U::UNIFORM)?;
+        let run_rows = bytemuck::cast_slice(&runs);
+        let run_rows = upload(&mut uploads.runs, run_rows, U::UNIFORM)?;
         let pairs: &[Pair] = &plan.pairs;
         let pairs = upload(&mut uploads.pairs, bytemuck::cast_slice(pairs), U::empty())?;
         let items: &[Item] = &plan.items;
@@ -644,7 +732,9 @@ impl Frame {
         let poses = upload(&mut uploads.poses, bytemuck::cast_slice(poses), U::empty())?;
         let usage = U::INDIRECT | U::COPY_DST | U::COPY_SRC;
         let counts = uploads.counts.fit(device, COUNTS * count, usage)?;
-        let steps = uploads.steps.fit(device, STEPS * count, U::INDIRECT)?;
+        let size = STEPS * runs.len() as u64;
+        let steps = uploads.steps.fit(device, size, U::INDIRECT)?;
+        let starts = uploads.starts.fit(device, 4 * count, U::empty())?;
         let mut list = |k: usize| {
             let bytes = plan.lengths[k].max(1) * ENTRIES[k];
             lists.own[k].fit(device, bytes, U::empty())
@@ -664,10 +754,14 @@ impl Frame {
             .table
             .fit(device, longest.max(1) * TABLE_ROW, U::empty())?;
 
-        let bind_with = |layout: &w::BindGroupLayout, buffers: &[(u32, &w::Buffer)], pyramid| {
+        // Bind one row of `uniform` at a time. A dynamic offset picks it.
+        let bind = |uniform: &w::Buffer,
+                    layout: &w::BindGroupLayout,
+                    buffers: &[(u32, &w::Buffer)],
+                    pyramid| {
             let batch = w::BindGroupEntry {
                 binding: 0,
-                resource: range(&batches, size_of::<Batch>() as u64),
+                resource: range(uniform, size_of::<Batch>() as u64),
             };
             let pyramid = Option::map(pyramid, |view| w::BindGroupEntry {
                 binding: 11,
@@ -683,38 +777,43 @@ impl Frame {
                 entries: &entries,
             })
         };
-        let bind = |layout, buffers: &[_]| bind_with(layout, buffers, None);
         let pyramid = uploads.last.pyramid.as_ref();
         let pyramid = Some(pyramid.map_or(&pipelines.blank, |p| &p.all));
         let own = [(1, &counts), (2, &placed), (3, &found), (4, &visible)];
-        let hidden = (10, &hidden);
-        let [first, second, third, fourth] = &pipelines.pick;
+        let (rows, starts, hidden) = ((5, &batches), (12, &starts), (10, &hidden));
+        let stages: [(&[_], _); 4] = [
+            (
+                &[
+                    own[0],
+                    own[1],
+                    rows,
+                    (7, &pairs),
+                    (8, &items),
+                    (9, shares),
+                    (13, &table),
+                ],
+                None,
+            ),
+            (&[own[0], own[1], own[2], rows, starts], None),
+            (&[own[0], own[1], own[2], own[3], hidden], pyramid),
+            (&[own[0], own[1], own[3], hidden], pyramid),
+        ];
         Ok(Some(Self {
-            pick: [
-                bind(
-                    &first.frame,
-                    &[
-                        own[0],
-                        own[1],
-                        (7, &pairs),
-                        (8, &items),
-                        (9, shares),
-                        (12, &poses),
-                        (13, &table),
-                    ],
-                ),
-                bind(&second.frame, &own[..3]),
-                bind_with(
-                    &third.frame,
-                    &[own[0], own[1], own[2], own[3], hidden],
-                    pyramid,
-                ),
-                bind_with(&fourth.frame, &[own[0], own[1], own[3], hidden], pyramid),
-            ],
-            plan: bind(&pipelines.plan.frame, &[own[0], (5, &batches), (6, &steps)]),
+            pick: std::array::from_fn(|k| {
+                let (buffers, pyramid) = stages[k];
+                bind(&run_rows, &pipelines.pick[k].frame, buffers, pyramid)
+            }),
+            plan: bind(
+                &run_rows,
+                &pipelines.plan[0].frame,
+                &[own[0], rows, (6, &steps), starts, (14, &run_rows)],
+                None,
+            ),
             bindings: bind(
+                &batches,
                 &pipelines.frame,
                 &[(1, &placed), (2, &visible), (3, &poses)],
+                None,
             ),
             table: device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("LODlets material meshlets"),
@@ -731,33 +830,12 @@ impl Frame {
             }),
             empty: device.create_bind_group(&w::BindGroupDescriptor {
                 label: None,
-                layout: &pipelines.plan.mesh,
+                layout: &pipelines.plan[0].mesh,
                 entries: &[],
             }),
-            draws: plan
-                .batches
-                .iter()
-                .map(|b| {
-                    let material = materials[b.model].get(b.mesh);
-                    let own = &models[b.model].list[b.mesh].shader;
-                    let shading = Shading::new(material, own, b.view, b.fades);
-                    // Test no placements for batches that draw nothing.
-                    let items = match shading {
-                        Shading::Nothing => 0,
-                        _ => b.items.len() as u32,
-                    };
-                    Draw {
-                        model: models[b.model].clone(),
-                        mesh: b.mesh,
-                        view: b.view,
-                        fades: b.fades,
-                        moves: b.moves,
-                        items,
-                        shading,
-                    }
-                })
-                .collect(),
-            rounds: plan.rounds.clone(),
+            draws,
+            runs,
+            rounds,
             skip: skip && plan.batches.iter().any(|b| b.view == 0),
             counts,
             steps,
@@ -783,11 +861,11 @@ impl Frame {
     ) {
         encoder.clear_buffer(&self.counts, 0, None);
         for (r, round) in self.rounds.iter().enumerate() {
-            self.choose(pipelines, encoder, round.clone());
-            let mut start = round.start;
+            self.choose(pipelines, encoder, round);
+            let mut start = round.batches.start;
             let together =
                 |a: &Draw, b: &Draw| a.view == b.view && (a.view == 0 || a.moves == b.moves);
-            for own in self.draws[round.clone()].chunk_by(together) {
+            for own in self.draws[round.batches.clone()].chunk_by(together) {
                 let rows = start..start + own.len();
                 start = rows.end;
                 let mut pass = target(encoder, own[0].view, own[0].moves);
@@ -795,10 +873,9 @@ impl Frame {
             }
 
             // Recheck hidden meshlets before the next round overwrites the lists.
-            let camera = self.camera(round);
-            if self.skip && r + 1 < self.rounds.len() && !camera.is_empty() {
+            if self.skip && r + 1 < self.rounds.len() && !self.camera(round).is_empty() {
                 see(encoder);
-                self.draw_hidden((device, pipelines), encoder, camera, views, &target);
+                self.draw_hidden((device, pipelines), encoder, round, views, &target);
             }
         }
     }
@@ -819,21 +896,22 @@ impl Frame {
         target: impl for<'e> Fn(&'e mut w::CommandEncoder, usize, bool) -> w::RenderPass<'e>,
     ) {
         if let Some(round) = self.rounds.last() {
-            self.draw_hidden(shared, encoder, self.camera(round), views, &target);
+            self.draw_hidden(shared, encoder, round, views, &target);
         }
     }
 
     /// Returns the camera batches. All shadow batches must precede them in each round.
-    fn camera(&self, round: &Range<usize>) -> Range<usize> {
-        let shadows = self.draws[round.clone()].iter().filter(|d| d.view > 0);
-        round.start + shadows.count()..round.end
+    fn camera(&self, round: &Round) -> Range<usize> {
+        let rows = round.batches.clone();
+        let shadows = self.draws[rows.clone()].iter().filter(|d| d.view > 0);
+        rows.start + shadows.count()..rows.end
     }
 
     fn draw_hidden(
         &self,
         (device, pipelines): (&w::Device, &Pipelines),
         encoder: &mut w::CommandEncoder,
-        rows: Range<usize>,
+        round: &Round,
         views: Views,
         target: &impl for<'e> Fn(&'e mut w::CommandEncoder, usize, bool) -> w::RenderPass<'e>,
     ) {
@@ -841,7 +919,10 @@ impl Frame {
             label: Some("LODlets find hidden meshlets"),
             timestamp_writes: None,
         });
-        self.stage(pipelines, &mut pass, 3, rows.clone());
+        let rows = self.camera(round);
+        let runs = round.runs.clone();
+        let own = runs.filter(|&r| rows.contains(&(self.runs[r].first_batch as usize)));
+        self.stage(pipelines, &mut pass, 3, own);
         drop(pass);
         let mut pass = target(encoder, 0, false);
         self.draw(device, pipelines, &mut pass, rows, views, LATE);
@@ -902,23 +983,28 @@ impl Frame {
         }
     }
 
-    /// Runs selection stage `k` for the specified batch rows.
+    /// Runs selection stage `k` for the specified runs.
     fn stage(
         &self,
         pipelines: &Pipelines,
         pass: &mut w::ComputePass,
         k: usize,
-        rows: Range<usize>,
+        runs: impl Iterator<Item = usize>,
     ) {
         pass.set_pipeline(&pipelines.pick[k].pipeline);
-        for i in rows {
-            let draw = &self.draws[i];
-            pass.set_bind_group(0, &self.pick[k], &[offset(i)]);
-            pass.set_bind_group(1, &draw.model.list[draw.mesh].pick[k], &[]);
+        for r in runs {
+            let run = &self.runs[r];
+            let draw = &self.draws[run.first_batch as usize];
+            let tables = draw.model.list[draw.mesh].tables;
+            pass.set_bind_group(0, &self.pick[k], &[offset(r)]);
+            pass.set_bind_group(1, &draw.model.tables[tables][k], &[]);
             match k.checked_sub(1) {
-                None => pass.dispatch_workgroups(draw.items, 1, 1),
+                // One workgroup per item.
+                None => {
+                    pass.dispatch_workgroups(run.items.min(ROW), run.items.div_ceil(ROW), 1);
+                }
                 Some(step) => {
-                    let start = STEPS * i as u64 + STEP * step as u64;
+                    let start = STEPS * r as u64 + STEP * step as u64;
                     pass.dispatch_workgroups_indirect(&self.steps, start);
                 }
             }
@@ -943,18 +1029,27 @@ impl Frame {
         self.draws.iter().map(|d| d.view > 0).collect()
     }
 
-    /// Selects meshlets for one round. Plan the next dispatch after each stage.
-    fn choose(&self, pipelines: &Pipelines, encoder: &mut w::CommandEncoder, round: Range<usize>) {
+    /// Selects meshlets for one round. Plans the next step after each stage.
+    fn choose(&self, pipelines: &Pipelines, encoder: &mut w::CommandEncoder, round: &Round) {
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
             label: Some("LODlets choose meshlets"),
             timestamp_writes: None,
         });
-        for k in 0..3 {
-            self.stage(pipelines, &mut pass, k, round.clone());
-            pass.set_pipeline(&pipelines.plan.pipeline);
-            pass.set_bind_group(0, &self.plan, &[offset(round.start)]);
+        let plan = |pass: &mut w::ComputePass, k: usize, count: usize| {
+            pass.set_pipeline(&pipelines.plan[k].pipeline);
+            pass.set_bind_group(0, &self.plan, &[offset(round.runs.start)]);
             pass.set_bind_group(1, &self.empty, &[]);
-            pass.dispatch_workgroups(round.len() as u32, 1, 1);
+            pass.dispatch_workgroups(count as u32, 1, 1);
+        };
+        for (k, count) in [round.runs.len(), round.runs.len(), round.batches.len()]
+            .into_iter()
+            .enumerate()
+        {
+            self.stage(pipelines, &mut pass, k, round.runs.clone());
+            plan(&mut pass, k, count);
+        }
+        if self.skip {
+            plan(&mut pass, 3, round.runs.len());
         }
     }
 }
@@ -1022,10 +1117,12 @@ impl Totals {
         for (row, &shadow) in rows.as_chunks::<WORDS>().0.iter().zip(shadows) {
             let [instances, missed, late, hidden] = [1, 7, 9, 12].map(|i| u64::from(row[i]));
             totals.drawn[usize::from(shadow)] += instances + late;
-            totals.hidden += hidden - late;
+            totals.hidden += hidden;
             totals.late += late;
             totals.missed += missed;
         }
+        // The first batch of a run counts the hidden meshlets of the others too.
+        totals.hidden -= totals.late;
         (totals, rest)
     }
 }

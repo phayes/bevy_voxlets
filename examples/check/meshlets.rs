@@ -27,6 +27,7 @@ mod joined;
 mod looks;
 mod quality;
 mod small;
+mod streamed;
 
 type Pixels = Vec<[u32; 16]>;
 
@@ -479,6 +480,8 @@ struct Check<'a> {
     device: RenderDevice,
     /// Number of drawing rounds in the last frame.
     rounds: usize,
+    /// Whether to load all voxels that are wanted before each image.
+    streams: bool,
 }
 
 /// Shared transform applied before capture to check motion vectors.
@@ -519,6 +522,25 @@ impl Check<'_> {
         }
     }
 
+    /// Updates until the voxels that cameras want have been loaded.
+    fn stream(&mut self) -> Result<()> {
+        let start = Instant::now();
+        let mut calm = 0;
+        // Reports arrive a few frames late.
+        while calm < 6 {
+            self.app.update();
+            self.read()?;
+            let stats = self.stats();
+            let done = stats.streaming.jobs == 0 && stats.streaming.coarse_parts == 0;
+            calm = if done { calm + 1 } else { 0 };
+            ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "some voxels never loaded {stats:?}"
+            );
+        }
+        Ok(())
+    }
+
     fn look(&mut self, shot: &Shot) {
         self.app.world_mut().entity_mut(self.camera).insert((
             shot.projection.clone(),
@@ -539,6 +561,9 @@ impl Check<'_> {
             .id();
         spawn(world, parent);
         self.wait()?;
+        if self.streams {
+            self.stream()?;
+        }
         self.app.update();
         *self.app.world_mut().get_mut::<Transform>(parent).unwrap() = step();
         self.app.update();
@@ -631,14 +656,16 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
         probe,
         device,
         rounds: 0,
+        streams: false,
     };
 
     type Part = fn(&mut Check, &ModelBaker) -> Result<()>;
-    let parts: [(&str, Part); 11] = [
+    let parts: [(&str, Part); 12] = [
         ("surfaces", surfaces),
         ("looks", looks::verify),
         ("custom", custom::verify),
         ("joined", joined::verify),
+        ("streamed", streamed::verify),
         ("small", small::verify),
         ("far", far::verify),
         ("quality", quality::verify),

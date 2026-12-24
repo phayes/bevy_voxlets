@@ -22,6 +22,8 @@ use lodlets::{
     ModelFile, ViewQuality,
     draw::{Camera, FrameSettings, HandoffMode, Source},
 };
+use std::sync::Arc;
+use voxlets::ranges::FileRanges;
 use wgpu as w;
 
 const SIZE: UVec2 = UVec2::new(1280, 720);
@@ -31,7 +33,11 @@ fn main() -> Result<()> {
     let path = files.first().cloned().unwrap_or("forest.png".into());
     let (device, queue) = pollster::block_on(open())?;
     let source = match files.get(1) {
-        Some(model) => Source::File(ModelFile::from_bytes(&std::fs::read(model)?)?),
+        // This leaves the finer voxels in the file until they are needed.
+        Some(model) => {
+            let file = Arc::new(FileRanges::open(model)?);
+            Source::File(pollster::block_on(ModelFile::open(file))?)
+        }
         None => tree::bake((&device, &queue))?,
     };
     let mut app = App::new((&device, &queue), programs(&device)?, &source, SIZE)?;
@@ -65,7 +71,8 @@ fn main() -> Result<()> {
     for frame in 0.. {
         let (next, far) = app.draw(&scene)?;
         totals = next.or(totals);
-        let still = far.ready > 0 && far.waiting == 0;
+        let loaded = app.streamed.jobs == 0 && app.streamed.coarse_parts == 0;
+        let still = loaded && far.ready > 0 && far.waiting == 0;
         done = if still { done + 1 } else { 0 };
         if done == 64 || frame == 5000 {
             println!("{} trees after {frame} frames", trees.len());

@@ -3,19 +3,13 @@
 //! on demand and decoded into temporary upload buffers. Ordinary `.voxlets` files
 //! still load in full. The streaming format and defaults may change.
 use super::*;
-use bevy::asset::{AssetServerMode, AsyncReadExt, AsyncSeekExt};
+use crate::ranges::Reopen;
+use bevy::asset::AsyncReadExt;
 use std::{
-    fs::File,
-    future::Future,
-    io,
-    ops::Range,
     path::Path,
-    pin::Pin,
-    sync::{
-        Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
+pub use voxlets::ranges::{FileRanges, MemoryRanges, RangeFuture, RangeSource};
 use voxlets::{
     Error,
     encoding::Profile,
@@ -25,120 +19,6 @@ use voxlets::{
 /// Maximum bytes for the directory and stored fallback together. The decoded fallback
 /// must also fit this limit on its own.
 pub const HEAD_LIMIT: u64 = 64 << 20;
-
-/// A pending range read that returns the requested bytes or an I/O error.
-pub type RangeFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send + 'a>>;
-
-/// Read byte ranges from one immutable `.voxstream` file. Return exactly the
-/// requested bytes or an I/O error. Keep the contents stable across reads. Chunks
-/// that fail checksum verification cannot be drawn.
-///
-/// Finer reads run on Bevy's I/O pool. When all requests for a range are cancelled,
-/// the read future can be dropped. A blocking read still occupies its thread until it
-/// returns.
-pub trait RangeSource: Send + Sync + 'static {
-    fn read(&self, range: Range<u64>) -> RangeFuture<'_>;
-}
-
-/// Keep a local file open and read at explicit byte offsets. Reads block and return
-/// `Unsupported` on platforms other than Unix and Windows.
-pub struct FileRanges(File);
-impl FileRanges {
-    /// Open a file for range reads. Returns the underlying I/O error if opening
-    /// fails.
-    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        File::open(path).map(Self)
-    }
-    #[cfg(unix)]
-    fn fill(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        std::os::unix::fs::FileExt::read_exact_at(&self.0, out, offset)
-    }
-    #[cfg(windows)]
-    fn fill(&self, mut offset: u64, mut out: &mut [u8]) -> io::Result<()> {
-        while !out.is_empty() {
-            let n = std::os::windows::fs::FileExt::seek_read(&self.0, out, offset)?;
-            if n == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            offset += n as u64;
-            out = &mut out[n..];
-        }
-        Ok(())
-    }
-    #[cfg(not(any(unix, windows)))]
-    fn fill(&self, _: u64, _: &mut [u8]) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-}
-fn range_len(range: &Range<u64>) -> io::Result<usize> {
-    range
-        .end
-        .checked_sub(range.start)
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
-}
-impl RangeSource for FileRanges {
-    fn read(&self, range: Range<u64>) -> RangeFuture<'_> {
-        Box::pin(async move {
-            let mut out = vec![0; range_len(&range)?];
-            self.fill(range.start, &mut out)?;
-            Ok(out)
-        })
-    }
-}
-
-/// Read ranges from a complete file held in memory. Each read copies the requested
-/// bytes.
-pub struct MemoryRanges(pub Arc<[u8]>);
-impl RangeSource for MemoryRanges {
-    fn read(&self, range: Range<u64>) -> RangeFuture<'_> {
-        Box::pin(async move {
-            let start = usize::try_from(range.start).unwrap_or(usize::MAX);
-            let end = start.saturating_add(range_len(&range)?);
-            self.0
-                .get(start..end)
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
-        })
-    }
-}
-
-/// Reopen the asset through its Bevy source. A weak reference avoids keeping the
-/// server alive through its queued assets.
-struct AssetRanges {
-    server: Weak<AssetServer>,
-    path: bevy::asset::AssetPath<'static>,
-}
-impl RangeSource for AssetRanges {
-    fn read(&self, range: Range<u64>) -> RangeFuture<'_> {
-        Box::pin(async move {
-            let len = range_len(&range)?;
-            let server = self
-                .server
-                .upgrade()
-                .ok_or_else(|| io::Error::other("the asset server was dropped"))?;
-            let source = server
-                .get_source(self.path.source())
-                .map_err(io::Error::other)?;
-            // Match the processed or unprocessed source used for the initial read.
-            let reader = match server.mode() {
-                AssetServerMode::Unprocessed => source.reader(),
-                AssetServerMode::Processed => {
-                    source.processed_reader().map_err(io::Error::other)?
-                }
-            };
-            let mut reader = reader
-                .read(self.path.path_cow())
-                .await
-                .map_err(io::Error::other)?;
-            let reader = reader.seekable().map_err(io::Error::other)?;
-            reader.seek(io::SeekFrom::Start(range.start)).await?;
-            let mut out = vec![0; len];
-            reader.read_exact(&mut out).await?;
-            Ok(out)
-        })
-    }
-}
 
 /// Verify a chunk and decode it directly into the supplied buffer.
 pub(crate) fn decode(
@@ -491,17 +371,12 @@ impl VoxletAsset {
     }
 }
 
-/// Load the directory and fallback through Bevy's asset server. The world owns the
-/// strong reference so the loader and server do not keep each other alive.
+/// Load the directory and fallback through Bevy's asset server.
 #[derive(TypePath)]
-pub(crate) struct StreamLoader(Weak<AssetServer>);
-#[derive(Resource)]
-struct ServerAnchor(Arc<AssetServer>);
+pub(crate) struct StreamLoader(Reopen);
 impl FromWorld for StreamLoader {
     fn from_world(world: &mut World) -> Self {
-        let server = Arc::new(world.resource::<AssetServer>().clone());
-        let anchor = world.get_resource_or_insert_with(|| ServerAnchor(server));
-        Self(Arc::downgrade(&anchor.0))
+        Self(Reopen::from_world(world))
     }
 }
 impl AssetLoader for StreamLoader {
@@ -523,10 +398,7 @@ impl AssetLoader for StreamLoader {
         if reader.seekable().is_err() {
             return Err(Error::Invalid("streamed assets need a seekable source"));
         }
-        let source = AssetRanges {
-            server: self.0.clone(),
-            path: context.path().clone_owned(),
-        };
+        let source = self.0.file(context.path());
         let stream = Stream::new(Arc::new(source), &head, HEAD_LIMIT)?;
         Ok(VoxletAsset(Arc::new(Backing::Stream(stream))))
     }
@@ -578,6 +450,7 @@ impl Default for VoxletStreaming {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Range;
     use voxlets::stream::Options;
 
     fn voxels() -> Voxels {

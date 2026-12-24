@@ -96,6 +96,7 @@ The other settings have defaults that suit most models:
 | `fade_out` | How soon something drawn only as triangles fades out once it is tiny. `2` starts when it looks twice as large, and `0` never fades. | `1` |
 | `split` | The most mesh placements in one part, such as twigs on a tree. Larger parts are divided by position, and the pieces change separately. | not divided |
 | `fit` | `scalar`, or `directional` for flat cards that look different from each side. | `scalar` |
+| `compact` | Whether to save the voxels in a smaller format. They then usually need half to two thirds of the memory, but their shading and density are rounded a little. | `false` |
 | `normal_weight`, `uv_weight` | How strongly to protect shading and textures while simplifying. | `0.5`, `1` |
 | `far` | Whether the voxels join a far mesh. | `true` |
 
@@ -424,6 +425,33 @@ voxels and fewer triangles, and simplify shadows more. You can also change singl
 
 Settings of a tag, a `LodModel` or a `LodFarGroup` multiply these. A part whose tag has
 `switch: 2` changes sooner than others at every quality.
+
+## Limit the memory for voxels
+
+A model from a `.lodlets` file appears with its coarsest voxels, and finer ones load once a
+camera or a shadow needs them. `LodModelSettings` limits how much memory they use:
+
+```rust
+use bevy::prelude::*;
+use bevy_lodlets::{LodModelSettings, LodStreaming};
+
+fn limit(mut settings: ResMut<LodModelSettings>) {
+    settings.streaming = LodStreaming {
+        memory_bytes: 128 << 20,
+        ..default()
+    };
+}
+```
+
+- **With too little memory, voxels look coarser.** Nothing disappears, and parts still change
+  from triangles to voxels at the same distance.
+- **The coarsest voxels always stay loaded,** even over the limit. So do models baked on the
+  GPU while the app runs, because they have no file to load from again.
+- **Triangles and textures don't stream.** They load with the model and aren't part of the
+  limit.
+- **To see whether the limit is too low,** look at `LodModelStats::streaming` in the render
+  world. `coarse_parts` counts the parts that are drawn with coarser voxels than wanted. It
+  should return to zero soon after the camera stops.
 
 ## What to expect
 

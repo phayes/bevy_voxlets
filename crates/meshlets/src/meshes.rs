@@ -3,11 +3,12 @@ use crate::{
     GpuTables, MeshletLimits,
     draw::{ENTRIES, Kind, Pipelines, Shader},
     plan::{Section, chunks},
+    tables::{self, Own, Tables},
 };
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use lodlets_core::gpu::{binding_limit, whole};
+use lodlets_core::gpu::binding_limit;
 use pecania::workgroup::gpu::MeshletLod;
 use std::sync::Arc;
 use wgpu::{self as w, util::DeviceExt};
@@ -33,17 +34,15 @@ pub struct Batch {
     pub color: Vec4,
     pub sphere: Vec4,
     pub low: Vec3,
-    pub first_item: u32,
-    pub high: Vec3,
     pub first_placed: u32,
+    pub high: Vec3,
     pub most_placed: u32,
     pub tests: u32,
-    pub first_found: u32,
-    pub most_found: u32,
     pub first_visible: u32,
     pub most_visible: u32,
-    pub row: u32,
-    pub together: u32,
+    pub mesh_groups: u32,
+    pub mesh_meshlets: u32,
+    pub width: f32,
     pub cutoff: f32,
     pub normal_scale: f32,
     pub flags: u32,
@@ -51,19 +50,18 @@ pub struct Batch {
     pub words: [u32; 2],
     pub sharpness: f32,
     pub phase: u32,
+    /// `slot` and `mesh_flags` of a [`PipelineMaterial`](crate::draw::PipelineMaterial).
+    pub material: u32,
+    pub mesh_flags: u32,
     pub clip_from_view: Mat4,
     pub image: Vec2,
     pub near: f32,
     pub shadow: u32,
-    pub width: f32,
-    /// `slot` and `mesh_flags` of a [`PipelineMaterial`](crate::draw::PipelineMaterial).
-    pub material: u32,
-    pub mesh_flags: u32,
-    pub roughness: f32,
     pub glow: Vec3,
+    pub roughness: f32,
     pub metallic: f32,
     pub reflectance: f32,
-    pub pad: [u32; 3],
+    pub pad: [u32; 6],
 }
 const _: () = assert!(size_of::<Batch>() == 256);
 
@@ -171,8 +169,8 @@ pub struct DrawMesh {
     /// Whether any part that uses this mesh has [`PartSource::joins`] set. Its shader must
     /// then support fading.
     pub joins: bool,
-    /// Bindings in selection order for placements, groups, meshlets and hidden meshlets.
-    pub pick: [w::BindGroup; 4],
+    /// Index in [`Meshes::tables`].
+    pub tables: usize,
     pub draw: w::BindGroup,
     /// Bind group 1 of a [`PipelineMaterial`](crate::draw::PipelineMaterial).
     pub shape: w::BindGroup,
@@ -182,6 +180,9 @@ pub struct DrawMesh {
 pub struct Meshes {
     pub sections: Vec<Section>,
     pub list: Vec<DrawMesh>,
+    /// Bindings in selection order for placements, groups, meshlets and hidden meshlets.
+    /// Meshes that share them are selected together.
+    pub tables: Vec<[w::BindGroup; 4]>,
     /// Per-mesh bounds on the number of groups and meshlets a view may select.
     pub limits: Vec<Arc<MeshletLimits>>,
     /// Centre of the sphere enclosing all placements in object coordinates.
@@ -217,22 +218,40 @@ impl Meshes {
         let textures = [&pipelines.blank; 2];
         let sampler = device.create_sampler(&Default::default());
         let textures = (textures, &sampler);
-        let rows = (placements, extra);
-        let mesh = DrawMesh::bind(device, pipelines, buffers, rows, textures);
-        let mesh = mesh.finish(batch, (shader, Kind::TESTED), true);
+        let meshlets = buffers.meshlets.as_entire_binding();
+        let bound = DrawMesh::bind(device, pipelines, (buffers, meshlets), extra, textures);
+        let mesh = DrawMesh {
+            batch,
+            kind: Kind::TESTED,
+            shader: shader.clone(),
+            joins: true,
+            tables: 0,
+            draw: bound.0,
+            shape: bound.1,
+        };
+        let tables = [
+            buffers.groups,
+            buffers.order,
+            buffers.meshlets,
+            buffers.bounds,
+        ];
         Self {
             sections: vec![],
             limits: vec![],
             list: vec![mesh],
+            tables: vec![tables::bind(device, pipelines, tables, placements)],
             center: Vec3::ZERO,
             radius: 0.,
         }
     }
 
+    /// Copies the groups, order, meshlets and bounds of every mesh, so you can drop those buffers.
+    /// They need `COPY_SRC` usage, and anything that writes them must be submitted already.
+    ///
     /// Returns an error if placement or meshlet lists exceed device limits. Panics if a
     /// placement refers to a missing mesh.
     pub fn new(
-        device: &w::Device,
+        (device, queue): (&w::Device, &w::Queue),
         pipelines: &Pipelines,
         meshes: &[MeshSource],
         parts: Vec<PartSource>,
@@ -278,9 +297,14 @@ impl Meshes {
             usage: w::BufferUsages::STORAGE,
         });
 
-        let list = meshes.iter().zip(fades);
+        let sources = meshes.iter().map(|mesh| (&mesh.buffers, mesh.counts));
+        let sources: Vec<_> = sources.collect();
+        let tables = Tables::new((device, queue), pipelines, &sources, &placements)?;
+        let list = meshes.iter().zip(fades).zip(&tables.own);
         let list = list
-            .map(|(mesh, fades)| DrawMesh::new(device, pipelines, mesh, fades, &placements))
+            .map(|((mesh, fades), own)| {
+                DrawMesh::new(device, pipelines, (mesh, own), fades, &placements)
+            })
             .collect::<Result<_>>()?;
         let all = || sections.iter().flat_map(|s: &Section| &s.chunks);
         let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
@@ -297,6 +321,7 @@ impl Meshes {
         Ok(Self {
             sections,
             list,
+            tables: tables.sets,
             limits: meshes.iter().map(|m| m.limits.clone()).collect(),
             center,
             radius,
@@ -304,32 +329,11 @@ impl Meshes {
     }
 }
 
-/// The bind groups of a [`DrawMesh`].
-struct Bound {
-    pick: [w::BindGroup; 4],
-    draw: w::BindGroup,
-    shape: w::BindGroup,
-}
-
-impl Bound {
-    fn finish(self, batch: Batch, (shader, kind): (&Arc<Shader>, Kind), joins: bool) -> DrawMesh {
-        DrawMesh {
-            batch,
-            kind,
-            shader: shader.clone(),
-            joins,
-            pick: self.pick,
-            draw: self.draw,
-            shape: self.shape,
-        }
-    }
-}
-
 impl DrawMesh {
     fn new(
         device: &w::Device,
         pipelines: &Pipelines,
-        mesh: &MeshSource,
+        (mesh, own): (&MeshSource, &Own),
         [fades, joins]: [bool; 2],
         placements: &w::Buffer,
     ) -> Result<Self> {
@@ -347,6 +351,8 @@ impl DrawMesh {
             sphere: limits.sphere,
             low: mesh.bounds.0,
             high: mesh.bounds.1,
+            mesh_groups: own.groups,
+            mesh_meshlets: own.meshlets,
             cutoff: surface.cutoff.unwrap_or(0.),
             normal_scale: surface.normal_scale,
             flags: set(surface.double_sided, TWO_SIDED)
@@ -364,66 +370,52 @@ impl DrawMesh {
         let textures = [surface.color_map, surface.normal_map];
         let textures = textures.map(|map| map.unwrap_or(&pipelines.blank));
         let textures = (textures, &surface.sampler);
-        let rows = (placements, placements);
-        let bound = Self::bind(device, pipelines, &mesh.buffers, rows, textures);
-        let kind = Kind::new(surface.cutoff.is_some(), surface.double_sided, fades);
-        Ok(bound.finish(batch, (&pipelines.matte, kind), joins))
+        let buffers = (&mesh.buffers, own.binding());
+        let (draw, shape) = Self::bind(device, pipelines, buffers, placements, textures);
+        Ok(DrawMesh {
+            batch,
+            kind: Kind::new(surface.cutoff.is_some(), surface.double_sided, fades),
+            shader: pipelines.matte.clone(),
+            joins,
+            tables: own.set,
+            draw,
+            shape,
+        })
     }
 
-    /// Binds the mesh buffers and sampler. Pass the colour map first and the normal map second.
-    /// `rows` are the placements for selecting meshlets, then the buffer for drawing's binding 0.
+    /// Returns [`Self::draw`] and [`Self::shape`]. Pass the mesh's own meshlets, the buffer for
+    /// drawing's binding 0, and the colour map before the normal map.
     fn bind(
         device: &w::Device,
         pipelines: &Pipelines,
-        buffers: &MeshBuffers,
-        rows: (&w::Buffer, &w::Buffer),
+        (buffers, meshlets): (&MeshBuffers, w::BindingResource),
+        first: &w::Buffer,
         ([colors, normals], sampler): ([&w::TextureView; 2], &w::Sampler),
-    ) -> Bound {
-        let bind = |layout: &w::BindGroupLayout, buffers: &[(u32, &w::Buffer)]| {
-            let entries: Vec<_> = buffers.iter().map(whole).collect();
+    ) -> (w::BindGroup, w::BindGroup) {
+        let entry = |(binding, resource)| w::BindGroupEntry { binding, resource };
+        let bind = |layout: &w::BindGroupLayout, entries: &[w::BindGroupEntry]| {
             device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("LODlets mesh"),
                 layout,
-                entries: &entries,
+                entries,
             })
         };
-        let groups = (3, buffers.groups);
-        let pick = [
-            bind(&pipelines.pick[0].mesh, &[(2, rows.0)]),
-            bind(&pipelines.pick[1].mesh, &[groups, (4, buffers.order)]),
-            bind(
-                &pipelines.pick[2].mesh,
-                &[groups, (5, buffers.meshlets), (6, buffers.bounds)],
-            ),
-            bind(&pipelines.pick[3].mesh, &[(6, buffers.bounds)]),
-        ];
-
         let shape = [
-            (1, buffers.meshlets),
-            (2, buffers.lists),
-            (3, buffers.triangles),
-            (4, buffers.vertices),
+            (1, meshlets),
+            (2, buffers.lists.as_entire_binding()),
+            (3, buffers.triangles.as_entire_binding()),
+            (4, buffers.vertices.as_entire_binding()),
+        ]
+        .map(entry);
+
+        let others = [
+            (0, first.as_entire_binding()),
+            (5, w::BindingResource::TextureView(colors)),
+            (6, w::BindingResource::TextureView(normals)),
+            (7, w::BindingResource::Sampler(sampler)),
         ];
-        let textures = [(5, colors), (6, normals)];
-        let textures = textures.map(|(k, view)| (k, w::BindingResource::TextureView(view)));
-        let entries: Vec<_> = [(0, rows.1)]
-            .into_iter()
-            .chain(shape)
-            .map(|(k, buffer)| (k, buffer.as_entire_binding()))
-            .chain(textures)
-            .chain([(7, w::BindingResource::Sampler(sampler))])
-            .map(|(binding, resource)| w::BindGroupEntry { binding, resource })
-            .collect();
-        let draw = device.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("LODlets mesh"),
-            layout: &pipelines.mesh,
-            entries: &entries,
-        });
-        Bound {
-            pick,
-            draw,
-            shape: bind(&pipelines.shape, &shape),
-        }
+        let all: Vec<_> = shape.iter().cloned().chain(others.map(entry)).collect();
+        (bind(&pipelines.mesh, &all), bind(&pipelines.shape, &shape))
     }
 }
 

@@ -1,10 +1,10 @@
 //! Lets apps move triangles and change the colours of voxels with WGSL functions of their own.
-use super::{Models, Shared, formats, programs};
+use super::{Models, Shared};
 use bevy::{
     prelude::*,
     render::{Extract, ExtractSchedule, RenderApp, renderer::RenderDevice, renderer::RenderQueue},
 };
-use lodlets::draw::{Loader, Resources};
+use lodlets::draw::Resources;
 use std::{borrow::Cow, sync::Arc};
 use wgpu as w;
 
@@ -234,10 +234,7 @@ impl Plugin for LodColorPlugin {
             .world_mut()
             .get_resource_mut::<Models>()
             .expect("LodColorPlugin needs LodletsPlugin");
-        models.shared = Arc::new(Shared {
-            loader: Loader::new(formats(), programs(Some(recolor))),
-            composite: default(),
-        });
+        models.shared = Arc::new(Shared::new(Some(recolor)));
         app.insert_resource(Values(values))
             .add_systems(ExtractSchedule, upload);
     }

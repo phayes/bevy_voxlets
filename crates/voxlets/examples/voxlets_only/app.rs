@@ -4,11 +4,12 @@ use glam::{Mat4, UVec2, Vec3};
 use std::sync::Arc;
 use voxlets::{
     bake::{GpuBaker, Material, Source, Vertex},
-    draw::{ModelVoxels, Pipelines, Program, VoxelSource},
+    draw::{ModelVoxels, Pipelines, Program, VoxelSource, Voxels},
     renderer::{
         Bindings, Camera, Canvas, Formats, FrameView, Object, ObjectId, PreviousUniform, Renderer,
         Settings, Targets, ViewId, ViewUniform,
     },
+    streamer::Wants,
 };
 use wesl::{Compiler, resolver::StandardResolver};
 use wgpu as w;
@@ -16,7 +17,7 @@ use wgpu as w;
 pub const COLOR: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 pub const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
 /// Widths of the voxels to bake, compared with a bush that is 2 units wide.
-const EDGES: [f32; 5] = [0.01, 0.02, 0.04, 0.08, 0.16];
+pub const EDGES: [f32; 5] = [0.01, 0.02, 0.04, 0.08, 0.16];
 const SHADERS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/voxlets_only");
 
 /// What the renderer draws to.
@@ -33,9 +34,12 @@ pub struct App {
     queue: w::Queue,
     pub screen: Screen,
     /// Everything that objects can show. There is only the bush here.
-    models: Vec<Arc<ModelVoxels>>,
-    pipelines: Pipelines,
-    renderer: Renderer,
+    pub models: Vec<Arc<ModelVoxels>>,
+    pub pipelines: Pipelines,
+    pub renderer: Renderer,
+    /// The voxels that the camera wants. An app that loads its models from files would pass
+    /// this to a `Streamer`. Here, everything is on the GPU already.
+    pub wants: Wants,
     /// The camera in this frame and in the last one, as shaders read them.
     view: w::Buffer,
     previous: w::Buffer,
@@ -73,11 +77,11 @@ impl App {
         let scene = baker.upload(&source)?;
         let voxels = baker.start(&scene, &EDGES, Default::default())?.finish()?;
         let part = VoxelSource {
-            voxels: Some(&voxels),
+            voxels: Some(Voxels::Loaded(&voxels)),
             switch: 1.,
             grouped: false,
         };
-        let voxels = ModelVoxels::new(device, &pipelines, [part]);
+        let voxels = ModelVoxels::new(device, &pipelines, [part])?;
 
         let uniform = |size| {
             device.create_buffer(&w::BufferDescriptor {
@@ -92,6 +96,7 @@ impl App {
             models: vec![voxels.into()],
             pipelines,
             renderer: Renderer::default(),
+            wants: Wants::default(),
             view: uniform(size_of::<ViewUniform>() as u64),
             previous: uniform(size_of::<PreviousUniform>() as u64),
             last: None,
@@ -154,7 +159,8 @@ impl App {
 
         // Waiting for every frame is slow. An app would use what earlier frames report.
         device.poll(w::PollType::wait_indefinitely())?;
-        let [bushes, _] = self.renderer.collect().pop().context("no report")?;
+        let reports = self.renderer.collect(&mut self.wants);
+        let [bushes, _] = *reports.last().context("no report")?;
         Ok(bushes)
     }
 }

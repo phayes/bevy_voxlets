@@ -10,11 +10,11 @@ const SWITCH: f32 = 2.;
 const SEED: u32 = 0x5a17_93c1;
 
 /// Applies the same `use` and `switch` settings to every part.
-fn settings(uses: &str) -> String {
+pub(super) fn settings(uses: &str) -> String {
     format!("{EDGES}\ndefaults: {{ use: {uses}, switch: {SWITCH} }}")
 }
 
-fn film(
+pub(super) fn film(
     check: &mut Check,
     asset: &Handle<LodModelAsset>,
     poses: &[Transform],
@@ -41,7 +41,7 @@ fn film_with(
 }
 
 /// Moves the camera along its current radial line to `distance` world units from the origin.
-fn away(mut shot: Shot, distance: f32) -> Shot {
+pub(super) fn away(mut shot: Shot, distance: f32) -> Shot {
     let direction = shot.camera.translation.normalize();
     shot.camera.translation = direction * distance;
     shot
@@ -49,7 +49,7 @@ fn away(mut shot: Shot, distance: f32) -> Shot {
 
 /// Predicts the voxel share on a scale from 0 to 65,535. Pass the occupied bounds and
 /// finest voxel width in model units and a uniformly scaled pose.
-fn share(shot: &Shot, pose: Transform, (low, high): (Vec3, Vec3), edge: f32) -> f64 {
+pub(super) fn share(shot: &Shot, pose: Transform, (low, high): (Vec3, Vec3), edge: f32) -> f64 {
     let world = (step().to_matrix() * pose.to_matrix()).as_dmat4();
     let eye = world
         .inverse()
@@ -73,7 +73,7 @@ fn share(shot: &Shot, pose: Transform, (low, high): (Vec3, Vec3), edge: f32) -> 
 
 /// Compare the selected pixel words against the meshlet and voxel reference images.
 /// Return the covered pixel counts in that order, excluding ambiguous pixels.
-fn owners(
+pub(super) fn owners(
     [mesh, voxels, image]: [&Pixels; 3],
     share: f64,
     phase: u32,
@@ -114,7 +114,6 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     same_as_voxlets(check, baker)?;
     resolution(check, baker)?;
     single(check, baker)?;
-    budget(check, baker)?;
     cameras(check, baker)?;
     parts(check, baker)?;
     many_parts(check, baker)?;
@@ -203,7 +202,8 @@ fn same_as_voxlets(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = trunk(&mut check.app.world_mut().resource_mut::<Assets<Image>>())?;
     let model = subject.bake_with(baker, &settings("both"))?;
     let file = baker.read(&model, [7; 16])?;
-    let field = VoxletAsset::from(file.voxels()[0].clone().unwrap());
+    let field = file.voxels()[0].as_ref().and_then(|own| own.voxels());
+    let field = VoxletAsset::from(field.unwrap());
     let field = check
         .app
         .world_mut()
@@ -292,7 +292,8 @@ fn resolution(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(12, false);
     let model = subject.bake_with(baker, &settings("both"))?;
     let file = baker.read(&model, [7; 16])?;
-    let field = VoxletAsset::from(file.voxels()[0].clone().unwrap());
+    let field = file.voxels()[0].as_ref().and_then(|own| own.voxels());
+    let field = VoxletAsset::from(field.unwrap());
     let world = check.app.world_mut();
     let field = world.resource_mut::<Assets<VoxletAsset>>().add(field);
     let asset = check.add(model);
@@ -376,6 +377,7 @@ fn single(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         Ok(check.add(ModelFile::from_bytes(&bytes)?))
     };
     let [both, meshlets, voxlets] = [add("both")?, add("meshlets")?, add("voxlets")?];
+    check.streams = true;
     for distance in [1.3, 3., 8.] {
         check.look(&away(shots().remove(1), distance));
         let pose = [Transform::IDENTITY];
@@ -396,89 +398,12 @@ fn single(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             }
         }
     }
+    check.streams = false;
     println!("Parts with only meshlets or only voxels never change.");
     Ok(())
 }
 
-/// Check which levels survive a tight memory budget and when meshlets take over.
-fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let subject = rock(8, false);
-    let model = subject.bake_with(baker, &settings("both"))?;
-    let sizes: Vec<_> = {
-        let levels = &model.voxels[0].as_ref().unwrap().levels;
-        levels.iter().map(|l| l.buffer.size()).collect()
-    };
-    let both = baker.read(&model, [7; 16])?;
-    let only = subject.bake_with(baker, &settings("voxlets"))?;
-    let only = baker.read(&only, [7; 16])?;
-    drop(model);
-    let limit = |check: &mut Check, voxel_bytes| {
-        check.app.insert_resource(LodModelSettings {
-            voxel_bytes,
-            ..default()
-        });
-        check.app.update();
-    };
-    // Subtract the error values for the discarded level from the required bytes.
-    let (_, errors) = both.voxels()[0].as_ref().unwrap().cluster(0).unwrap();
-    let coarse = sizes[1] + sizes[2] - 4 * errors.len() as u64;
-
-    // Compare with a model baked using only the two remaining voxel sizes.
-    let pose = [Transform::IDENTITY];
-    let auto = HandoffMode::Auto;
-    let coarser =
-        format!("voxlets: {{ edges: [0.05, 0.1] }}\ndefaults: {{ use: both, switch: {SWITCH} }}");
-    let coarser = check.add(subject.bake_with(baker, &coarser)?);
-    for distance in [1.3, 4., 5.5, 12.] {
-        check.look(&away(shots().remove(1), distance));
-        limit(check, u64::MAX);
-        let expected = film(check, &coarser, &pose, auto)?;
-        let start = check.stats().voxel_bytes;
-        limit(check, start + coarse);
-        let asset = check.add(both.clone());
-        let image = film(check, &asset, &pose, auto)?;
-        let used = check.stats().voxel_bytes - start;
-        ensure!(used == coarse, "{used} bytes instead of {coarse}");
-        let covers = |p: &Pixels| p.iter().filter(|p| p[0] != 0).count();
-        let [a, b] = [covers(&expected), covers(&image)];
-        ensure!(
-            a > 20 && a.abs_diff(b) <= 2 + a / 20,
-            "{distance}: {a}, {b}"
-        );
-        if distance < 2. {
-            ensure!(image == expected, "the meshlets changed");
-        }
-        remove(check, &asset);
-        ensure!(
-            check.stats().voxel_bytes == start,
-            "the memory wasn't freed"
-        );
-    }
-
-    // With no voxel memory, meshlets remain visible and voxel-only parts disappear.
-    check.look(&away(shots().remove(1), 9.));
-    limit(check, u64::MAX);
-    let asset = check.add(both.clone());
-    let expected = film(check, &asset, &pose, HandoffMode::Mesh)?;
-    let voxels = film(check, &asset, &pose, auto)?;
-    ensure!(voxels != expected, "nothing changed over");
-    limit(check, 0);
-    let assets = [check.add(both), check.add(only)];
-    let image = film(check, &assets[0], &pose, auto)?;
-    ensure!(image == expected, "the meshlets didn't take over");
-    let empty = film(check, &assets[1], &pose, auto)?;
-    ensure!(empty.iter().all(|p| p[0] == 0 && p[4] == 0));
-    ensure!(check.stats().missing_parts == 1, "{:?}", check.stats());
-    limit(check, LodModelSettings::default().voxel_bytes);
-    for asset in assets.iter().chain([&asset, &coarser]) {
-        remove(check, asset);
-    }
-    ensure!(check.stats().voxel_bytes == 0, "{:?}", check.stats());
-    println!("Voxels stay within their memory budget, and meshlets take over the rest.");
-    Ok(())
-}
-
-fn remove(check: &mut Check, asset: &Handle<LodModelAsset>) {
+pub(super) fn remove(check: &mut Check, asset: &Handle<LodModelAsset>) {
     let world = check.app.world_mut();
     let mut assets = world.resource_mut::<Assets<LodModelAsset>>();
     assets.remove(asset.id());

@@ -125,14 +125,6 @@ impl Profile {
         }
     }
 
-    /// Drops the first `levels` entries and renumbers the rest from zero.
-    /// Panics if you request more levels than the profile contains.
-    pub fn without_finest(mut self, levels: usize) -> Self {
-        self.nonempty.drain(..levels);
-        self.occupied.drain(..levels);
-        self
-    }
-
     /// Outermost occupied cell faces in bake coordinates, before encoding.
     /// Parent substitutions still need the full region's conservative bound.
     pub fn occupied_bounds(&self, level: usize) -> Option<(Vec3, Vec3)> {

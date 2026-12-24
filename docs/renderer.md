@@ -183,6 +183,12 @@ Make one `Loader` for your app, and call `start` with a model on a background th
 
 A model comes from a `.lodlets` file, or from `ModelBaker` if your app makes its own triangles.
 
+**A model from a file starts with its coarsest voxels.** Call `loader.update` once per frame to
+load the finer ones that your cameras need. Pass it `renderer.wants`, where LODlets notes what
+those are, and a `Streaming` with your limits for GPU memory and uploads. Open files with
+`ModelFile::open`, because `ModelFile::from_bytes` keeps the whole file in memory. To load from an
+archive or a network, implement `voxlets::ranges::RangeSource`.
+
 ## Draw a frame
 
 1. **Describe the views.** Write a `ViewUniform` for the camera and one for each shadow map into
@@ -197,6 +203,7 @@ A model comes from a `.lodlets` file, or from `ModelBaker` if your app makes its
 6. **Light the picture**, and submit.
 7. **Collect** the numbers from earlier frames with `renderer.collect`. This also frees buffers
    of cameras that are gone.
+8. **Load and drop voxels** with `loader.update`, before you prepare the next frame.
 
 `record` starts its own render passes, because it draws in several steps. Implement `Canvas` to
 tell it how:

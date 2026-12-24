@@ -911,19 +911,21 @@ fn reload(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let pose = [Transform::IDENTITY];
     let models = spawn(check, &asset, &pose, &SEEDS[..1], Some(id));
     settle(check)?;
+    check.stream()?;
     let used = check.stats().voxel_bytes - before;
-    check.app.insert_resource(LodModelSettings {
-        voxel_bytes: before + used,
-        ..default()
-    });
+    let mut settings = LodModelSettings::default();
+    settings.streaming.memory_bytes = before + used;
+    check.app.insert_resource(settings);
     for _ in 0..4 {
         let world = check.app.world_mut();
         let mut assets = world.resource_mut::<Assets<LodModelAsset>>();
         assets.insert(asset.id(), file.clone().into())?;
         check.app.update();
-        let stats = settle(check)?;
+        settle(check)?;
+        check.stream()?;
+        let stats = check.stats();
         ensure!(
-            stats.voxel_bytes == before + used && stats.missing_parts == 0,
+            stats.voxel_bytes == before + used,
             "the new model has fewer voxels {stats:?}"
         );
         ensure!(stats.far_ready == 1 && stats.far_draws == 1, "{stats:?}");

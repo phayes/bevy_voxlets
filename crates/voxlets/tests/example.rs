@@ -3,14 +3,16 @@
 #![cfg(feature = "gpu")]
 #[path = "../examples/voxlets_only/app.rs"]
 mod app;
+mod native;
 
 use app::{App, COLOR, DEPTH, bush};
 use glam::{
     DVec3, Mat4, UVec2, Vec3, camera::rh::proj::directx::perspective_infinite_reverse,
     dcamera::rh::view::look_at_mat4,
 };
+use native::{open, read};
 use voxlets::{
-    bake::{GpuBaker, Vertex},
+    bake::Vertex,
     renderer::{Camera, Settings},
 };
 use wgpu::{self as w, util::DeviceExt};
@@ -18,45 +20,6 @@ use wgpu::{self as w, util::DeviceExt};
 const SIZE: UVec2 = UVec2::new(1024, 576);
 /// Width in pixels of the squares to average before comparing.
 const SQUARE: usize = 16;
-
-fn open() -> (w::Device, w::Queue) {
-    let options = w::InstanceDescriptor::new_without_display_handle_from_env();
-    let instance = w::Instance::new(options);
-    let adapter = w::util::initialize_adapter_from_env_or_default(&instance, None);
-    let adapter = pollster::block_on(adapter).unwrap();
-    eprintln!("{:?}", adapter.get_info());
-    let options = GpuBaker::device_options(&adapter, false);
-    pollster::block_on(adapter.request_device(&options)).unwrap()
-}
-
-/// Copies the example's colours to the CPU.
-fn read(device: &w::Device, queue: &w::Queue, app: &App) -> Vec<[u8; 4]> {
-    let row = 4 * SIZE.x;
-    assert!(row.is_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT));
-    let buffer = device.create_buffer(&w::BufferDescriptor {
-        label: None,
-        size: u64::from(row * SIZE.y),
-        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    let layout = w::TexelCopyBufferLayout {
-        offset: 0,
-        bytes_per_row: Some(row),
-        rows_per_image: None,
-    };
-    let target = w::TexelCopyBufferInfo {
-        buffer: &buffer,
-        layout,
-    };
-    let texture = &app.screen.color;
-    encoder.copy_texture_to_buffer(texture.as_image_copy(), target, texture.size());
-    queue.submit([encoder.finish()]);
-    buffer.map_async(w::MapMode::Read, .., |result| result.unwrap());
-    device.poll(w::PollType::wait_indefinitely()).unwrap();
-    let bytes = buffer.get_mapped_range(..).unwrap();
-    bytes.as_chunks::<4>().0.to_vec()
-}
 
 /// Draws the bush's triangles to the example's screen.
 fn plain(device: &w::Device, queue: &w::Queue, app: &App, camera: &Camera, eye: Vec3) {
@@ -172,9 +135,9 @@ fn voxels_look_like_the_original_triangles() {
             .draw(camera, &[Mat4::IDENTITY], &Settings::default())
             .unwrap();
         assert_eq!(drawn, 1);
-        let (own, own_covered) = average(&read(&device, &queue, &app));
+        let (own, own_covered) = average(&read(&device, &queue, &app.screen.color));
         plain(&device, &queue, &app, &camera, eye.as_vec3());
-        let (expected, covered) = average(&read(&device, &queue, &app));
+        let (expected, covered) = average(&read(&device, &queue, &app.screen.color));
 
         // Only compare squares where the triangles show something.
         let pairs = own

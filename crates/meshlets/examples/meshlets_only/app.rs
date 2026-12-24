@@ -155,7 +155,7 @@ impl App {
             fade_out: 1.,
             joins: false,
         };
-        let meshes = Meshes::new(device, &pipelines, &[source], vec![part])?;
+        let meshes = Meshes::new((device, queue), &pipelines, &[source], vec![part])?;
 
         let uniform = |size| {
             device.create_buffer(&w::BufferDescriptor {

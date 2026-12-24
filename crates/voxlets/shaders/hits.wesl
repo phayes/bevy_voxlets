@@ -4,7 +4,7 @@
 import lodlets_core::scene::{Instance, PAINTED_VOXELS};
 import lodlets_core::surface::{Surface, VOXEL_PAINT, matte, painted};
 import package::voxel_view::{full_bounds, local_ray, motion, trace, view, world};
-import package::voxels::{EMPTY, Events, Ray, items, owns, sample_key, sample_normal, walk, word};
+import package::voxels::{EMPTY, Events, PACKED, Ray, items, owns, sample_key, sample_normal, walk, word};
 
 @group(0) @binding(4) var depth_before: texture_depth_2d;
 // Each draw uses a list of indices into `items`. The first word gives the list offset.
@@ -51,8 +51,12 @@ public fn camera_hit(in: Box, stop: f32) -> VoxelHit {
     if clip.z < 0. || clip.z > clip.w { discard; }
 
     let velocity = motion(item, hit, place);
-    let normal = sample_normal(hit, item, seed, 0u, 0u);
-    var color = unpack4x8unorm(word(hit.offset)).xyz;
+    // Compact voxels start with their flags. If all have the same color, it comes next.
+    var flags = 0u;
+    if PACKED { flags = word(0u); }
+    let normal = sample_normal(hit, item, seed, flags, 0u);
+    let color_at = select(hit.offset, 1u, PACKED && (flags & 1u) != 0u);
+    var color = unpack4x8unorm(word(color_at)).xyz;
     if (item.flags & PAINTED_VOXELS) != 0u { color = painted(color, VOXEL_PAINT); }
     return VoxelHit(clip.z / clip.w, place.xyz, velocity, matte(color, normal));
 }

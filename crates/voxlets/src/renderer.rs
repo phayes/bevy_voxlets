@@ -1,5 +1,8 @@
 //! Draws voxels for one camera and its shadow maps.
-use crate::draw::{self, Eye, ModelVoxels, NONE, Pipelines, Shares, Uploads};
+use crate::{
+    draw::{self, Eye, ModelVoxels, NONE, Pipelines, Shares, Tally, Uploads},
+    streamer::Wants,
+};
 use anyhow::Result;
 use glam::Mat4;
 pub use lodlets_core::{
@@ -54,12 +57,13 @@ pub struct Object {
 #[derive(Default)]
 pub struct Renderer {
     uploads: Uploads,
-    reports: Vec<(Readback, Vec<(usize, bool)>)>,
+    reports: Vec<(Readback, Tally, ViewId)>,
 }
 
 /// One frame, uploaded and ready to record.
 pub struct Frame {
     voxels: draw::Frame,
+    camera: ViewId,
     views: usize,
 }
 
@@ -82,7 +86,11 @@ impl Renderer {
         let (mut all, mut eyes, mut ids) = (vec![], vec![], vec![]);
         for view in views {
             all.push(view.view(settings.shadow_scale));
-            eyes.push(Eye::new(view, (settings.shadow_scale, 1.), pipelines.words));
+            eyes.push(Eye::new(
+                view,
+                (settings.shadow_scale, 1.),
+                pipelines.words(),
+            ));
             ids.push(view.id);
         }
         if settings.paint {
@@ -119,6 +127,7 @@ impl Renderer {
         )?;
         Ok(Frame {
             voxels,
+            camera: ids[0],
             views: views.len(),
         })
     }
@@ -159,19 +168,23 @@ impl Renderer {
                 encoder.copy_buffer_to_buffer(counts, 0, staging, 0, bytes);
             }
         });
-        self.reports.push((read, voxels.rows()));
+        self.reports.push((read, voxels.tally(), frame.camera));
     }
 
     /// Returns how many boxes of voxels earlier frames drew for the camera and for shadows,
     /// usually a few frames late. Call this once per frame. The device must be polled in
     /// between, which presenting a frame does.
-    pub fn collect(&mut self) -> Vec<[u64; 2]> {
+    ///
+    /// Also puts the voxels that those frames wanted into `wants`, for
+    /// [`Streamer::update`](crate::streamer::Streamer::update).
+    pub fn collect(&mut self, wants: &mut Wants) -> Vec<[u64; 2]> {
         let mut totals = vec![];
         self.reports
-            .retain_mut(|(read, rows)| match read.take::<u32>() {
+            .retain_mut(|(read, tally, view)| match read.take::<u32>() {
                 Ok(None) => true,
                 Ok(Some(words)) => {
-                    totals.push(draw::drawn(&words, rows));
+                    totals.push(tally.drawn(&words));
+                    wants.replace(*view, tally.wants(&words).collect());
                     false
                 }
                 // Discard reports that can't be read.

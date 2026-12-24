@@ -4,7 +4,8 @@ use super::{
     gpu::Formats,
     handoff::{self, FarPart, Handoff},
     meshes::{MeshSource, Meshes, PartSource, Surface},
-    voxels::{self, ModelVoxels, Reserved, VoxelSource},
+    streamer::{StreamedVoxels, Streamer},
+    voxels::{self, ModelVoxels, VoxelSource, Voxels},
 };
 use crate::{GpuModel, Wrap};
 use anyhow::{Context, Result};
@@ -52,34 +53,38 @@ pub struct DrawModel {
     /// Unique model ID that survives changes to the frame's model list.
     pub id: u64,
     pub meshes: Arc<Meshes>,
-    pub voxels: Arc<ModelVoxels>,
+    /// The voxels that are loaded now.
+    pub voxels: Arc<StreamedVoxels>,
+    /// The voxels before any others were loaded. These always stay in memory. Use them for
+    /// whatever loading doesn't change, such as bounds.
+    pub coarse: Arc<ModelVoxels>,
     pub(super) handoff: Handoff,
     /// Index of each mesh's material in the model.
     pub materials: Vec<usize>,
     /// In the order of the model's images. Images that only voxels use are missing.
     pub textures: Vec<Option<w::TextureView>>,
-    /// Holds the voxel memory reservation until the model is dropped.
-    _memory: Reserved,
 }
 
 impl DrawModel {
-    /// Pass the model's voxel memory reservation. Returns an error if placement or
-    /// meshlet lists exceed device limits, a mesh is empty or a required texture is missing.
-    pub fn new(
-        device: &w::Device,
+    /// Pass the voxels of each part, which don't have to be in `model`. Returns an error if
+    /// placement or meshlet lists exceed device limits, a mesh is empty, a required texture is
+    /// missing or the coarsest voxels can't be used.
+    pub(super) fn new(
+        (device, queue): (&w::Device, &w::Queue),
         pipelines: &Pipelines,
-        model: &GpuModel,
-        memory: Reserved,
+        streamer: &Streamer,
+        (model, voxels): (&GpuModel, &[Option<Voxels>]),
     ) -> Result<Self> {
         let layout = &model.layout;
-        let voxels = layout.parts.iter().zip(&model.voxels);
-        let voxels = voxels.map(|(part, voxels)| VoxelSource {
-            voxels: voxels.as_ref(),
+        let parts = layout.parts.iter().zip(voxels);
+        let sources = parts.map(|(part, &voxels)| VoxelSource {
+            voxels,
             switch: part.policy.switch,
             grouped: part.policy.far,
         });
-        let voxels = ModelVoxels::new(device, &pipelines.voxels, voxels);
-        let handoff = Handoff::new(&layout.parts, &voxels);
+        let voxels = streamer.add(device, &pipelines.voxels, sources)?;
+        let coarse = voxels.current();
+        let handoff = Handoff::new(&layout.parts, &coarse);
 
         // Parts that switch to voxels must not fade out because of their size too.
         let parts = layout.parts.iter().zip(&layout.part_meshes).enumerate();
@@ -97,30 +102,24 @@ impl DrawModel {
         let sources = (0..layout.meshes.len()).map(|mesh| source(device, model, mesh));
         let (sources, materials): (Vec<_>, _) =
             sources.collect::<Result<Vec<_>>>()?.into_iter().unzip();
-        let meshes = Meshes::new(device, &pipelines.meshlets, &sources, parts)?;
+        let meshes = Meshes::new((device, queue), &pipelines.meshlets, &sources, parts)?;
 
         // Number each model even when several load at the same time.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             meshes: meshes.into(),
-            voxels: voxels.into(),
+            voxels,
+            coarse,
             handoff,
             materials,
             textures: model.textures.clone(),
-            _memory: memory,
         })
-    }
-
-    /// Number of parts that can't be drawn because they only have voxels, and none of those
-    /// fit in memory.
-    pub fn missing_parts(&self) -> usize {
-        self.handoff.missing
     }
 
     /// List parts a far mesh can replace in this mode, with their switch thresholds.
     pub(super) fn far_parts(&self, mode: HandoffMode) -> impl Iterator<Item = FarPart<'_>> {
-        self.handoff.far_parts(&self.voxels, mode)
+        self.handoff.far_parts(&self.coarse, mode)
     }
 }
 

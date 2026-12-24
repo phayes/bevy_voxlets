@@ -12,7 +12,7 @@ use lodlets::{
         Bindings, Camera, DrawModel, FarGroup, FarTotals, Formats, FrameSettings, FrameView,
         GroupId, HandoffMode, Kind, Loader, Look, Material, Member, Object, ObjectId,
         PreviousUniform, Program, Programs, Renderer, Resources, Shader, ShadowProgram, Source,
-        Targets, Totals, Update, ViewId, ViewUniform, VoxelProgram,
+        StreamStats, Streaming, Targets, Totals, Update, ViewId, ViewUniform, VoxelProgram,
     },
 };
 use std::sync::Arc;
@@ -64,8 +64,11 @@ pub struct App {
     device: w::Device,
     queue: w::Queue,
     pub screen: Screen,
-    loader: Loader,
+    pub loader: Loader,
     pub renderer: Renderer,
+    /// Limits for loading voxels, and what was going on before the last frame.
+    pub streaming: Streaming,
+    pub streamed: StreamStats,
     model: Arc<DrawModel>,
     /// The leaf shader, and for each of the model's meshes whether it's a leaf.
     leaf: Arc<Shader>,
@@ -114,10 +117,10 @@ impl App {
             words: [0; 2],
         };
         let leaf = Shader::new(device, shaders.leaf);
-        let loader = Loader::new(formats, shaders.programs);
+        let loader = Loader::new(formats, shaders.programs, None);
 
         // An app would load models on another thread, and keep drawing in the meantime.
-        let mut loading = loader.start(source, (device, queue), 1 << 30)?;
+        let mut loading = loader.start(source, (device, queue))?;
         let model = loop {
             if let Some(model) = loading.advance()? {
                 break model;
@@ -154,6 +157,8 @@ impl App {
             screen,
             loader,
             renderer: Renderer::default(),
+            streaming: Streaming::default(),
+            streamed: StreamStats::default(),
             model,
             views: uniform(2 * u64::from(VIEW)),
             previous: uniform(size_of::<PreviousUniform>() as u64),
@@ -170,6 +175,9 @@ impl App {
     /// While far meshes are being made, the first number can be missing or arrive a frame late.
     pub fn draw(&mut self, scene: &Scene) -> Result<(Option<Totals>, FarTotals)> {
         let (device, queue) = (&self.device, &self.queue);
+        // Load the voxels that earlier frames wanted. Until they arrive, coarser ones are drawn.
+        let wants = &mut self.renderer.wants;
+        self.streamed = self.loader.update(device, wants, &self.streaming);
         let pipelines = self.loader.pipelines().context("no model is loaded")?;
         let camera = &scene.camera;
         let shadow = shadow_camera(scene.sun, scene.shadow_reach, self.screen.shadow_size());

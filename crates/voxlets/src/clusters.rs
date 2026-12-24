@@ -33,9 +33,10 @@ mod tests {
         for i in 0..buf.len() {
             assert!(Voxels::decode(&buf[..i]).is_err());
         }
-        let n = buf.len();
-        buf[n - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
-        assert!(Voxels::decode(&buf).is_err());
+        for bad in [f32::NAN, f32::INFINITY, -1.] {
+            let errors = vec![vec![0.2, 0.2, 0.2, bad]];
+            assert!(Voxels::from_calibrated([0; 16], vec![empty(g), empty(c)], errors).is_err());
+        }
         assert!(
             Voxels::from_calibrated([0; 16], vec![empty(g), empty(g)], vec![vec![0.2; 4]]).is_err()
         );

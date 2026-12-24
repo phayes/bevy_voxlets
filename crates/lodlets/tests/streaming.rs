@@ -1,0 +1,267 @@
+//! Draws the example's tree while its voxels are still loading.
+//! These tests require a GPU. Run them with `--ignored`.
+#![cfg(feature = "gpu")]
+#[allow(dead_code)]
+#[path = "../examples/lodlets_renderer/app.rs"]
+mod app;
+#[allow(dead_code)]
+#[path = "../../voxlets/tests/native/file.rs"]
+mod file;
+#[path = "../../voxlets/tests/native/mod.rs"]
+mod native;
+#[path = "../examples/lodlets_renderer/screen.rs"]
+mod screen;
+#[allow(dead_code)]
+#[path = "../examples/lodlets_renderer/tree.rs"]
+mod tree;
+
+use app::{App, Scene, programs, settings};
+use file::{File, Mode};
+use glam::{
+    DVec3, Mat4, UVec2, Vec3, camera::rh::proj::directx::perspective_infinite_reverse,
+    dcamera::rh::view::look_at_mat4,
+};
+use lodlets::{
+    ModelBaker, ModelFile, ViewQuality,
+    draw::{Camera, HandoffMode, Source, StreamStats, Totals, VoxelProgram},
+};
+use native::{open, read};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use wgpu as w;
+
+const SIZE: UVec2 = UVec2::new(1024, 576);
+/// Distances at which the leaves are triangles, partly voxels, and voxels.
+const NEAR: f64 = 4.;
+const BETWEEN: f64 = 16.;
+const FAR: f64 = 24.;
+
+/// Draws no voxels.
+const NOTHING: &str = "
+struct Output { @location(0) color: vec4f, @location(1) normal: vec4f, @location(2) motion: vec2f }
+@vertex fn vertex() -> @builtin(position) vec4f { return vec4f(0., 0., 0., 1.); }
+@fragment fn camera() -> Output { return Output(vec4f(), vec4f(), vec2f()); }
+@fragment fn shadow() {}
+";
+
+/// The tree in a `.lodlets` file.
+fn saved(device: &w::Device, queue: &w::Queue) -> Vec<u8> {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = BYTES.get_or_init(|| {
+        let Source::Gpu(model) = tree::bake((device, queue)).unwrap() else {
+            panic!("the bake should stay on the GPU");
+        };
+        let baker = ModelBaker::new(device, queue).unwrap();
+        baker.read(&model, [9; 16]).unwrap().to_bytes().unwrap()
+    });
+    bytes.clone()
+}
+
+struct Bed {
+    device: w::Device,
+    queue: w::Queue,
+    app: App,
+    distance: f64,
+    mode: HandoffMode,
+}
+
+impl Bed {
+    /// Opens the tree and doesn't draw it yet. `voxels` is false to leave out the voxels
+    /// without changing anything else.
+    fn new(voxels: bool) -> (Self, Arc<File>) {
+        let (device, queue) = open();
+        let file = File::new(saved(&device, &queue));
+        let source = ModelFile::open(file.clone());
+        let source = Source::File(pollster::block_on(source).unwrap());
+        let mut shaders = programs(&device).unwrap();
+        if !voxels {
+            shaders.programs.voxels = VoxelProgram {
+                source: NOTHING.into(),
+                vertex: "vertex",
+                camera: ["camera", "camera"],
+                shadow: "shadow",
+                resources: None,
+            };
+        }
+        let own = Self {
+            app: App::new((&device, &queue), shaders, &source, SIZE).unwrap(),
+            device,
+            queue,
+            distance: NEAR,
+            mode: HandoffMode::Auto,
+        };
+        (own, file)
+    }
+
+    fn frame(&mut self) -> Totals {
+        let target = DVec3::new(0., 2.6, 0.);
+        let eye = target + self.distance * DVec3::new(0.3, 0.2, 0.9).normalize();
+        let shape = SIZE.x as f32 / SIZE.y as f32;
+        let lens = perspective_infinite_reverse(0.8, shape, 0.1);
+        let scene = Scene {
+            camera: Camera::new(look_at_mat4(eye, target, DVec3::Y), lens, SIZE),
+            sun: Vec3::new(0.5, 0.7, 0.35).normalize(),
+            shadow_reach: 5.5,
+            trees: &[Mat4::IDENTITY],
+            sway: 0.,
+            wind: 0.,
+            time: 0.,
+            mode: self.mode,
+            settings: settings(ViewQuality::HIGH),
+            far: None,
+        };
+        self.app.draw(&scene).unwrap().0.expect("a report")
+    }
+
+    /// Draws until everything that is wanted has been loaded.
+    fn settle(&mut self) -> StreamStats {
+        // The first two frames make sure that the wishes belong to the current distance.
+        self.frame();
+        self.frame();
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            self.frame();
+            let stats = self.app.streamed;
+            if stats.jobs == 0 && stats.coarse_parts == 0 {
+                return stats;
+            }
+            assert!(Instant::now() < end, "timed out: {stats:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The colours and normals of the frame. The normals say which pixels show a leaf.
+    fn image(&self) -> [Vec<[u8; 4]>; 2] {
+        [0, 1].map(|i| read(&self.device, &self.queue, &self.app.screen.colors[i]))
+    }
+}
+
+/// How many pixels show a leaf. Only leaves let light through.
+fn leaves(image: &[Vec<[u8; 4]>; 2]) -> usize {
+    image[1].iter().filter(|p| p[3] > 0).count()
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn loading_does_not_move_the_switch_to_voxels() {
+    let (mut bed, file) = Bed::new(false);
+    file.set(Mode::Hold);
+    // Only the triangles' share is visible, so it must not depend on which voxels are loaded.
+    let distances = [12., BETWEEN, 20.];
+    let shoot = |bed: &mut Bed| {
+        distances.map(|distance| {
+            bed.distance = distance;
+            bed.frame();
+            bed.image()
+        })
+    };
+    let held = shoot(&mut bed);
+    assert_eq!(bed.app.streamed.loaded, 0);
+    file.set(Mode::Open);
+    bed.settle();
+    assert!(bed.app.streamed.loaded > 0);
+    assert!(shoot(&mut bed) == held);
+
+    // The triangles really do lose pixels here.
+    let shown = held.each_ref().map(leaves);
+    bed.mode = HandoffMode::Mesh;
+    let all = shoot(&mut bed).each_ref().map(leaves);
+    eprintln!("{shown:?} of {all:?} pixels");
+    assert!(0 < shown[1] && 4 * shown[1] < 3 * all[1]);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn there_are_no_holes_while_voxels_load() {
+    let distances = || (0..=30).map(|i| NEAR + f64::from(i) * (FAR - NEAR) / 30.);
+    let (mut bed, _) = Bed::new(true);
+    let covers = |bed: &mut Bed, settle: bool| {
+        let covers = distances().map(|distance| {
+            bed.distance = distance;
+            if settle {
+                bed.settle();
+            }
+            bed.frame();
+            leaves(&bed.image())
+        });
+        covers.collect::<Vec<_>>()
+    };
+    let loaded = covers(&mut bed, true);
+    let last = bed.image();
+
+    // Move away while no voxels arrive, and back once they do.
+    let (mut bed, file) = Bed::new(true);
+    file.set(Mode::Hold);
+    let held = covers(&mut bed, false);
+    let least = held.iter().zip(&loaded).map(|(a, b)| *a as f64 / *b as f64);
+    let least = least.fold(f64::INFINITY, f64::min);
+    eprintln!("coarse voxels cover at least {least} of the pixels");
+    assert!(least > 0.9);
+    assert_eq!(bed.app.streamed.loaded, 0);
+    assert!(bed.image() != last);
+    file.set(Mode::Open);
+    bed.settle();
+    assert!(bed.image() == last);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn voxels_are_ready_before_they_are_needed() {
+    let (mut bed, file) = Bed::new(true);
+    let reads = file.reads();
+    // Close up, none are needed for a while.
+    assert_eq!(bed.settle().loaded, 0);
+    assert_eq!(file.reads(), reads);
+
+    // Move away until the tree wants some.
+    let step = |bed: &mut Bed| {
+        bed.distance *= 1.02;
+        assert_eq!(bed.frame().voxels[0], 0, "voxels are drawn too early");
+    };
+    while bed.app.streamed.jobs == 0 {
+        step(&mut bed);
+    }
+    let first = bed.distance;
+    let stats = bed.settle();
+    assert!(stats.loaded > 0);
+
+    // They stay the right ones until the leaves start to turn into them.
+    while bed.frame().voxels[0] == 0 {
+        assert!(bed.distance < BETWEEN);
+        bed.distance *= 1.02;
+    }
+    eprintln!("wanted from {first}, drawn from {}", bed.distance);
+    assert!(bed.distance > 1.3 * first);
+    for _ in 0..3 {
+        bed.frame();
+        assert_eq!(bed.app.streamed.coarse_parts, 0);
+    }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn plain_voxels_can_be_drawn_alone() {
+    let (device, queue) = open();
+    let file = ModelFile::from_bytes(&saved(&device, &queue)).unwrap();
+    let voxels = file.voxels().iter().flatten().next().unwrap();
+    let mut bytes = vec![];
+    voxels.write(&mut bytes).unwrap();
+    let file = File::new(bytes);
+    let opened = pollster::block_on(voxlets::StoredVoxels::open(file.clone())).unwrap();
+    let source = Source::File(ModelFile::from_voxels(opened).unwrap());
+    let shaders = programs(&device).unwrap();
+    let mut bed = Bed {
+        app: App::new((&device, &queue), shaders, &source, SIZE).unwrap(),
+        device,
+        queue,
+        distance: NEAR,
+        mode: HandoffMode::Auto,
+    };
+    let stats = bed.settle();
+    assert_eq!(stats.loaded, voxels.levels().len() as u64 - 1);
+    let totals = bed.frame();
+    assert_eq!((totals.voxels[0], totals.meshlets.drawn), (1, [0, 0]));
+    assert!(leaves(&bed.image()) > 10_000);
+}

@@ -1,181 +1,143 @@
-//! The forest walk with a Voxlet handoff for every piece of scenery.
-mod fields;
-mod hill;
+//! A walk through trees, shrubs, grass and rocks on a ridge. Everything is a `LodModel`, and
+//! voxels load from files while you move.
+//!
+//! Prepare the two trees with `docs/test-assets.md`. The first start bakes the models.
+//!
+//! ```sh
+//! cargo run --release --locked --features models --example ridge
+//! cargo run --release --locked --features models --example ridge -- --wooded --view overlook
+//! ```
 mod hud;
-#[path = "../common/packing.rs"]
-mod packing;
-mod pressure;
-#[path = "../common/rami.rs"]
-pub mod rami;
+#[path = "../common/measure.rs"]
+pub mod measure;
+mod models;
 mod sky;
-pub mod streamed;
-pub mod survey;
-pub use survey::{FarStatus, Survey};
 #[path = "../common/stand.rs"]
 pub mod stand;
-#[path = "../common/sway.rs"]
-mod sway;
+pub mod survey;
 #[path = "../forest/terrain.rs"]
 pub mod terrain;
 #[path = "../common/trail.rs"]
 mod trail;
-mod trees;
+mod woods;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use bevy::{
+    anti_alias::taa::TemporalAntiAliasing,
     app::PluginsState,
-    input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
+    input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit},
     pbr::DefaultOpaqueRendererMethod,
+    platform::collections::HashMap,
     prelude::*,
     render::{
         RenderApp, RenderPlugin,
         pipelined_rendering::PipelinedRenderingPlugin,
-        view::screenshot::{Screenshot, ScreenshotCaptured},
+        renderer::{RenderDevice, RenderQueue},
     },
-    window::ExitCondition,
+    time::Real,
+    window::{ExitCondition, WindowResolution},
     winit::WinitPlugin,
 };
-use bevy_lodlets::*;
+use bevy_lodlets::{
+    HandoffMode, LodFarGroup, LodFarMember, LodModel, LodModelAsset, LodModelSettings,
+    LodModelStats, LodMovement, LodQuality, LodStreaming, LodletsPlugin, ShowRepresentations,
+};
 use clap::Parser;
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::{Duration, Instant},
+};
+use survey::Survey;
 
 const WIDTH: u32 = 1600;
 const HEIGHT: u32 = 900;
 
+/// How far trees lean to each side, in metres per metre of height.
+const LEAN: f32 = 0.012;
+
+/// Side of the squares of trees that share a far mesh, in metres.
+const BLOCK: f32 = 32.;
+
 #[derive(Parser)]
-#[command(
-    about = "Ridge trail · Space to pause, arrows to scrub, drag to look, WASD and QE to fly. V toggles voxel LOD. O shows the overlook, P visits the pines, F orbits the whole ridge, H hides the panel, R returns to the trail."
-)]
-pub struct Args {
-    #[command(flatten)]
-    packing: packing::Packing,
-    #[command(flatten)]
-    pub streaming: streamed::Streaming,
-    /// Repository containing assets/local/rami and the generated cache under bakes/.
+#[command(about = "A walk through the woods on a ridge")]
+struct Args {
+    /// Folder with assets/local/rami. Baked models go to bakes/ridge in it.
     #[arg(long, default_value = ".")]
     root: PathBuf,
-    /// Position on the original 29 metre walk, from 0 to 1.
-    #[arg(long, default_value_t = 0.61)]
-    at: f32,
-    /// Start with all near meshes hidden.
+    /// Cover the whole valley with more than 4,000 trees instead of 155.
     #[arg(long)]
-    pub voxels: bool,
-    /// Precompute the local tree and cover fields without opening a window.
-    #[arg(long, conflicts_with_all = ["capture", "streamed"])]
-    pub bake_only: bool,
-    /// Render this view into a PNG without opening a window.
-    #[arg(long)]
-    pub capture: Option<PathBuf>,
-    /// Replay cuts and evictions and write frame-by-frame allocation counts.
-    #[arg(long,conflicts_with_all=["capture","bake_only","pine","overlook","voxels"])]
-    stream_report: Option<PathBuf>,
-    /// Include elapsed times in the streaming report.
-    #[arg(long, requires_all = ["stream_report", "streamed"])]
-    stream_timing: bool,
-    /// Orbit the whole ridge at a specified screen scale.
-    #[arg(long, conflicts_with_all=["overlook","pine","stream_report","bake_only"])]
-    pub far: bool,
-    /// Physical pixels per metre at the centre of the ridge in orbit mode.
+    wooded: bool,
+    /// Where to start: a position on the trail from 0 to 1, overlook, pines or far.
+    /// Pass several, separated by commas, to capture them one after the other.
+    #[arg(long, value_delimiter = ',', default_value = "0.61")]
+    view: Vec<View>,
+    /// Pixels per metre in the middle of the far view.
     #[arg(long, default_value_t = 0.6)]
     ppm: f32,
-    /// Orbit elevation in degrees above the horizon.
+    /// How steeply the far view looks down, in degrees.
     #[arg(long, default_value_t = 48.)]
     elevation: f32,
-    /// Orbit azimuth in degrees, measured from world +Z.
-    #[arg(long,default_value_t=-53.,allow_hyphen_values=true)]
+    /// Direction of the far view in degrees, measured from +Z.
+    #[arg(long, default_value_t = -53., allow_hyphen_values = true)]
     azimuth: f32,
-    /// Start above the trail, looking across the slopes.
+    /// GPU memory for all voxels, in MiB.
+    #[arg(long, default_value_t = 256)]
+    memory: u64,
+    /// Draw shrubs, grass and leaves as voxels at every distance.
     #[arg(long)]
-    overlook: bool,
-    /// Jump to the first row of the Scots pine stand.
-    #[arg(long, conflicts_with = "overlook")]
-    pine: bool,
-    /// Hide the live mesh, fade and voxel counts.
+    voxels: bool,
+    /// Stand still, without wind.
+    #[arg(long)]
+    paused: bool,
+    /// Hide the text.
     #[arg(long)]
     no_hud: bool,
-    /// Show a stationary view.
+    /// Bake the models and exit.
     #[arg(long)]
-    paused: bool,
+    bake_only: bool,
+    /// Save a PNG image of each view in this folder and print GPU times, without a window.
+    #[arg(long)]
+    capture: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
-    Linden,
-    Pine,
-    Shrub,
-    Grass,
-    Stone,
-    Hill,
+/// A place to look from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum View {
+    /// How far along the trail, from 0 to 1.
+    Trail(f32),
+    /// Above the trail, looking across the slopes.
+    Overlook,
+    /// The first row of the pine stand.
+    Pines,
+    /// The whole ridge from a distance.
+    Far,
 }
-impl Kind {
-    const ALL: [Self; 6] = [
-        Self::Linden,
-        Self::Pine,
-        Self::Shrub,
-        Self::Grass,
-        Self::Stone,
-        Self::Hill,
-    ];
-    fn name(self) -> &'static str {
-        match self {
-            Self::Linden => "Linden",
-            Self::Pine => "Pine",
-            Self::Shrub => "Shrubs",
-            Self::Grass => "Grass",
-            Self::Stone => "Rocks",
-            Self::Hill => "Terrain",
-        }
-    }
-    fn switch(self) -> f32 {
-        match self {
-            Self::Linden => 4.8,
-            Self::Pine => 6.8,
-            Self::Shrub => 2.3,
-            Self::Grass => 2.7,
-            Self::Stone => 3.,
-            Self::Hill => 5.,
+
+impl FromStr for View {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text {
+            "overlook" => Ok(Self::Overlook),
+            "pines" => Ok(Self::Pines),
+            "far" => Ok(Self::Far),
+            _ => match text.parse() {
+                Ok(at) if (0. ..=1.).contains(&at) => Ok(Self::Trail(at)),
+                _ => Err("use a number from 0 to 1, overlook, pines or far".into()),
+            },
         }
     }
 }
 
-#[derive(Component)]
-struct Item {
-    kind: Kind,
-    grid: Grid,
-}
-
-/// Rest transform and stable index for repeatable comparisons.
-#[derive(Component)]
-pub struct PlacedTree {
-    pub index: usize,
-    pub placement: Transform,
-}
-
-#[derive(Resource)]
-pub struct Walk {
-    banner: &'static str,
-    pub camera: Entity,
-    pub survey: Option<Survey>,
-    preset: Survey,
-    pub height: f32,
-    joints: Vec<Entity>,
-    phase: f32,
-    time: f32,
-    paused: bool,
-    pub voxels: bool,
-    show_ui: bool,
-    factor: f32,
-    flight: Option<Transform>,
-}
-impl Walk {
-    fn u(&self) -> f32 {
-        1. - (self.phase - 1.).abs()
-    }
-    fn pose(&self) -> Transform {
-        if let Some(v) = self.survey {
-            v.pose(self.height)
-        } else {
-            self.flight.unwrap_or_else(|| trail::view(self.u()))
+impl View {
+    /// The name of its image.
+    fn name(self) -> String {
+        match self {
+            Self::Trail(at) => format!("trail-{at}"),
+            Self::Overlook => "overlook".into(),
+            Self::Pines => "pines".into(),
+            Self::Far => "far".into(),
         }
     }
 }
@@ -184,210 +146,111 @@ fn overlook() -> Transform {
     Transform::from_xyz(18., 27., 13.).looking_at(Vec3::new(-3., 6., -45.), Vec3::Y)
 }
 
-// A clearing on the near edge of the pine stand. Keep the eye level
-// with the lower branches so the trunk and adjacent trees are in view.
-fn pine_view() -> Transform {
-    let h = terrain::height(14.4, 83.24);
-    Transform::from_xyz(14.6, h + 9.3, -79.24)
-        .looking_at(Vec3::new(15.6, h + 10.4, -83.24), Vec3::Y)
+/// Looks at the lower branches from a clearing beside the stand.
+fn pines() -> Transform {
+    let ground = terrain::height(14.4, 83.24);
+    Transform::from_xyz(14.6, ground + 9.3, -79.24)
+        .looking_at(Vec3::new(15.6, ground + 10.4, -83.24), Vec3::Y)
 }
 
-fn apply(w: &mut World) {
-    let camera = w.resource::<Walk>().camera;
-    if let Some(height) = w
-        .get::<Camera>(camera)
-        .and_then(Camera::physical_viewport_size)
-        .map(|v| v.y)
-        .filter(|&h| h > 0)
-    {
-        w.resource_mut::<Walk>().height = height as f32;
-    }
-    let walk = w.resource::<Walk>();
-    let distant = walk.survey.is_some();
-    let (pose, only, factor) = (walk.pose(), walk.voxels || distant, walk.factor);
-    // Keep the original walk settings when we leave the survey. At
-    // 0.6 px/m the eye is over a kilometre from the focal point.
-    let far = if distant {
-        pose.translation.length() + 512.
-    } else {
-        240.
-    };
-    if let Some(mut projection) = w.get_mut::<Projection>(camera)
-        && matches!(&*projection,Projection::Perspective(p) if p.far!=far)
-        && let Projection::Perspective(p) = &mut *projection
-    {
-        p.far = far;
-    }
-    let density = if distant { 0.00012 } else { 0.0044 };
-    if let Some(mut fog) = w.get_mut::<DistanceFog>(camera)
-        && !matches!(fog.falloff,FogFalloff::ExponentialSquared{density:d} if d==density)
-    {
-        fog.falloff = FogFalloff::ExponentialSquared { density };
-    }
-    w.get_mut::<Transform>(camera).unwrap().set_if_neq(pose);
-    trees::nearby(w, pose.translation, only);
-    w.resource_scope(|w, walk: Mut<Walk>| {
-        for (i, &joint) in walk.joints.iter().enumerate() {
-            let amount = if distant {
-                0.
-            } else {
-                0.012 * (walk.time + 0.92 * i as f32).sin()
-            };
-            let mut joint = w.get_mut::<sway::Sway>(joint).unwrap();
-            if joint.0 != amount {
-                joint.0 = amount;
-            }
-        }
-    });
-    for (item, mut pair) in w.query::<(&Item, &mut VoxletHandoff)>().iter_mut(w) {
-        pair.switch_pixels = item.kind.switch() * factor;
-        pair.fade_pixels = 0.42 * pair.switch_pixels;
-        pair.mode = if only {
-            HandoffMode::Voxels
-        } else {
-            HandoffMode::Auto
-        };
-    }
-    trees::distant(w, pose);
+/// Where the camera is and what the visitor chose.
+#[derive(Resource)]
+struct Walk {
+    camera: Entity,
+    /// The way there takes from 0 to 1, and the way back from 1 to 2.
+    phase: f32,
+    paused: bool,
+    voxels: bool,
+    show_text: bool,
+    /// Where the camera flies, away from the trail.
+    flight: Option<Transform>,
+    /// Orbits the whole ridge instead.
+    survey: Option<Survey>,
+    preset: Survey,
 }
 
-fn live(w: &mut World) {
-    let dt = w.resource::<Time>().delta_secs().min(0.1);
-    let keys = w.resource::<ButtonInput<KeyCode>>().clone();
-    let wheel = w
-        .get_resource::<AccumulatedMouseScroll>()
-        .map_or(0., |s| match s.unit {
-            bevy::input::mouse::MouseScrollUnit::Line => s.delta.y,
-            bevy::input::mouse::MouseScrollUnit::Pixel => s.delta.y * 0.025,
-        });
-    use KeyCode::*;
-    if keys.just_pressed(Escape) {
-        w.write_message(AppExit::Success);
-        return;
+impl Walk {
+    /// Position on the trail, from 0 to 1.
+    fn position(&self) -> f32 {
+        1. - (self.phase - 1.).abs()
     }
-    let axis = |a, b| i32::from(keys.pressed(a)) as f32 - i32::from(keys.pressed(b)) as f32;
-    let delta = if w
-        .resource::<ButtonInput<MouseButton>>()
-        .pressed(MouseButton::Left)
-    {
-        w.resource::<AccumulatedMouseMotion>().delta
-    } else {
-        Vec2::ZERO
-    };
-    {
-        let mut walk = w.resource_mut::<Walk>();
-        if keys.just_pressed(KeyV) {
-            walk.voxels = !walk.voxels;
-        }
-        if keys.just_pressed(KeyH) {
-            walk.show_ui = !walk.show_ui;
-        }
-        if keys.just_pressed(Space) {
-            walk.paused = !walk.paused;
-        }
-        walk.factor =
-            (walk.factor * 2f32.powf(dt * axis(BracketRight, BracketLeft))).clamp(0.65, 2.5);
-        if !walk.paused {
-            walk.time += dt;
-        }
-        let step = axis(ArrowRight, ArrowLeft);
-        let forward = axis(KeyW, KeyS);
-        let side = axis(KeyD, KeyA);
-        let lift = axis(KeyE, KeyQ);
-        if keys.any_just_pressed([KeyR, KeyP, KeyO, ArrowLeft, ArrowRight]) {
-            walk.survey = None;
-        }
-        if keys.just_pressed(KeyF) {
-            walk.survey = Some(walk.preset);
-        } else if let Some(survey) = walk.survey.as_mut() {
-            if keys.just_pressed(KeyT) {
-                survey.elevation = 90.;
-            }
-            if keys.just_pressed(KeyL) {
-                survey.elevation = 7.;
-            }
-            if keys.just_pressed(KeyG) {
-                survey.ppm = 2.5;
-            }
-            survey.navigate(Vec3::new(side, lift, forward), delta, wheel, dt);
-        } else if keys.just_pressed(KeyR) {
-            walk.flight = None;
-            walk.factor = 1.;
-            walk.paused = false;
-        } else if keys.just_pressed(KeyO) {
-            walk.flight = Some(overlook());
-        } else if keys.just_pressed(KeyP) {
-            walk.flight = Some(pine_view());
-        } else if step != 0. {
-            walk.flight = None;
-            walk.phase = (walk.u() + step * dt * 0.18).clamp(0., 1.);
-            walk.paused = true;
-        } else if delta != Vec2::ZERO || forward != 0. || side != 0. || lift != 0. {
-            let mut t = walk.pose();
-            let (yaw, pitch, _) = t.rotation.to_euler(EulerRot::YXZ);
-            t.rotation = Quat::from_euler(
-                EulerRot::YXZ,
-                yaw - delta.x * 0.003,
-                (pitch - delta.y * 0.003).clamp(-1.5, 1.5),
-                0.,
-            );
-            let speed = if keys.pressed(ShiftLeft) { 18. } else { 4. };
-            let motion = t.rotation * Vec3::new(side, 0., -forward) + lift * Vec3::Y;
-            t.translation += motion.normalize_or_zero() * speed * dt;
-            let p = t.translation;
-            t.translation.y = p.y.max(terrain::height(p.x, -p.z) + 0.7);
-            walk.flight = Some(t);
-        } else if !walk.paused && walk.flight.is_none() {
-            walk.phase = (walk.phase + dt / 23.) % 2.;
+
+    fn go(&mut self, view: View) {
+        self.flight = None;
+        self.survey = None;
+        match view {
+            View::Trail(at) => self.phase = at,
+            View::Overlook => self.flight = Some(overlook()),
+            View::Pines => self.flight = Some(pines()),
+            View::Far => self.survey = Some(self.preset),
         }
     }
-    if keys.any_just_pressed([
-        KeyR, KeyP, KeyO, KeyF, KeyL, KeyG, KeyT, KeyV, Digit1, Digit2, Digit3,
-    ]) {
-        let camera = w.resource::<Walk>().camera;
-        if let Some(mut taa) = w.get_mut::<bevy::anti_alias::taa::TemporalAntiAliasing>(camera) {
-            taa.reset = true;
+
+    /// Pass the height of the picture in pixels.
+    fn pose(&self, height: f32) -> Transform {
+        match (self.survey, self.flight) {
+            (Some(survey), _) => survey.pose(height),
+            (None, Some(flight)) => flight,
+            (None, None) => trail::view(self.position()),
         }
     }
-    apply(w);
 }
 
-pub fn main() -> Result<()> {
-    run("Ridge", "R I D G E", stand::layout)
-}
-
-pub fn run(
-    name: &'static str,
-    banner: &'static str,
-    layout: fn() -> Vec<stand::Placement>,
-) -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
-    let app = scene(name, banner, layout, &args, args.headless(), |_| {})?;
-    show(app, args)
-}
-
-impl Args {
-    pub fn headless(&self) -> bool {
-        self.capture.is_some() || self.bake_only || self.stream_report.is_some()
-    }
-}
-
-// An external study can attach render passes to exactly the same scene
-// without making the standard demo depend on any research packages.
-pub fn scene(
-    name: &'static str,
-    banner: &'static str,
-    layout: fn() -> Vec<stand::Placement>,
-    args: &Args,
-    headless: bool,
-    install: impl FnOnce(&mut App),
-) -> Result<App> {
     let preset = Survey::new(args.ppm, args.elevation, args.azimuth)?;
-    ensure!(
-        (0.0..=1.).contains(&args.at),
-        "--at must be between zero and one"
-    );
-    let mut app = App::new();
+    let headless = args.capture.is_some() || args.bake_only;
+
+    let mut app = app(headless, args.memory << 20);
+    let start = Instant::now();
+    let mut library = models::Library::new(app.world(), &args.root)?;
+    let models = Models {
+        linden: library.tree("linden", "TICO5.glb", Vec3::new(0.105, 0.32, 0.045))?,
+        pine: library.tree("pine", "PISY5.glb", Vec3::new(0.062, 0.21, 0.062))?,
+        scenery: library.scenery()?,
+    };
+    drop(library);
+    println!("Models ready in {:.2} s", start.elapsed().as_secs_f32());
+    if args.bake_only {
+        return Ok(());
+    }
+
+    let world = app.world_mut();
+    let camera = trail::camera(world, headless);
+    sky::add(world, camera);
+    let trees = match args.wooded {
+        true => woods::layout(),
+        false => stand::layout(),
+    };
+    plant(world, models, &trees);
+    let mut walk = Walk {
+        camera,
+        phase: 0.,
+        paused: args.paused,
+        voxels: args.voxels,
+        show_text: !args.no_hud,
+        flight: None,
+        survey: None,
+        preset,
+    };
+    let Some(&first) = args.view.first() else {
+        bail!("pass at least one view");
+    };
+    walk.go(first);
+    world.insert_resource(walk);
+    app.add_systems(PostUpdate, follow.before(TransformSystems::Propagate));
+
+    if let Some(folder) = &args.capture {
+        return capture(app, &args.view, folder);
+    }
+    hud::install(&mut app);
+    let exit = app.add_systems(Update, (switch, travel).chain()).run();
+    ensure!(exit.is_success(), "the example stopped because of an error");
+    Ok(())
+}
+
+/// Starts Bevy far enough to use the GPU. `memory` is for voxels, in bytes.
+fn app(headless: bool, memory: u64) -> App {
     let mut plugins = DefaultPlugins.set(RenderPlugin {
         synchronous_pipeline_compilation: headless,
         ..default()
@@ -402,177 +265,287 @@ pub fn scene(
             .disable::<WinitPlugin>()
             .disable::<PipelinedRenderingPlugin>();
     } else {
+        let resolution = WindowResolution::new(WIDTH, HEIGHT).with_scale_factor_override(1.);
         plugins = plugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: format!("Voxlets   ·   {name} trail"),
-                resolution: bevy::window::WindowResolution::new(WIDTH, HEIGHT)
-                    .with_scale_factor_override(1.),
+                title: "LODlets   ·   Ridge".into(),
+                resolution,
                 ..default()
             }),
             ..default()
         });
     }
+
+    let mut app = App::new();
     app.insert_resource(DefaultOpaqueRendererMethod::deferred())
-        .add_plugins(plugins)
-        .add_plugins(LodletsPlugin)
-        .insert_resource(VoxletSettings {
-            resident_bytes: 256 << 20,
-            upload_bytes_per_frame: 16 << 20,
+        .insert_resource(LodModelSettings {
+            streaming: LodStreaming {
+                memory_bytes: memory,
+                ..default()
+            },
             ..default()
         })
-        .add_systems(
-            PostUpdate,
-            sway::apply.before(bevy::transform::TransformSystems::Propagate),
-        );
-    install(&mut app);
+        .add_plugins((plugins, LodletsPlugin));
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
     app.finish();
     app.cleanup();
-    let w = app.world_mut();
-    args.packing.set(&mut w.resource_mut::<VoxletSettings>());
-    let camera = trail::camera(w, headless);
-    sky::add(w, camera);
-    let mut fields = fields::Fields::new(w, &args.root)?;
-    let joints = trees::spawn(w, camera, &args.root, &mut fields, layout())?;
-    fields::scenery(w, camera, &mut fields)?;
-    println!(
-        "{name} · {} baked, {} cached, {} placements",
-        fields.built,
-        fields.reused,
-        w.query::<&Item>().iter(w).count()
+    app
+}
+
+struct Models {
+    linden: LodModelAsset,
+    pine: LodModelAsset,
+    scenery: LodModelAsset,
+}
+
+/// Height of a tree above its root, before scaling.
+fn height(model: &LodModelAsset) -> f32 {
+    let layout = model.layout();
+    let tops = (0..layout.parts.len()).map(|part| layout.part_bounds(part).1.y);
+    tops.fold(0., f32::max)
+}
+
+/// Spawns the scenery and all trees. Nearby trees share a far mesh.
+fn plant(world: &mut World, models: Models, trees: &[stand::Placement]) {
+    let tallest = height(&models.linden).max(height(&models.pine));
+    let largest = trees.iter().map(|tree| tree.scale).fold(0., f32::max);
+    let mut shaders = world.resource_mut::<Assets<Shader>>();
+    let wind = format!(
+        "const RIDGE_LEAN = {LEAN:?};\n{}",
+        include_str!("sway.wgsl")
     );
-    drop(fields);
-    args.streaming.convert(w, &args.root, args.stream_timing)?;
-    w.insert_resource(Walk {
-        banner,
-        camera,
-        preset,
-        survey: args.far.then_some(preset),
-        height: HEIGHT as f32,
-        joints,
-        phase: args.at,
-        time: 0.,
-        paused: args.paused,
-        voxels: args.voxels,
-        show_ui: !args.no_hud,
-        factor: 1.,
-        flight: args
-            .overlook
-            .then(overlook)
-            .or_else(|| args.pine.then(pine_view)),
+    let wind = shaders.add(LodMovement::shader_from_wgsl(&wind));
+    let wind = LodMovement::new(wind, LEAN * tallest * largest);
+
+    let mut assets = world.resource_mut::<Assets<LodModelAsset>>();
+    let [linden, pine, scenery] =
+        [models.linden, models.pine, models.scenery].map(|model| assets.add(model));
+    world.spawn(LodModel {
+        seed: Some(0),
+        ..LodModel::new(scenery)
     });
-    apply(w);
-    Ok(app)
+
+    let mut groups = HashMap::<[i32; 2], Entity>::new();
+    for (seed, tree) in (1..).zip(trees) {
+        let place = tree.transform();
+        let block = [place.translation.x, place.translation.z].map(|at| (at / BLOCK).floor());
+        let group = *groups
+            .entry(block.map(|at| at as i32))
+            .or_insert_with(|| world.spawn(LodFarGroup::new(1.5)).id());
+        let asset = if tree.pine { &pine } else { &linden };
+        world.spawn((
+            LodModel {
+                seed: Some(seed),
+                ..LodModel::new(asset.clone())
+            },
+            LodFarMember(group),
+            wind.clone(),
+            place,
+        ));
+    }
+    println!("{} trees in {} groups", trees.len(), groups.len());
 }
 
-pub fn show(mut app: App, args: Args) -> Result<()> {
-    if args.bake_only {
-        return Ok(());
+/// Moves the camera, and applies the visitor's choices to the scene.
+fn follow(
+    walk: Res<Walk>,
+    camera: Single<(&Camera, &mut Transform, &mut Projection, &mut DistanceFog)>,
+    mut models: Query<(&mut LodModel, Option<&mut LodMovement>)>,
+) {
+    let (camera, mut pose, mut projection, mut fog) = camera.into_inner();
+    let size = camera.physical_viewport_size();
+    let height = size.map_or(HEIGHT, |size| size.y.max(1)) as f32;
+    pose.set_if_neq(walk.pose(height));
+
+    // The far view is more than a kilometre away, where the fog of the walk hides everything.
+    let distant = walk.survey.is_some();
+    let (reach, density) = match distant {
+        true => (pose.translation.length() + 512., 0.00012),
+        false => (240., 0.0044),
+    };
+    if let Projection::Perspective(own) = &mut *projection
+        && own.far != reach
+    {
+        own.far = reach;
     }
-    let camera = app.world().resource::<Walk>().camera;
-    hud::install(&mut app)?;
-    if let Some(path) = args.stream_report {
-        let streamed = args.streaming.streamed;
-        return pressure::run(&mut app, &path, streamed, args.stream_timing);
-    }
-    if let Some(path) = args.capture {
-        // Finer detail can arrive on different frames in each run. Compare images
-        // once loading settles.
-        if args.streaming.streamed {
-            streamed::settle(&mut app)?;
+    fog.falloff = FogFalloff::ExponentialSquared { density };
+
+    let mode = match walk.voxels {
+        true => HandoffMode::Voxels,
+        false => HandoffMode::Auto,
+    };
+    let strength = if walk.paused { 0. } else { 1. };
+    for (mut model, wind) in &mut models {
+        if model.mode != mode {
+            model.mode = mode;
         }
-        capture(&mut app, camera, path, args.voxels || args.far)?;
-    } else {
-        app.add_systems(Update, live);
-        app.run();
+        if let Some(mut wind) = wind
+            && wind.strength != strength
+        {
+            wind.strength = strength;
+        }
     }
-    Ok(())
 }
 
-fn capture(app: &mut App, camera: Entity, path: PathBuf, only_voxels: bool) -> Result<()> {
-    let target = app
-        .world()
-        .get::<bevy::camera::RenderTarget>(camera)
-        .unwrap()
-        .clone();
-    for _ in 0..24 {
-        app.update();
+/// Handles the keys that change something once, such as jumping to another view.
+fn switch(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut walk: ResMut<Walk>,
+    mut quality: ResMut<LodQuality>,
+    mut exit: MessageWriter<AppExit>,
+    mut commands: Commands,
+    shown: Query<(), With<ShowRepresentations>>,
+) {
+    use KeyCode::*;
+    if keys.just_pressed(Escape) {
+        exit.write(AppExit::Success);
     }
-    let (send, recv) = std::sync::mpsc::channel();
-    app.world_mut()
-        .spawn(Screenshot(target))
-        .observe(move |event: On<ScreenshotCaptured>| {
-            let _ = send.send(event.image.clone());
-        });
-    let mut captured = None;
-    // A headless app may submit faster than the device renders.
-    // Finish the copy before pumping screenshot delivery events.
-    let device = app
-        .world()
-        .resource::<bevy::render::renderer::RenderDevice>()
-        .clone();
-    for _ in 0..12 {
-        app.update();
-        device.wgpu_device().poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(std::time::Duration::from_secs(60)),
-        })?;
-        if let Ok(image) = recv.try_recv() {
-            captured = Some(image);
-            break;
+    if keys.just_pressed(Space) {
+        walk.paused = !walk.paused;
+    }
+    if keys.just_pressed(KeyV) {
+        walk.voxels = !walk.voxels;
+    }
+    if keys.just_pressed(KeyH) {
+        walk.show_text = !walk.show_text;
+    }
+    if keys.just_pressed(KeyC) {
+        let mut camera = commands.entity(walk.camera);
+        match shown.contains(walk.camera) {
+            true => camera.remove::<ShowRepresentations>(),
+            false => camera.insert(ShowRepresentations),
+        };
+    }
+    for (key, preset) in [
+        (Digit1, LodQuality::HIGH),
+        (Digit2, LodQuality::MEDIUM),
+        (Digit3, LodQuality::LOW),
+    ] {
+        if keys.just_pressed(key) {
+            *quality = preset;
         }
     }
-    let image = captured.ok_or_else(|| anyhow::anyhow!("capture timed out"))?;
-    image
-        .try_into_dynamic()?
-        .to_rgb8()
-        .save_with_format(path, image::ImageFormat::Png)?;
-    let w = app.world_mut();
-    let mut objects = w.query::<(Entity, &Item, &VoxletHandoff)>();
-    let study = w.get_resource::<FarStatus>();
-    if let Some(s) = study {
-        ensure!(s.error.is_none(), "proxy error: {:?}", s.error);
+    for (key, view) in [
+        (KeyR, View::Trail(walk.position())),
+        (KeyO, View::Overlook),
+        (KeyP, View::Pines),
+        (KeyF, View::Far),
+    ] {
+        if keys.just_pressed(key) {
+            walk.go(view);
+            // Forget the last pictures, or they would smear across the new place.
+            commands
+                .entity(walk.camera)
+                .insert(TemporalAntiAliasing::default());
+        }
+    }
+}
+
+/// Orbits, walks or flies.
+fn travel(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    scroll: Res<AccumulatedMouseScroll>,
+    time: Res<Time<Real>>,
+    mut walk: ResMut<Walk>,
+) {
+    use KeyCode::*;
+    let seconds = time.delta_secs().min(0.1);
+    let axis = |more, less| f32::from(keys.pressed(more)) - f32::from(keys.pressed(less));
+    let way = Vec3::new(axis(KeyD, KeyA), axis(KeyE, KeyQ), axis(KeyW, KeyS));
+    let step = axis(ArrowRight, ArrowLeft);
+    let drag = match buttons.pressed(MouseButton::Left) {
+        true => motion.delta,
+        false => Vec2::ZERO,
+    };
+
+    if let Some(survey) = &mut walk.survey {
+        let lines = match scroll.unit {
+            MouseScrollUnit::Line => scroll.delta.y,
+            MouseScrollUnit::Pixel => 0.025 * scroll.delta.y,
+        };
+        survey.navigate(way, drag, lines, seconds);
+    } else if step != 0. {
+        walk.flight = None;
+        walk.phase = (walk.position() + 0.18 * step * seconds).clamp(0., 1.);
+        walk.paused = true;
+    } else if drag != Vec2::ZERO || way != Vec3::ZERO {
+        let speed = if keys.pressed(ShiftLeft) { 18. } else { 4. };
+        let from = walk.pose(HEIGHT as f32);
+        walk.flight = Some(fly(from, speed * seconds * way, drag));
+    } else if !walk.paused && walk.flight.is_none() {
+        walk.phase = (walk.phase + seconds / 23.) % 2.;
+    }
+}
+
+/// Turns by a mouse movement in pixels, then moves right, up and forward in metres. Stays above
+/// the ground.
+fn fly(from: Transform, way: Vec3, drag: Vec2) -> Transform {
+    let (yaw, pitch, _) = from.rotation.to_euler(EulerRot::YXZ);
+    let pitch = (pitch - 0.003 * drag.y).clamp(-1.5, 1.5);
+    let rotation = Quat::from_euler(EulerRot::YXZ, yaw - 0.003 * drag.x, pitch, 0.);
+    let ahead = rotation * Vec3::new(way.x, 0., -way.z);
+    let mut to = from.translation + ahead + way.y * Vec3::Y;
+    to.y = to.y.max(terrain::height(to.x, -to.z) + 0.7);
+    Transform {
+        translation: to,
+        rotation,
+        ..from
+    }
+}
+
+/// Visits the views in turn. At each one, waits until everything is there, then measures and
+/// saves a picture.
+fn capture(mut app: App, views: &[View], folder: &Path) -> Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let device = app.world().resource::<RenderDevice>().clone();
+    let device = device.wgpu_device();
+    let queue = app.sub_app(RenderApp).world().resource::<RenderQueue>();
+    let period = queue.get_timestamp_period();
+    let timer = measure::Timer::install(&mut app, device, true)?;
+    let stats = |app: &App| *app.sub_app(RenderApp).world().resource::<LodModelStats>();
+
+    for &view in views {
+        let mut walk = app.world_mut().resource_mut::<Walk>();
+        walk.go(view);
+        let camera = walk.camera;
+        let mut camera = app.world_mut().entity_mut(camera);
+        camera.insert(TemporalAntiAliasing::default());
+
+        // With too little memory, some voxels stay coarser than wanted. Then nothing loads.
+        let start = Instant::now();
+        let (mut calm, mut longest) = (0, 0f64);
+        while calm < 12 {
+            app.update();
+            longest = longest.max(timer.time(device, period)?);
+            let now = stats(&app);
+            ensure!(
+                now.failed + now.far_failed == 0 && start.elapsed() < Duration::from_secs(90),
+                "{view:?} never settled: {now:?}"
+            );
+            let busy = now.loading + now.waiting + now.far_waiting + now.streaming.jobs > 0;
+            calm = if busy { 0 } else { calm + 1 };
+        }
+        let settled = start.elapsed().as_secs_f32();
+
+        let mut times = vec![];
+        for _ in 0..32 {
+            app.update();
+            times.push(timer.time(device, period)?);
+        }
+        times.sort_by(f64::total_cmp);
+        let now = stats(&app);
+        ensure!(now.missed == 0, "lists overflowed");
         println!(
-            "{} groups active, {} fading, {} source placements covered",
-            s.active,
-            s.transitioning,
-            s.shares.len()
+            "{view:?}: {:.2} ms, settled after {settled:.2} s with at most {longest:.2} ms, {now:?}",
+            times[times.len() / 2],
         );
+        let path = folder.join(format!("{}.png", view.name()));
+        timer.capture(&mut app, device, &path)?;
     }
-    for kind in Kind::ALL {
-        let mut count = [0; 4];
-        for (id, item, pair) in objects.iter(w) {
-            if item.kind == kind {
-                ensure!(
-                    !only_voxels || pair.voxel_share() == 1.,
-                    "source mesh owns {kind:?}"
-                );
-                count[hud::ownership(pair, id, study)] += 1;
-            }
-        }
-        println!("{kind:?} [mesh, fade, voxels, proxy] {count:?}");
-        ensure!(count.iter().sum::<usize>() > 0, "missing {kind:?}");
-    }
-    if only_voxels {
-        ensure!(
-            w.query_filtered::<&InheritedVisibility, With<Mesh3d>>()
-                .iter(w)
-                .all(|v| !v.get()),
-            "visible source mesh in the all-voxel view"
-        );
-    }
-    let stats = app.sub_app(RenderApp).world().resource::<VoxletStats>();
-    println!("{stats:?}");
-    ensure!(
-        stats.missing_instances == 0 && stats.batches > 0,
-        "incomplete volume renderer output"
-    );
-    println!(
-        "{} resident bytes, {} volume instances",
-        stats.resident_bytes, stats.instances
-    );
     Ok(())
 }
 
@@ -580,60 +553,82 @@ fn capture(app: &mut App, camera: Entity, path: PathBuf, only_voxels: bool) -> R
 mod tests {
     use super::*;
 
-    #[test]
-    fn manual_camera_and_voxels_can_be_reversed() {
-        let mut w = World::new();
-        w.insert_resource(Time::<()>::default());
-        w.resource_mut::<Time>()
-            .advance_by(std::time::Duration::from_millis(50));
-        w.insert_resource(AccumulatedMouseMotion::default());
-        w.insert_resource(ButtonInput::<MouseButton>::default());
-        let camera = w.spawn(Transform::IDENTITY).id();
-        w.insert_resource(Walk {
-            banner: "R I D G E",
-            preset: Survey::new(0.6, 48., -53.).unwrap(),
-            survey: None,
-            height: 900.,
-            camera,
-            joints: vec![],
+    fn walk() -> Walk {
+        Walk {
+            camera: Entity::PLACEHOLDER,
             phase: 0.5,
-            time: 0.,
             paused: true,
             voxels: false,
-            show_ui: true,
-            factor: 1.,
+            show_text: true,
             flight: None,
-        });
-        let press = |w: &mut World, codes: &[KeyCode]| {
-            let mut buttons = ButtonInput::default();
-            for k in codes {
-                buttons.press(*k);
-            }
-            w.insert_resource(buttons);
-            live(w);
-        };
-        press(&mut w, &[KeyCode::KeyF]);
-        assert_eq!(
-            *w.get::<Transform>(camera).unwrap(),
-            w.resource::<Walk>().preset.pose(900.)
-        );
-        press(&mut w, &[KeyCode::KeyW]);
-        assert!(w.resource::<Walk>().survey.unwrap().ppm > 0.6);
-        press(&mut w, &[KeyCode::KeyL]);
-        assert_eq!(w.resource::<Walk>().survey.unwrap().elevation, 7.);
-        press(&mut w, &[KeyCode::KeyT, KeyCode::KeyG]);
-        let v = w.resource::<Walk>().survey.unwrap();
-        assert_eq!((v.elevation, v.ppm), (90., 2.5));
-        press(&mut w, &[KeyCode::KeyO, KeyCode::KeyV]);
-        assert!(w.resource::<Walk>().survey.is_none());
-        assert_eq!(*w.get::<Transform>(camera).unwrap(), overlook());
-        assert!(w.resource::<Walk>().voxels);
-        press(&mut w, &[KeyCode::KeyW]);
-        assert_ne!(*w.get::<Transform>(camera).unwrap(), overlook());
-        press(&mut w, &[KeyCode::KeyR, KeyCode::KeyV]);
-        assert_eq!(*w.get::<Transform>(camera).unwrap(), trail::view(0.5));
-        assert!(!w.resource::<Walk>().voxels);
-        press(&mut w, &[KeyCode::ArrowLeft]);
-        assert!(w.resource::<Walk>().paused && w.resource::<Walk>().u() < 0.5);
+            survey: None,
+            preset: Survey::new(0.6, 48., -53.).unwrap(),
+        }
+    }
+
+    /// Runs the controls for a twentieth of a second with these keys newly pressed.
+    fn press(world: &mut World, codes: &[KeyCode]) {
+        let mut keys = ButtonInput::default();
+        codes.iter().for_each(|&code| keys.press(code));
+        world.insert_resource(keys);
+        world.run_system_cached(switch).unwrap();
+        world.run_system_cached(travel).unwrap();
+    }
+
+    #[test]
+    fn every_view_can_be_reached_and_left_with_the_keyboard() {
+        use KeyCode::*;
+        let mut world = World::new();
+        world.init_resource::<Time<Real>>();
+        let mut time = world.resource_mut::<Time<Real>>();
+        time.advance_by(Duration::from_millis(50));
+        world.init_resource::<ButtonInput<MouseButton>>();
+        world.init_resource::<AccumulatedMouseMotion>();
+        world.init_resource::<AccumulatedMouseScroll>();
+        world.init_resource::<Messages<AppExit>>();
+        world.init_resource::<LodQuality>();
+        let camera = world.spawn_empty().id();
+        world.insert_resource(Walk { camera, ..walk() });
+        let pose = |world: &World| world.resource::<Walk>().pose(900.);
+
+        press(&mut world, &[KeyO, KeyV]);
+        assert_eq!(pose(&world), overlook());
+        assert!(world.resource::<Walk>().voxels);
+
+        press(&mut world, &[KeyW]);
+        let ahead = (pose(&world).translation - overlook().translation).normalize();
+        assert!(ahead.dot(*overlook().forward()) > 0.999);
+
+        press(&mut world, &[KeyF]);
+        let far = world.resource::<Walk>().preset.pose(900.);
+        assert!(far.to_matrix().abs_diff_eq(pose(&world).to_matrix(), 1e-3));
+        press(&mut world, &[KeyW]);
+        assert!(world.resource::<Walk>().survey.unwrap().ppm > 0.6);
+
+        press(&mut world, &[KeyR, KeyV]);
+        assert_eq!(pose(&world), trail::view(0.5));
+        assert!(!world.resource::<Walk>().voxels);
+        press(&mut world, &[ArrowLeft]);
+        assert!(world.resource::<Walk>().position() < 0.5);
+    }
+
+    #[test]
+    fn the_walk_turns_around_at_the_end() {
+        let at = |phase| Walk { phase, ..walk() }.position();
+        assert_eq!([at(0.), at(0.25), at(1.), at(1.75)], [0., 0.25, 1., 0.25]);
+    }
+
+    #[test]
+    fn flying_never_goes_below_the_ground() {
+        let down = fly(trail::view(0.5), Vec3::new(0., -50., 0.), Vec2::ZERO).translation;
+        assert!(down.y > terrain::height(down.x, -down.z));
+    }
+
+    #[test]
+    fn views_are_read_from_text() {
+        assert_eq!("0.25".parse(), Ok(View::Trail(0.25)));
+        assert_eq!("pines".parse(), Ok(View::Pines));
+        assert!("1.5".parse::<View>().is_err());
+        assert!("NaN".parse::<View>().is_err());
     }
 }

@@ -26,6 +26,8 @@ pub mod plan;
 #[cfg(feature = "gpu")]
 pub mod renderer;
 #[cfg(feature = "gpu")]
+mod tables;
+#[cfg(feature = "gpu")]
 pub use limits::{GpuTables, MeshletLimits, MeshletTables, validate};
 pub use lodlets_core::Vertex;
 /// Splits meshes into meshlets. Use this version, because its types appear in this crate's

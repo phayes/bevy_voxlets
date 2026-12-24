@@ -2,8 +2,9 @@
 use super::*;
 use glam::Vec2;
 use pecania::workgroup::{Meshlet, MeshletGroup};
-use std::slice;
+use std::{slice, sync::Arc};
 use twox_hash::XxHash3_128;
+use voxlets::ranges::MemoryRanges;
 
 const SETTINGS: &str = "
 voxlets: { edges: [0.1, 0.2] }
@@ -269,6 +270,59 @@ fn neighbouring_materials_stay_joined() {
 
 #[test]
 #[ignore = "uses a native wgpu adapter"]
+fn models_can_have_thousands_of_meshes() {
+    let (device, queue) = open();
+    let baker = ModelBaker::new(&device, &queue).unwrap();
+    const MESHES: usize = 2500;
+    const MATERIALS: usize = 500;
+
+    // Separate triangles of one object, with a wide texture for each material.
+    let mut model = Model::default();
+    for i in 0..MATERIALS {
+        model.scene.materials.push(Material {
+            color_texture: Some(i),
+            ..Default::default()
+        });
+        model.images.push(Image {
+            width: 512,
+            height: 1,
+            rgba: [i as u8, (i >> 8) as u8, 0, 255].repeat(512),
+            srgb: true,
+        });
+    }
+    for i in 0..MESHES {
+        let mut vertices = square();
+        vertices.truncate(3);
+        for vertex in &mut vertices {
+            vertex.position.x += 2. * i as f32;
+        }
+        let mut one = plain(vertices, vec![[0, 1, 2]]);
+        one.scene.surfaces[0].material = i % MATERIALS;
+        one.meshes[0].material = i % MATERIALS;
+        one.scene.placements[0].surface = i;
+        model.scene.surfaces.append(&mut one.scene.surfaces);
+        model.scene.placements.append(&mut one.scene.placements);
+        model.meshes.append(&mut one.meshes);
+    }
+
+    let source = baker.importer().upload(&model).unwrap().finish().unwrap();
+    assert_eq!(source.surfaces.len(), MESHES);
+    for i in [0, 1, MESHES / 2, MESHES - 1] {
+        let found = corners(&device, &queue, &source.surfaces[i]);
+        let [found, expected] = [&found, &model.meshes[i].vertices]
+            .map(|v| v.iter().map(|v| v.position).collect::<Vec<_>>());
+        assert_eq!(found, expected, "mesh {i}");
+    }
+
+    let baked = bake(&baker, &source, &ModelConfig::default());
+    let file = baker.read(&baked, [0; 16]).unwrap();
+    assert_eq!(file.images().iter().flatten().count(), MATERIALS);
+    let restored = baker.upload(&file).unwrap().finish().unwrap();
+    assert!(baker.read(&restored, [0; 16]).unwrap() == file);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
 fn both_workflows_give_the_same_model() {
     let (device, queue) = open();
     let baker = ModelBaker::new(&device, &queue).unwrap();
@@ -321,6 +375,73 @@ fn both_workflows_give_the_same_model() {
 
 #[test]
 #[ignore = "uses a native wgpu adapter"]
+fn opened_files_leave_the_finer_voxels_for_later() {
+    let (device, queue) = open();
+    let baker = ModelBaker::new(&device, &queue).unwrap();
+    let source = sheet(16, |x, _| usize::from(x > 7));
+    let source = baker.importer().upload(&source).unwrap();
+    let source = source.finish().unwrap();
+    let settings = "voxlets: { edges: [0.25, 0.5, 1.0] }\ndefaults: { use: both, compact: ";
+    let files = [false, true].map(|compact| {
+        let config = ModelConfig::from_yaml(&format!("{settings}{compact} }}")).unwrap();
+        baker
+            .read(&bake(&baker, &source, &config), [3; 16])
+            .unwrap()
+    });
+
+    let mut lengths = vec![];
+    for (file, compact) in files.iter().zip([false, true]) {
+        let bytes = file.to_bytes().unwrap();
+        lengths.push(bytes.len());
+        assert!(ModelFile::from_bytes(&bytes).unwrap() == *file);
+        let opened = ModelFile::open(Arc::new(MemoryRanges(bytes.into())));
+        let opened = pollster::block_on(opened).unwrap();
+        assert_eq!(opened.layout(), file.layout());
+        assert_eq!(opened.images(), file.images());
+        for (own, all) in opened.voxels().iter().flatten().zip(file.voxels()) {
+            let all = all.as_ref().unwrap().levels();
+            let own = own.levels();
+            assert_eq!((own.len(), own[2].words()), (3, all[2].words()));
+            assert!(own[..2].iter().all(|level| level.words().is_none()));
+            assert_eq!(
+                [0, 1, 2].map(|k| own[k].packed()),
+                [compact, compact, false]
+            );
+        }
+
+        // These need all voxels, at full precision.
+        assert!(opened.to_bytes().is_err());
+        assert!(baker.upload(&opened).is_err());
+        assert_eq!(baker.upload(file).is_ok(), !compact);
+    }
+    assert!(lengths[1] < lengths[0], "{lengths:?}");
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn plain_voxels_become_a_model() {
+    let (device, queue) = open();
+    let baker = ModelBaker::new(&device, &queue).unwrap();
+    let source = sheet(16, |_, _| 0);
+    let source = baker.importer().upload(&source).unwrap();
+    let config = "voxlets: { edges: [0.5, 1.0] }\ndefaults: { use: voxlets, fit: directional }";
+    let config = ModelConfig::from_yaml(config).unwrap();
+    let model = bake(&baker, &source.finish().unwrap(), &config);
+    let voxels = baker.read(&model, [4; 16]).unwrap().voxels()[0].clone();
+    let voxels = voxels.unwrap();
+
+    let model = ModelFile::from_voxels(voxels.clone()).unwrap();
+    assert_eq!(model.fingerprint(), [4; 16]);
+    assert_eq!(model.voxels(), [Some(voxels)]);
+    let part = &model.layout().parts[0];
+    assert_eq!((part.policy.uses, part.placements.len()), (Use::Voxlets, 0));
+    // Such a model can be saved like any other.
+    let back = ModelFile::from_bytes(&model.to_bytes().unwrap()).unwrap();
+    assert!(back == model);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
 fn plain_meshlets_keep_texture_positions_on_request() {
     let (device, queue) = open();
     let baker = ModelBaker::new(&device, &queue).unwrap();
@@ -354,12 +475,19 @@ fn plain_meshlets_keep_texture_positions_on_request() {
 /// File section kind, index and contents.
 type Section = ([u8; 8], Vec<u8>);
 
-/// Separates the fixed header from the file sections.
+/// Bytes before the table, and in each of its entries.
+const FRONT: usize = 36;
+const ENTRY: usize = 44;
+
+/// Separates the signature and fingerprint from the file sections, none of which may be
+/// compressed.
 fn sections(bytes: &[u8]) -> (Vec<u8>, Vec<Section>) {
     let count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
-    let mut rest = &bytes[28 + 32 * count + 16..];
-    let entries = bytes[28..28 + 32 * count].chunks(32).map(|entry| {
-        let length = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+    let table = FRONT + ENTRY * count;
+    let mut rest = &bytes[table + 16..];
+    let entries = bytes[FRONT..table].chunks(ENTRY).map(|entry| {
+        assert_eq!(entry[8..12], [0; 4]);
+        let length = u64::from_le_bytes(entry[12..20].try_into().unwrap());
         let (content, tail) = rest.split_at(length as usize);
         rest = tail;
         (entry[..8].try_into().unwrap(), content.to_vec())
@@ -368,14 +496,21 @@ fn sections(bytes: &[u8]) -> (Vec<u8>, Vec<Section>) {
     (bytes[..24].to_vec(), entries)
 }
 
-/// Puts a file together again with correct checksums.
+/// Puts a file together again with correct checksums. Everything but the last section is needed
+/// to start drawing.
 fn assemble(start: &[u8], sections: &[Section]) -> Vec<u8> {
     let sum = |bytes: &[u8]| XxHash3_128::oneshot(bytes).to_le_bytes();
     let mut bytes = start.to_vec();
     bytes.extend((sections.len() as u32).to_le_bytes());
+    let needed = &sections[..sections.len() - 1];
+    let needed: usize = needed.iter().map(|s| s.1.len()).sum();
+    let table = FRONT + ENTRY * sections.len() + 16;
+    bytes.extend(((table + needed) as u64).to_le_bytes());
     for (name, content) in sections {
+        let length = (content.len() as u64).to_le_bytes();
         bytes.extend(name);
-        bytes.extend((content.len() as u64).to_le_bytes());
+        bytes.extend([0; 4]);
+        bytes.extend([length, length].as_flattened());
         bytes.extend(sum(content));
     }
     bytes.extend(sum(&bytes));
@@ -460,15 +595,19 @@ fn damaged_files_are_errors() {
     let levels = file.voxels()[0].as_ref().unwrap().levels();
     assert_eq!(levels.len(), 2);
     for (section, level) in good[last - 1..].iter().zip(levels.iter().rev()) {
-        assert_eq!(section.0[0], 9);
-        assert_eq!(section.1, bytemuck::cast_slice::<u32, u8>(level.words()));
+        assert_eq!(section.0[0], 10);
+        let words = level.words().unwrap();
+        assert_eq!(section.1, bytemuck::cast_slice::<u32, u8>(words));
     }
-    let profile = |bytes: &mut Vec<u8>| {
+    // One voxel fewer than there are.
+    fails(find(9), &|b| b[56] -= 1, "occupancy");
+    let fit = |bytes: &mut Vec<u8>| {
         let text = String::from_utf8(std::mem::take(bytes)).unwrap();
-        let start = text.find("\"nonempty\":[").unwrap() + 12;
-        *bytes = [&text[..start], "1", &text[start..]].concat().into_bytes();
+        let changed = text.replace("\"scalar\"", "\"directional\"");
+        assert_ne!(text, changed);
+        *bytes = changed.into_bytes();
     };
-    fails(find(1), &profile, "don't match their description");
+    fails(find(1), &fit, "voxels don't match its settings");
 
     // Meshlets that use a vertex the file no longer has.
     let mut bad = good.clone();

@@ -1,15 +1,22 @@
-//! Brings a frame's draw counts back to the CPU.
-use super::{draw, voxels};
+//! Brings a frame's draw counts back to the CPU, and which voxels it wanted.
+use super::{
+    draw,
+    ids::ViewId,
+    streamer::Wants,
+    voxels::{self, Tally, Want},
+};
 use voxlets::bake::Readback;
 use wgpu as w;
 
 /// What a frame drew, on its way back to the CPU.
 pub struct Report {
+    camera: ViewId,
     read: Readback,
     /// One flag per meshlet batch, true for shadow maps.
     meshlets: Vec<bool>,
-    /// Counter row and shadow flag for each voxel draw.
-    voxels: Vec<(usize, bool)>,
+    voxels: Tally,
+    /// Voxels that the camera will want soon.
+    soon: Vec<Want>,
 }
 
 /// Totals over a frame.
@@ -23,9 +30,12 @@ pub struct Totals {
 impl Report {
     /// Records a copy of meshlet and voxel counts for CPU readback. Returns `None`
     /// if the combined counts exceed the device's buffer size limit.
+    ///
+    /// `soon` lists voxels that the camera doesn't draw yet, but should have ready.
     pub fn record(
         device: &w::Device,
         encoder: &mut w::CommandEncoder,
+        (camera, soon): (ViewId, Vec<Want>),
         meshlets: Option<&draw::Frame>,
         voxels: &voxels::Frame,
     ) -> Option<Self> {
@@ -46,21 +56,26 @@ impl Report {
             }
         });
         Some(Self {
+            camera,
             read,
             meshlets: meshlets.map_or_else(Vec::new, draw::Frame::shadows),
-            voxels: voxels.rows(),
+            voxels: voxels.tally(),
+            soon,
         })
     }
 
-    /// Returns `None` while the copy is pending or an error if readback fails.
-    pub fn take(&mut self) -> anyhow::Result<Option<Totals>> {
+    /// Returns `None` while the copy is pending or an error if readback fails. Replaces what
+    /// the camera wanted before.
+    pub fn take(&mut self, wants: &mut Wants) -> anyhow::Result<Option<Totals>> {
         let Some(words) = self.read.take::<u32>()? else {
             return Ok(None);
         };
         let (meshlets, rest) = draw::Totals::read(&words, &self.meshlets);
+        let own = self.voxels.wants(rest).chain(self.soon.drain(..));
+        wants.replace(self.camera, own.collect());
         Ok(Some(Totals {
             meshlets,
-            voxels: voxels::drawn(rest, &self.voxels),
+            voxels: self.voxels.drawn(rest),
         }))
     }
 }

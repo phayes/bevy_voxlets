@@ -233,7 +233,7 @@ pub struct Layout {
 
 impl Layout {
     // These numbers are part of the file format and must stay stable.
-    fn tag(self) -> u32 {
+    pub(crate) fn tag(self) -> u32 {
         let encoding = match self.encoding {
             Encoding::Original => 0,
             Encoding::Lossless => 1,
@@ -243,7 +243,7 @@ impl Layout {
         };
         encoding | (u32::from(self.sparse) << 8)
     }
-    fn from_tag(tag: u32) -> Result<Self> {
+    pub(crate) fn from_tag(tag: u32) -> Result<Self> {
         let encoding = match tag & 255 {
             0 => Encoding::Original,
             1 => Encoding::Lossless,
@@ -344,7 +344,87 @@ pub struct LevelEntry {
     first_chunk: usize,
 }
 
+/// Number of words that [`LevelEntry::to_words`] returns.
+pub(crate) const ENTRY_WORDS: usize = 16;
+
+/// Checks that each level has exactly half the resolution of the one before it.
+pub(crate) fn check_chain(levels: &[LevelEntry]) -> Result<()> {
+    let mut pairs = levels.windows(2);
+    if pairs.any(|p| p[1].grid != cluster_grid(p[0].grid) || p[0].fit != p[1].fit) {
+        return Err(Error::Invalid("expected aligned 2:1 mip levels"));
+    }
+    Ok(())
+}
+
 impl LevelEntry {
+    pub(crate) fn new(
+        (grid, fit): (Grid, Fit),
+        bounds: Option<(Vec3, Vec3)>,
+        occupied: u32,
+        field_bytes: u32,
+    ) -> Self {
+        Self {
+            grid,
+            fit,
+            bounds,
+            occupied,
+            field_bytes,
+            field_chunks: 0,
+            first_chunk: 0,
+        }
+    }
+
+    /// Everything about the level itself, for storing in a file.
+    pub(crate) fn to_words(self) -> [u32; ENTRY_WORDS] {
+        let [x, y, z] = self.grid.lower.to_array().map(f32::to_bits);
+        let [across, up, deep] = self.grid.dims.to_array();
+        let fit = match self.fit {
+            Fit::Scalar => 0,
+            Fit::Directional => 1,
+        };
+        let (low, high) = self.bounds.unwrap_or_default();
+        let [a, b, c] = low.to_array().map(f32::to_bits);
+        let [d, e, f] = high.to_array().map(f32::to_bits);
+        let edge = self.grid.edge.to_bits();
+        let (occupied, bytes) = (self.occupied, self.field_bytes);
+        [
+            x, y, z, edge, across, up, deep, fit, a, b, c, d, e, f, occupied, bytes,
+        ]
+    }
+
+    /// Reads the result of [`Self::to_words`]. Returns an error if it makes no sense.
+    pub(crate) fn from_words(w: &[u32; ENTRY_WORDS]) -> Result<Self> {
+        let vec = |i: usize| Vec3::from_array([w[i], w[i + 1], w[i + 2]].map(f32::from_bits));
+        let grid = Grid {
+            lower: vec(0),
+            edge: f32::from_bits(w[3]),
+            dims: UVec3::new(w[4], w[5], w[6]),
+        };
+        grid.validate()?;
+        let fit = match w[7] {
+            0 => Fit::Scalar,
+            1 => Fit::Directional,
+            _ => return Err(Error::Invalid("unknown fit")),
+        };
+        let (lo, hi, occupied) = (vec(8), vec(11), w[14]);
+        if occupied > grid.cells()
+            || (occupied == 0 && (lo != Vec3::ZERO || hi != Vec3::ZERO))
+            || (occupied != 0
+                && !(grid.lower.cmple(lo).all()
+                    && lo.cmple(hi).all()
+                    && hi.cmple(grid.upper()).all()))
+        {
+            return Err(Error::Invalid("occupied bounds"));
+        }
+        let bounds = (occupied != 0).then_some((lo, hi));
+        Ok(Self::new((grid, fit), bounds, occupied, w[15]))
+    }
+
+    /// The largest size a field can have with this grid and number of occupied cells.
+    pub(crate) fn most_bytes(&self) -> u64 {
+        4 * (4 + self.blocks() as u64 * 3 + u64::from(self.occupied) * 6)
+    }
+
     fn blocks(&self) -> usize {
         self.grid.cells() as usize / 64
     }
@@ -408,7 +488,8 @@ impl LevelEntry {
 
 /// Validate a decoded field in pieces before drawing it. Feed the pieces in order and
 /// call [`Self::finish`] after the last one. The check covers the header, directory
-/// offsets and occupancy. It does not inspect material values.
+/// offsets and occupancy, and the occupied bounds unless empty blocks are left out.
+/// It does not inspect material values.
 #[derive(Clone, Copy, Debug)]
 pub struct FieldCheck {
     entry: LevelEntry,
@@ -424,8 +505,24 @@ pub struct FieldCheck {
     // Word offset where the next group's block rows must begin.
     cursor: usize,
     total: u32,
+    // First and last occupied cells along each axis, for flat directories only.
+    low: UVec3,
+    high: UVec3,
     // Header words to compare across levels of the same asset.
     sibling: Option<[u32; 2]>,
+}
+
+/// The first and last columns, rows and layers with occupied cells in a block of 4 × 4 × 4.
+/// Pass a mask that isn't zero.
+fn extent(mask: u64) -> [UVec3; 2] {
+    const X: u64 = 0x1111_1111_1111_1111;
+    const Y: u64 = 0x000f_000f_000f_000f;
+    const Z: u64 = 0xffff;
+    let used = |axis: u64, step: u32| (0..4).filter(move |i| mask & (axis << (step * i)) != 0);
+    let axes = [(X, 1), (Y, 4), (Z, 16)];
+    let first = axes.map(|(axis, step)| used(axis, step).next().unwrap_or(0));
+    let last = axes.map(|(axis, step)| used(axis, step).next_back().unwrap_or(0));
+    [first, last].map(UVec3::from_array)
 }
 
 impl FieldCheck {
@@ -443,6 +540,8 @@ impl FieldCheck {
             groups: UVec3::ZERO,
             cursor: 0,
             total: 0,
+            low: UVec3::MAX,
+            high: UVec3::ZERO,
             sibling: None,
         }
     }
@@ -503,6 +602,14 @@ impl FieldCheck {
         }
         if self.prefix == 0 && words != self.end + self.records() * self.entry.fit.stride() {
             return Err(Error::Invalid("field size"));
+        }
+        if self.groups == UVec3::ZERO {
+            let grid = self.entry.grid;
+            let place = |cell: UVec3| grid.lower + cell.as_vec3() * grid.edge;
+            let found = (self.total != 0).then(|| (place(self.low), place(self.high + 1)));
+            if found != self.entry.bounds {
+                return Err(Error::Invalid("field bounds"));
+            }
         }
         Ok(())
     }
@@ -569,6 +676,12 @@ impl FieldCheck {
             // Each flat row records how many occupied cells precede its block.
             if value != self.total {
                 return Err(Error::Invalid("field block offset"));
+            }
+            if n > 0 {
+                let base = self.entry.grid.coords(64 * index as u32);
+                let [first, last] = extent(u64::from(lo) | u64::from(hi) << 32);
+                self.low = self.low.min(base + first);
+                self.high = self.high.max(base + last);
             }
         } else if index < count as usize {
             if value as usize != self.cursor {
@@ -812,17 +925,8 @@ impl Directory {
             0,
         ]);
         for l in &self.levels {
-            put(&l.grid.lower.to_array().map(f32::to_bits));
-            put(&[l.grid.edge.to_bits()]);
-            put(&l.grid.dims.to_array());
-            put(&[match l.fit {
-                Fit::Scalar => 0,
-                Fit::Directional => 1,
-            }]);
-            let (lo, hi) = l.bounds.unwrap_or_default();
-            put(&lo.to_array().map(f32::to_bits));
-            put(&hi.to_array().map(f32::to_bits));
-            put(&[l.occupied, l.field_bytes, l.field_chunks]);
+            put(&l.to_words());
+            put(&[l.field_chunks]);
         }
         for c in &self.chunks {
             put(&[
@@ -872,44 +976,13 @@ impl Directory {
         let (level_words, chunk_words) = words.split_at(level_count * LEVEL_BYTES / 4);
         let mut levels = Vec::with_capacity(level_count);
         for w in level_words.as_chunks::<{ LEVEL_BYTES / 4 }>().0 {
-            let vec = |i: usize| Vec3::from_array([w[i], w[i + 1], w[i + 2]].map(f32::from_bits));
-            let grid = Grid {
-                lower: vec(0),
-                edge: f32::from_bits(w[3]),
-                dims: UVec3::new(w[4], w[5], w[6]),
-            };
-            grid.validate()?;
-            let fit = match w[7] {
-                0 => Fit::Scalar,
-                1 => Fit::Directional,
-                _ => return Err(Error::Invalid("unknown fit")),
-            };
-            let (lo, hi, occupied) = (vec(8), vec(11), w[14]);
-            if occupied > grid.cells()
-                || (occupied == 0 && (lo != Vec3::ZERO || hi != Vec3::ZERO))
-                || (occupied != 0
-                    && !(grid.lower.cmple(lo).all()
-                        && lo.cmple(hi).all()
-                        && hi.cmple(grid.upper()).all()))
-            {
-                return Err(Error::Invalid("occupied bounds"));
-            }
+            let [own @ .., field_chunks] = w;
             levels.push(LevelEntry {
-                grid,
-                fit,
-                bounds: (occupied != 0).then_some((lo, hi)),
-                occupied,
-                field_bytes: w[15],
-                field_chunks: w[16],
-                first_chunk: 0,
+                field_chunks: *field_chunks,
+                ..LevelEntry::from_words(own)?
             });
         }
-        if levels
-            .windows(2)
-            .any(|p| p[1].grid != cluster_grid(p[0].grid) || p[0].fit != p[1].fit)
-        {
-            return Err(Error::Invalid("expected aligned 2:1 mip levels"));
-        }
+        check_chain(&levels)?;
         let mut chunks = Vec::with_capacity(chunk_count);
         for w in chunk_words.as_chunks::<{ CHUNK_BYTES / 4 }>().0 {
             chunks.push(Chunk {
@@ -943,7 +1016,7 @@ impl Directory {
             let regions = levels.get(k + 1).map(LevelEntry::blocks);
             let l = &mut levels[k];
             // Bound the decoded allocation independently of the checksum.
-            let most = 4 * (4 + l.blocks() as u64 * 3 + u64::from(l.occupied) * 6);
+            let most = l.most_bytes();
             let fields = next
                 .checked_add(l.field_chunks as usize)
                 .and_then(|last| chunks.get(next..last))

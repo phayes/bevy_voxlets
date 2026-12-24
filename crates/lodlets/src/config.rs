@@ -101,6 +101,7 @@ pub struct TagPolicy {
     pub fade_out: Option<f32>,
     pub split: Option<u32>,
     pub fit: Option<Fit>,
+    pub compact: Option<bool>,
     pub normal_weight: Option<f32>,
     pub uv_weight: Option<f32>,
     pub far: Option<bool>,
@@ -130,6 +131,10 @@ pub struct Policy {
     /// How much of a voxel looks solid. The default, scalar, uses one value for all
     /// views. Use directional for flat sheets that look thin edge-on.
     pub fit: Fit,
+    /// Whether to save the voxels in a smaller format. They then usually need half to two
+    /// thirds of the memory, but their shading and density are rounded a little. Models that
+    /// go straight from the GPU to the screen ignore this. Defaults to false.
+    pub compact: bool,
     /// Weight for preserving shading as triangles simplify. Must be nonnegative. Defaults to 0.5.
     pub normal_weight: f32,
     /// Weight for preserving texture coordinates. Must be nonnegative. Defaults to 1.
@@ -204,6 +209,7 @@ impl ModelConfig {
             fade_out: own.fade_out.or(base.fade_out).unwrap_or(1.),
             split: own.split.or(base.split),
             fit: own.fit.or(base.fit).unwrap_or(Fit::Scalar),
+            compact: own.compact.or(base.compact).unwrap_or(false),
             normal_weight: own.normal_weight.or(base.normal_weight).unwrap_or(0.5),
             uv_weight: own.uv_weight.or(base.uv_weight).unwrap_or(1.),
             far: own.far.or(base.far).unwrap_or(true),
@@ -262,6 +268,7 @@ impl Policy {
             fade_out: Some(self.fade_out),
             split: self.split,
             fit: Some(self.fit),
+            compact: Some(self.compact),
             normal_weight: Some(self.normal_weight),
             uv_weight: Some(self.uv_weight),
             far: Some(self.far),
@@ -307,7 +314,7 @@ defaults: { use: meshlets, uv_weight: 2 }
 tags:
   Wood: {}
   Foliage: { use: both, split: 256, switch: 1.5, uv_weight: 0 }
-  Moss: { use: voxlets, fit: directional, far: false }
+  Moss: { use: voxlets, fit: directional, compact: true, far: false }
 ";
 
     #[test]
@@ -331,6 +338,7 @@ tags:
 
         let moss = config.policy(Some("Moss"));
         assert_eq!((moss.fit, moss.far), (Fit::Directional, false));
+        assert_eq!((moss.compact, wood.compact), (true, false));
         assert_eq!(moss.switch, 1.);
     }
 

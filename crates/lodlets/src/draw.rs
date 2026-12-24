@@ -1,11 +1,11 @@
 //! Draws models as meshlets, voxels and far meshes with any wgpu renderer.
 //!
-//! Load models with a [`Loader`]. Each frame, call [`Renderer::collect`] and update
-//! [`Renderer::groups`] once. For every camera, call [`Renderer::prepare`] and then
-//! [`Renderer::record`].
+//! Load models with a [`Loader`]. Each frame, call [`Renderer::collect`] and then
+//! [`Loader::update`], which loads voxels, and update [`Renderer::groups`] once. For every
+//! camera, call [`Renderer::prepare`] and then [`Renderer::record`].
 use lodlets_core::{gpu, ids, view};
 use meshlets::{draw, hidden, meshes, plan};
-use voxlets::draw as voxels;
+use voxlets::{draw as voxels, streamer};
 
 mod atlas;
 mod frame;
@@ -31,4 +31,7 @@ pub use meshlets::draw::{
 pub use model::{DrawModel, Pipelines, Programs, sampler};
 pub use report::Totals;
 pub use shadow::Layer;
-pub use voxlets::draw::Program as VoxelProgram;
+pub use voxlets::{
+    draw::Program as VoxelProgram,
+    streamer::{Job, Settings as Streaming, Spawn, Stats as StreamStats, StreamedVoxels, Wants},
+};

@@ -1,6 +1,6 @@
 //! Choose a voxel size for each part of a model and draw its share of the samples.
-use crate::{Fit, Grid, bake::GpuVoxels};
-use anyhow::Result;
+use crate::{Fit, Grid, StoredVoxels, bake::GpuVoxels};
+use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, UVec3, Vec2, Vec3, Vec4};
 use lodlets_core::{
@@ -14,9 +14,12 @@ use lodlets_core::{
 };
 use std::{
     borrow::Cow,
-    collections::{BinaryHeap, HashMap},
+    collections::HashMap,
     ops::Range,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use wgpu::{self as w, BufferUsages as U};
 
@@ -51,6 +54,7 @@ struct PartRow {
     levels: u32,
     flags: u32,
     switch_size: f32,
+    loaded: u32,
 }
 /// Bit 1 of [`PartRow::flags`] marks parts eligible for far meshes. Bit 0 stores the fit mode.
 const FAR: u32 = 2;
@@ -73,7 +77,7 @@ struct ObjectRow {
 }
 
 /// Camera or shadow map parameters. Layout must match `Eye` in `levels.wesl` with trailing
-/// padding to fill one uniform row. [`Frame::new`] sets the choice offsets, `first` and `count`.
+/// padding to fill one uniform row. [`Frame::new`] sets the offsets and `count`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct Eye {
@@ -91,7 +95,8 @@ pub struct Eye {
     count: u32,
     paint: u32,
     voxel_switch: f32,
-    pad: [u32; 28],
+    wants: u32,
+    pad: [u32; 27],
 }
 const _: () = assert!(size_of::<Eye>() as u64 == STRIDE);
 /// Highlight flag. Must match `PAINTED_VOXELS` in `scene.wesl`.
@@ -162,16 +167,48 @@ struct Sight {
     first_count: u32,
 }
 
-/// Grid information and GPU binding for one voxel size.
-struct Level {
-    row: LevelRow,
-    field: w::BindGroup,
+/// Voxels of one size on the GPU.
+pub(crate) struct Field {
+    group: w::BindGroup,
+    packed: bool,
+    _memory: Reserved,
+}
+
+impl Field {
+    /// Pass whether the buffer holds a compact format, and the reservation for its memory.
+    pub fn new(
+        device: &w::Device,
+        pipelines: &Pipelines,
+        (buffer, packed): (&w::Buffer, bool),
+        memory: Reserved,
+    ) -> Arc<Self> {
+        let group = device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("Voxlets model voxels"),
+            layout: &pipelines.field,
+            entries: &[whole(&(0, buffer))],
+        });
+        Arc::new(Self {
+            group,
+            packed,
+            _memory: memory,
+        })
+    }
+}
+
+/// Where a part's voxels come from.
+#[derive(Clone, Copy)]
+pub enum Voxels<'a> {
+    /// Everything is on the GPU already.
+    Loaded(&'a GpuVoxels),
+    /// Only the coarsest voxels are copied to the GPU, for a start. Those must be in memory. Use a
+    /// [`Streamer`](crate::streamer::Streamer) to load the others.
+    Stored(&'a StoredVoxels),
 }
 
 /// The voxels of one part, such as all the leaves of a tree.
 pub struct VoxelSource<'a> {
     /// `None` if the part has no voxels. It still takes a place in the list of parts.
-    pub voxels: Option<&'a GpuVoxels>,
+    pub voxels: Option<Voxels<'a>>,
     /// Multiplies the size in pixels at which another representation changes to voxels.
     pub switch: f32,
     /// Whether a mesh shared by a group of models may replace the coarsest voxels.
@@ -181,12 +218,13 @@ pub struct VoxelSource<'a> {
 struct Part {
     flags: u32,
     switch: f32,
-    levels: Vec<Level>,
+    /// All levels, loaded or not, with the finest first.
+    levels: Vec<LevelRow>,
     /// `None` if the part opts out of far meshes or its coarsest level is missing or empty.
     coarsest: Option<Coarsest>,
 }
 
-/// The finest loaded voxels of a part.
+/// The finest voxels that a part has, whether or not they are loaded.
 pub struct Finest {
     /// Width of a voxel in model units.
     pub edge: f32,
@@ -208,90 +246,218 @@ pub struct Coarsest {
     pub words: u32,
 }
 
-/// The voxels of a loaded model.
+/// A part's levels in GPU memory, finest first. `None` where a level isn't loaded.
+type Fields = Vec<Option<Arc<Field>>>;
+
+/// The voxels of a model that is ready to draw.
+///
+/// This never changes. When a [`Streamer`](crate::streamer::Streamer) loads or drops voxels, it
+/// makes a new one with the same [`Self::id`].
+#[derive(Clone)]
 pub struct ModelVoxels {
-    parts: Vec<Part>,
-    /// Maximum number of loaded levels across all parts.
+    id: u64,
+    version: u64,
+    parts: Arc<[Part]>,
+    fields: Vec<Fields>,
+    /// Maximum number of levels across all parts.
     levels: usize,
-    /// Centre of the model-space sphere enclosing the occupied voxels of all loaded levels.
+    /// Centre of the model-space sphere enclosing the occupied voxels of all levels.
     pub center: Vec3,
     pub radius: f32,
 }
 
+/// Describes one size of voxels. `bounds` is `None` if it has none.
+fn level_row(grid: Grid, bounds: Option<(Vec3, Vec3)>) -> LevelRow {
+    let (low, high) = bounds.unwrap_or((grid.lower, grid.upper()));
+    LevelRow {
+        lower: grid.lower,
+        edge: grid.edge,
+        dims: grid.dims,
+        empty: bounds.is_none().into(),
+        low,
+        high,
+        ..Zeroable::zeroed()
+    }
+}
+
 impl ModelVoxels {
-    /// Leaves out fine levels that exceed the device's binding limit.
+    /// Prepares a model's voxels for drawing.
+    ///
+    /// Leaves out voxels too fine for the device's largest binding. Returns an error if the
+    /// coarsest ones are too large as well, or not in memory.
     pub fn new<'a>(
         device: &w::Device,
         pipelines: &Pipelines,
         parts: impl IntoIterator<Item = VoxelSource<'a>>,
-    ) -> Self {
-        let most = binding_limit(device);
-        let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-        let parts: Vec<_> = parts
-            .into_iter()
-            .map(|part| {
-                let voxels = part.voxels;
-                let found = voxels.iter().flat_map(|v| v.levels.iter().enumerate());
-                // Skip fine levels until the first buffer fits the device's binding limit.
-                let found = found.skip_while(|(_, level)| level.buffer.size() > most);
-                let levels: Vec<_> = found
-                    .map(|(k, level)| {
-                        let grid = level.grid;
-                        let bounds = voxels.and_then(|v| v.profile.occupied_bounds(k));
-                        let own = bounds.unwrap_or((grid.lower, grid.upper()));
-                        (low, high) = (low.min(own.0), high.max(own.1));
-                        Level {
-                            row: LevelRow {
-                                lower: grid.lower,
-                                edge: grid.edge,
-                                dims: grid.dims,
-                                empty: bounds.is_none().into(),
-                                low: own.0,
-                                high: own.1,
-                                ..Zeroable::zeroed()
-                            },
-                            field: device.create_bind_group(&w::BindGroupDescriptor {
-                                label: Some("Voxlets model voxels"),
-                                layout: &pipelines.field,
-                                entries: &[whole(&(0, &level.buffer))],
-                            }),
-                        }
-                    })
-                    .collect();
-                let last = voxels.filter(|_| part.grouped && !levels.is_empty());
-                let coarsest = last.and_then(|v| {
-                    let level = v.levels.last()?;
-                    Some(Coarsest {
-                        grid: level.grid,
-                        fit: v.fit,
-                        bounds: v.profile.occupied_bounds(v.levels.len() - 1)?,
-                        buffer: level.buffer.clone(),
-                        words: level.words,
-                    })
-                });
-                Part {
-                    // Fine voxels may still contain detail when the coarsest level is empty.
-                    // Keep drawing those parts individually during the far mesh transition.
-                    flags: voxels.map_or(0, |v| v.fit as u32)
-                        | if coarsest.is_some() { FAR } else { 0 },
-                    switch: part.switch,
-                    levels,
-                    coarsest,
-                }
-            })
-            .collect();
-        let empty = parts.iter().all(|p| p.levels.is_empty());
-        let (low, high) = if empty {
-            (Vec3::ZERO, Vec3::ZERO)
-        } else {
-            (low, high)
-        };
-        Self {
-            levels: parts.iter().map(|p| p.levels.len()).max().unwrap_or(0),
-            parts,
+    ) -> Result<Self> {
+        Self::within(&Memory::default(), device, pipelines, parts)
+    }
+
+    /// Like [`Self::new`], but counts the GPU memory in `memory` as long as it's in use.
+    pub fn within<'a>(
+        memory: &Memory,
+        device: &w::Device,
+        pipelines: &Pipelines,
+        parts: impl IntoIterator<Item = VoxelSource<'a>>,
+    ) -> Result<Self> {
+        let (mut own, mut fields) = (vec![], vec![]);
+        for part in parts {
+            let made = match part.voxels {
+                None => (0, vec![], vec![], None),
+                Some(Voxels::Loaded(voxels)) => Self::loaded(memory, device, pipelines, voxels)?,
+                Some(Voxels::Stored(voxels)) => Self::started(memory, device, pipelines, voxels)?,
+            };
+            let (fit, levels, loaded, coarsest) = made;
+            let coarsest = coarsest.filter(|_| part.grouped);
+            own.push(Part {
+                // Fine voxels may still contain detail when the coarsest level is empty.
+                // Keep drawing those parts individually during the far mesh transition.
+                flags: fit | if coarsest.is_some() { FAR } else { 0 },
+                switch: part.switch,
+                levels,
+                coarsest,
+            });
+            fields.push(loaded);
+        }
+
+        // Include every level, because any of them can be drawn later.
+        let rows = own.iter().flat_map(|part| &part.levels);
+        let bounds = rows.map(|row| (row.low, row.high));
+        let bounds = bounds.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+        let (low, high) = bounds.unwrap_or_default();
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Ok(Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            version: 0,
+            levels: own.iter().map(|p| p.levels.len()).max().unwrap_or(0),
+            parts: own.into(),
+            fields,
             center: 0.5 * (low + high),
             radius: 0.5001 * (high - low).length(),
+        })
+    }
+
+    /// Uses voxels that are already on the GPU.
+    fn loaded(
+        memory: &Memory,
+        device: &w::Device,
+        pipelines: &Pipelines,
+        voxels: &GpuVoxels,
+    ) -> Result<(u32, Vec<LevelRow>, Fields, Option<Coarsest>)> {
+        let levels = voxels.levels.iter().enumerate();
+        let rows = levels.map(|(k, l)| level_row(l.grid, voxels.profile.occupied_bounds(k)));
+        let rows: Vec<_> = rows.collect();
+
+        // Leave out every level that is finer than one the device can't bind.
+        let most = binding_limit(device);
+        let mut fields: Fields = vec![None; rows.len()];
+        let mut fits = true;
+        for (k, level) in voxels.levels.iter().enumerate().rev() {
+            fits &= level.buffer.size() <= most || rows[k].empty != 0;
+            if fits && rows[k].empty == 0 {
+                let memory = memory.reserve(level.buffer.size());
+                fields[k] = Some(Field::new(
+                    device,
+                    pipelines,
+                    (&level.buffer, false),
+                    memory,
+                ));
+            }
         }
+        ensure!(
+            fields.iter().any(Option::is_some) || rows.iter().all(|row| row.empty != 0),
+            "the coarsest voxels are too large for this device"
+        );
+        let coarsest = voxels.levels.last().and_then(|level| {
+            Some(Coarsest {
+                grid: level.grid,
+                fit: voxels.fit,
+                bounds: voxels.profile.occupied_bounds(rows.len() - 1)?,
+                buffer: level.buffer.clone(),
+                words: level.words,
+            })
+        });
+        Ok((voxels.fit as u32, rows, fields, coarsest))
+    }
+
+    /// Copies only the coarsest voxels to the GPU.
+    fn started(
+        memory: &Memory,
+        device: &w::Device,
+        pipelines: &Pipelines,
+        voxels: &StoredVoxels,
+    ) -> Result<(u32, Vec<LevelRow>, Fields, Option<Coarsest>)> {
+        let rows = voxels.levels().iter();
+        let rows: Vec<_> = rows
+            .map(|l| level_row(l.entry.grid, l.entry.bounds))
+            .collect();
+        let k = voxels.coarsest();
+        let level = &voxels.levels()[k];
+        let fit = level.entry.fit;
+        let mut fields: Fields = vec![None; rows.len()];
+        let Some(bounds) = level.entry.bounds else {
+            return Ok((fit as u32, rows, fields, None));
+        };
+        // Compile now, because this can run on a background thread.
+        if voxels.levels().iter().any(|level| level.packed()) {
+            pipelines.draws(device, true);
+        }
+
+        let words = level.words();
+        let words = words.context("the coarsest voxels haven't been loaded")?;
+        let bytes: &[u8] = bytemuck::cast_slice(words);
+        ensure!(
+            bytes.len() as u64 <= binding_limit(device),
+            "the coarsest voxels are too large for this device"
+        );
+
+        // Far meshes copy these voxels.
+        let memory = memory.reserve(bytes.len() as u64);
+        let buffer = device.create_buffer(&w::BufferDescriptor {
+            label: Some("Voxlets model voxels"),
+            size: bytes.len() as u64,
+            usage: U::STORAGE | U::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        buffer.get_mapped_range_mut(..)?.copy_from_slice(bytes);
+        buffer.unmap();
+        let packed = level.packed();
+        fields[k] = Some(Field::new(device, pipelines, (&buffer, packed), memory));
+        let joins = k + 1 == rows.len() && !packed;
+        let coarsest = joins.then(|| Coarsest {
+            grid: level.entry.grid,
+            fit,
+            bounds,
+            buffer,
+            words: words.len() as u32,
+        });
+        Ok((fit as u32, rows, fields, coarsest))
+    }
+
+    /// A number that no other model has.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Changes when voxels are loaded or dropped, which can change how the model looks.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The finest level of a part such that it and all coarser ones are loaded or empty. Returns
+    /// zero if there is nothing to load. Panics if there is no such part.
+    pub fn loaded_level(&self, part: usize) -> usize {
+        let levels = self.parts[part].levels.iter().zip(&self.fields[part]);
+        let levels = levels.enumerate().rev();
+        let mut ready = levels.take_while(|(_, (row, field))| row.empty != 0 || field.is_some());
+        ready.by_ref().last().map_or(0, |(k, _)| k)
+    }
+
+    /// Replaces the voxels of one size. `None` drops them.
+    pub(crate) fn replace(&mut self, part: usize, level: usize, field: Option<Arc<Field>>) {
+        self.fields[part][level] = field;
+        self.version += 1;
     }
 
     /// Number of parts, including those without voxels.
@@ -302,7 +468,7 @@ impl ModelVoxels {
     /// Returns `None` if the part has no voxels to draw. Panics if there is no such part.
     pub fn finest(&self, part: usize) -> Option<Finest> {
         let part = &self.parts[part];
-        let row = &part.levels.first()?.row;
+        let row = part.levels.first()?;
         Some(Finest {
             edge: row.edge,
             low: row.low,
@@ -325,7 +491,8 @@ pub struct Object<'a> {
     pub world: Mat4,
     pub previous: Mat4,
     pub seed: u32,
-    /// Target upper limit on voxel width in pixels. The finest loaded level may exceed it.
+    /// Target upper limit on voxel width in pixels. Voxels get larger than this if there are none
+    /// that are small enough, or while those are loading.
     pub voxel_size: f32,
     pub shadows: bool,
     /// Stable across frames while the object and its model stay the same.
@@ -356,11 +523,11 @@ impl Shares {
     }
 }
 
-/// Shared voxel memory budget across loaded models.
+/// Counts the GPU memory that voxels use across models.
 #[derive(Clone, Default)]
 pub struct Memory(Arc<Mutex<u64>>);
 
-/// Dropping this reservation returns its bytes to the budget.
+/// Dropping this gives its bytes back.
 pub struct Reserved {
     memory: Memory,
     bytes: u64,
@@ -371,26 +538,8 @@ impl Memory {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reserve levels within `total` bytes, including previous reservations. Limit each
-    /// level to `most` bytes. The result gives the reservation and the number of fine
-    /// levels to skip for each part.
-    pub fn reserve(&self, parts: &[Sizes], total: u64, most: u64) -> Room {
-        // Plan the removal order before locking so drawing can continue during planning.
-        let order = Order::new(parts, most);
-        let mut used = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (skip, bytes) = order.fit(total.saturating_sub(*used));
-        *used += bytes;
-        let reserved = Reserved {
-            memory: self.clone(),
-            bytes,
-        };
-        Room { skip, reserved }
-    }
-
-    /// Charge already loaded GPU buffers to the budget without dropping levels.
-    pub fn count<'a>(&self, voxels: impl IntoIterator<Item = &'a GpuVoxels>) -> Reserved {
-        let levels = voxels.into_iter().flat_map(|v| &v.levels);
-        let bytes = levels.map(|l| l.buffer.size()).sum();
+    /// Counts these bytes until the result is dropped.
+    pub fn reserve(&self, bytes: u64) -> Reserved {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) += bytes;
         Reserved {
             memory: self.clone(),
@@ -403,84 +552,6 @@ impl Drop for Reserved {
     fn drop(&mut self) {
         let used = &self.memory.0;
         *used.lock().unwrap_or_else(PoisonError::into_inner) -= self.bytes;
-    }
-}
-
-/// Voxel levels to skip and the memory reserved for the remaining levels.
-pub struct Room {
-    pub skip: Vec<usize>,
-    pub reserved: Reserved,
-}
-
-/// Storage requirements for one part's voxel levels.
-pub struct Sizes {
-    /// Byte counts per level, finest first. Each pair gives the cost as the first loaded
-    /// level and the cost including extra data when a finer level precedes it.
-    pub levels: Vec<[u64; 2]>,
-    /// True if nothing else can draw the part when its voxels are unavailable.
-    pub only: bool,
-}
-
-impl Sizes {
-    /// Bytes remaining after skipping the first `skip` levels.
-    fn total(&self, skip: usize) -> u64 {
-        let rest = self.levels[skip..].iter().enumerate();
-        rest.map(|(k, size)| size[usize::from(k > 0)]).sum()
-    }
-
-    /// Number of fine levels to skip to meet the per-level limit of `most` bytes.
-    fn too_large(&self, most: u64) -> usize {
-        let after = |size: &[u64; 2]| size[1] > most;
-        let skip = self.levels.iter().rposition(after).unwrap_or(0);
-        skip + usize::from(self.levels.get(skip).is_some_and(|size| size[0] > most))
-    }
-}
-
-/// Drop fine levels before removing any part's last level. If a last level must go,
-/// prefer parts that something else can draw. Within each priority, drop larger levels first.
-struct Order {
-    /// Initial number of levels skipped per part due to device limits.
-    skip: Vec<usize>,
-    /// Bytes remaining after applying device limits.
-    bytes: u64,
-    /// Part index and bytes saved for each successive removal.
-    next: Vec<(usize, u64)>,
-}
-
-impl Order {
-    fn new(parts: &[Sizes], most: u64) -> Self {
-        let skip: Vec<_> = parts.iter().map(|part| part.too_large(most)).collect();
-        let bytes = parts.iter().zip(&skip).map(|(part, &n)| part.total(n));
-        let bytes = bytes.sum();
-
-        // Only the finest remaining level of each part can be removed next.
-        let offer = |part: usize, n: usize| {
-            let own = &parts[part];
-            let size = own.levels.get(n)?[0];
-            let spare = own.levels.len() - n > 1;
-            Some((spare, !spare && !own.only, size, part, n))
-        };
-        let first = skip.iter().enumerate();
-        let mut offers: BinaryHeap<_> = first.filter_map(|(part, &n)| offer(part, n)).collect();
-        let mut next = vec![];
-        while let Some((_, _, _, part, n)) = offers.pop() {
-            next.push((part, parts[part].total(n) - parts[part].total(n + 1)));
-            offers.extend(offer(part, n + 1));
-        }
-        Self { skip, bytes, next }
-    }
-
-    /// Return the per-part skip counts and remaining bytes once the levels fit in `room` bytes.
-    fn fit(self, room: u64) -> (Vec<usize>, u64) {
-        let (mut skip, mut bytes) = (self.skip, self.bytes);
-        for (part, saved) in self.next {
-            if bytes <= room {
-                break;
-            }
-            skip[part] += 1;
-            bytes -= saved;
-        }
-        (skip, bytes)
     }
 }
 
@@ -506,17 +577,20 @@ pub struct Pipelines {
     fill: w::ComputePipeline,
     tables: w::BindGroupLayout,
     field: w::BindGroupLayout,
-    /// Camera with depth clipping, camera without clipping and shadow maps, in that order.
-    draw: [w::RenderPipeline; 3],
+    /// For ordinary voxels and for those in a compact format.
+    draw: [OnceLock<Draws>; 2],
     views: [w::BindGroupLayout; 2],
-    /// Bind group 3 of the app's shader.
-    own: Option<w::BindGroup>,
-    /// The app's [`Formats::words`].
-    pub(crate) words: [u32; 2],
+    shader: w::ShaderModule,
+    /// The app's shader and the formats it draws to.
+    program: Program,
+    formats: Formats,
 }
 
+/// Camera with depth clipping, camera without clipping and shadow maps, in that order.
+type Draws = [w::RenderPipeline; 3];
+
 impl Pipelines {
-    pub fn new(device: &w::Device, formats: &Formats, program: Program) -> Self {
+    pub fn new(device: &w::Device, formats: &Formats, mut program: Program) -> Self {
         const LABEL: Option<&str> = Some("Voxlets model voxels");
         let group = |entries: &[w::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
@@ -562,36 +636,65 @@ impl Pipelines {
         let field = group(&[buffer_entry(0, FRAGMENT, READ, None)]);
         let shader = device.create_shader_module(w::ShaderModuleDescriptor {
             label: LABEL,
-            source: w::ShaderSource::Wgsl(program.source),
+            source: w::ShaderSource::Wgsl(std::mem::take(&mut program.source)),
         });
-        let targets = formats.targets();
+        let pipelines = Self {
+            fill: compute(device, &tables, crate::LEVELS, "fill"),
+            draw: Default::default(),
+            tables,
+            field,
+            views,
+            shader,
+            program,
+            formats: formats.clone(),
+        };
+        pipelines.draws(device, false);
+        pipelines
+    }
+
+    /// The pipelines that draw voxels, compiled on the first call. `packed` selects the ones for
+    /// compact formats.
+    fn draws(&self, device: &w::Device, packed: bool) -> &Draws {
+        self.draw[usize::from(packed)].get_or_init(|| self.compile(device, packed))
+    }
+
+    fn compile(&self, device: &w::Device, packed: bool) -> Draws {
+        const LABEL: Option<&str> = Some("Voxlets model voxels");
+        // The number of `PACKED` in `voxels.wesl`.
+        let constants: &[_] = if packed { &[("2", 1.)] } else { &[] };
+        let program = &self.program;
+        let targets = self.formats.targets();
         let own = program.resources.as_ref().map(|own| &own.layout);
         let draw = |entry: &str, view: &w::BindGroupLayout, targets: &[_]| {
-            let groups = [Some(view), Some(&field), None, own];
+            let groups = [Some(view), Some(&self.field), None, own];
             let used = if own.is_some() { 4 } else { 2 };
             let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: LABEL,
                 bind_group_layouts: &groups[..used],
                 immediate_size: 0,
             });
+            let options = w::PipelineCompilationOptions {
+                constants,
+                ..Default::default()
+            };
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: LABEL,
                 layout: Some(&layout),
                 vertex: w::VertexState {
-                    module: &shader,
+                    module: &self.shader,
                     entry_point: Some(program.vertex),
-                    compilation_options: Default::default(),
+                    compilation_options: options.clone(),
                     buffers: &[],
                 },
                 fragment: Some(w::FragmentState {
-                    module: &shader,
+                    module: &self.shader,
                     entry_point: Some(entry),
-                    compilation_options: Default::default(),
+                    compilation_options: options,
                     targets,
                 }),
                 primitive: Default::default(),
                 depth_stencil: Some(w::DepthStencilState {
-                    format: formats.depth,
+                    format: self.formats.depth,
                     depth_write_enabled: Some(true),
                     depth_compare: Some(w::CompareFunction::GreaterEqual),
                     stencil: Default::default(),
@@ -602,19 +705,17 @@ impl Pipelines {
                 cache: None,
             })
         };
-        Self {
-            fill: compute(device, &tables, crate::LEVELS, "fill"),
-            draw: [
-                draw(program.camera[0], &views[0], &targets),
-                draw(program.camera[1], &views[0], &targets),
-                draw(program.shadow, &views[1], &[]),
-            ],
-            tables,
-            field,
-            views,
-            own: program.resources.map(|own| own.group),
-            words: formats.words,
-        }
+        let views = &self.views;
+        [
+            draw(program.camera[0], &views[0], &targets),
+            draw(program.camera[1], &views[0], &targets),
+            draw(program.shadow, &views[1], &[]),
+        ]
+    }
+
+    /// The app's [`Formats::words`].
+    pub(crate) fn words(&self) -> [u32; 2] {
+        self.formats.words
     }
 
     /// Compiles a shader that calculates undecided shares. Pass WGSL source that uses the
@@ -751,11 +852,12 @@ impl Lists {
                     });
                     lists.items += count as u64;
                 }
-                for (p, part) in voxels.parts.iter().enumerate() {
+                for (p, fields) in voxels.fields.iter().enumerate() {
                     if !own.iter().any(|&o| used(view, o, p)) {
                         continue;
                     }
-                    for level in 0..part.levels.len() {
+                    let loaded = fields.iter().enumerate();
+                    for (level, _) in loaded.filter(|(_, field)| field.is_some()) {
                         let list = p * voxels.levels + level;
                         lists.draws.push(Draw {
                             model: objects[own[0]].model,
@@ -865,16 +967,23 @@ impl Frame {
         let (mut parts, mut levels, mut first_part) = (vec![], vec![], vec![]);
         for model in &models {
             first_part.push(parts.len() as u32);
-            for part in &model.parts {
+            for (p, part) in model.parts.iter().enumerate() {
                 parts.push(PartRow {
                     first_level: levels.len() as u32,
                     levels: part.levels.len() as u32,
                     flags: part.flags,
                     switch_size: part.switch,
+                    loaded: model.loaded_level(p) as u32,
                 });
-                levels.extend(part.levels.iter().map(|l| l.row));
+                levels.extend_from_slice(&part.levels);
             }
         }
+
+        // The levels that the views want follow the draw commands.
+        let wants = 4 * lists.counts;
+        let mut commands = vec![[6u32, 0, 0, 0]; lists.counts].into_flattened();
+        commands.resize(wants + parts.len(), 0);
+        check(device, 4 * commands.len() as u64)?;
         let rows = objects.iter().zip(far).zip(&shares.first);
         let rows = rows.map(|((object, &far), &row)| ObjectRow {
             world: object.world,
@@ -907,6 +1016,7 @@ impl Frame {
                         old_choices,
                         first: own.start as u32,
                         count: own.len() as u32,
+                        wants: wants as u32,
                         ..*eye
                     }
                 }),
@@ -917,7 +1027,6 @@ impl Frame {
             row
         });
         let starts: Vec<_> = starts.collect();
-        let empty = [6u32, 0, 0, 0];
 
         let upload = |buffer: &mut Growing, bytes: &[u8], usage| -> Result<_> {
             let buffer = buffer.fit(device, bytes.len() as u64, usage | U::COPY_DST)?;
@@ -935,8 +1044,7 @@ impl Frame {
         let parts = upload(&mut uploads.parts, cast(&parts), none)?;
         let levels = upload(&mut uploads.levels, cast(&levels), none)?;
         let sights = upload(&mut uploads.sights, cast(&lists.sights), none)?;
-        let counts = vec![empty; lists.counts];
-        let counts = upload(&mut uploads.counts, cast(&counts), indirect)?;
+        let counts = upload(&mut uploads.counts, cast(&commands), indirect)?;
         let items = uploads.items.fit(device, 256 * lists.items, none)?;
         let entries = uploads.lists.fit(device, 4 * lists.entries, none)?;
 
@@ -1083,46 +1191,95 @@ impl Frame {
         clip: bool,
     ) {
         let camera = view == 0;
-        pass.set_pipeline(match (camera, clip) {
-            (true, true) => &pipelines.draw[0],
-            (true, false) => &pipelines.draw[1],
-            (false, _) => &pipelines.draw[2],
-        });
-        if let Some(own) = &pipelines.own {
-            pass.set_bind_group(3, own, &[]);
+        let kind = match (camera, clip) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, _) => 2,
+        };
+        if let Some(own) = &pipelines.program.resources {
+            pass.set_bind_group(3, &own.group, &[]);
         }
+        let mut last = None;
         for draw in self.draws.iter().filter(|d| d.view == view) {
+            let field = self.models[draw.model].fields[draw.part][draw.level].as_ref();
+            let field = field.expect("only loaded levels are listed");
+            if last.replace(field.packed) != Some(field.packed) {
+                let draws = pipelines.draw[usize::from(field.packed)].get();
+                pass.set_pipeline(&draws.expect("compiled with the model")[kind]);
+            }
             let start = (draw.start as u64 * STRIDE) as u32;
             if camera {
                 pass.set_bind_group(0, &self.views[0], &[offsets[0], offsets[1], start]);
             } else {
                 pass.set_bind_group(0, &self.views[1], &[offsets[0], start]);
             }
-            let part = &self.models[draw.model].parts[draw.part];
-            pass.set_bind_group(1, &part.levels[draw.level].field, &[]);
+            pass.set_bind_group(1, &field.group, &[]);
             pass.draw_indirect(&self.counts, COUNTS * draw.row as u64);
         }
     }
 
-    /// Indirect draw buffer and byte length of its reserved command rows.
+    /// The buffer that [`Tally`] reads after the GPU has filled it, and how many bytes of it.
     pub fn counts(&self) -> (&w::Buffer, u64) {
-        (&self.counts, COUNTS * self.rows as u64)
+        let parts: usize = self.models.iter().map(|model| model.parts()).sum();
+        (&self.counts, COUNTS * self.rows as u64 + 4 * parts as u64)
     }
 
-    /// Command row and shadow flag for each retained draw call.
-    pub fn rows(&self) -> Vec<(usize, bool)> {
-        self.draws.iter().map(|d| (d.row, d.view > 0)).collect()
+    /// Call this after [`Self::draw_only`].
+    pub fn tally(&self) -> Tally {
+        let models = self.models.iter();
+        Tally {
+            draws: self.draws.iter().map(|d| (d.row, d.view > 0)).collect(),
+            first: 4 * self.rows,
+            models: models.map(|m| (m.id, m.parts.clone())).collect(),
+        }
     }
 }
 
-/// Adds up the voxel instances drawn for the camera and for shadows. Pass the words copied
-/// from [`Frame::counts`] and the result of [`Frame::rows`].
-pub fn drawn(counts: &[u32], rows: &[(usize, bool)]) -> [u64; 2] {
-    let mut totals = [0; 2];
-    for &(row, shadow) in rows {
-        totals[usize::from(shadow)] += u64::from(counts[4 * row + 1]);
+/// Voxels that a view would draw if they were loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Want {
+    /// The [`ModelVoxels::id`].
+    pub model: u64,
+    pub part: usize,
+    /// Counts from the finest.
+    pub level: usize,
+}
+
+/// Makes sense of the words in [`Frame::counts`], once they are back on the CPU.
+pub struct Tally {
+    /// Command row and shadow flag for each draw call.
+    draws: Vec<(usize, bool)>,
+    /// Index of the word with the first part's wanted level.
+    first: usize,
+    models: Vec<(u64, Arc<[Part]>)>,
+}
+
+impl Tally {
+    /// How many boxes of voxels were drawn for the camera and for shadows.
+    pub fn drawn(&self, counts: &[u32]) -> [u64; 2] {
+        let mut totals = [0; 2];
+        for &(row, shadow) in &self.draws {
+            totals[usize::from(shadow)] += u64::from(counts[4 * row + 1]);
+        }
+        totals
     }
-    totals
+
+    /// The finest voxels that the camera or its shadows wanted of each part in view.
+    pub fn wants<'a>(&'a self, counts: &'a [u32]) -> impl Iterator<Item = Want> + 'a {
+        let models = self.models.iter();
+        let parts = models.flat_map(|(model, parts)| {
+            let parts = parts.iter().enumerate();
+            parts.map(move |(p, part)| (*model, p, part.levels.len()))
+        });
+        let words = &counts[self.first..];
+        parts.zip(words).filter_map(|((model, part, levels), &n)| {
+            Some(Want {
+                model,
+                part,
+                level: levels.checked_sub(n as usize).filter(|_| n > 0)?,
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1130,75 +1287,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_finest_voxels_go_first_when_memory_is_short() {
-        let sizes = |levels: &[u64], only| Sizes {
-            levels: levels.iter().map(|&n| [n, n]).collect(),
-            only,
+    fn reports_tell_what_was_drawn_and_wanted() {
+        let part = |levels| Part {
+            flags: 0,
+            switch: 1.,
+            levels: vec![LevelRow::zeroed(); levels],
+            coarsest: None,
         };
-        let parts = [
-            sizes(&[800, 100, 10], false),
-            sizes(&[700, 90, 12], true),
-            sizes(&[], false),
-        ];
-        let all = 1712;
-        for (room, most, expected) in [
-            (all, 1000, [0, 0]),
-            (all - 1, 1000, [1, 0]),
-            (900, 1000, [1, 1]),
-            (212, 1000, [1, 1]),
-            (211, 1000, [2, 1]),
-            (111, 1000, [2, 2]),
-            // Drop the last level from the part with a meshlet fallback first.
-            (21, 1000, [3, 2]),
-            (11, 1000, [3, 3]),
-            (0, 1000, [3, 3]),
-            // Per-buffer limits still apply even when the total budget is ample.
-            (all, 799, [1, 0]),
-            (all, 11, [2, 3]),
-        ] {
-            let (skip, _) = Order::new(&parts, most).fit(room);
-            assert_eq!(skip, [expected[0], expected[1], 0], "{room}, {most}");
-        }
-    }
-
-    #[test]
-    fn a_level_needs_less_memory_without_a_finer_one() {
-        let parts = [Sizes {
-            levels: vec![[50, 60], [20, 25], [5, 7]],
-            only: true,
-        }];
-        for (room, most, expected) in [
-            (82, 100, (0, 82)),
-            (81, 100, (1, 27)),
-            (27, 100, (1, 27)),
-            (26, 100, (2, 5)),
-            (5, 100, (2, 5)),
-            (4, 100, (3, 0)),
-            (100, 50, (0, 82)),
-            (100, 49, (1, 27)),
-            (100, 24, (1, 27)),
-            (100, 20, (1, 27)),
-            (100, 19, (2, 5)),
-        ] {
-            let (skip, bytes) = Order::new(&parts, most).fit(room);
-            assert_eq!((skip[0], bytes), expected, "{room}, {most}");
-        }
-    }
-
-    #[test]
-    fn dropping_a_model_frees_its_memory() {
-        let memory = Memory::default();
-        let parts = [Sizes {
-            levels: vec![[60, 60], [30, 30]],
-            only: false,
-        }];
-        let first = memory.reserve(&parts, 100, 1000);
-        assert_eq!((first.skip.clone(), memory.bytes()), (vec![0], 90));
-        let second = memory.reserve(&parts, 100, 1000);
-        assert_eq!((second.skip.clone(), memory.bytes()), (vec![2], 90));
-        drop(first);
-        assert_eq!(memory.bytes(), 0);
-        let third = memory.reserve(&parts, 50, 1000);
-        assert_eq!((third.skip.clone(), memory.bytes()), (vec![1], 30));
+        let tally = Tally {
+            draws: vec![(0, false), (2, true)],
+            first: 12,
+            models: vec![
+                (7, [part(3), part(0)].into()),
+                (9, [part(5), part(4)].into()),
+            ],
+        };
+        let mut counts = vec![6, 10, 0, 0, 6, 20, 0, 0, 6, 30, 0, 0];
+        assert_eq!(counts.len(), tally.first);
+        // The finest of three levels, nothing, the coarsest of five and nothing.
+        counts.extend([3, 0, 1, 0]);
+        assert_eq!(tally.drawn(&counts), [10, 30]);
+        let want = |model, part, level| Want { model, part, level };
+        let wants: Vec<_> = tally.wants(&counts).collect();
+        assert_eq!(wants, [want(7, 0, 0), want(9, 0, 4)]);
     }
 }

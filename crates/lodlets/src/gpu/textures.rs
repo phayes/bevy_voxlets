@@ -1,5 +1,5 @@
 //! Upload textures, generate smaller versions for distant views and read images back for saving.
-use super::Shared;
+use super::{Batches, Shared};
 use crate::Image;
 use anyhow::{Result, ensure};
 use voxlets::bake::Readback;
@@ -152,7 +152,7 @@ impl Shrink {
     ) -> Result<Vec<w::TextureView>> {
         let Shared { device, queue, .. } = shared;
         let limit = device.limits().max_texture_dimension_2d;
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut batches = Batches::new(shared);
         let views = images
             .into_iter()
             .map(|image| {
@@ -192,11 +192,11 @@ impl Shrink {
                     },
                     size,
                 );
-                self.fill(device, &mut encoder, &texture, image.srgb);
+                self.fill(device, batches.step()?, &texture, image.srgb);
                 Ok(texture.create_view(&Default::default()))
             })
             .collect::<Result<_>>()?;
-        shared.submit(encoder)?;
+        batches.submit()?;
         Ok(views)
     }
 

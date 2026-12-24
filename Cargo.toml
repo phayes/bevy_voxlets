@@ -105,6 +105,10 @@ required-features = ["zstd"]
 
 [[example]]
 name = "ridge"
+required-features = ["models"]
+
+[[example]]
+name = "old_ridge"
 required-features = ["gpu-bake"]
 
 [[example]]

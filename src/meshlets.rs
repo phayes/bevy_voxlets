@@ -6,7 +6,6 @@ use crate::{
 };
 use bevy::{
     app::SubApp,
-    asset::{AssetLoader, LoadContext, io::Reader},
     camera::MainPassResolutionOverride,
     core_pipeline::{
         Core3d, Core3dSystems,
@@ -31,15 +30,13 @@ use bevy::{
             ViewUniforms,
         },
     },
-    tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future},
+    tasks::{AsyncComputeTaskPool, IoTaskPool, Task, block_on, futures_lite::future},
 };
-use lodlets::{
-    GpuModel, ModelFile, ModelLayout,
-    draw::{
-        self, Bindings, Canvas, DrawModel, FarGroup, Formats, FrameSettings, FrameView, GroupId,
-        Loader, Loading, Look, Member, Object, ObjectId, Pattern, Program, Programs, Renderer,
-        ShadowProgram, Source, Targets, Update, ViewId,
-    },
+use lodlets::draw::{
+    self, Bindings, Canvas, DrawModel, FarGroup, Formats, FrameSettings, FrameView, GroupId,
+    Loader, Loading, Look, Member, Object, ObjectId, Pattern, Program, Programs, Renderer,
+    ShadowProgram, StreamStats as LodStreamStats, Streaming as LodStreaming, Targets, Update,
+    ViewId,
 };
 use std::{
     borrow::Cow,
@@ -48,10 +45,13 @@ use std::{
 };
 use wgpu as w;
 
+mod assets;
 mod hooks;
 mod materials;
 mod quality;
 
+use assets::FileLoader;
+pub use assets::LodModelAsset;
 use hooks::Recolor;
 pub use hooks::{LodColorPlugin, LodColorValues, LodMovement};
 use materials::{Choices, Looks, Made, MaterialSet, Status};
@@ -109,57 +109,11 @@ fn programs(recolor: Option<Recolor>) -> Programs {
     }
 }
 
-/// A combined model shared by any number of [`LodModel`] entities. Load a
-/// `.lodlets` file or convert a [`ModelFile`] or [`GpuModel`] with `.into()`.
-///
-/// A [`GpuModel`] must come from the same GPU device that Bevy uses.
-#[derive(Asset, TypePath, Clone)]
-pub struct LodModelAsset(Arc<Source>);
-
-impl LodModelAsset {
-    fn layout(&self) -> &ModelLayout {
-        self.0.layout()
-    }
-}
-
-impl From<ModelFile> for LodModelAsset {
-    fn from(file: ModelFile) -> Self {
-        Self(Arc::new(Source::File(file)))
-    }
-}
-
-impl From<GpuModel> for LodModelAsset {
-    fn from(model: GpuModel) -> Self {
-        Self(Arc::new(Source::Gpu(model)))
-    }
-}
-
-#[derive(Default, TypePath)]
-struct FileLoader;
-
-impl AssetLoader for FileLoader {
-    type Asset = LodModelAsset;
-    type Settings = ();
-    type Error = BevyError;
-
-    async fn load(
-        &self,
-        reader: &mut dyn Reader,
-        _: &(),
-        _: &mut LoadContext<'_>,
-    ) -> Result<Self::Asset, Self::Error> {
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).await?;
-        Ok(ModelFile::from_bytes(&bytes)?.into())
-    }
-
-    fn extensions(&self) -> &[&str] {
-        &["lodlets"]
-    }
-}
-
 /// Spawn this component with a [`LodModelAsset`] handle. The model appears once
 /// its asset and materials are ready on the GPU.
+///
+/// A model from a file first appears with coarse voxels, and gets finer ones as they load. When
+/// you replace the asset behind the handle, the old model stays until the new one is ready.
 ///
 /// Triangles use a [`StandardMaterial`] for each surface of the model. Add
 /// [`LodModelMaterials`] to use your own materials instead.
@@ -177,7 +131,7 @@ pub struct LodModel {
     /// Zero disables triangle simplification and fading of tiny placements. Defaults to 1.
     pub error_scale: f32,
     /// Multiplies [`ViewQuality::voxel_size`](crate::ViewQuality::voxel_size). Lower values
-    /// favour finer voxels down to the smallest loaded size. Defaults to 1.
+    /// favour finer voxels, down to the smallest size in the model. Defaults to 1.
     pub voxel_scale: f32,
     /// Affects only parts baked with both triangles and voxels. By default they switch
     /// to voxels with distance, according to
@@ -266,13 +220,11 @@ pub struct LodModelSettings {
     /// uncapped. Allow about 256 bytes per model part for each camera and shadow map
     /// containing it.
     pub list_bytes: u64,
-    /// Budget in bytes for model voxels. Defaults to 256 MiB.
+    /// How voxels load from files, and how much memory they may use together.
     ///
-    /// At load time, a `.lodlets` file may drop its finest voxel sizes to fit the
-    /// remaining budget. Affected parts keep drawing triangles farther away. If even
-    /// the coarsest size cannot fit, only triangles remain and voxel-only parts disappear.
-    /// Models made from a [`GpuModel`] count toward the budget and keep all their voxels.
-    pub voxel_bytes: u64,
+    /// Cameras and shadows decide which voxels to load. Until those are there, and if they don't
+    /// fit, coarser ones are drawn instead.
+    pub streaming: LodStreaming,
     /// Target bytes for all [`LodFarGroup`] meshes together. Defaults to 512 MiB.
     ///
     /// Groups without room for a mesh draw their members separately until lower-priority
@@ -286,7 +238,7 @@ impl Default for LodModelSettings {
     fn default() -> Self {
         Self {
             list_bytes: 64 << 20,
-            voxel_bytes: 256 << 20,
+            streaming: default(),
             far_bytes: 512 << 20,
         }
     }
@@ -316,9 +268,8 @@ pub struct LodModelStats {
     pub list_bytes: u64,
     /// Bytes reserved for voxels across all models.
     pub voxel_bytes: u64,
-    /// Voxel-only parts missing from ready models because their voxels exceeded
-    /// [`LodModelSettings::voxel_bytes`].
-    pub missing_parts: usize,
+    /// Voxels being loaded from files, and totals since startup.
+    pub streaming: LodStreamStats,
     /// Shadow views that reused cached layers this frame. Set [`VoxletSettings::shadow_cache`]
     /// to [`ShadowCache::Off`] to disable reuse.
     pub cached_shadow_views: usize,
@@ -423,18 +374,28 @@ struct Shared {
     composite: Composite,
 }
 
-impl Default for Shared {
-    fn default() -> Self {
+impl Shared {
+    /// Pass how to change the colours of voxels and far meshes, if an app does.
+    fn new(recolor: Option<Recolor>) -> Self {
+        let spawn: draw::Spawn = Arc::new(|job| IoTaskPool::get().spawn(job).detach());
         Self {
-            loader: Loader::new(formats(), programs(None)),
+            loader: Loader::new(formats(), programs(recolor), Some(spawn)),
             composite: default(),
         }
+    }
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self::new(None)
     }
 }
 
 #[derive(Resource, Default)]
 struct Models {
     states: HashMap<Id, (LodModelAsset, State)>,
+    /// Models whose asset was replaced, while something still draws them.
+    replaced: Vec<(LodModelAsset, Arc<DrawModel>)>,
     shared: Arc<Shared>,
     /// What to draw meshes with, in the order of [`Scene::sets`].
     looks: Vec<Status>,
@@ -529,13 +490,19 @@ fn extract(
     scene.groups.clear();
     scene.groups.extend(groups.iter().map(|(id, g)| (id, *g)));
 
-    // A replacement can reuse the asset ID. Discard the old state if the asset changed.
-    let current = |id: &Id, old: &LodModelAsset| {
-        assets
-            .get(*id)
-            .is_some_and(|new| Arc::ptr_eq(&new.0, &old.0))
-    };
-    models.states.retain(|id, (asset, _)| current(id, asset));
+    // A new asset can take over the ID of an old one. Set the old model aside in that case.
+    let Models {
+        states, replaced, ..
+    } = &mut *models;
+    states.retain(|id, (asset, state)| match assets.get(*id) {
+        Some(new) if new.is(asset) => true,
+        new => {
+            if let (Some(_), State::Ready(model)) = (new, state) {
+                replaced.push((asset.clone(), model.clone()));
+            }
+            false
+        }
+    });
 
     for (entity, item, transform, visible, member, names, movement) in &items {
         let world = transform.to_matrix();
@@ -544,15 +511,15 @@ fn extract(
         }
         let id = item.asset.id();
         if let Some(asset) = assets.get(id) {
-            models.start(id, asset, &device, &queue, settings.voxel_bytes);
+            models.start(id, asset, &device, &queue);
         }
 
-        // Objects with equal materials share a set. Forget old materials of a replaced model.
+        // Objects with equal materials share a set. Forget the materials of a removed model.
         let movement = movement.filter(|movement| movement.moves());
         let set = choices.choose(made, id, names);
         let set = set.map(|set| set.moved_by(movement.map(|m| m.shader.clone())));
         let (previous, worn) = last.get(&(entity, id)).cloned().unwrap_or((world, None));
-        let worn = worn.filter(|worn| set.as_ref().is_some_and(|set| worn.same_model(set)));
+        let worn = worn.filter(|_| set.is_some());
         let set = set.map(|set| {
             *numbers.entry(set).or_insert_with_key(|set| {
                 scene.sets.push(set.clone());
@@ -577,20 +544,18 @@ fn extract(
         });
     }
     choices.trim();
+    let worn = |asset: &LodModelAsset| {
+        let mut worn = scene.last.values().filter_map(|(_, worn)| worn.as_ref());
+        worn.any(|worn| worn.asset().is(asset))
+    };
+    models.replaced.retain(|(asset, _)| worn(asset));
     let lacks = |set: &MaterialSet| set.lacks(materials.as_ref()?);
     scene.lacks = scene.sets.iter().map(lacks).collect();
 }
 
 impl Models {
-    /// Starts one background load per asset. All assets share the `voxel_bytes` budget.
-    fn start(
-        &mut self,
-        id: Id,
-        asset: &LodModelAsset,
-        device: &RenderDevice,
-        queue: &RenderQueue,
-        voxel_bytes: u64,
-    ) {
+    /// Starts one background load per asset.
+    fn start(&mut self, id: Id, asset: &LodModelAsset, device: &RenderDevice, queue: &RenderQueue) {
         if self.states.contains_key(&id) {
             return;
         }
@@ -598,7 +563,7 @@ impl Models {
         let (device, queue) = (device.wgpu_device().clone(), (**queue).clone());
         let task = AsyncComputeTaskPool::get().spawn(async move {
             let gpu = (&device, &queue);
-            let loading = shared.loader.start(&source.0, gpu, voxel_bytes)?;
+            let loading = shared.loader.start(&source.0, gpu)?;
             shared.composite.warm(&device);
             Ok(loading)
         });
@@ -648,7 +613,8 @@ impl State {
     }
 }
 
-/// Advances model loads and far mesh builds, then collects GPU reports from earlier frames.
+/// Collects GPU reports from earlier frames, then advances model loads, far mesh builds and
+/// voxel loads. Loaded voxels only change here, so all cameras in a frame draw the same ones.
 fn load(
     scene: Res<Scene>,
     mut models: ResMut<Models>,
@@ -665,9 +631,23 @@ fn load(
         camera_voxels: stats.camera_voxels,
         shadow_voxels: stats.shadow_voxels,
         missed: stats.missed,
-        voxel_bytes: models.shared.loader.voxel_bytes(),
         ..default()
     };
+    let views = views.iter().map(|view| view_id(&view.retained_view_entity));
+    let views: HashSet<_> = views.collect();
+    models.too_large.retain(|view| views.contains(view));
+    for totals in models.renderer.collect(|view| views.contains(&view)) {
+        [next.camera_voxels, next.shadow_voxels] = totals.voxels;
+        let meshlets = totals.meshlets;
+        [next.camera_meshlets, next.shadow_meshlets] = meshlets.drawn;
+        next.hidden_meshlets = meshlets.hidden;
+        next.late_meshlets = meshlets.late;
+        next.missed += meshlets.missed;
+    }
+    if next.missed > stats.missed {
+        tracing::error!("LODlets lost {} meshlets", next.missed - stats.missed);
+    }
+
     let undressed = models.undressed(&scene);
     for (id, (_, state)) in &mut models.states {
         if let Err(error) = state.advance() {
@@ -677,10 +657,7 @@ fn load(
         match (state, undressed.get(id)) {
             (State::Failed, _) | (State::Ready(_), Some(true)) => next.failed += 1,
             (State::Starting(_) | State::Loading(_), _) | (_, Some(false)) => next.loading += 1,
-            (State::Ready(model), None) => {
-                next.ready += 1;
-                next.missing_parts += model.missing_parts();
-            }
+            (State::Ready(_), None) => next.ready += 1,
         }
     }
     let ready = |o: &&Placed| o.set.is_some_and(|set| models.ready(&scene, set).is_some());
@@ -727,20 +704,9 @@ fn load(
         next.far_bytes = totals.bytes;
     }
 
-    let views = views.iter().map(|view| view_id(&view.retained_view_entity));
-    let views: HashSet<_> = views.collect();
-    models.too_large.retain(|view| views.contains(view));
-    for totals in models.renderer.collect(|view| views.contains(&view)) {
-        [next.camera_voxels, next.shadow_voxels] = totals.voxels;
-        let meshlets = totals.meshlets;
-        [next.camera_meshlets, next.shadow_meshlets] = meshlets.drawn;
-        next.hidden_meshlets = meshlets.hidden;
-        next.late_meshlets = meshlets.late;
-        next.missed += meshlets.missed;
-    }
-    if next.missed > stats.missed {
-        tracing::error!("LODlets lost {} meshlets", next.missed - stats.missed);
-    }
+    let (loader, wants) = (&models.shared.loader, &mut models.renderer.wants);
+    next.streaming = loader.update(device.wgpu_device(), wants, &scene.settings.streaming);
+    next.voxel_bytes = loader.voxel_bytes();
     next.shadow_cache_bytes = models.renderer.shadow_bytes();
     next.hidden_bytes = models.renderer.hidden_bytes();
     next.list_bytes = models.renderer.list_bytes();

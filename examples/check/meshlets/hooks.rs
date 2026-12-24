@@ -259,7 +259,10 @@ fn stops_before_voxels(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             for _ in 0..3 {
                 check.app.update();
             }
-            let result = (check.read()?, check.stats());
+            // Reading waits for the GPU, and the next frame then takes its report.
+            let image = check.read()?;
+            check.app.update();
+            let result = (image, check.stats());
             check.app.world_mut().despawn(id);
             check.app.update();
             anyhow::Ok(result)

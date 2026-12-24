@@ -225,21 +225,17 @@ impl GpuVoxels {
         Ok((output, plan))
     }
 
-    /// Uploads baked voxels. Set `skip` to the number of finest levels to omit to save
-    /// GPU memory. Pass zero to keep every level.
+    /// Uploads baked voxels of every size. Returns an error if a buffer would be larger than
+    /// the device allows.
     ///
-    /// Returns an error if that leaves nothing, or if a buffer would be larger than the
-    /// device allows.
-    pub fn upload(baker: &GpuBaker, voxels: &Voxels, skip: usize) -> Result<Self> {
-        let count = voxels.levels().len();
-        ensure!(skip < count, "can't leave out {skip} of {count} levels");
+    /// To load voxels only when they are needed, use a
+    /// [`Streamer`](crate::streamer::Streamer) instead.
+    pub fn upload(baker: &GpuBaker, voxels: &Voxels) -> Result<Self> {
         let shared = &baker.0;
         let usage = U::STORAGE | U::COPY_SRC | U::COPY_DST;
-        let levels = voxels.levels().iter().enumerate().skip(skip);
-        let levels = levels.map(|(k, level)| {
-            // The finest retained level has no finer neighbour to compare against.
-            let finer = (k > skip).then(|| k - 1);
-            let errors = finer.and_then(|finer| voxels.cluster(finer));
+        let levels = voxels.levels().iter().enumerate().map(|(k, level)| {
+            // The finest level has no finer neighbour to compare against.
+            let errors = k.checked_sub(1).and_then(|finer| voxels.cluster(finer));
             let errors: &[u32] = errors.map_or(&[], |(_, e)| bytemuck::cast_slice(e));
             let words = level.words();
             let buffer = shared.empty("voxels", (words.len() + errors.len()) as u64 * 4, usage)?;
@@ -260,7 +256,7 @@ impl GpuVoxels {
         Ok(Self {
             fit: voxels.levels()[0].fit(),
             levels: levels.collect::<Result<_>>()?,
-            profile: Profile::new(voxels).without_finest(skip),
+            profile: Profile::new(voxels),
         })
     }
 

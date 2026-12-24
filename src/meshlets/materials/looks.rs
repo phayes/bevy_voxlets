@@ -245,7 +245,7 @@ fn prepare(
         models.looks[i] = materials.status(&world, models, set, scene.lacks[i].as_deref());
     }
 
-    // After a change of materials, keep the old ones until the new ones are ready.
+    // After a change of model or materials, keep the old ones until the new ones are ready.
     for object in &mut scene.objects {
         let Some(new) = object.set else {
             continue;
@@ -262,7 +262,7 @@ fn prepare(
                 }
             }
             Status::Waiting => {
-                let Some(old) = object.worn.as_ref().filter(|old| old.same_model(set)) else {
+                let Some(old) = &object.worn else {
                     continue;
                 };
                 let place = scene.sets.iter().position(|set| set == old);
@@ -331,14 +331,13 @@ impl Materials {
         device: &w::Device,
     ) {
         self.shared.retain(|_, own| {
-            let state = models.states.get(&own.id);
-            let current = state.is_some_and(|(asset, _)| Arc::ptr_eq(&asset.0, &own.asset.0));
-            if !current {
+            let used = models.ready_model(own).is_some();
+            if !used {
                 for picture in &own.pictures {
                     images.remove(picture.handle.id());
                 }
             }
-            current
+            used
         });
         for set in &scene.sets {
             let place = Arc::as_ptr(&set.own).addr();
@@ -708,11 +707,17 @@ fn adapt(
 impl Models {
     /// The model to draw with these materials, once it's loaded.
     pub(crate) fn model(&self, set: &MaterialSet) -> Option<&Arc<DrawModel>> {
-        match self.states.get(&set.own.id) {
-            Some((asset, State::Ready(model))) if Arc::ptr_eq(&asset.0, &set.own.asset.0) => {
-                Some(model)
-            }
-            _ => None,
+        self.ready_model(&set.own)
+    }
+
+    fn ready_model(&self, own: &Own) -> Option<&Arc<DrawModel>> {
+        if let Some((asset, State::Ready(model))) = self.states.get(&own.id)
+            && asset.is(&own.asset)
+        {
+            return Some(model);
         }
+        let mut replaced = self.replaced.iter();
+        let (_, model) = replaced.find(|(asset, _)| asset.is(&own.asset))?;
+        Some(model)
     }
 }

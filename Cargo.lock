@@ -4810,6 +4810,7 @@ dependencies = [
  "rayon",
  "serde",
  "thiserror 2.0.21",
+ "tracing",
  "twox-hash",
  "wesl",
  "wesl-core",

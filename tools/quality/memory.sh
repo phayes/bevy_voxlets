@@ -10,7 +10,7 @@ b="$root/bakes"
 bin="${CARGO_TARGET_DIR:-target}/release/examples"
 if [ -z "${SKIP_BUILD:-}" ]; then
     cargo build --release --locked --features gpu-bake,cut-study \
-        --example footprint --example tree --example grove --example ridge --example check
+        --example footprint --example tree --example grove --example old_ridge --example check
 fi
 power_check
 "$bin/check" > "$out/check.log"
@@ -41,7 +41,7 @@ for layout in original compact combined; do
     power_check
     if [ "$layout" = combined ]; then set -- --encoding compact --sparse-directory
     else set -- --encoding "$layout"; fi
-    "$bin/ridge" --root "$root" "$@" --no-hud --stream-report "$out/pressure-$layout.csv"
+    "$bin/old_ridge" --root "$root" "$@" --no-hud --stream-report "$out/pressure-$layout.csv"
 done
 run() {
     power_check

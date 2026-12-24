@@ -40,9 +40,11 @@ pub struct ModelLayout {
 }
 
 impl ModelLayout {
-    /// Assign every scene placement to exactly one part and give each part at least one
-    /// placement. Returns an error for missing or repeated placements, invalid materials,
-    /// surfaces or settings, or transforms that aren't finite, affine and invertible.
+    /// Assign every scene placement to exactly one part. Only parts that are always voxels can
+    /// have no placements, for example if the triangles that they were made from are unknown.
+    ///
+    /// Returns an error for missing or repeated placements, invalid materials, surfaces or
+    /// settings, or transforms that aren't finite, affine and invertible.
     pub fn new(scene: Scene, parts: Vec<Part>) -> Result<Self> {
         check(&scene, &parts)?;
         let mut lods = vec![];
@@ -83,7 +85,8 @@ impl ModelLayout {
     }
 
     /// Returns the lower and upper corners of the model-space box enclosing the part's
-    /// placements. Panics if `part` is outside [`Self::parts`].
+    /// placements. Without any, the lower corner is positive infinity and the upper one negative
+    /// infinity. Panics if `part` is outside [`Self::parts`].
     pub fn part_bounds(&self, part: usize) -> (Vec3, Vec3) {
         let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
         let placements = self.parts[part].placements.iter();
@@ -225,9 +228,10 @@ fn check(scene: &Scene, parts: &[Part]) -> Result<()> {
         );
     }
     ensure!(owned.iter().all(|&o| o), "a placement isn't in any part");
+    let complete = |p: &Part| !p.policy.uses.meshlets() || !p.placements.is_empty();
     ensure!(
-        parts.iter().all(|p| !p.placements.is_empty()),
-        "a part has no placements"
+        parts.iter().all(complete),
+        "a part with meshlets has no placements"
     );
     for (i, part) in parts.iter().enumerate() {
         part.policy.validate(&format!("part {i}"))?;

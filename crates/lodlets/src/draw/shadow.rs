@@ -38,6 +38,8 @@ pub struct Values {
     pub fade_out: f32,
     /// The version of the materials, or zero for the built-in shader.
     pub look: u64,
+    /// The version of the voxels, which changes when some are loaded or dropped.
+    pub voxels: u64,
     /// Set this if the object's triangles move. Their shadows are then never stored, only
     /// those of its voxels.
     pub moves: bool,
@@ -214,7 +216,7 @@ impl Scene {
             let view_from_object = view.view_from_world * world.as_dmat4();
             let spheres = [
                 (model.meshes.center, model.meshes.radius),
-                (model.voxels.center, model.voxels.radius),
+                (model.coarse.center, model.coarse.radius),
             ];
             let mut seen = false;
             for &(center, radius) in &spheres[usize::from(moves)..] {

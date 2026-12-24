@@ -1,9 +1,12 @@
 # Streaming mips from disk
 
-**Experimental and opt-in.** The `.voxstream` version, chunk policy and
-defaults may still change. For now, package files with the hybrid policy and
-whole mips ([timings](#timings)). The `.voxlets` format, its loader and its
-defaults are unchanged.
+**This describes the original `Voxlet` component,** which
+[will be removed](old-path.md). Models load their voxels piece by piece from
+`.lodlets` files without any setup. See
+[Limit the memory for voxels](models.md#limit-the-memory-for-voxels).
+
+The `.voxstream` version, chunk policy and defaults may still change. For now,
+package files with the hybrid policy and whole mips ([timings](#timings)).
 
 A streamed asset reads its directory and coarsest mip, then draws, casts
 shadows and can feed a far mesh. Finer mips are range-read on demand,
@@ -221,7 +224,7 @@ cargo run --locked --features zstd --example streaming -- \
   bakes/stream/files/forest-linden-compact-hybrid-whole.voxstream \
   --encoding compact --check --trials 3 --reference bakes/forest/linden.voxlets
 # Ridge camera cuts and budget changes. Needs the Ridge assets under --root.
-cargo run --locked --features zstd,gpu-bake --example ridge -- \
+cargo run --locked --features zstd,gpu-bake --example old_ridge -- \
   --streamed --encoding compact --stream-report bakes/stream/ridge.csv
 # Far meshes baked from resident fallbacks, with finer reads paused.
 cargo run --locked --manifest-path tools/proxies/ridge/Cargo.toml \
@@ -231,13 +234,13 @@ cargo run --locked --manifest-path tools/proxies/ridge/Cargo.toml \
 ```
 
 `--policy raw|raw-fallback|hybrid|zstd` and `--chunk-kib` select the same
-variants in `stream`, `ridge`, `wooded_ridge` and the far mesh tool.
+variants in `stream`, `old_ridge`, `wooded_ridge` and the far mesh tool.
 `streaming --check` needs `--reference` or at least two trials.
 
 ## Measure
 
 Benchmark timers run only on request, with `stream --repeat 21`,
-`streaming --label warm|cold`, `ridge --stream-report … --stream-timing` or
+`streaming --label warm|cold`, `old_ridge --stream-report … --stream-timing` or
 `--time-far` in the far mesh tool. Use release builds.
 
 - `first_draw_ms` ends with the first finished frame in which the camera drew

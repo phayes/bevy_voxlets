@@ -177,7 +177,7 @@ optional disk comparison.
 
 ```sh
 sh tools/quality/memory.sh bakes/memory
-cargo run --release --locked --features gpu-bake --example ridge -- --encoding compact
+cargo run --release --locked --features gpu-bake --example old_ridge -- --encoding compact
 ```
 
 `audit.csv` contains per-mip plans. `frames/cpu.csv` reports retained

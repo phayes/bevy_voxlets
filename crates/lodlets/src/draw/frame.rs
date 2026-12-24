@@ -10,8 +10,9 @@ use super::{
     plan::{Batch, Fades, Movement, Object as MeshObject, Plan},
     report::{Report, Totals},
     shadow::{self, Layer, Shadows},
-    view::FrameView,
-    voxels::{self, Eye},
+    streamer::Wants,
+    view::{FrameView, Lens},
+    voxels::{self, Eye, Want},
 };
 use crate::ViewQuality;
 use anyhow::Result;
@@ -104,6 +105,8 @@ struct Uploads {
 pub struct Renderer {
     /// Far meshes. Update them once per frame before drawing.
     pub groups: Groups,
+    /// The voxels that cameras want, for [`Loader::update`](super::Loader::update).
+    pub wants: Wants,
     lists: Lists,
     uploads: HashMap<ViewId, Uploads>,
     reports: Vec<Report>,
@@ -123,18 +126,22 @@ pub struct Frame {
     seen: (DMat4, Mat4),
     /// Whether any meshlets are drawn for the camera.
     has_meshlets: bool,
+    /// Voxels that the camera will want soon, until the frame is recorded.
+    soon: Vec<Want>,
     counts: Counts,
 }
 
 impl Renderer {
     /// Returns what the GPU reported about earlier frames, usually a few frames late. Call this
-    /// once per frame.
+    /// once per frame. It also updates [`Self::wants`].
     ///
-    /// Frees the buffers of cameras for which `exists` is false, and the stored shadows of
-    /// cameras that drew no models since the last call.
+    /// Frees the buffers of cameras for which `exists` is false. Cameras that drew no models
+    /// since the last call lose their stored shadows. After 30 such calls, they want no voxels
+    /// either.
     pub fn collect(&mut self, exists: impl Fn(ViewId) -> bool) -> Vec<Totals> {
         let mut totals = vec![];
-        self.reports.retain_mut(|report| match report.take() {
+        let wants = &mut self.wants;
+        self.reports.retain_mut(|report| match report.take(wants) {
             Ok(None) => true,
             Ok(Some(own)) => {
                 totals.push(own);
@@ -144,6 +151,9 @@ impl Renderer {
             Err(_) => false,
         });
         self.uploads.retain(|&view, _| exists(view));
+        // A report can arrive after its camera has stopped drawing.
+        let uploads = &self.uploads;
+        wants.retain(|view| uploads.get(&view).is_some_and(|own| own.drawn));
         for uploads in self.uploads.values_mut() {
             // Only cameras that draw models keep anything from the last frame.
             if !std::mem::take(&mut uploads.drawn) {
@@ -205,6 +215,8 @@ impl Renderer {
             versions.push(look.version);
         }
         let key = |object: &Object| -> Key { (object.id, models[object.look].id) };
+        // Use the same voxels for the whole frame.
+        let fields: Vec<_> = models.iter().map(|model| model.voxels.current()).collect();
 
         let phase = views[0].pattern.phase();
         let (mut all, mut eyes, mut ids, mut viewports) = (vec![], vec![], vec![], vec![]);
@@ -233,12 +245,21 @@ impl Renderer {
         // Assign pixels first so parts drawn entirely as voxels can skip meshlet selection.
         let placed = objects.iter().map(|object| handoff::Object {
             handoff: &models[object.look].handoff,
-            voxels: &models[object.look].voxels,
+            voxels: &models[object.look].coarse,
             world: object.world,
             mode: object.mode,
         });
         let placed: Vec<_> = placed.collect();
         let mut shares = handoff::shares(&placed, &eyes[0]);
+
+        // Ask for voxels a little early for objects in view that will soon turn into them.
+        let lens = Lens::new(&all[0]);
+        let near = objects.iter().zip(&placed).filter(|(_, own)| {
+            let view_from_object = all[0].view_from_world * own.world.as_dmat4();
+            lens.sees_inside(view_from_object, own.voxels.center, own.voxels.radius)
+        });
+        let soon = near.flat_map(|(object, own)| own.soon(&eyes[0], voxel_size(object)));
+        let soon = soon.collect();
 
         // Objects that had no strength in the last frame start with this one.
         let last_strengths = std::mem::take(&mut uploads.strengths);
@@ -270,7 +291,7 @@ impl Renderer {
 
         let placed = objects.iter().map(|object| voxels::Object {
             model: object.look,
-            voxels: &models[object.look].voxels,
+            voxels: &fields[object.look],
             world: object.world,
             previous: object.previous,
             seed: object.seed,
@@ -287,7 +308,7 @@ impl Renderer {
             &mut uploads.voxels,
             (&all, &eyes, &ids),
             (&placed.collect::<Vec<_>>(), shares, &choice.tags),
-            models.iter().map(|model| model.voxels.clone()).collect(),
+            fields.clone(),
             targets,
         )?;
         let far_model = models.len();
@@ -350,6 +371,7 @@ impl Renderer {
                     voxel_size: voxel_size(object),
                     fade_out: quality.fade_out,
                     look: versions[object.look],
+                    voxels: fields[object.look].version(),
                     moves: own.movement.moves(),
                 },
                 shares: own.shares,
@@ -421,6 +443,7 @@ impl Renderer {
             views: own_views,
             depth,
             seen,
+            soon,
             counts,
         })
     }
@@ -515,7 +538,9 @@ impl Renderer {
 
         uploads.shadows.stored();
         uploads.drawn = true;
-        let report = Report::record(device, encoder, meshlets.as_ref(), voxels);
+        let own = (frame.camera, std::mem::take(&mut frame.soon));
+        let (voxels, meshlets) = (&frame.voxels, frame.meshlets.as_ref());
+        let report = Report::record(device, encoder, own, meshlets, voxels);
         self.reports.extend(report);
     }
 }

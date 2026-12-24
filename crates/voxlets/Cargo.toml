@@ -9,11 +9,11 @@ description = "Bakes meshes into voxels and draws them with any wgpu renderer"
 [features]
 default = ["gpu"]
 # Bake voxels on the CPU.
-bake = ["dep:anyhow", "dep:bytemuck", "dep:rayon", "dep:twox-hash"]
+bake = ["dep:anyhow", "dep:rayon"]
 # Bake and draw voxels on the GPU.
-gpu = ["bake", "dep:wgpu", "lodlets_core/gpu"]
+gpu = ["bake", "dep:pollster", "dep:tracing", "dep:wgpu", "lodlets_core/gpu"]
 serde = ["dep:serde", "glam/serde"]
-# Independent Zstandard frames for the experimental stream container.
+# Compress files, and read compressed ones.
 zstd = ["dep:zstd"]
 aggregate-study = ["bake"]
 cut-study = []
@@ -27,10 +27,12 @@ half.workspace = true
 thiserror = "2"
 wesl-core = "0.1.0"
 anyhow = { workspace = true, optional = true }
-bytemuck = { workspace = true, features = ["extern_crate_alloc"], optional = true }
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
+pollster = { workspace = true, optional = true }
 rayon = { version = "1", optional = true }
 serde = { version = "1", optional = true, features = ["derive"] }
-twox-hash = { workspace = true, optional = true }
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+twox-hash.workspace = true
 wgpu = { workspace = true, optional = true }
 zstd = { version = "0.13", optional = true, default-features = false }
 

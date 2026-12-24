@@ -1,24 +1,24 @@
 //! Read and write combined models as `.lodlets` files.
 use super::*;
-use crate::{Image, ModelLayout, Part};
+use crate::{Image, ModelConfig, ModelLayout, Part, Use};
 use image::ImageDecoder;
 use meshlets::validate;
 use pecania::workgroup::{EncodedMeshlet, MeshletHierarchy};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
     io::{Cursor, Write},
     sync::atomic::{AtomicU64, Ordering},
 };
-use twox_hash::XxHash3_128;
-use voxlets::bake::{Grid, Level, MAX_LEVELS, Profile, Voxels};
+use voxlets::{
+    MAX_LEVELS, StoredLevel, StoredVoxels,
+    container::{self, Content, Section, Table},
+    ranges::RangeSource,
+};
 
 /// File signature ending in the format version.
 const MAGIC: &[u8; 8] = b"LODLETS1";
-/// Header size in bytes, including the signature, fingerprint and section count.
-const FRONT: usize = 8 + 16 + 4;
-/// Bytes per table entry for the section kind, index, length and checksum.
-const ENTRY: usize = 4 + 4 + 8 + 16;
 /// Maximum width or height in pixels, checked before decoding.
 const LARGEST_IMAGE: u32 = 16384;
 /// Maximum total bytes of decoded RGBA pixels per model.
@@ -51,7 +51,9 @@ enum Kind {
     Nodes,
     EncodedTable,
     EncodedStream,
-    /// One voxel level of one part.
+    /// Everything about one part's voxels except their contents.
+    VoxelDescription,
+    /// One voxel level of one part. See [`level_index`].
     Voxels,
     Image,
 }
@@ -113,45 +115,27 @@ impl FileLod {
     }
 }
 
-/// Everything needed to prepare a model before reading any of its geometry.
+/// The scene and its parts, which determine what else the file must contain.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Description {
     scene: Scene,
     parts: Vec<Part>,
-    /// For each part, its voxel levels, or `None` if it has no voxels.
-    voxels: Vec<Option<VoxelDescription>>,
-}
-
-/// Describes a part's voxel levels without their contents.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VoxelDescription {
-    /// Finest first.
-    grids: Vec<Grid>,
-    profile: Profile,
-}
-
-impl VoxelDescription {
-    fn new(voxels: &Voxels) -> Self {
-        Self {
-            grids: voxels.levels().iter().map(Level::grid).collect(),
-            profile: Profile::new(voxels),
-        }
-    }
 }
 
 /// A combined model in CPU memory, ready to save as a `.lodlets` file.
 ///
-/// Read a bake from the GPU with [`ModelBaker::read`] or load file contents with
-/// [`ModelFile::from_bytes`]. Use [`ModelBaker::upload`] to draw the model.
+/// Read a bake from the GPU with [`ModelBaker::read`], or a file with
+/// [`ModelFile::from_bytes`]. To draw the model, pass it to a [`Loader`](crate::draw::Loader).
+///
+/// [`ModelFile::open`] leaves the finer voxels in the file until they are needed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelFile {
     fingerprint: [u8; 16],
     layout: ModelLayout,
     vertices: BTreeMap<usize, Vec<Vertex>>,
     lods: Vec<FileLod>,
-    voxels: Vec<Option<Voxels>>,
+    voxels: Vec<Option<StoredVoxels>>,
     images: Vec<Option<Image>>,
 }
 
@@ -163,7 +147,7 @@ impl ModelFile {
         layout: ModelLayout,
         vertices: BTreeMap<usize, Vec<Vertex>>,
         lods: Vec<FileLod>,
-        voxels: Vec<Option<Voxels>>,
+        voxels: Vec<Option<StoredVoxels>>,
         images: Vec<Option<Image>>,
     ) -> Result<Self> {
         ensure!(
@@ -188,30 +172,61 @@ impl ModelFile {
             );
         }
         for (part, voxels) in layout.parts.iter().zip(&voxels) {
+            let policy = &part.policy;
             ensure!(
-                voxels.is_some() == part.policy.uses.voxlets(),
+                voxels.is_some() == policy.uses.voxlets(),
                 "a part's voxels don't match its settings"
             );
+            let Some(voxels) = voxels else { continue };
             ensure!(
-                voxels.iter().all(|v| v.source_hash() == fingerprint
-                    && v.levels().iter().all(|l| l.fit() == part.policy.fit)),
+                voxels.source_hash() == fingerprint,
                 "a part's voxels belong to another bake"
+            );
+            let suits = |level: &StoredLevel| {
+                level.entry.fit == policy.fit && (policy.compact || !level.packed())
+            };
+            ensure!(
+                voxels.levels().iter().all(suits),
+                "a part's voxels don't match its settings"
             );
         }
         for (image, used) in images.iter().zip(layout.used_textures()) {
             ensure!(image.is_some() == used, "an image is missing or unused");
         }
         check_images(images.iter().flatten().map(|i| [i.width, i.height]))?;
-        // Models always draw whole levels, so files don't store errors for parts of them.
-        let voxels = voxels.into_iter().map(|v| v.map(Voxels::into_exact));
         Ok(Self {
             fingerprint,
             layout,
             vertices,
             lods,
-            voxels: voxels.collect(),
+            voxels,
             images,
         })
+    }
+
+    /// Makes a model with a single part that is always drawn as these voxels, such as those
+    /// from a `.voxlets` file. The part has no placements, because the original triangles are
+    /// unknown.
+    pub fn from_voxels(voxels: StoredVoxels) -> Result<Self> {
+        let levels = voxels.levels();
+        let mut policy = ModelConfig::default().policy(None);
+        policy.uses = Use::Voxlets;
+        policy.fit = levels[0].entry.fit;
+        policy.compact = levels.iter().any(StoredLevel::packed);
+        let part = Part {
+            tag: None,
+            policy,
+            placements: vec![],
+        };
+        let layout = ModelLayout::new(Scene::default(), vec![part])?;
+        Self::new(
+            voxels.source_hash(),
+            layout,
+            BTreeMap::new(),
+            vec![],
+            vec![Some(voxels)],
+            vec![],
+        )
     }
 
     /// Compare this with a fresh fingerprint of the source and settings to detect changes.
@@ -225,7 +240,7 @@ impl ModelFile {
     }
 
     /// One entry per [`ModelLayout::parts`] item, with `None` for triangle-only parts.
-    pub fn voxels(&self) -> &[Option<Voxels>] {
+    pub fn voxels(&self) -> &[Option<StoredVoxels>] {
         &self.voxels
     }
 
@@ -243,16 +258,15 @@ impl ModelFile {
         &self.lods
     }
 
-    /// Required section kinds and indices in file order. Pass the number of voxel levels
-    /// in each part.
-    ///
-    /// Voxel levels come last, coarsest first, so that a reader can show a whole model
-    /// before it has read the largest levels.
-    fn sections(layout: &ModelLayout, levels: &[usize]) -> Vec<(Kind, u32)> {
+    /// Section kinds and indices in file order, up to the voxels themselves.
+    fn sections(layout: &ModelLayout) -> Vec<(Kind, u32)> {
         let mut surfaces: Vec<_> = layout.lods.iter().map(|l| l.surface as u32).collect();
         surfaces.sort_unstable();
         surfaces.dedup();
         let mut sections = vec![(Kind::Description, 0)];
+        let parts = (0..).zip(&layout.parts);
+        let parts = parts.filter(|(_, part)| part.policy.uses.voxlets());
+        sections.extend(parts.map(|(p, _)| (Kind::VoxelDescription, p)));
         sections.extend(surfaces.into_iter().map(|s| (Kind::Vertices, s)));
         for i in 0..layout.lods.len() as u32 {
             use Kind::*;
@@ -261,72 +275,73 @@ impl ModelFile {
         }
         let used = (0..).zip(layout.used_textures());
         sections.extend(used.filter(|u| u.1).map(|(i, _)| (Kind::Image, i)));
-        let levels = 0..level_order(levels).len() as u32;
-        sections.extend(levels.map(|i| (Kind::Voxels, i)));
         sections
     }
 
-    fn level_counts(&self) -> Vec<usize> {
-        let count = |v: &Option<Voxels>| v.as_ref().map_or(0, |v| v.levels().len());
-        self.voxels.iter().map(count).collect()
-    }
-
-    /// Encodes a complete `.lodlets` file in memory. Returns an error if a section
-    /// can't be encoded.
+    /// Encodes a complete `.lodlets` file in memory. Returns the same errors as
+    /// [`Self::write`].
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        let levels = self.level_counts();
-        let sections = Self::sections(&self.layout, &levels);
-        let levels = level_order(&levels);
-        let contents = sections
-            .iter()
-            .map(|&(kind, i)| self.section(kind, i as usize, &levels))
-            .collect::<Result<Vec<_>>>()?;
-
-        let size: usize = contents.iter().map(Vec::len).sum();
-        let front = FRONT + ENTRY * sections.len() + 16;
-        let mut bytes = Vec::with_capacity(front + size);
-        bytes.extend(MAGIC);
-        bytes.extend(self.fingerprint);
-        bytes.extend((sections.len() as u32).to_le_bytes());
-        for ((kind, i), content) in sections.into_iter().zip(&contents) {
-            bytes.extend((kind as u32).to_le_bytes());
-            bytes.extend(i.to_le_bytes());
-            bytes.extend((content.len() as u64).to_le_bytes());
-            bytes.extend(checksum(content));
-        }
-        bytes.extend(checksum(&bytes));
-        for content in contents {
-            bytes.extend(content);
-        }
+        let mut bytes = vec![];
+        self.write(&mut bytes)?;
         Ok(bytes)
     }
 
-    fn section(&self, kind: Kind, i: usize, levels: &[[usize; 2]]) -> Result<Vec<u8>> {
-        let rows = |bytes: &[u8]| bytes.to_vec();
+    /// Writes a complete `.lodlets` file. Returns an error if an image can't be encoded, or if
+    /// some voxels are still in another file, as after [`Self::open`].
+    pub fn write(&self, out: impl Write) -> Result<()> {
+        let fixed = Self::sections(&self.layout).into_iter();
+        let fixed = fixed.map(|(kind, index)| {
+            Ok(Content {
+                kind: kind as u32,
+                index,
+                bytes: self.section(kind, index as usize)?,
+            })
+        });
+        let mut contents = fixed.collect::<Result<Vec<_>>>()?;
+
+        // One read must be enough to show the whole model, so its coarsest voxels come first.
+        let counts = level_counts(&self.voxels);
+        let head = contents.len()
+            + counts
+                .iter()
+                .map(|[count, first]| count - first)
+                .sum::<usize>();
+        for [part, level] in level_order(&counts) {
+            let voxels = self.voxels[part].as_ref().context("a part has no voxels")?;
+            let words = voxels.levels()[level].words();
+            let words = words.context("some of the voxels haven't been loaded")?;
+            contents.push(Content {
+                kind: Kind::Voxels as u32,
+                index: level_index(part, level).context("the model has too many parts")?,
+                bytes: Cow::Borrowed(bytemuck::cast_slice(words)),
+            });
+        }
+        container::write((MAGIC, self.fingerprint), contents, head, out)?;
+        Ok(())
+    }
+
+    fn section(&self, kind: Kind, i: usize) -> Result<Cow<'_, [u8]>> {
+        fn rows<T: Pod>(rows: &[T]) -> Cow<'_, [u8]> {
+            bytemuck::cast_slice(rows).into()
+        }
         Ok(match kind {
-            Kind::Description => {
-                let voxels = self.voxels.iter();
-                serde_json::to_vec(&Description {
-                    scene: self.layout.scene.clone(),
-                    parts: self.layout.parts.clone(),
-                    voxels: voxels
-                        .map(|v| v.as_ref().map(VoxelDescription::new))
-                        .collect(),
-                })?
+            Kind::Description => serde_json::to_vec(&Description {
+                scene: self.layout.scene.clone(),
+                parts: self.layout.parts.clone(),
+            })?
+            .into(),
+            Kind::VoxelDescription => {
+                let voxels = self.voxels[i].as_ref().context("a part has no voxels")?;
+                voxels.describe().into()
             }
-            Kind::Vertices => rows(bytemuck::cast_slice(&self.vertices[&i])),
-            Kind::Meshlets => rows(bytemuck::cast_slice(&self.lods[i].hierarchy.meshlets)),
-            Kind::Bounds => rows(bytemuck::cast_slice(&self.lods[i].hierarchy.bounds)),
-            Kind::Groups => rows(bytemuck::cast_slice(&self.lods[i].hierarchy.groups)),
-            Kind::Nodes => rows(bytemuck::cast_slice(&self.lods[i].hierarchy.nodes)),
-            Kind::EncodedTable => rows(bytemuck::cast_slice(&self.lods[i].table)),
-            Kind::EncodedStream => rows(bytemuck::cast_slice(&self.lods[i].stream)),
-            Kind::Voxels => {
-                let [part, level] = levels[i];
-                let voxels = self.voxels[part].as_ref();
-                let voxels = voxels.context("a part has no voxels")?;
-                rows(bytemuck::cast_slice(voxels.levels()[level].words()))
-            }
+            Kind::Vertices => rows(&self.vertices[&i]),
+            Kind::Meshlets => rows(&self.lods[i].hierarchy.meshlets),
+            Kind::Bounds => rows(&self.lods[i].hierarchy.bounds),
+            Kind::Groups => rows(&self.lods[i].hierarchy.groups),
+            Kind::Nodes => rows(&self.lods[i].hierarchy.nodes),
+            Kind::EncodedTable => rows(&self.lods[i].table),
+            Kind::EncodedStream => rows(&self.lods[i].stream),
+            Kind::Voxels => unreachable!("written separately"),
             Kind::Image => {
                 let image = self.images[i].as_ref().context("an image is missing")?;
                 let mut bytes = Cursor::new(vec![]);
@@ -338,7 +353,7 @@ impl ModelFile {
                     image::ExtendedColorType::Rgba8,
                     image::ImageFormat::Png,
                 )?;
-                bytes.into_inner()
+                bytes.into_inner().into()
             }
         })
     }
@@ -348,39 +363,46 @@ impl ModelFile {
     /// Rejects unsupported versions, checksum failures, missing or unexpected sections
     /// and trailing bytes. Unpacking the meshlets can reveal additional errors.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (fingerprint, sections) = split(bytes)?;
-        let mut sections = sections.into_iter();
-        let mut next = |kind: Kind, i: u32| -> Result<&[u8]> {
-            let next = sections.next();
-            let found = next.filter(|s| (s.kind, s.index) == (kind as u32, i));
+        let table = Table::decode(MAGIC, bytes)?;
+        ensure!(
+            table.file_len() == bytes.len() as u64,
+            "the file has the wrong length"
+        );
+        Self::assemble(&table, bytes, None)
+    }
+
+    /// Opens a `.lodlets` file and reads everything except its finer voxels. A
+    /// [`Loader`](crate::draw::Loader) reads those from `source` when a camera gets close enough.
+    ///
+    /// Returns the same errors as [`Self::from_bytes`], but notices damaged voxels only when it
+    /// loads them.
+    pub async fn open(source: Arc<dyn RangeSource>) -> Result<Self> {
+        let (table, head) = container::open(MAGIC, &*source).await?;
+        Self::assemble(&table, &head, Some(&source))
+    }
+
+    /// Pass the start of the file, or all of it. Without a `source`, it has to be complete.
+    fn assemble(
+        table: &Table,
+        bytes: &[u8],
+        source: Option<&Arc<dyn RangeSource>>,
+    ) -> Result<Self> {
+        let mut sections = table.sections.iter();
+        let mut next = |kind: Kind, i: u32| -> Result<Cow<[u8]>> {
+            let found = sections
+                .next()
+                .filter(|s| (s.kind, s.index) == (kind as u32, i));
             let found = found.with_context(|| format!("section {kind:?} {i} is missing"))?;
-            Ok(found.bytes)
+            let stored = found.within(bytes).context("the file is too short")?;
+            Ok(found.decode(stored)?)
         };
 
         // Read the description first to determine the exact order of the remaining sections.
         let description = next(Kind::Description, 0)?;
-        let Description {
-            scene,
-            parts,
-            voxels: described,
-        } = serde_json::from_slice(description)?;
+        let Description { scene, parts } = serde_json::from_slice(&description)?;
         let layout = ModelLayout::new(scene, parts)?;
-        ensure!(
-            described.len() == layout.parts.len(),
-            "voxels are described for the wrong number of parts"
-        );
-        let counts = described.iter();
-        let counts = counts.map(|d| d.as_ref().map_or(0, |d| d.grids.len()));
-        let counts: Vec<_> = counts.collect();
-        ensure!(
-            counts.iter().all(|&n| n <= MAX_LEVELS),
-            "a part has more than {MAX_LEVELS} voxel levels"
-        );
-        let order = level_order(&counts);
-        let mut levels: Vec<Vec<Level>> = vec![vec![]; counts.len()];
-
         let mut file = Self {
-            fingerprint,
+            fingerprint: table.fingerprint,
             vertices: BTreeMap::new(),
             lods: vec![],
             voxels: vec![None; layout.parts.len()],
@@ -388,8 +410,8 @@ impl ModelFile {
             layout,
         };
         let mut memory = MOST_PIXELS;
-        let expected = Self::sections(&file.layout, &counts);
-        for (kind, i) in expected.into_iter().skip(1) {
+        let mut described = vec![];
+        for (kind, i) in Self::sections(&file.layout).into_iter().skip(1) {
             let bytes = next(kind, i)?;
             let at = i as usize;
             if kind == Kind::Meshlets {
@@ -400,41 +422,40 @@ impl ModelFile {
                 });
             }
             match kind {
-                Kind::Description => unreachable!("skipped above"),
-                Kind::Vertices => drop(file.vertices.insert(at, rows(bytes)?)),
-                Kind::Meshlets => file.lods[at].hierarchy.meshlets = rows(bytes)?,
-                Kind::Bounds => file.lods[at].hierarchy.bounds = rows(bytes)?,
-                Kind::Groups => file.lods[at].hierarchy.groups = rows(bytes)?,
-                Kind::Nodes => file.lods[at].hierarchy.nodes = rows(bytes)?,
-                Kind::EncodedTable => file.lods[at].table = rows(bytes)?,
-                Kind::EncodedStream => file.lods[at].stream = rows(bytes)?,
-                Kind::Voxels => {
-                    let [part, level] = order[at];
-                    let grids = described[part].as_ref().map(|d| &d.grids[level]);
-                    let grid = *grids.context("a voxel level isn't described")?;
-                    let fit = file.layout.parts[part].policy.fit;
-                    levels[part].push(Level::from_words(grid, fit, rows(bytes)?)?);
-                }
+                Kind::Description | Kind::Voxels => unreachable!("read separately"),
+                Kind::VoxelDescription => described.push((at, bytes)),
+                Kind::Vertices => drop(file.vertices.insert(at, rows(&bytes)?)),
+                Kind::Meshlets => file.lods[at].hierarchy.meshlets = rows(&bytes)?,
+                Kind::Bounds => file.lods[at].hierarchy.bounds = rows(&bytes)?,
+                Kind::Groups => file.lods[at].hierarchy.groups = rows(&bytes)?,
+                Kind::Nodes => file.lods[at].hierarchy.nodes = rows(&bytes)?,
+                Kind::EncodedTable => file.lods[at].table = rows(&bytes)?,
+                Kind::EncodedStream => file.lods[at].stream = rows(&bytes)?,
                 Kind::Image => {
                     let srgb = file.layout.is_color(at);
-                    file.images[at] = Some(picture(bytes, srgb, &mut memory)?);
+                    file.images[at] = Some(picture(&bytes, srgb, &mut memory)?);
                 }
             }
         }
-        ensure!(sections.next().is_none(), "the file has extra sections");
-        for ((voxels, mut levels), described) in file.voxels.iter_mut().zip(levels).zip(described) {
-            let Some(described) = described else {
-                continue;
-            };
-            // The file stores the coarsest level first.
-            levels.reverse();
-            let own = Voxels::exact(fingerprint, levels)?;
-            ensure!(
-                Profile::new(&own) == described.profile,
-                "a part's voxels don't match their description"
-            );
-            *voxels = Some(own);
+
+        // The rest are voxels. Find those of each part, then check that they are in order.
+        let rest: Vec<&Section> = sections.collect();
+        let own = rest.iter().filter(|s| s.kind == Kind::Voxels as u32);
+        let own: HashMap<_, _> = own.map(|s| (s.index, **s)).collect();
+        for (part, description) in described {
+            let voxels =
+                StoredVoxels::from_description(table.fingerprint, &description, source, |level| {
+                    let section = *own.get(&level_index(part, level)?)?;
+                    Some((section, section.within(bytes)))
+                });
+            file.voxels[part] = Some(voxels?);
         }
+        let order = level_order(&level_counts(&file.voxels)).into_iter();
+        let order = order.map(|[part, level]| (Kind::Voxels as u32, level_index(part, level)));
+        ensure!(
+            rest.iter().map(|s| (s.kind, Some(s.index))).eq(order),
+            "the file has extra sections, or its voxels are in the wrong order"
+        );
         Self::new(
             file.fingerprint,
             file.layout,
@@ -446,7 +467,8 @@ impl ModelFile {
     }
 
     /// Writes a `.lodlets` file in an existing directory. Replaces the destination
-    /// only after writing the whole model. Returns encoding and file system errors.
+    /// only after writing the whole model. Returns the same errors as [`Self::write`], and those
+    /// of the file system.
     pub fn save(&self, path: &std::path::Path) -> Result<()> {
         // Distinguish concurrent saves by process ID and a counter within each process.
         static SAVES: AtomicU64 = AtomicU64::new(0);
@@ -466,65 +488,32 @@ impl ModelFile {
     }
 }
 
-/// Lists the part and level of each voxel section in file order. Pass the number of levels
-/// in each part. Levels count from the finest, but the coarsest of every part comes first.
-fn level_order(counts: &[usize]) -> Vec<[usize; 2]> {
-    let most = counts.iter().copied().max().unwrap_or(0);
-    let steps = (1..=most).flat_map(|step| counts.iter().enumerate().map(move |c| (step, c)));
-    steps
-        .filter(|(step, (_, count))| step <= count)
-        .map(|(step, (part, count))| [part, count - step])
-        .collect()
+/// The number of a voxel section. Returns `None` for part numbers that are too large.
+fn level_index(part: usize, level: usize) -> Option<u32> {
+    let part = part.checked_mul(MAX_LEVELS)?;
+    u32::try_from(part.checked_add(level)?).ok()
 }
 
-fn checksum(bytes: &[u8]) -> [u8; 16] {
-    XxHash3_128::oneshot(bytes).to_le_bytes()
+/// How many voxel levels each part has, and which is the coarsest one with any voxels.
+fn level_counts(voxels: &[Option<StoredVoxels>]) -> Vec<[usize; 2]> {
+    let counts = |v: &StoredVoxels| [v.levels().len(), v.coarsest()];
+    let voxels = voxels.iter();
+    voxels.map(|v| v.as_ref().map_or([0; 2], counts)).collect()
 }
 
-struct Section<'a> {
-    kind: u32,
-    index: u32,
-    bytes: &'a [u8],
-}
-
-/// Verifies the header and section checksums before returning the fingerprint and sections.
-fn split(bytes: &[u8]) -> Result<([u8; 16], Vec<Section<'_>>)> {
-    ensure!(
-        bytes.starts_with(MAGIC),
-        "this isn't a .lodlets file, or its version isn't supported"
-    );
-    let short = "the file is too short";
-    let count = bytes.get(FRONT - 4..FRONT).context(short)?;
-    let count = u32::from_le_bytes(count.try_into()?) as usize;
-    let end = count.checked_mul(ENTRY).and_then(|n| n.checked_add(FRONT));
-    let end = end.context(short)?;
-    let stored = bytes.get(end..).and_then(|b| b.get(..16)).context(short)?;
-    ensure!(
-        checksum(&bytes[..end]) == *stored,
-        "the start of the file is damaged"
-    );
-
-    let mut rest = &bytes[end + 16..];
-    let mut sections = Vec::with_capacity(count);
-    for entry in bytes[FRONT..end].as_chunks::<ENTRY>().0 {
-        let word = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap());
-        let length = u64::from_le_bytes(entry[8..16].try_into()?);
-        let length = usize::try_from(length)?;
-        let (content, tail) = rest.split_at_checked(length).context(short)?;
-        let [kind, index] = [word(0), word(4)];
-        ensure!(
-            checksum(content) == entry[16..],
-            "section {kind} {index} is damaged"
-        );
-        sections.push(Section {
-            kind,
-            index,
-            bytes: content,
-        });
-        rest = tail;
-    }
-    ensure!(rest.is_empty(), "the file has extra data at the end");
-    Ok((bytes[8..24].try_into()?, sections))
+/// Lists the part and level of each voxel section in file order. Pass the result of
+/// [`level_counts`]. Levels count from the finest.
+///
+/// First comes what every part needs to be drawn at all. Then the parts take turns, from coarse
+/// to fine.
+fn level_order(counts: &[[usize; 2]]) -> Vec<[usize; 2]> {
+    let parts = || counts.iter().enumerate();
+    let head = parts()
+        .flat_map(|(part, &[count, first])| (first..count).rev().map(move |level| [part, level]));
+    let most = counts.iter().map(|[_, first]| *first).max().unwrap_or(0);
+    let steps = (1..=most).flat_map(|step| parts().map(move |(part, own)| (part, own[1], step)));
+    let rest = steps.filter_map(|(part, first, step)| Some([part, first.checked_sub(step)?]));
+    head.chain(rest).collect()
 }
 
 /// Copies complete rows into a typed vector. Rejects a partial final row.
@@ -572,10 +561,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_part_gets_its_coarsest_level_first() {
-        // The first part has no voxels and the last has fewer levels than the other.
-        let order = level_order(&[0, 3, 1]);
-        assert_eq!(order, [[1, 2], [2, 0], [1, 1], [1, 0]]);
-        assert_eq!(level_order(&[0, 0]), [[0; 2]; 0]);
+    fn every_part_gets_what_it_needs_to_be_drawn_first() {
+        // The first part has no voxels, the third has fewer levels than the second, and the
+        // coarsest level of the last is empty.
+        let order = level_order(&[[0, 0], [3, 2], [1, 0], [3, 1]]);
+        let head = [[1, 2], [2, 0], [3, 2], [3, 1]];
+        let rest = [[1, 1], [3, 0], [1, 0]];
+        assert_eq!(order, [&head[..], &rest[..]].concat());
+        assert_eq!(level_order(&[[0, 0], [0, 0]]), [[0; 2]; 0]);
     }
 }

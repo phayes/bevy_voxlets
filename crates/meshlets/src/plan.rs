@@ -316,6 +316,8 @@ pub struct Pair {
     reach: f32,
     strengths: u32,
     pad: [u32; 2],
+    world: Mat4,
+    previous: Mat4,
 }
 
 /// Matches `Item` in `drawing.wesl`.
@@ -332,6 +334,8 @@ pub struct Item {
     /// Number of groups to test per placement in this item.
     pub groups: u32,
     pub first_vertex: u32,
+    /// Index of the item's batch in [`Plan::batches`].
+    pub batch: u32,
 }
 
 /// Entry counts for visible placements, candidate groups and meshlets to draw, in order.
@@ -441,6 +445,8 @@ impl Plan {
                         reach: object.movement.limit(),
                         strengths: object.movement.packed(),
                         pad: [0; 2],
+                        world: object.world.as_mat4(),
+                        previous: object.previous.as_mat4(),
                     });
                 }
             }
@@ -510,6 +516,9 @@ impl Plan {
             if i > start && full {
                 self.rounds.push(start..i);
                 (start, next) = (i, [0; 3]);
+            }
+            for item in &mut self.items[batch.items.start as usize..batch.items.end as usize] {
+                item.batch = i as u32;
             }
             batch.first = next;
             next = add(next, batch.most);
@@ -644,6 +653,7 @@ fn needs(
                         first_group: object.first_group,
                         groups: limits.groups(near),
                         first_vertex: object.first_vertex,
+                        batch: 0,
                     },
                     fades: share != 0 || fading,
                     meshlets: limits.meshlets(near, far),
@@ -977,10 +987,11 @@ mod tests {
 
             // Check that each object and view pair includes every placement exactly once.
             let mut all = vec![];
-            for batch in &plan.batches {
+            for (row, batch) in plan.batches.iter().enumerate() {
                 let mut own = [0; 3];
                 for i in batch.items.clone() {
                     let item = plan.items[i as usize];
+                    assert_eq!(item.batch as usize, row);
                     let placements = item.first..item.first + item.count;
                     all.extend(placements.map(|p| (batch.view, batch.mesh, item.pair, p)));
                     let n = u64::from(item.count);
@@ -1053,7 +1064,10 @@ mod tests {
             first: [0; 3],
             most: [1; 3],
         };
-        let mut plan = Plan::default();
+        let mut plan = Plan {
+            items: vec![Item::zeroed()],
+            ..Default::default()
+        };
         plan.arrange(vec![batch; 70_000], [1 << 40; 3]);
         assert_eq!(plan.rounds, [0..65_535, 65_535..70_000]);
         assert_eq!(plan.batches[65_535].first, [0; 3]);

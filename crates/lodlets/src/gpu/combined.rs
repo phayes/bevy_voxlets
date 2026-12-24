@@ -3,7 +3,10 @@ use super::*;
 use crate::{Image, ModelConfig, ModelLayout, ModelPlan, gpu::file::FileLod};
 use meshlets::{GpuTables, MeshletTables};
 use pecania::workgroup::gpu::{EncodedMeshlets, MeshletLists, MeshletLod};
-use voxlets::bake::{GpuBaker, GpuVoxels, Settings};
+use voxlets::{
+    StoredVoxels,
+    bake::{GpuBaker, GpuVoxels, Settings},
+};
 
 /// Meshlets for one surface, at every level of detail.
 #[derive(Clone, Debug)]
@@ -25,7 +28,7 @@ pub struct GpuModel {
     pub lods: Vec<GpuLod>,
     /// In the order of [`ModelLayout::meshes`].
     pub tables: Vec<GpuTables>,
-    /// Model-space voxels in part order. `None` if the part has no loaded voxel levels.
+    /// Model-space voxels in part order. `None` if the part has none.
     pub voxels: Vec<Option<GpuVoxels>>,
     /// Texture views indexed by material texture slots. Unused slots contain `None`.
     pub textures: Vec<Option<w::TextureView>>,
@@ -83,6 +86,10 @@ impl ModelBaker {
                  set the material's keep_uvs"
             );
         }
+        ensure!(
+            plan.parts.iter().all(|part| !part.placements.is_empty()),
+            "a part has no placements"
+        );
         let layout = ModelLayout::new(source.scene.clone(), plan.parts.clone())?;
         let shared = &self.importer.0;
         let lods: Vec<_> = shared
@@ -198,9 +205,10 @@ impl ModelBaker {
             }
             Ok(image)
         });
-        let voxels = voxels
-            .into_iter()
-            .map(|copy| copy.map(|c| c.wait(fingerprint)).transpose());
+        let voxels = voxels.into_iter().zip(&layout.parts).map(|(copy, part)| {
+            let voxels = copy.map(|copy| copy.wait(fingerprint)).transpose()?;
+            Ok(voxels.map(|v| StoredVoxels::new(&v, part.policy.compact)))
+        });
         ModelFile::new(
             fingerprint,
             layout.clone(),
@@ -211,31 +219,38 @@ impl ModelBaker {
         )
     }
 
-    /// Starts loading a saved model. Call [`ModelUpload::advance`] each frame to continue,
-    /// or [`ModelUpload::finish`] to wait for the result.
+    /// Starts loading a saved model with all of its voxels. Call [`ModelUpload::advance`] each
+    /// frame to continue, or [`ModelUpload::finish`] to wait for the result. To load voxels
+    /// only when they are needed, use a [`Loader`](crate::draw::Loader) instead.
     ///
     /// This doesn't wait for the GPU, but copying a large model can take several
     /// milliseconds. Call it from a background thread to avoid a pause while drawing.
+    ///
+    /// Returns an error if some voxels haven't been read from the file, or were saved with
+    /// [`Policy::compact`](crate::Policy::compact).
     pub fn upload(&self, file: &ModelFile) -> Result<ModelUpload> {
-        self.upload_without(file, &vec![0; file.voxels().len()])
+        let voxels = file.voxels().iter().map(|voxels| {
+            let Some(voxels) = voxels else {
+                return Ok(None);
+            };
+            let voxels = voxels.voxels();
+            let voxels = voxels.context("some voxels are compact or haven't been loaded")?;
+            GpuVoxels::upload(&self.voxels, &voxels).map(Some)
+        });
+        let voxels = voxels.collect::<Result<_>>()?;
+        self.upload_with(file, voxels)
     }
 
-    /// Like [`ModelBaker::upload`], but leaves out some of the finest voxels to save memory.
-    /// `skip` has the number of levels to leave out for each part, finest first. A part that
-    /// loses every level has no voxels in the result.
-    ///
-    /// Returns an error if `skip` doesn't have one number for each part.
-    pub fn upload_without(&self, file: &ModelFile, skip: &[usize]) -> Result<ModelUpload> {
-        ensure!(
-            skip.len() == file.voxels().len(),
-            "there are {} parts, but {} numbers of levels to leave out",
-            file.voxels().len(),
-            skip.len()
-        );
+    /// Starts loading everything but the voxels. The result has the ones passed here.
+    pub(crate) fn upload_with(
+        &self,
+        file: &ModelFile,
+        voxels: Vec<Option<GpuVoxels>>,
+    ) -> Result<ModelUpload> {
         let shared = &self.importer.0;
         let device = &shared.device;
         let layout = file.layout();
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut batches = Batches::new(shared);
         let damaged = shared.table(&[0u32])?;
 
         let mut vertices = std::collections::BTreeMap::new();
@@ -244,7 +259,7 @@ impl ModelBaker {
         }
         let lods = file.lods().iter().zip(&layout.lods).map(|(lod, info)| {
             let (vertices, vertex_count) = vertices[&info.surface].clone();
-            let meshlets = shared.unpack(&mut encoder, lod, vertex_count, &damaged)?;
+            let meshlets = shared.unpack(batches.step()?, lod, vertex_count, &damaged)?;
             Ok(GpuLod {
                 vertices,
                 vertex_count,
@@ -252,20 +267,14 @@ impl ModelBaker {
             })
         });
         let lods = lods.collect::<Result<Vec<_>>>()?;
-        let report = Readback::record(device, &mut encoder, &damaged);
-        let submission = shared.submit(encoder)?;
+        let report = Readback::record(device, batches.step()?, &damaged);
+        let submission = batches.submit()?;
 
         // Preserve empty slots so material texture indices stay valid.
         let images = file.images().iter().flatten();
         let mut views = shared.shrink.upload(shared, images)?.into_iter();
         let textures = file.images().iter();
         let textures = textures.map(|i| i.as_ref().and_then(|_| views.next()));
-        let voxels = file.voxels().iter().zip(skip).map(|(voxels, &skip)| {
-            let voxels = voxels.as_ref().filter(|v| skip < v.levels().len());
-            voxels
-                .map(|v| GpuVoxels::upload(&self.voxels, v, skip))
-                .transpose()
-        });
         Ok(ModelUpload {
             device: device.clone(),
             submission,
@@ -274,7 +283,7 @@ impl ModelBaker {
                 tables: shared.tables(layout, &lods)?,
                 layout: layout.clone(),
                 textures: textures.collect(),
-                voxels: voxels.collect::<Result<_>>()?,
+                voxels,
                 lods,
             }),
         })

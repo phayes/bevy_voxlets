@@ -1,5 +1,5 @@
 //! Splits each part's samples between meshlets and voxels, so every sample has one owner.
-use super::voxels::{self, Coarsest, Eye, ModelVoxels, Shares};
+use super::voxels::{self, Coarsest, Eye, ModelVoxels, Shares, Want};
 use crate::{Part, SHARE, Use};
 use glam::{Mat4, Vec2};
 use lodlets_core::rules::{ALL, HandoffMode, UNDECIDED, pixel_scale};
@@ -21,12 +21,10 @@ pub fn pipeline(device: &w::Device, voxels: &voxels::Pipelines) -> w::ComputePip
     voxels.sharing(device, SHARE, "decide")
 }
 
-/// Which representations each part of a loaded model has.
+/// Which representations each part of a model has.
 pub struct Handoff {
     /// `None` if the part cannot draw at all.
     uses: Vec<Option<Use>>,
-    /// Number of voxel-only parts with no usable level and no meshlets to fall back on.
-    pub missing: usize,
 }
 
 /// A part eligible for a far mesh in the current drawing mode.
@@ -39,7 +37,8 @@ pub struct FarPart<'a> {
 }
 
 impl Handoff {
-    /// Pass the model's parts and their loaded voxels in the same order.
+    /// Pass the model's parts and their voxels in the same order. It doesn't matter which sizes
+    /// are loaded.
     pub fn new(parts: &[Part], voxels: &ModelVoxels) -> Self {
         let uses = parts.iter().enumerate().map(|(p, part)| {
             match (part.policy.uses, voxels.finest(p).is_none()) {
@@ -48,10 +47,8 @@ impl Handoff {
                 (uses, _) => Some(uses),
             }
         });
-        let uses: Vec<_> = uses.collect();
         Self {
-            missing: uses.iter().filter(|uses| uses.is_none()).count(),
-            uses,
+            uses: uses.collect(),
         }
     }
 
@@ -117,6 +114,24 @@ impl Object<'_> {
         let smallest = self.sizes(camera).flatten().fold(f32::INFINITY, f32::min);
         let t = ((smallest - STILL) / (FREE - STILL)).clamp(0., 1.);
         t * t * (3. - 2. * t)
+    }
+
+    /// The voxels that parts need once they start to turn into them, for parts that are close to
+    /// that point. Loading these now avoids showing coarser ones at first. `voxel_size` is the
+    /// one in [`voxels::Object`].
+    pub fn soon<'a>(&'a self, camera: &'a Eye, voxel_size: f32) -> impl Iterator<Item = Want> + 'a {
+        let sizes = self.sizes(camera).enumerate();
+        sizes.filter_map(move |(part, size)| {
+            let size = size.filter(|size| (1. + 0.5 * WIDTH..FREE).contains(size))?;
+            let finest = self.voxels.finest(part)?;
+            // Each level is twice as wide as the one before.
+            let pixels = size * finest.switch * camera.voxel_switch();
+            Some(Want {
+                model: self.voxels.id(),
+                part,
+                level: (voxel_size / pixels).log2().max(0.) as usize,
+            })
+        })
     }
 
     /// The size on screen of each part's finest voxels, as a fraction of the size at which half

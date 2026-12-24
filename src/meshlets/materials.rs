@@ -172,8 +172,12 @@ impl MaterialSet {
         self.own.id
     }
 
+    pub fn asset(&self) -> &LodModelAsset {
+        &self.own.asset
+    }
+
     fn surfaces(&self) -> &[Surface] {
-        &self.own.asset.layout().scene.materials
+        &self.asset().layout().scene.materials
     }
 
     /// The material to draw a surface with. `None` if only voxels use it.
@@ -182,16 +186,13 @@ impl MaterialSet {
         swap.map(|(_, handle)| handle)
             .or(self.own.materials[material].as_ref())
     }
-
-    /// Whether both sets belong to the same version of the same model.
-    pub fn same_model(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.own, &other.own)
-    }
 }
 
 impl PartialEq for MaterialSet {
     fn eq(&self, other: &Self) -> bool {
-        self.same_model(other) && self.swaps == other.swaps && self.movement == other.movement
+        Arc::ptr_eq(&self.own, &other.own)
+            && self.swaps == other.swaps
+            && self.movement == other.movement
     }
 }
 
@@ -362,7 +363,7 @@ fn make(
 ) {
     let current = |id: &Id, own: &Own| {
         let new = assets.get(*id);
-        new.is_some_and(|new| Arc::ptr_eq(&new.0, &own.asset.0))
+        new.is_some_and(|new| new.is(&own.asset))
     };
     if made.0.iter().any(|(id, own)| !current(id, own)) {
         made.0.retain(|id, own| current(id, own));

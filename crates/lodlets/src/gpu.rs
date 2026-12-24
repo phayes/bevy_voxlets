@@ -301,14 +301,14 @@ impl Importer {
             TriangleMaterial::PerTriangle(_) => model.materials.len(),
         });
         let reports = shared.reports(sizes)?;
-        let mut encoder = shared.device.create_command_encoder(&Default::default());
+        let mut batches = Batches::new(shared);
         for (i, mesh) in model.meshes.iter().enumerate() {
             shared
-                .inspect(&mut encoder, mesh, &reports, i)
+                .inspect(batches.step()?, mesh, &reports, i)
                 .with_context(|| describe(i, mesh))?;
         }
-        let read = Readback::record(&shared.device, &mut encoder, &reports.buffer);
-        let submission = shared.submit(encoder)?;
+        let read = Readback::record(&shared.device, batches.step()?, &reports.buffer);
+        let submission = batches.submit()?;
         Ok(Import {
             shared: self.0.clone(),
             model,
@@ -449,8 +449,7 @@ impl Import {
     /// Divides each mesh by material and starts joining equal vertices.
     fn join(&self, reports: &[&[u32]]) -> Result<(Stage, w::SubmissionIndex)> {
         let shared = &self.shared;
-        let device = &shared.device;
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut batches = Batches::new(shared);
         let mut pieces: Vec<Piece> = vec![];
         for (id, (mesh, report)) in self.model.meshes.iter().zip(reports).enumerate() {
             let label = || describe(id, mesh);
@@ -474,15 +473,16 @@ impl Import {
                     ..params
                 };
                 let [_, _, _, materials, _] = shared.inputs(mesh)?;
+                let encoder = batches.step()?;
                 shared.run(
-                    &mut encoder,
+                    encoder,
                     &shared.pipelines.keys,
                     step,
                     live,
                     &[(3, materials), (6, keys.as_entire_binding())],
                 );
                 let sort = shared.runtime.sort_indices(&keys, &order, live);
-                sort.with_context(label)?.encode(&mut encoder);
+                sort.with_context(label)?.encode(encoder);
                 params.flags |= SORTED;
                 Some(order)
             } else {
@@ -539,19 +539,18 @@ impl Import {
         for (i, piece) in pieces.iter().enumerate() {
             let mesh = &self.model.meshes[piece.mesh];
             shared
-                .join(&mut encoder, mesh, piece, reports.binding(i))
+                .join(batches.step()?, mesh, piece, reports.binding(i))
                 .with_context(|| describe(piece.mesh, mesh))?;
         }
-        let read = Readback::record(device, &mut encoder, &reports.buffer);
-        let submission = shared.submit(encoder)?;
+        let read = Readback::record(&shared.device, batches.step()?, &reports.buffer);
+        let submission = batches.submit()?;
         Ok((Stage::Join(read, reports, pieces), submission))
     }
 
     /// Uses the reported vertex counts to allocate and fill each surface's buffers.
     fn emit(&self, pieces: Vec<Piece>, reports: &[&[u32]]) -> Result<GpuSource> {
         let shared = &self.shared;
-        let device = &shared.device;
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut batches = Batches::new(shared);
         let mut surfaces = vec![];
         let mut found = vec![];
         let mut ranges = vec![0..0; self.model.meshes.len()];
@@ -573,18 +572,13 @@ impl Import {
                 count,
                 ..piece.params
             };
-            shared.run(
-                &mut encoder,
-                &pipelines.emit_indices,
-                params,
-                count,
-                &entries,
-            );
+            let encoder = batches.step()?;
+            shared.run(encoder, &pipelines.emit_indices, params, count, &entries);
             let mut entries = shared.corners(mesh, piece.order.as_ref())?;
             entries.extend(joined);
             entries.push((11, vertices.as_entire_binding()));
             shared.run(
-                &mut encoder,
+                encoder,
                 &pipelines.emit_vertices,
                 piece.params,
                 piece.params.count,
@@ -604,7 +598,7 @@ impl Import {
                 indices,
             });
         }
-        shared.submit(encoder)?;
+        batches.submit()?;
 
         // CPU uploads have one surface per mesh. Preserve their tags and use the
         // counts and bounds measured from the uploaded triangles.
@@ -725,6 +719,44 @@ fn storage(device: &w::Device, size: u64) -> w::Buffer {
 }
 
 type Entry<'a> = (u32, w::BindingResource<'a>);
+
+/// Records commands for any number of meshes or textures, and submits them in several batches.
+///
+/// On Metal, wgpu refuses a submission with more than about 4,000 compute or render passes.
+struct Batches<'a> {
+    shared: &'a Shared,
+    encoder: w::CommandEncoder,
+    /// Steps in this batch.
+    steps: u32,
+}
+
+impl<'a> Batches<'a> {
+    /// Leaves room for more than 100 passes in every step.
+    const STEPS: u32 = 32;
+
+    fn new(shared: &'a Shared) -> Self {
+        Self {
+            shared,
+            encoder: shared.device.create_command_encoder(&Default::default()),
+            steps: 0,
+        }
+    }
+
+    /// Returns the encoder for one more mesh or texture. Call this again for the next one.
+    fn step(&mut self) -> Result<&mut w::CommandEncoder> {
+        if self.steps == Self::STEPS {
+            let next = Self::new(self.shared);
+            std::mem::replace(self, next).submit()?;
+        }
+        self.steps += 1;
+        Ok(&mut self.encoder)
+    }
+
+    /// Submits the last batch.
+    fn submit(self) -> Result<w::SubmissionIndex> {
+        self.shared.submit(self.encoder)
+    }
+}
 
 impl Shared {
     fn submit(&self, encoder: w::CommandEncoder) -> Result<w::SubmissionIndex> {

@@ -11,7 +11,7 @@ default = ["gpu"]
 # Bake and draw on the GPU.
 gpu = [
     "dep:bytemuck", "dep:half", "dep:image", "dep:tracing", "dep:wgpu", "lodlets_core/gpu",
-    "meshlets/gpu", "pecania/workgroup-gpu", "voxlets/gpu"
+    "meshlets/gpu", "pecania/workgroup-gpu", "voxlets/gpu", "voxlets/zstd"
 ]
 
 [dependencies]

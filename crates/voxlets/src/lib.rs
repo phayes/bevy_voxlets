@@ -16,21 +16,26 @@
 #[cfg(feature = "bake")]
 pub mod bake;
 mod clusters;
+pub mod container;
 #[cfg(feature = "gpu")]
 pub mod draw;
 pub mod encoding;
+pub mod ranges;
 #[cfg(feature = "gpu")]
 pub mod renderer;
 #[cfg(any(feature = "gpu", test))]
 mod shaders;
+mod stored;
 pub mod stream;
+#[cfg(feature = "gpu")]
+pub mod streamer;
 pub mod tiles;
 pub use clusters::cluster_grid;
 use glam::{UVec3, Vec3};
 use half::f16;
 #[cfg(any(feature = "gpu", test))]
 use shaders::*;
-use std::io::{Cursor, Read, Write};
+pub use stored::{StoredLevel, StoredVoxels};
 use thiserror::Error;
 
 wesl_core::wesl_pkg!(pub voxlets);
@@ -47,7 +52,6 @@ pub fn shader_packages() -> impl Iterator<Item = &'static wesl_core::StaticPacka
     std::iter::once(&voxlets::PACKAGE).chain(voxlets::PACKAGE.dependencies.iter().copied())
 }
 
-const MAGIC: &[u8; 8] = b"VOXLETS\x01";
 pub const MAX_LEVELS: usize = 32;
 pub const MAX_CELLS: u32 = 1 << 26;
 
@@ -324,17 +328,6 @@ impl Voxels {
         Self::from_calibrated(source, levels, errors)
     }
 
-    /// Forgets the error model, as if the field came from [`Self::exact`].
-    pub fn into_exact(self) -> Self {
-        let mut exact = self;
-        exact
-            .errors
-            .iter_mut()
-            .flatten()
-            .for_each(|e| *e = f32::MAX);
-        exact
-    }
-
     /// One error per 8³ region for each adjacent pair. The coarsest level
     /// has no parent and no errors.
     pub fn from_calibrated(
@@ -392,103 +385,6 @@ impl Voxels {
     }
     pub fn levels(&self) -> &[Level] {
         &self.levels
-    }
-    pub fn write(&self, mut out: impl Write) -> Result<()> {
-        out.write_all(MAGIC)?;
-        out.write_all(&self.source)?;
-        out.write_all(&(self.levels.len() as u32).to_le_bytes())?;
-        for l in &self.levels {
-            let g = l.grid;
-            for x in g
-                .lower
-                .to_array()
-                .map(f32::to_bits)
-                .into_iter()
-                .chain([g.edge.to_bits()])
-                .chain(g.dims.to_array())
-                .chain([l.fit as u32, l.words.len() as u32])
-            {
-                out.write_all(&x.to_le_bytes())?;
-            }
-        }
-        for l in &self.levels {
-            for x in &l.words {
-                out.write_all(&x.to_le_bytes())?;
-            }
-        }
-        for error in self.errors.iter().flatten() {
-            out.write_all(&error.to_le_bytes())?;
-        }
-        Ok(())
-    }
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut r = Cursor::new(bytes);
-        let mut tag = [0; 8];
-        r.read_exact(&mut tag)?;
-        if &tag != MAGIC {
-            return Err(Error::Invalid("magic or version"));
-        }
-        let mut source = [0; 16];
-        r.read_exact(&mut source)?;
-        let mut u = || -> Result<u32> {
-            let mut word = [0; 4];
-            r.read_exact(&mut word)?;
-            Ok(u32::from_le_bytes(word))
-        };
-        let n = u()? as usize;
-        if !(1..=MAX_LEVELS).contains(&n) {
-            return Err(Error::Invalid("level count"));
-        }
-        let mut entries = Vec::with_capacity(n);
-        for _ in 0..n {
-            let grid = Grid {
-                lower: Vec3::from_array([u()?, u()?, u()?].map(f32::from_bits)),
-                edge: f32::from_bits(u()?),
-                dims: UVec3::new(u()?, u()?, u()?),
-            };
-            grid.validate()?;
-            let fit = match u()? {
-                0 => Fit::Scalar,
-                1 => Fit::Directional,
-                _ => return Err(Error::Invalid("unknown fit")),
-            };
-            entries.push((grid, fit, u()? as usize));
-        }
-        let mut rest = &bytes[r.position() as usize..];
-        let mut levels = Vec::with_capacity(n);
-        let mut errors = Vec::with_capacity(n - 1);
-        let mut words = |len: usize| -> Result<Vec<u32>> {
-            if len > rest.len() / 4 {
-                return Err(Error::Invalid("payload length"));
-            }
-            let (bytes, tail) = rest.split_at(len * 4);
-            rest = tail;
-            Ok(bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(u32::from_le_bytes)
-                .collect())
-        };
-        for (grid, fit, len) in entries {
-            if len > grid.cells() as usize * 7 {
-                return Err(Error::Invalid("payload length"));
-            }
-            levels.push(Level::from_words(grid, fit, words(len)?)?);
-        }
-        for parent in levels.iter().skip(1) {
-            errors.push(
-                words(parent.grid().cells() as usize / 64)?
-                    .into_iter()
-                    .map(f32::from_bits)
-                    .collect(),
-            );
-        }
-        if !rest.is_empty() {
-            return Err(Error::Invalid("trailing data"));
-        }
-        Self::from_calibrated(source, levels, errors)
     }
 }
 

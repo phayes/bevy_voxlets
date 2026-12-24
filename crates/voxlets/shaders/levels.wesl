@@ -29,6 +29,8 @@ public struct Part {
     // The size in pixels of the finest voxel halfway through the change to voxels. Only
     // shaders that calculate shares read this.
     switch_size: f32,
+    // This level and all coarser ones are in memory.
+    loaded: u32,
 }
 
 public struct Object {
@@ -78,6 +80,8 @@ public struct Eye {
     paint: u32,
     // Multiplies `switch_size` for every part.
     voxel_switch: f32,
+    // Offset into `counts` of the levels that `fill` wants, with one word per row of `parts`.
+    wants: u32,
 }
 
 // An object in a view.
@@ -100,7 +104,8 @@ struct Sight {
 // Store the level index plus one so zero can mean no choice.
 @group(0) @binding(5) public var<storage, read_write> state: array<u32>;
 @group(0) @binding(6) var<storage, read_write> items: array<Instance>;
-// Four words for each draw call. The second is how many boxes of voxels to draw.
+// Four words for each draw call. The second is how many boxes of voxels to draw. Then, for each
+// part, the finest level that any view wants, counted from the coarsest and starting at one.
 @group(0) @binding(7) var<storage, read_write> counts: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read_write> lists: array<u32>;
 
@@ -191,10 +196,16 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         }
         state[eye.choices + object.first_share + p] = k + 1u;
 
-        let level = levels[part.first_level + k];
+        // Draw the nearest coarser voxels until the wanted ones are loaded.
+        var drawn = max(k, part.loaded);
+        while drawn != k && drawn + 1u < part.levels && levels[part.first_level + drawn].empty != 0u {
+            drawn += 1u;
+        }
+        let level = levels[part.first_level + drawn];
         if level.empty != 0u { continue; }
         let bounds = project(m, level.low, level.high);
         if !bounds.seen { continue; }
+        atomicMax(&counts[eye.wants + object.first_part + p], part.levels - k);
         let item = sight.first_item + p;
         items[item] = Instance(
             object.world, object.inverse, object.previous,
@@ -202,7 +213,7 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
             level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL) | eye.paint,
             seed, eye.phase, eye.words,
         );
-        let list = p * object.levels + k;
+        let list = p * object.levels + drawn;
         let n = atomicAdd(&counts[4u * (sight.first_count + list) + 1u], 1u);
         lists[sight.first_list + list * sight.room + n] = item;
     }

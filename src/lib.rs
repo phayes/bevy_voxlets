@@ -61,7 +61,10 @@ mod meshlets;
 #[cfg(feature = "models")]
 pub use lodlets as models;
 #[cfg(feature = "models")]
-pub use lodlets::{FarQuality, Quality, ViewQuality, draw::FarGroup};
+pub use lodlets::{
+    FarQuality, Quality, ViewQuality,
+    draw::{FarGroup, StreamStats as LodStreamStats, Streaming as LodStreaming},
+};
 #[cfg(feature = "models")]
 #[doc(hidden)]
 pub use meshlets::MatteMeshlets;
@@ -76,6 +79,7 @@ mod ownership;
 pub use near::{VoxletFade, VoxletFadeMaterial};
 mod prepare;
 mod probe;
+mod ranges;
 mod render;
 mod stream;
 use bevy::{
@@ -441,6 +445,9 @@ impl VoxletSettings {
 pub struct LodletsPlugin;
 impl Plugin for LodletsPlugin {
     fn build(&self, app: &mut App) {
+        // Both kinds of assets can come from a `.voxlets` file. Bevy uses the last loader.
+        #[cfg(feature = "models")]
+        meshlets::install(app);
         app.init_asset::<VoxletAsset>()
             .init_asset_loader::<Loader>()
             .init_asset_loader::<stream::StreamLoader>()
@@ -452,8 +459,6 @@ impl Plugin for LodletsPlugin {
                     .after(TransformSystems::Propagate)
                     .before(VisibilitySystems::VisibilityPropagate),
             );
-        #[cfg(feature = "models")]
-        meshlets::install(app);
         if app.get_sub_app(RenderApp).is_none() {
             return;
         }

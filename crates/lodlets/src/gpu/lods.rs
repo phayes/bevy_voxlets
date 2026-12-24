@@ -69,19 +69,19 @@ impl Shared {
         };
 
         // Prepare each surface once, even if several builds use it.
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut batches = Batches::new(self);
         let mut prepared: Vec<Option<Prepared>> = vec![];
         prepared.resize_with(source.surfaces.len(), || None);
         for &ModelLod { surface, .. } in &layout.lods {
             if prepared[surface].is_none() {
-                let ready = self.split(&mut encoder, &source.surfaces[surface]);
+                let ready = self.split(batches.step()?, &source.surfaces[surface]);
                 prepared[surface] = Some(ready.with_context(|| label(source, surface))?);
             }
         }
         for surfaces in layout.neighbours() {
-            self.lock(&mut encoder, source, &surfaces, &mut prepared)?;
+            self.lock(&mut batches, source, &surfaces, &mut prepared)?;
         }
-        self.submit(encoder)?;
+        batches.submit()?;
 
         let lods = layout.lods.iter().map(|lod| {
             let ready = prepared[lod.surface].as_ref().unwrap();
@@ -134,7 +134,7 @@ impl Shared {
     /// Locks shared vertices so simplification cannot open gaps between surfaces.
     fn lock(
         &self,
-        encoder: &mut w::CommandEncoder,
+        batches: &mut Batches,
         source: &GpuSource,
         surfaces: &[usize],
         prepared: &mut [Option<Prepared>],
@@ -146,6 +146,7 @@ impl Shared {
             .try_fold(0u32, |sum, n| sum.checked_add(n))
             .context("an object has too many vertices")?;
         let all = self.output(u64::from(total) * 16)?;
+        let encoder = batches.step()?;
         let mut first = 0;
         let mut jobs = vec![];
         for (i, (&surface, count)) in surfaces.iter().zip(counts).enumerate() {
@@ -188,6 +189,7 @@ impl Shared {
         let owners = (5, owners.as_entire_binding());
         for (params, _) in &jobs {
             let entries = [places.clone(), owners.clone()];
+            let encoder = batches.step()?;
             self.dispatch(encoder, &self.lod.claim, params, params.count, &entries);
         }
         for (params, locks) in &jobs {
@@ -196,6 +198,7 @@ impl Shared {
                 owners.clone(),
                 (6, locks.as_entire_binding()),
             ];
+            let encoder = batches.step()?;
             self.dispatch(encoder, &self.lod.lock, params, params.count, &entries);
         }
         Ok(())

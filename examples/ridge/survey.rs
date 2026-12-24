@@ -53,20 +53,6 @@ impl Survey {
     }
 }
 
-/// Single-camera HUD data for the optional GPU study.
-#[derive(Resource, Default)]
-pub struct FarStatus {
-    pub pitch: f32,
-    pub side: u32,
-    pub mode: &'static str,
-    pub ready: usize,
-    pub total: usize,
-    pub active: usize,
-    pub transitioning: usize,
-    pub shares: std::collections::HashMap<Entity, u16>,
-    pub error: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

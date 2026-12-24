@@ -34,6 +34,18 @@ pub fn height(x: f32, s: f32) -> f32 {
         - 0.16 * (-bank * bank * 0.67).exp()
 }
 
+/// Shades of grass. Each colour of a blade is a mix of these two at some brightness.
+pub const BLADES: [Vec3; 2] = [Vec3::new(0.075, 0.17, 0.029), Vec3::new(0.26, 0.33, 0.066)];
+/// Shades of shrub leaves, mixed in the same way.
+pub const LEAVES: [Vec3; 2] = [
+    Vec3::new(0.037, 0.132, 0.017),
+    Vec3::new(0.188, 0.29, 0.037),
+];
+/// Sandstone and the moss on it, mixed in the same way.
+pub const STONE: [Vec3; 2] = [Vec3::new(0.174, 0.145, 0.109), Vec3::new(0.09, 0.14, 0.04)];
+/// The colour of all shrub stems.
+pub const BARK: Vec3 = Vec3::new(0.092, 0.059, 0.037);
+
 #[derive(Default)]
 pub struct Surface {
     // Independent tufts, shrubs or outcrops. No triangle spans a boundary.
@@ -104,7 +116,7 @@ fn cover(rng: &mut Sequence) -> Surface {
             continue;
         }
         let h = (0.075 + 0.24 * rng.next()) * (1. + 0.31 * (s * 0.9 + x).sin());
-        let shade = Vec3::new(0.075, 0.17, 0.029).lerp(Vec3::new(0.26, 0.33, 0.066), rng.next());
+        let shade = BLADES[0].lerp(BLADES[1], rng.next());
         for _ in 0..6 {
             let angle = std::f32::consts::TAU * rng.next();
             let d = Vec3::new(angle.sin(), 0., angle.cos());
@@ -170,7 +182,7 @@ fn outcrops(rng: &mut Sequence) -> Surface {
                 continue;
             }
             let center = Vec3::new(x, height(x, s) - 0.14 * radius, -s);
-            let tint = Vec3::new(0.174, 0.145, 0.109) * (0.52 + 0.55 * rng.next());
+            let tint = STONE[0] * (0.52 + 0.55 * rng.next());
             let k = stone.positions.len() as u32;
             for j in 0..3 {
                 for a in 0..8 {
@@ -183,10 +195,7 @@ fn outcrops(rng: &mut Sequence) -> Surface {
                     );
                     stone.add(
                         center + p * radius,
-                        tint.lerp(
-                            Vec3::new(0.09, 0.14, 0.04),
-                            if j == 2 { rng.next() * 0.75 } else { 0. },
-                        ),
+                        tint.lerp(STONE[1], if j == 2 { rng.next() * 0.75 } else { 0. }),
                     );
                     let from = k + (8 * j + a) as u32;
                     let next = k + (8 * j + (a + 1) % 8) as u32;
@@ -220,7 +229,7 @@ fn understorey(rng: &mut Sequence) -> Surface {
         if (x - trail(s)).abs() < 1.8 + size * 0.65 && s < 40. {
             continue;
         }
-        let tint = Vec3::new(0.037, 0.132, 0.017).lerp(Vec3::new(0.188, 0.29, 0.037), rng.next());
+        let tint = LEAVES[0].lerp(LEAVES[1], rng.next());
         let base = Vec3::new(x, height(x, s) - 0.15, -s);
         for stem in 0..10 {
             let a = stem as f32 * 2.4 + rng.next() * 0.38;
@@ -230,11 +239,10 @@ fn understorey(rng: &mut Sequence) -> Surface {
                 |f: f32| base + extent * (Vec3::Y * (f - 0.36 * f * f) + lean * (0.1 + f * 0.53));
             let tip = point(1.);
             let k = brush.positions.len() as u32;
-            let bark = Vec3::new(0.092, 0.059, 0.037);
             let side = lean.cross(Vec3::Y) * 0.018 * extent;
-            brush.add(point(0.) + side, bark);
-            brush.add(point(0.) - side, bark);
-            brush.add(tip, bark);
+            brush.add(point(0.) + side, BARK);
+            brush.add(point(0.) - side, BARK);
+            brush.add(tip, BARK);
             brush.indices.extend([k, k + 1, k + 2]);
             for leaf in 0..17 {
                 let f = 0.30 + 0.040 * leaf as f32;
