@@ -28,10 +28,11 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
-use bevy_lodlets::*;
+use bevy_lodlets::{models::ModelFile, *};
 use clap::Parser;
 use std::path::PathBuf;
 use sway::Sway;
+use voxlets::StoredVoxels;
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
@@ -118,6 +119,40 @@ struct Args {
     no_shadows: bool,
     #[arg(long, default_value_t = 1.5)]
     cell_pixels: f32,
+    /// Draw the crowns with `LodModel` instead of `Voxlet`.
+    #[arg(long, conflicts_with_all = ["method", "scene_shadows", "profile", "work"])]
+    models: bool,
+}
+impl Args {
+    /// Adds an object that either renderer can draw.
+    fn add(&self, world: &mut World, voxels: Voxels) -> Result<Object> {
+        Ok(if self.models {
+            let file = ModelFile::from_voxels(StoredVoxels::new(&voxels, false))?;
+            Object::Model(world.resource_mut::<Assets<LodModelAsset>>().add(file))
+        } else {
+            let asset = VoxletAsset::from(voxels);
+            Object::Voxlet(world.resource_mut::<Assets<VoxletAsset>>().add(asset))
+        })
+    }
+}
+#[derive(Clone)]
+enum Object {
+    Voxlet(Handle<VoxletAsset>),
+    Model(Handle<LodModelAsset>),
+}
+/// Draws until every visible model has loaded in full detail.
+fn wait_for_models(app: &mut App) -> Result<()> {
+    for _ in 0..600 {
+        app.update();
+        let stats = *app.sub_app(RenderApp).world().resource::<LodModelStats>();
+        let loads = stats.streaming;
+        ensure!(stats.failed == 0 && loads.failed == 0 && loads.damaged == 0);
+        if stats.waiting == 0 && stats.camera_voxels > 0 && loads.jobs + loads.coarse_parts == 0 {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    anyhow::bail!("the models didn't finish loading");
 }
 #[derive(Component)]
 struct Tree(usize);
@@ -277,19 +312,14 @@ fn main() -> Result<()> {
             a.count.is_multiple_of(4),
             "grating count must be divisible by four"
         );
-        let h = w
-            .resource_mut::<Assets<VoxletAsset>>()
-            .add(VoxletAsset::from(grating()?));
-        assets.push((h, Vec3::ZERO, 1.));
+        assets.push((a.add(w, grating()?)?, Vec3::ZERO, 1.));
     }
     for file in &a.files {
         let data = Voxels::decode(&std::fs::read(file)?)?;
         let g = data.levels()[0].grid();
         let lo = Vec3::from_array(g.lower.to_array());
         let hi = Vec3::from_array(g.upper().to_array());
-        let h = w
-            .resource_mut::<Assets<VoxletAsset>>()
-            .add(VoxletAsset::from(data));
+        let object = a.add(w, data)?;
         let extent = (hi - lo).max_element();
         // Match the bounding-sphere diameter in the source viewer.
         #[cfg(feature = "cut-study")]
@@ -298,13 +328,13 @@ fn main() -> Result<()> {
         } else {
             extent
         };
-        assets.push((h, (lo + hi) * 0.5, extent));
+        assets.push((object, (lo + hi) * 0.5, extent));
     }
     let mut trees = vec![];
     let cols = ((a.count as f32 * 2.).sqrt().ceil() as usize).min(a.count);
     let rows = a.count.div_ceil(cols);
     for i in 0..a.count {
-        let (h, center, extent) = &assets[i % assets.len()];
+        let (object, center, extent) = &assets[i % assets.len()];
         let slot = if matches!(a.gratings, Some(Gratings::Stack)) {
             i % (a.count / 4)
         } else {
@@ -327,10 +357,6 @@ fn main() -> Result<()> {
         } else {
             Quat::from_rotation_y(i as f32 * 2.39)
         };
-        let mut vox = Voxlet::new(h.clone());
-        vox.seed = Some(i as u32 + 101);
-        vox.cast_shadows = !a.no_shadows;
-        vox.pixel_error = a.cell_pixels;
         let placement = Transform {
             translation: target - rotation * (*center * scale),
             rotation,
@@ -338,7 +364,23 @@ fn main() -> Result<()> {
         };
         let (joint, tip) = sway::spawn(w, placement);
         w.entity_mut(joint).insert(Tree(i));
-        w.spawn((vox, ChildOf(tip)));
+        let seed = Some(i as u32 + 101);
+        match object.clone() {
+            Object::Voxlet(asset) => {
+                let mut voxlet = Voxlet::new(asset);
+                voxlet.seed = seed;
+                voxlet.cast_shadows = !a.no_shadows;
+                voxlet.pixel_error = a.cell_pixels;
+                w.spawn((voxlet, ChildOf(tip)));
+            }
+            Object::Model(asset) => {
+                let mut model = LodModel::new(asset);
+                model.seed = seed;
+                model.cast_shadows = !a.no_shadows;
+                model.voxel_scale = a.cell_pixels / ViewQuality::HIGH.voxel_size;
+                w.spawn((model, ChildOf(tip)));
+            }
+        }
         trees.push(joint);
     }
     if !headless {
@@ -352,10 +394,13 @@ fn main() -> Result<()> {
     let queue = app.world().resource::<RenderQueue>().clone();
     #[cfg(feature = "cut-study")]
     if let Some(path) = &a.match_cuts {
+        let Object::Voxlet(handle) = &assets[0].0 else {
+            anyhow::bail!("--match-cuts can't be used with --models");
+        };
         let asset = app
             .world()
             .resource::<Assets<VoxletAsset>>()
-            .get(&assets[0].0)
+            .get(handle)
             .unwrap()
             .clone();
         return matched::run(&mut app, &a, camera, cuts::candidates(&asset, path)?);
@@ -391,6 +436,9 @@ fn main() -> Result<()> {
         app.world_mut()
             .entity_mut(camera)
             .insert(TemporalAntiAliasing::default());
+        if a.models && enabled {
+            wait_for_models(&mut app)?;
+        }
         for i in 0..(48 + a.pairs) {
             let t = i as f32 / 60.;
             for (j, &id) in trees.iter().enumerate() {
@@ -410,7 +458,19 @@ fn main() -> Result<()> {
             if i >= 48 {
                 let period = queue.get_timestamp_period();
                 samples.push(timer.time(device.wgpu_device(), period)?);
-                if enabled {
+                if a.models {
+                    // Time only frames that draw every crown in full detail.
+                    let stats = *app.sub_app(RenderApp).world().resource::<LodModelStats>();
+                    let loads = stats.streaming;
+                    ensure!(
+                        stats.waiting == 0
+                            && loads.jobs == 0
+                            && loads.coarse_parts == 0
+                            && stats.missed == 0
+                            && (stats.camera_voxels > 0) == enabled,
+                        "frame {i} doesn't draw every crown in full detail: {stats:?}"
+                    );
+                } else if enabled {
                     let stats = *app.sub_app(RenderApp).world().resource::<VoxletStats>();
                     a.experiment.verify(stats)?;
                     if let Some(p) = &probe {
@@ -419,6 +479,12 @@ fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        if a.models {
+            let stats = *app.sub_app(RenderApp).world().resource::<LodModelStats>();
+            println!("{stats:?}");
+            ensure!(stats.ready == if enabled { assets.len() } else { 0 });
+            continue;
         }
         let stats = *app.sub_app(RenderApp).world().resource::<VoxletStats>();
         println!("{stats:?}");

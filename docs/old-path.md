@@ -15,6 +15,20 @@ come from an Apple M1 Max unless they name another GPU.
    screen tiles. That helps on the M1 Max above about eight overlapping layers, but it lost to direct
    drawing in all four scenes on the RTX 3050. It's marked *remove*, on condition that step 8 compares
    the 4,096-crown grove.
+   **Result on 24 December 2026: the new path is 36% slower in that grove on the M1 Max,** and 25%
+   slower with solid voxels. The old path still goes, and dense crowds stay on the list of things to
+   speed up. The table shows the GPU time that a crowd adds to a 1920×1080 frame, in milliseconds.
+
+   | Crowd | Old, direct | Old, automatic | New |
+   | --- | ---: | ---: | ---: |
+   | 64 trees | 2.4 | 2.5 | 2.8 |
+   | 64 trees, `--spacing 0.42` | 2.6 | 2.6 | 2.7 |
+   | 4,096 crowns, `--pixels 44 --spacing 0.45` | 12.5 | 12.6 | 13.6 |
+   | 4,096 crowns, `--pixels 88 --spacing 0.22` | 51.9 | 38.3 | 52.1 |
+   | The same with solid voxels | 26.5 | 21.9 | 27.3 |
+
+   These are medians of four runs of 24 frames each, with the paths taking turns. "Automatic" also
+   allows tile lists for shadows. Add `--models` to `grove` to draw with the new path.
 2. **Streaming and compact voxels are the two features to move.**
 3. **Apps can no longer pair their own Bevy mesh with voxels.** Models baked with both representations
    replace `VoxletHandoff`.

@@ -104,6 +104,10 @@ name = "stream"
 required-features = ["zstd"]
 
 [[example]]
+name = "grove"
+required-features = ["models"]
+
+[[example]]
 name = "ridge"
 required-features = ["models"]
 
