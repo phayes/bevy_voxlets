@@ -6,13 +6,9 @@ use super::{
     plan::{Item, Lengths, Pair, Plan},
     voxels::{self, binding_limit},
 };
-use crate::render::{TARGETS, VIEW};
 use anyhow::{Result, ensure};
-use bevy::{
-    core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
-    math::{Mat4, UVec4},
-};
 use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, UVec4};
 use std::{
     num::NonZeroU64,
     ops::Range,
@@ -32,8 +28,24 @@ const STEP: u64 = 16;
 pub(super) const ENTRIES: Lengths = [336, 8, 8];
 /// Bytes per row in Bevy's table of drawn objects.
 const TABLE_ROW: u64 = 176;
-/// Bytes to bind from Bevy's previous view uniform.
+/// Bytes to bind of a view's data for this frame and the last. Shaders read `View` and
+/// `Previous` in `bevy.wesl` from them.
+pub(super) const VIEW: u64 = 512;
 pub(super) const PREVIOUS: u64 = 192;
+
+/// Formats of the images that a camera draws to. Shadow maps use the same depth format.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Formats {
+    /// Normals, motion vectors, surface properties and lighting pass.
+    pub colors: [w::TextureFormat; 4],
+    pub depth: w::TextureFormat,
+}
+
+impl Formats {
+    pub fn targets(&self) -> [Option<w::ColorTargetState>; 4] {
+        self.colors.map(|format| Some(format.into()))
+    }
+}
 
 /// Mesh properties that select a drawing pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +91,7 @@ pub(super) struct Stage {
 }
 
 pub(super) struct Pipelines {
+    pub formats: Formats,
     /// Test placements, groups and meshlets in order, then recheck hidden meshlets.
     pub pick: [Stage; 4],
     plan: Stage,
@@ -125,7 +138,7 @@ pub(super) const READ: w::BufferBindingType = w::BufferBindingType::Storage { re
 pub(super) const WRITE: w::BufferBindingType = w::BufferBindingType::Storage { read_only: false };
 
 impl Pipelines {
-    pub fn new(device: &w::Device) -> Self {
+    pub fn new(device: &w::Device, formats: Formats) -> Self {
         let layout = |entries: &[w::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
                 label: Some("Voxlets meshlets"),
@@ -258,6 +271,7 @@ impl Pipelines {
             vertex(3),
         ];
         Self {
+            formats,
             pick: stages,
             plan: stage("plan", &[(1, WRITE), (5, READ), (6, WRITE)], false, &[]),
             shader: shader(voxlets_shaders::MESHLETS),
@@ -286,7 +300,7 @@ impl Pipelines {
             views: layout(&[uniform(0, VIEW), uniform(1, PREVIOUS)]),
             unclipped: device.features().contains(w::Features::DEPTH_CLIP_CONTROL),
             blank: blank.create_view(&Default::default()),
-            voxels: voxels::Pipelines::new(device),
+            voxels: voxels::Pipelines::new(device, &formats),
             hidden: hidden::Pipelines::new(device),
         }
     }
@@ -307,7 +321,7 @@ impl Pipelines {
                 bind_group_layouts: if shadow { &camera[..2] } else { &camera },
                 immediate_size: 0,
             });
-            let targets = TARGETS.map(|format| Some(w::ColorTargetState::from(format)));
+            let targets = self.formats.targets();
             let clamped = shadow && !self.unclipped;
             debug_assert!(!(shadow && kind.far), "far meshes have no shadows");
             let shader = if kind.far { &self.far } else { &self.shader };
@@ -351,7 +365,7 @@ impl Pipelines {
                     ..Default::default()
                 },
                 depth_stencil: Some(w::DepthStencilState {
-                    format: CORE_3D_DEPTH_FORMAT,
+                    format: self.formats.depth,
                     depth_write_enabled: Some(true),
                     depth_compare: Some(w::CompareFunction::GreaterEqual),
                     stencil: Default::default(),

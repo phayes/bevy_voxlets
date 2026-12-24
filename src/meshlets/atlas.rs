@@ -6,8 +6,8 @@ use super::{
     voxels::binding_limit,
 };
 use anyhow::{Context, Result, ensure};
-use bevy::math::Mat4;
 use bytemuck::Pod;
+use glam::Mat4;
 use pecania::workgroup::{Meshlet, MeshletBounds, MeshletGroup, MeshletHierarchy, gpu::MeshletLod};
 use std::{
     iter,

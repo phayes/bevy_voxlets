@@ -5,8 +5,8 @@ use super::{
     voxels::{ModelVoxels, Reserved, binding_limit},
 };
 use anyhow::{Context, Result, ensure};
-use bevy::math::{Mat4, Vec2, Vec3, Vec4};
 use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},

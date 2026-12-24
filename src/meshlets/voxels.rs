@@ -1,21 +1,14 @@
 //! Split each part's samples between meshlets and voxels, then draw the chosen voxel levels.
 use super::{
-    draw::{Growing, PREVIOUS, READ, WRITE, buffer_entry, check, range, whole},
+    draw::{Formats, Growing, PREVIOUS, READ, VIEW, WRITE, buffer_entry, check, range, whole},
+    ids::{ObjectId, ViewId},
     model::{DrawModel, SURFACE},
     plan::{ALL, Lens, View},
 };
-use crate::{
-    VoxletHandoffMode,
-    render::{TARGETS, VIEW},
-};
+use crate::common::{VoxletHandoffMode, pixel_scale};
 use anyhow::Result;
-use bevy::{
-    core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
-    math::{Mat4, UVec3, Vec2, Vec3, Vec4},
-    prelude::Entity,
-    render::view::RetainedViewEntity,
-};
 use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, UVec3, Vec2, Vec3, Vec4};
 use std::{
     collections::{BinaryHeap, HashMap},
     ops::Range,
@@ -159,7 +152,7 @@ impl Eye {
             apart = eye.distance(eye.clamp(low, high));
         }
         let image = Vec2::new(self.viewport.z, self.viewport.w);
-        crate::pixel_scale(self.clip_from_world, image, apart)
+        pixel_scale(self.clip_from_world, image, apart)
     }
 
     /// World-to-clip matrix, viewport and ray origin used to split samples.
@@ -354,12 +347,12 @@ pub(super) struct Object<'a> {
     pub voxel_size: f32,
     pub mode: VoxletHandoffMode,
     pub shadows: bool,
-    /// Stable across frames while the entity and model stay the same.
+    /// Stable across frames while the object and its model stay the same.
     pub key: Key,
 }
 
-/// An entity and the [`DrawModel::id`] of its model.
-pub(super) type Key = (Entity, u64);
+/// An object and the [`DrawModel::id`] of its model.
+pub(super) type Key = (ObjectId, u64);
 
 impl Object<'_> {
     /// Return zero or [`ALL`] for each part, leaving transitions [`UNDECIDED`] for the GPU.
@@ -382,7 +375,7 @@ impl Object<'_> {
                 let nearest = inside.clamp(finest.low, finest.high);
                 apart = self.world.transform_vector3(nearest - inside).length();
             }
-            let size = finest.edge * crate::pixel_scale(clip, image, apart);
+            let size = finest.edge * pixel_scale(clip, image, apart);
             match 0.5 + (1. - size / (part.switch * camera.voxel_switch)) / WIDTH {
                 t if t <= 0. => 0,
                 t if t >= 1. => ALL,
@@ -565,7 +558,7 @@ pub(super) struct Pipelines {
 }
 
 impl Pipelines {
-    pub fn new(device: &w::Device) -> Self {
+    pub fn new(device: &w::Device, formats: &Formats) -> Self {
         const LABEL: Option<&str> = Some("Voxlets model voxels");
         let group = |entries: &[w::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
@@ -635,7 +628,7 @@ impl Pipelines {
         ];
         let field = group(&[buffer_entry(0, FRAGMENT, READ, None)]);
         let shader = shader(voxlets_shaders::MODEL);
-        let targets = TARGETS.map(|format| Some(w::ColorTargetState::from(format)));
+        let targets = formats.targets();
         let draw = |entry: &str, view: &w::BindGroupLayout, targets: &[_]| {
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: LABEL,
@@ -654,7 +647,7 @@ impl Pipelines {
                 }),
                 primitive: Default::default(),
                 depth_stencil: Some(w::DepthStencilState {
-                    format: CORE_3D_DEPTH_FORMAT,
+                    format: formats.depth,
                     depth_write_enabled: Some(true),
                     depth_compare: Some(w::CompareFunction::GreaterEqual),
                     stencil: Default::default(),
@@ -712,7 +705,7 @@ struct History {
     rows: HashMap<Key, u32>,
     /// Number of part rows per view.
     parts: u32,
-    views: Vec<RetainedViewEntity>,
+    views: Vec<ViewId>,
 }
 
 /// One draw call for a part at a single voxel level in one view.
@@ -862,7 +855,7 @@ impl Frame {
         (device, queue): (&w::Device, &w::Queue),
         pipelines: &Pipelines,
         uploads: &mut Uploads,
-        (views, eyes, ids): (&[View], &[Eye], &[RetainedViewEntity]),
+        (views, eyes, ids): (&[View], &[Eye], &[ViewId]),
         (objects, shares, far): (&[Object], Shares, &[u32]),
         models: &[Arc<DrawModel>],
         targets: Targets,

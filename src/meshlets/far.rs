@@ -2,22 +2,20 @@
 use super::{
     Shared, ViewQuality,
     atlas::{Atlas, Mesh, Stored, TRIANGLES},
+    ids::GroupId,
     model::DrawModel,
     plan::{ALL, Fade, Gauge, Lens, Object, Section, View, chunks, stretch},
     voxels::{Eye, Key, NONE, Shares, WIDTH},
 };
-use crate::{ProxyHandoff, VoxletHandoffMode};
+use crate::common::{self, VoxletHandoffMode};
 use anyhow::{Context, Result, anyhow, ensure};
-use bevy::{
-    core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
-    math::{Mat3, Mat3A, Mat4, UVec3, Vec3, Vec4},
-    prelude::{Component, Entity},
-    tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future},
-};
+use bevy::prelude::{Component, Entity};
+use glam::{Mat3, Mat3A, Mat4, UVec3, Vec3, Vec4};
 use pecania::workgroup::{
     MeshletLodOptions, MeshletOptions,
     gpu::{MeshletInput, MeshletLodInput, Runtime, VertexAttributes},
 };
+use pollster::block_on;
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -311,7 +309,7 @@ struct Tools {
 
 /// One group being painted or checked on the GPU.
 struct Baking {
-    group: Entity,
+    group: GroupId,
     recipe: Recipe,
     place: Place,
     origin: Vec3,
@@ -331,7 +329,7 @@ enum Step {
 struct Building {
     /// Runtime version in use when the worker started.
     version: u32,
-    group: Entity,
+    group: GroupId,
     recipe: Recipe,
     place: Place,
     origin: Vec3,
@@ -348,8 +346,8 @@ impl Drop for Groups {
         for build in self.building.drain(..) {
             _ = build.thread.join();
         }
-        if let Some(task) = self.starting.take() {
-            _ = block_on(task);
+        if let Some(thread) = self.starting.take() {
+            _ = thread.join();
         }
     }
 }
@@ -366,13 +364,14 @@ pub(super) struct Totals {
 /// Tracks far meshes and pending builds across frames.
 #[derive(Default)]
 pub(super) struct Groups {
-    groups: HashMap<Entity, Group>,
+    groups: HashMap<GroupId, Group>,
     /// Shared storage for finished meshes.
     atlas: Atlas,
     baking: Option<Baking>,
     building: Vec<Building>,
     tools: Option<Tools>,
-    starting: Option<Task<Result<Tools>>>,
+    /// A worker compiling the shaders for `tools`.
+    starting: Option<JoinHandle<Result<Tools>>>,
     /// A setup failure disables further far mesh builds on this device.
     broken: bool,
     /// Bytes reserved for baking, including the mesh being painted.
@@ -382,13 +381,13 @@ pub(super) struct Groups {
 /// Group settings and model availability for one frame.
 #[derive(Default)]
 pub(super) struct Update<'a> {
-    pub settings: HashMap<Entity, VoxletFarGroup>,
+    pub settings: HashMap<GroupId, VoxletFarGroup>,
     /// Global multiplier for group cell widths.
     pub pitch_scale: f32,
-    /// Group entity, member and uploaded model for each ready copy.
-    pub members: Vec<(Entity, Member, &'a Arc<DrawModel>)>,
+    /// Group, member and uploaded model for each ready copy.
+    pub members: Vec<(GroupId, Member, &'a Arc<DrawModel>)>,
     /// Groups still waiting for member uploads.
-    pub loading: HashSet<Entity>,
+    pub loading: HashSet<GroupId>,
     /// Target byte budget for all finished meshes together.
     pub most_bytes: u64,
 }
@@ -651,7 +650,7 @@ impl Groups {
                 }
             }
         }
-        let busy = |id: &Entity| self.building.iter().any(|b| b.group == *id);
+        let busy = |id: &GroupId| self.building.iter().any(|b| b.group == *id);
         let waiting = self.groups.iter();
         let used = self.atlas.meshlets();
         let waiting = waiting.filter(|(id, g)| g.can_start(used) && !gives_way(g) && !busy(id));
@@ -707,25 +706,34 @@ impl Groups {
         if self.tools.is_some() || self.broken {
             return;
         }
-        let task = self.starting.get_or_insert_with(|| {
+        let start = || {
             let (device, shared) = (device.clone(), shared.clone());
-            AsyncComputeTaskPool::get()
-                .spawn(async move { guarded(&device, || Tools::new(&device, &shared)) })
-        });
-        match block_on(future::poll_once(task)) {
-            None => return,
-            Some(Ok(tools)) => self.tools = Some(tools),
-            Some(Err(error)) => {
+            let thread = std::thread::Builder::new().name("Voxlets far shaders".into());
+            thread.spawn(move || guarded(&device, || Tools::new(&device, &shared)))
+        };
+        let tools = match self.starting.take().map_or_else(start, Ok) {
+            Ok(thread) if !thread.is_finished() => {
+                self.starting = Some(thread);
+                return;
+            }
+            Ok(thread) => {
+                let tools = thread.join();
+                tools.unwrap_or_else(|_| Err(anyhow!("a thread stopped early")))
+            }
+            Err(error) => Err(error.into()),
+        };
+        match tools {
+            Ok(tools) => self.tools = Some(tools),
+            Err(error) => {
                 tracing::error!("this device can't make far meshes: {error:#}");
                 self.broken = true;
             }
         }
-        self.starting = None;
     }
 
     /// Free lower-priority meshes to make room for this group. Return false without
     /// dropping any if that would still leave too little space.
-    fn make_room(&mut self, id: Entity, most_bytes: u64) -> bool {
+    fn make_room(&mut self, id: GroupId, most_bytes: u64) -> bool {
         // Exclude this group's old mesh from the replacement budget.
         let others = self.groups.iter().filter(|(other, _)| **other != id);
         let others = others.filter_map(|(&id, g)| Some((id, g, g.ready.as_ref()?)));
@@ -853,7 +861,7 @@ impl Groups {
             let Some(members) = members.filter(|_| share > 0) else {
                 continue;
             };
-            let tag = ProxyHandoff::tag(seed(id), share as u16);
+            let tag = common::far_tag(seed(id), share as u16);
             for i in members {
                 choice.tags[i] = tag;
             }
@@ -882,7 +890,7 @@ impl Groups {
                 world,
                 error,
                 left_out,
-                seed: ProxyHandoff::seed(seed(id), tag),
+                seed: common::far_seed(seed(id), tag),
             });
         }
         if !choice.meshes.is_empty() {
@@ -945,9 +953,9 @@ impl Drawn {
     }
 }
 
-/// Derive a stable sampling pattern from the group entity.
-fn seed(group: Entity) -> u32 {
-    crate::entity_seed(group)
+/// Derive a stable sampling pattern from the group's number.
+fn seed(group: GroupId) -> u32 {
+    common::seed(group.0)
 }
 
 /// Read corner and vertex counts from a GPU report of at least nine words. Reject missing
@@ -996,7 +1004,7 @@ impl Tools {
         pipelines.warm_far(device);
         let target = Target {
             color: w::TextureFormat::Rgba8Unorm,
-            depth: CORE_3D_DEPTH_FORMAT,
+            depth: pipelines.formats.depth,
             reverse_z: true,
             samples: 1,
         };
@@ -1326,13 +1334,13 @@ fn part_seed(seed: u32, part: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::ids::ObjectId, *};
 
-    fn member(entity: u32, x: f32) -> Member {
+    fn member(object: u32, x: f32) -> Member {
         Member {
-            key: (Entity::from_raw_u32(entity).unwrap(), 7),
+            key: (ObjectId(object.into()), 7),
             world: Mat4::from_translation(Vec3::new(x, 0., 0.)),
-            seed: entity,
+            seed: object,
             mode: VoxletHandoffMode::Auto,
         }
     }

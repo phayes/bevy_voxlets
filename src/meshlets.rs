@@ -1,6 +1,8 @@
 //! Draws combined models from `.voxmodel` files, or straight from GPU buffers.
 use crate::{
-    ShadowCache, VoxletHandoffMode, VoxletSettings, prepare::sample_mode, render::Composite,
+    ShadowCache, VoxletHandoffMode, VoxletSettings, common,
+    prepare::sample_mode,
+    render::{Composite, TARGETS},
 };
 use bevy::{
     app::SubApp,
@@ -8,6 +10,7 @@ use bevy::{
     camera::MainPassResolutionOverride,
     core_pipeline::{
         Core3d, Core3dSystems,
+        core_3d::CORE_3D_DEPTH_FORMAT,
         deferred::copy_lighting_id::copy_deferred_lighting_id,
         prepass::{PreviousViewUniformOffset, PreviousViewUniforms, ViewPrepassTextures},
     },
@@ -24,7 +27,10 @@ use bevy::{
         material_bind_groups::MaterialBindGroupAllocators,
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         texture::ColorAttachment,
-        view::{ExtractedView, ViewDepthStencilTexture, ViewUniformOffset, ViewUniforms},
+        view::{
+            ExtractedView, RetainedViewEntity, ViewDepthStencilTexture, ViewUniformOffset,
+            ViewUniforms,
+        },
     },
     tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future},
 };
@@ -39,6 +45,7 @@ mod atlas;
 mod draw;
 mod far;
 mod hidden;
+mod ids;
 mod materials;
 mod model;
 mod plan;
@@ -46,17 +53,24 @@ mod quality;
 mod shadow;
 mod voxels;
 
-use draw::{ENTRIES, Frame, Lists, Pipelines, Pose, Report, Uploads};
+use draw::{ENTRIES, Formats, Frame, Lists, Pipelines, Pose, Report, Uploads};
 use far::{Groups, Member};
 pub use far::{VoxletFarGroup, VoxletFarMember};
 use hidden::Pyramid;
+use ids::{GroupId, ObjectId, ViewId};
 use materials::{Choices, Looks, Made, MaterialSet, Status};
 pub use materials::{FadingMaterialPlugin, VoxletModelMaterials};
 use model::DrawModel;
 use plan::{Fade, Gauge, Lens, Object, Plan, View};
 pub use quality::{FarQuality, LodQuality, ViewQuality};
 use shadow::Layer;
-use voxels::{Eye, Memory, Shares, Sizes, Targets};
+use voxels::{Eye, Key, Memory, Shares, Sizes, Targets};
+
+/// What Bevy's cameras draw to.
+const FORMATS: Formats = Formats {
+    colors: TARGETS,
+    depth: CORE_3D_DEPTH_FORMAT,
+};
 
 /// A combined model shared by any number of [`VoxletModel`] entities. Load a
 /// `.voxmodel` file or convert a [`ModelFile`] or [`GpuModel`] with `.into()`.
@@ -303,6 +317,22 @@ struct Placed {
     worn: Option<MaterialSet>,
 }
 
+impl Placed {
+    fn key(&self, model: &DrawModel) -> Key {
+        (ObjectId(self.entity.to_bits()), model.id)
+    }
+}
+
+fn group_id(group: Entity) -> GroupId {
+    GroupId(group.to_bits())
+}
+
+fn view_id(view: &RetainedViewEntity) -> ViewId {
+    // No entity is zero, so zero can stand for a missing one.
+    let other = view.auxiliary_entity.map_or(0, |entity| entity.to_bits());
+    ViewId([view.main_entity.to_bits(), other, view.subview_index.into()])
+}
+
 /// Models, transforms, groups and settings copied into the render world each frame.
 #[derive(Resource, Default)]
 struct Scene {
@@ -480,7 +510,7 @@ fn extract(
             error_scale: item.error_scale,
             voxel_scale: item.voxel_scale,
             mode: item.mode,
-            seed: item.seed.unwrap_or_else(|| crate::entity_seed(entity)),
+            seed: item.seed.unwrap_or_else(|| common::seed(entity.to_bits())),
             group: member.map(|m| m.0),
             set,
             worn,
@@ -549,7 +579,9 @@ impl Shared {
         queue: &w::Queue,
         voxel_bytes: u64,
     ) -> anyhow::Result<Started> {
-        let pipelines = self.pipelines.get_or_init(|| Pipelines::new(device));
+        let pipelines = self
+            .pipelines
+            .get_or_init(|| Pipelines::new(device, FORMATS));
         let started = match source {
             Source::Gpu(model) => {
                 let memory = self.memory.count(model);
@@ -666,19 +698,23 @@ fn load(
     // Update far groups only after checking which members finished loading.
     if models.shared.pipelines.get().is_some() {
         let mut update = far::Update {
-            settings: scene.groups.clone(),
+            settings: scene
+                .groups
+                .iter()
+                .map(|(&group, own)| (group_id(group), *own))
+                .collect(),
             pitch_scale: scene.quality.far.pitch_scale,
             most_bytes: scene.settings.far_bytes,
             ..default()
         };
         for object in &scene.objects {
-            let Some(group) = object.group else {
+            let Some(group) = object.group.map(group_id) else {
                 continue;
             };
             match models.states.get(&object.id) {
                 Some((_, State::Ready(model))) => {
                     let member = Member {
-                        key: (object.entity, model.id),
+                        key: object.key(model),
                         world: object.world,
                         seed: object.seed,
                         mode: object.mode,
@@ -945,7 +981,7 @@ fn draw_models(
     }
     let shadow_maps = lights.iter().map(|(_, view, _)| *view);
     let ids = std::iter::once(view).chain(shadow_maps);
-    let ids: Vec<_> = ids.map(|view| view.retained_view_entity).collect();
+    let ids: Vec<_> = ids.map(|v| view_id(&v.retained_view_entity)).collect();
 
     let device = device.wgpu_device();
     let most = scene.settings.list_bytes.min(voxels::binding_limit(device));
@@ -975,7 +1011,7 @@ fn draw_models(
             voxel_size: voxel_size(object),
             mode: object.mode,
             shadows: object.shadows,
-            key: (object.entity, ready[model].id),
+            key: object.key(&ready[model]),
         });
         let objects: Vec<_> = objects.collect();
         let mut shares = Shares::new(&objects, &eyes[0]);
@@ -1057,7 +1093,7 @@ fn draw_models(
         let casters = casters.map(|(&(model, object), own)| shadow::Object {
             model: &ready[model],
             values: shadow::Values {
-                key: (object.entity, ready[model].id),
+                key: object.key(&ready[model]),
                 world: object.world,
                 seed: object.seed,
                 error: error(object),

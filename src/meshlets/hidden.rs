@@ -1,6 +1,6 @@
 //! Find hidden meshlets using the farthest visible depth in each region of the camera image.
 use super::draw::whole;
-use bevy::math::{DMat4, Mat4, UVec2, UVec4, Vec4Swizzles};
+use glam::{DMat4, Mat4, UVec2, UVec4, Vec4Swizzles};
 use wgpu::{self as w, util::DeviceExt};
 
 const FORMAT: w::TextureFormat = w::TextureFormat::R32Float;

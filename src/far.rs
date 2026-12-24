@@ -23,36 +23,12 @@ impl ProxyHandoff {
     /// Use the same sampling phase as the voxel camera and a stable group seed.
     #[must_use = "the far mesh needs the same tag to take complementary samples"]
     pub fn insert_group(&mut self, members: &[Entity], seed: u32, mesh_share: u16) -> u32 {
-        let tag = Self::tag(seed, mesh_share);
+        let tag = crate::common::far_tag(seed, mesh_share);
         if mesh_share != 0 {
             self.tags
                 .extend(members.iter().map(|&entity| (entity, tag)));
         }
         tag
-    }
-
-    /// Encodes the group's sampling pattern and the fraction left to individual models.
-    pub(crate) fn tag(seed: u32, mesh_share: u16) -> u32 {
-        let salt = seed.wrapping_mul(31337).wrapping_add(1) & 32767;
-        (u32::from(u16::MAX - mesh_share) << 16) | (salt << 1)
-    }
-
-    /// Preserve independent first-hit samples while making render::owns
-    /// recover exactly the same tile salt as the raster pass.
-    pub(crate) fn seed(seed: u32, tag: u32) -> u32 {
-        let hi = seed.wrapping_mul(0x9e3779b9) >> 16;
-        (hi << 16) | (hi ^ ((tag >> 1) & 32767))
-    }
-}
-
-#[test]
-fn proxy_salt_survives_shader_seed_fold() {
-    for seed in [0, 1, 7919, u32::MAX] {
-        for salt in 0..32768 {
-            let tag = 0xabcd0000 | (salt << 1);
-            let s = ProxyHandoff::seed(seed, tag);
-            assert_eq!(((s ^ (s >> 16)) << 1) & 65534, tag & 65534);
-        }
     }
 }
 

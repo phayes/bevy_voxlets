@@ -423,7 +423,7 @@ impl Frame<'_, '_, '_> {
     fn share_with_far_mesh(&self, entity: Entity, instance: &mut GpuInstance) {
         if let Some(tag) = self.far_mesh_tag(entity) {
             instance.flags = (instance.flags & 65535) | (tag & 0xffff0000);
-            instance.seed = crate::ProxyHandoff::seed(instance.seed, tag);
+            instance.seed = crate::common::far_seed(instance.seed, tag);
         }
     }
 }

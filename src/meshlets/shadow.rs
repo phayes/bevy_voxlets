@@ -1,13 +1,11 @@
 //! Reuses model shadows while the light view and the models casting shadows stay unchanged.
 use super::{
+    ids::ViewId,
     model::DrawModel,
     plan::{Fade, Lens, View},
     voxels::{Eye, Key, UNDECIDED},
 };
-use bevy::{
-    math::{Mat4, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles},
-    render::view::RetainedViewEntity,
-};
+use glam::{Mat4, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
 use std::collections::HashMap;
 use wgpu as w;
 
@@ -115,7 +113,7 @@ fn bytes(size: UVec2) -> u64 {
 
 /// One camera's stored shadows.
 #[derive(Default)]
-pub(super) struct Shadows(HashMap<RetainedViewEntity, (Scene, Option<Layer>)>);
+pub(super) struct Shadows(HashMap<ViewId, (Scene, Option<Layer>)>);
 
 impl Shadows {
     /// Bytes occupied by this camera's cached depth textures.
@@ -133,7 +131,7 @@ impl Shadows {
     pub fn update(
         &mut self,
         device: &w::Device,
-        (views, eyes, ids): (&[View], &[Eye], &[RetainedViewEntity]),
+        (views, eyes, ids): (&[View], &[Eye], &[ViewId]),
         viewports: impl Iterator<Item = UVec4>,
         objects: &[Object],
         used: u64,

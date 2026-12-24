@@ -49,6 +49,9 @@
 //! A `VoxletFarGroup` can draw the voxels of many distant models as one mesh.
 #[cfg(feature = "bake")]
 pub mod bake;
+mod common;
+pub use common::VoxletHandoffMode;
+use common::pixel_scale;
 #[cfg(feature = "far-mesh")]
 mod far;
 #[cfg(feature = "far-mesh")]
@@ -156,7 +159,7 @@ pub struct Voxlet {
 }
 impl Voxlet {
     fn instance_seed(&self, entity: Entity) -> u32 {
-        self.seed.unwrap_or_else(|| entity_seed(entity))
+        self.seed.unwrap_or_else(|| common::seed(entity.to_bits()))
     }
     pub fn new(asset: Handle<VoxletAsset>) -> Self {
         Self {
@@ -169,26 +172,6 @@ impl Voxlet {
     }
 }
 
-/// Derives the default sampling seed from the entity ID.
-fn entity_seed(entity: Entity) -> u32 {
-    let bits = entity.to_bits();
-    (bits ^ (bits >> 32)) as u32
-}
-
-/// Chooses between triangles and voxels for a [`VoxletHandoff`] or for parts of a
-/// `VoxletModel` baked with both.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VoxletHandoffMode {
-    /// Change from triangles to voxels as the object gets smaller on screen.
-    #[default]
-    Auto,
-    /// Always draw triangles.
-    Mesh,
-    /// Prefer voxels at every distance. Triangles can still appear while voxels load,
-    /// when they don't fit in memory or when a handoff camera lacks voxel support.
-    Voxels,
-}
-
 /// The physical pixel measurement used for both transition midpoint and width.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoffMetric {
@@ -197,13 +180,6 @@ pub enum HandoffMetric {
     FinestVoxel,
     /// Project the diameter of the finest grid's bounding sphere.
     Diameter,
-}
-
-/// Maximum screen-space scale in pixels per object-space unit at the grid centre.
-/// Match the render world's level selection even with shear or nonuniform scaling.
-fn pixel_scale(clip: Mat4, viewport: Vec2, depth: f32) -> f32 {
-    (clip.row(0).truncate().length() * viewport.x).max(clip.row(1).truncate().length() * viewport.y)
-        / (2. * depth.abs().max(1e-5))
 }
 
 #[derive(Clone, Copy)]

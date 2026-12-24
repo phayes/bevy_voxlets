@@ -1,6 +1,6 @@
 //! Group mesh placements for each view and size the GPU lists used to select meshlets.
-use bevy::math::{DMat3, DMat4, DVec3, Mat3A, Mat4, Vec2, Vec3, Vec4};
 use bytemuck::{Pod, Zeroable};
+use glam::{DMat3, DMat4, DVec3, Mat3A, Mat4, Vec2, Vec3, Vec3A, Vec4};
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use voxlets_model::MeshletLimits;
 
@@ -55,7 +55,7 @@ pub(super) struct Section {
 /// columns are at right angles. Pecania's shaders use the same formula.
 pub(super) fn stretch(m: Mat3A) -> f32 {
     let squares = m.transpose() * m;
-    let sum = |v: bevy::math::Vec3A| v.abs().element_sum();
+    let sum = |v: Vec3A| v.abs().element_sum();
     let most = sum(squares.x_axis)
         .max(sum(squares.y_axis))
         .max(sum(squares.z_axis));
@@ -713,7 +713,7 @@ fn needs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::math::{DQuat, Quat};
+    use glam::{DQuat, Quat};
 
     fn section(mesh: usize, placements: &[Mat4]) -> Section {
         let sphere = Vec4::new(0., 0., 0., 1.);
