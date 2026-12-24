@@ -6,7 +6,8 @@ use super::{FADING, FadingMaterials, MaterialSet, Own, Picture, VERTEX, title};
 use crate::meshlets::{
     Models, Scene, State,
     draw::{self, Pass, Pipelines},
-    model::{DrawMesh, DrawModel, sampler},
+    meshes::DrawMesh,
+    model::{DrawModel, sampler},
 };
 use anyhow::{Result, anyhow, ensure};
 use bevy::{
@@ -232,7 +233,7 @@ fn prepare(
         bindings: &bindings,
         cache: &cache,
         prepass: &prepass,
-        pipelines,
+        pipelines: &pipelines.meshlets,
     };
     for (i, set) in scene.sets.iter().enumerate() {
         models.looks[i] = materials.status(&world, models, set, scene.lacks[i].as_deref());
@@ -393,10 +394,11 @@ impl Materials {
     ) -> Result<Option<Arc<Looks>>> {
         let last = self.last.get(set).cloned();
         // Request everything before giving up so that pipelines compile together.
-        let meshes = model.meshes.iter().enumerate().map(|(i, mesh)| {
+        let meshes = model.meshes.list.iter().zip(&model.materials).enumerate();
+        let meshes = meshes.map(|(i, (mesh, &material))| {
             let old = last.as_ref().map(|last| &last.meshes[i]);
-            let look = self.look(world, mesh, set, old);
-            look.map_err(|e| e.context(title(set.surfaces(), mesh.material)))
+            let look = self.look(world, (mesh, material), set, old);
+            look.map_err(|e| e.context(title(set.surfaces(), material)))
         });
         let meshes = meshes.collect::<Result<Vec<_>>>()?;
         let Some(meshes) = meshes.into_iter().collect::<Option<Vec<_>>>() else {
@@ -418,14 +420,15 @@ impl Materials {
     }
 
     /// Keeps using `old` while an edited material loads, and its passes while new ones compile.
+    /// `surface` is the index of the mesh's material in the model.
     fn look(
         &mut self,
         world: &World,
-        mesh: &DrawMesh,
+        (mesh, surface): (&DrawMesh, usize),
         set: &MaterialSet,
         old: Option<&Look>,
     ) -> Result<Option<Look>> {
-        let handle = set.handle(mesh.material);
+        let handle = set.handle(surface);
         let id = handle.ok_or_else(|| anyhow!("no material was made for it"))?;
         let id = id.id();
         let Some(material) = world.prepared.get(id) else {
@@ -457,7 +460,7 @@ impl Materials {
             "this part turns into voxels, but the material isn't known to share its pixels. \
              Call fade in its shaders and add a FadingMaterialPlugin"
         );
-        let surface = &set.surfaces()[mesh.material];
+        let surface = &set.surfaces()[surface];
         let vertices = usize::from(surface.has_uvs()) + usize::from(surface.has_tangents());
         let fades = [false, mesh.kind.fades() && able];
 
@@ -597,7 +600,7 @@ impl Materials {
         if *fades {
             self.fade(&mut pipeline, key.type_id, missing)?;
         }
-        world.pipelines.adapt(&mut pipeline, camera)?;
+        adapt(world.pipelines, &mut pipeline, camera)?;
         Ok(pipeline)
     }
 
@@ -653,39 +656,37 @@ fn check(own: &MaterialProperties, joins: bool) -> Result<()> {
     Ok(())
 }
 
-impl Pipelines {
-    /// Replaces the vertex stage and geometry of one of Bevy's prepass pipelines with ours.
-    fn adapt(&self, pipeline: &mut RenderPipelineDescriptor, camera: bool) -> Result<()> {
-        // Bevy's own vertex shader reads one buffer and has no other special needs.
-        ensure!(
-            pipeline.layout.len() == 4 && pipeline.immediate_size == 0,
-            "the material changes how its objects are bound"
-        );
-        ensure!(
-            pipeline.primitive.topology == PrimitiveTopology::TriangleList
-                && pipeline.primitive.front_face == w::FrontFace::Ccw,
-            "the material changes how its triangles are read"
-        );
+/// Replaces the vertex stage and geometry of one of Bevy's prepass pipelines with ours.
+fn adapt(own: &Pipelines, pipeline: &mut RenderPipelineDescriptor, camera: bool) -> Result<()> {
+    // Bevy's own vertex shader reads one buffer and has no other special needs.
+    ensure!(
+        pipeline.layout.len() == 4 && pipeline.immediate_size == 0,
+        "the material changes how its objects are bound"
+    );
+    ensure!(
+        pipeline.primitive.topology == PrimitiveTopology::TriangleList
+            && pipeline.primitive.front_face == w::FrontFace::Ccw,
+        "the material changes how its triangles are read"
+    );
 
-        let entry = match (camera, self.unclipped) {
-            (true, _) => "material_corner",
-            (false, true) => "material_shadow",
-            (false, false) => "material_shadow_clamped",
-        };
-        pipeline.vertex = VertexState {
-            shader: VERTEX,
-            entry_point: Some(entry.into()),
-            ..default()
-        };
-        let group =
-            |entries: &[_]| BindGroupLayoutDescriptor::new("Voxlets material meshlets", entries);
-        pipeline.layout[1] = group(&self.shape_entries);
-        pipeline.layout[2] = group(&self.table_entries);
-        if pipeline.fragment.is_none() {
-            pipeline.layout.truncate(3);
-        }
-        Ok(())
+    let entry = match (camera, own.unclipped) {
+        (true, _) => "material_corner",
+        (false, true) => "material_shadow",
+        (false, false) => "material_shadow_clamped",
+    };
+    pipeline.vertex = VertexState {
+        shader: VERTEX,
+        entry_point: Some(entry.into()),
+        ..default()
+    };
+    let group =
+        |entries: &[_]| BindGroupLayoutDescriptor::new("Voxlets material meshlets", entries);
+    pipeline.layout[1] = group(&own.shape_entries);
+    pipeline.layout[2] = group(&own.table_entries);
+    if pipeline.fragment.is_none() {
+        pipeline.layout.truncate(3);
     }
+    Ok(())
 }
 
 impl Models {

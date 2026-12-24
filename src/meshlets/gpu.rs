@@ -12,12 +12,15 @@ pub(super) const PREVIOUS: u64 = 192;
 pub(super) const READ: w::BufferBindingType = w::BufferBindingType::Storage { read_only: true };
 pub(super) const WRITE: w::BufferBindingType = w::BufferBindingType::Storage { read_only: false };
 
-/// Formats of the images that a camera draws to. Shadow maps use the same depth format.
+/// Formats of what a camera draws to. Shadow maps use the same depth format.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Formats {
     /// Normals, motion vectors, surface properties and lighting pass.
     pub colors: [w::TextureFormat; 4],
     pub depth: w::TextureFormat,
+    /// Two words that the built-in shaders write for every matte surface: its glow, then its
+    /// other packed properties.
+    pub surface: [u32; 2],
 }
 
 impl Formats {

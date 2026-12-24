@@ -49,7 +49,7 @@ struct Steps { groups: vec4u, meshlets: vec4u, hidden: vec4u }
 
 @group(0) @binding(7) var<storage, read> pairs: array<Pair>;
 @group(0) @binding(8) var<storage, read> items: array<Item>;
-// The voxels' share of every part, from `share.wesl`.
+// How many samples of every part something else draws, such as voxels, from 0 to 65535.
 @group(0) @binding(9) var<storage, read> shares: array<u32>;
 // Hidden placement and meshlet pairs use the same batch offsets as `visible`.
 @group(0) @binding(10) var<storage, read_write> hidden: array<vec2u>;

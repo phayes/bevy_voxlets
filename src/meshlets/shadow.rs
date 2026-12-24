@@ -1,11 +1,12 @@
 //! Reuses model shadows while the light view and the models casting shadows stay unchanged.
 use super::{
-    ids::ViewId,
+    ids::{Key, ViewId},
     model::DrawModel,
     plan::Fade,
     view::{Lens, View},
-    voxels::{Eye, Key, UNDECIDED},
+    voxels::Eye,
 };
+use crate::common::UNDECIDED;
 use glam::{Mat4, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
 use std::collections::HashMap;
 use wgpu as w;
@@ -205,7 +206,7 @@ impl Scene {
             let world = object.values.world;
             let view_from_object = view.view_from_world * world.as_dmat4();
             let spheres = [
-                (model.center, model.radius),
+                (model.meshes.center, model.meshes.radius),
                 (model.voxels.center, model.voxels.radius),
             ];
             let mut seen = false;

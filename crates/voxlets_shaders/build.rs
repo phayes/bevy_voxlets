@@ -35,6 +35,7 @@ fn main() {
         "split",
         "unpacked",
         "share",
+        "levels",
         "model",
         "bin",
         "masks",

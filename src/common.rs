@@ -18,6 +18,9 @@ pub enum VoxletHandoffMode {
 /// Voxel share when voxels draw every pixel of a part.
 #[cfg(feature = "models")]
 pub(crate) const ALL: u32 = 65535;
+/// The GPU must calculate this part's voxel share during the transition.
+#[cfg(feature = "models")]
+pub(crate) const UNDECIDED: u32 = u32::MAX;
 
 /// Maximum screen-space scale in pixels per object-space unit at the grid centre.
 /// Match the render world's level selection even with shear or nonuniform scaling.

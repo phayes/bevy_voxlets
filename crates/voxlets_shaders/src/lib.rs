@@ -25,10 +25,13 @@ pub const BAKE: &str = include_str!(concat!(env!("OUT_DIR"), "/bake.wgsl"));
 /// Baking shader that uses hardware ray queries to find triangle hits.
 pub const BAKE_RAYS: &str = include_str!(concat!(env!("OUT_DIR"), "/bake_rays.wgsl"));
 
-/// Splits pixels between meshlets and voxels. Run `decide` once per camera, then
-/// `fill` for its view and each shadow map to list the voxels to draw.
+/// Splits pixels between meshlets and voxels. Run `decide` once per camera before [`LEVELS`].
+/// Both use the same bindings.
 pub const SHARE: &str = include_str!(concat!(env!("OUT_DIR"), "/share.wgsl"));
-/// Draws the combined model's voxels using the list from [`SHARE`].
+/// Chooses a voxel size for every part. Run `fill` for a camera and each of its shadow maps
+/// to list the voxels to draw.
+pub const LEVELS: &str = include_str!(concat!(env!("OUT_DIR"), "/levels.wgsl"));
+/// Draws the combined model's voxels using the list from [`LEVELS`].
 pub const MODEL: &str = include_str!(concat!(env!("OUT_DIR"), "/model.wgsl"));
 
 /// Selects visible meshlets and checks previously hidden ones again after the first draw.
@@ -72,6 +75,7 @@ fn shaders_validate() {
         SPLIT,
         UNPACKED,
         SHARE,
+        LEVELS,
         MODEL,
         BAKE,
         BAKE_RAYS,

@@ -2,13 +2,14 @@
 use super::{
     ViewQuality,
     atlas::{Atlas, Mesh, Stored, TRIANGLES},
-    draw::Pipelines,
     gpu::{self, GpuError, guarded},
-    ids::GroupId,
-    model::DrawModel,
+    handoff::WIDTH,
+    ids::{GroupId, Key},
+    meshes::Meshes,
+    model::{DrawModel, Pipelines},
     plan::{Fade, Gauge, Object, Section, chunks},
     view::{Lens, View, stretch},
-    voxels::{Eye, Key, NONE, Shares, WIDTH},
+    voxels::{Eye, NONE, Shares},
 };
 use crate::common::{self, ALL, VoxletHandoffMode};
 use anyhow::{Context, Result, anyhow, ensure};
@@ -170,7 +171,7 @@ impl Place {
         };
         for (member, model) in members {
             let most = stretch(Mat3A::from_mat4(member.world));
-            for part in model.voxels.far_parts(member.mode) {
+            for part in model.far_parts(member.mode) {
                 let (low, high) = enclose(member.world, part.coarsest.bounds);
                 (place.low, place.high) = (place.low.min(low), place.high.max(high));
                 let own = part.pixels_per_unit / most;
@@ -431,7 +432,7 @@ impl Groups {
         } = update;
         self.groups.retain(|id, _| settings.contains_key(id));
         members.retain(|(group, member, model)| {
-            settings.contains_key(group) && model.voxels.far_parts(member.mode).next().is_some()
+            settings.contains_key(group) && model.far_parts(member.mode).next().is_some()
         });
         members.sort_unstable_by_key(|(group, member, _)| (*group, member.key));
 
@@ -581,7 +582,7 @@ impl Groups {
             };
             // Preserve the visible share when replacing a mesh midway through a switch.
             let eased = group.ready.as_ref().map_or(0, |ready| ready.eased);
-            let mut add = || self.atlas.add((device, queue), pipelines, &mesh);
+            let mut add = || self.atlas.add((device, queue), &pipelines.meshlets, &mesh);
             let mut added = guarded(device, &mut add);
             if added.is_err() && group.ready.take().is_some() {
                 // Retry after freeing the old mesh in case only one fits.
@@ -811,7 +812,7 @@ impl Groups {
     ) -> Choice {
         let mut choice = Choice {
             tags: vec![NONE; objects.len()],
-            model: None,
+            shared: None,
             meshes: vec![],
         };
         if self.groups.is_empty() {
@@ -853,7 +854,7 @@ impl Groups {
             let members = ready.recipe.members.iter().map(|m| {
                 let i = *numbers.get(&m.key)?;
                 let (_, mode, model) = objects[i];
-                let mut parts = model.voxels.far_parts(mode);
+                let mut parts = model.far_parts(mode);
                 parts.all(|p| shares.of(i)[p.number] == ALL).then_some(i)
             });
             let members: Option<Vec<usize>> = members.collect();
@@ -893,7 +894,7 @@ impl Groups {
             });
         }
         if !choice.meshes.is_empty() {
-            choice.model = self.atlas.model().cloned();
+            choice.shared = self.atlas.meshes().cloned();
         }
         choice
     }
@@ -903,8 +904,8 @@ impl Groups {
 pub(super) struct Choice {
     /// One tag per object describing the samples it keeps, or [`NONE`] if it shares none.
     pub tags: Vec<u32>,
-    /// Shared model containing the selected meshes, or `None` if none will be drawn.
-    pub model: Option<Arc<DrawModel>>,
+    /// Buffers that contain all of the selected meshes, or `None` if none will be drawn.
+    pub shared: Option<Arc<Meshes>>,
     pub meshes: Vec<Drawn>,
 }
 
@@ -923,7 +924,7 @@ pub(super) struct Drawn {
 }
 
 impl Drawn {
-    /// Prepare this mesh for meshlet selection. Pass the index of [`Choice::model`] in this frame,
+    /// Prepare this mesh for meshlet selection. Pass the index of [`Choice::shared`] in this frame,
     /// a slice containing [`Self::left_out`] and its starting index in the GPU share buffer.
     pub fn object<'a>(
         &'a self,
@@ -999,10 +1000,10 @@ fn grid(pitch: f32, low: Vec3, high: Vec3) -> Result<(Vec3, UVec3)> {
 impl Tools {
     /// Compile the drawing shaders during setup so errors surface before baking starts.
     fn new(device: &w::Device, pipelines: &Pipelines) -> Result<Self> {
-        pipelines.warm_far(device);
+        pipelines.meshlets.warm_far(device);
         let target = Target {
             color: w::TextureFormat::Rgba8Unorm,
-            depth: pipelines.formats.depth,
+            depth: pipelines.meshlets.formats.depth,
             reverse_z: true,
             samples: 1,
         };
@@ -1214,7 +1215,7 @@ impl Input {
         let mut words = 0u64;
         let (mut rows, mut uses) = (vec![], vec![]);
         for (member, model) in recipe.members.iter().zip(models) {
-            for part in model.voxels.far_parts(member.mode) {
+            for part in model.far_parts(member.mode) {
                 let coarsest = part.coarsest;
                 let grid = coarsest.grid;
                 let table = match fields.entry((model.id, part.number)) {
@@ -1239,7 +1240,7 @@ impl Input {
                 row[52..55].copy_from_slice(&grid.lower.to_array().map(f32::to_bits));
                 row[55] = grid.edge.to_bits();
                 row[56..59].copy_from_slice(&grid.dims.to_array());
-                row[59] = part.fit;
+                row[59] = coarsest.fit as u32;
                 row[60] = part_seed(member.seed, part.number);
                 rows.push(row);
                 uses.push(table);

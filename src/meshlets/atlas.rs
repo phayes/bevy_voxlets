@@ -2,7 +2,7 @@
 use super::{
     draw::Pipelines,
     gpu::{binding_limit, guarded},
-    model::{DrawModel, MeshBuffers},
+    meshes::{MeshBuffers, Meshes},
 };
 use anyhow::{Context, Result, ensure};
 use bytemuck::Pod;
@@ -161,16 +161,17 @@ pub(super) struct Stored {
 pub(super) struct Atlas {
     tables: Tables,
     buffers: Vec<w::Buffer>,
-    model: Option<Arc<DrawModel>>,
-    /// Buffers bound to the current draw model. If rebinding fails, these older buffers
+    meshes: Option<Arc<Meshes>>,
+    /// Buffers that `meshes` binds. If rebinding fails, these older buffers
     /// still hold all previously stored meshes.
     bound: Vec<w::Buffer>,
 }
 
 impl Atlas {
-    /// Shared draw model, or `None` before the first successful binding or after a clear.
-    pub fn model(&self) -> Option<&Arc<DrawModel>> {
-        self.model.as_ref()
+    /// What to draw stored meshes with, or `None` before the first successful binding or after
+    /// a clear.
+    pub fn meshes(&self) -> Option<&Arc<Meshes>> {
+        self.meshes.as_ref()
     }
 
     /// Allocated bytes, including spare capacity and any older buffers still bound.
@@ -214,8 +215,8 @@ impl Atlas {
         reserved?;
         // Keep drawing from the old buffers until the new bindings succeed.
         if self.bound != self.buffers {
-            let model = guarded(device, || Ok(self.bind((device, queue), pipelines)))?;
-            self.model = Some(model.into());
+            let meshes = guarded(device, || Ok(self.bind((device, queue), pipelines)))?;
+            self.meshes = Some(meshes.into());
             self.bound.clone_from(&self.buffers);
         }
         let own = &rows.own;
@@ -332,7 +333,7 @@ impl Atlas {
         queue.write_buffer(&self.buffers[k], at, bytemuck::cast_slice(rows));
     }
 
-    fn bind(&self, (device, queue): (&w::Device, &w::Queue), pipelines: &Pipelines) -> DrawModel {
+    fn bind(&self, (device, queue): (&w::Device, &w::Queue), pipelines: &Pipelines) -> Meshes {
         // Allocate separately because `create_buffer_init` panics on allocation failure.
         let placements = device.create_buffer(&w::BufferDescriptor {
             label: Some("Voxlets placements"),
@@ -342,7 +343,6 @@ impl Atlas {
         });
         queue.write_buffer(&placements, 0, bytemuck::bytes_of(&Mat4::IDENTITY));
         let buffers = MeshBuffers {
-            placements: &placements,
             groups: &self.buffers[GROUPS],
             order: &self.buffers[ORDER],
             meshlets: &self.buffers[MESHLETS],
@@ -350,9 +350,9 @@ impl Atlas {
             lists: &self.buffers[LISTS],
             triangles: &self.buffers[CORNERS],
             vertices: &self.buffers[VERTICES],
-            areas: Some(&self.buffers[AREAS]),
         };
-        DrawModel::far(device, pipelines, buffers, TRIANGLES)
+        let rows = (&placements, &self.buffers[AREAS]);
+        Meshes::far(device, pipelines, &buffers, rows, TRIANGLES)
     }
 }
 

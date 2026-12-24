@@ -12,3 +12,6 @@ pub(super) struct GroupId(pub u64);
 /// A camera, or one shadow map of a camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ViewId(pub [u64; 3]);
+
+/// An object and the model it shows, which has its own number. Changes with either one.
+pub(super) type Key = (ObjectId, u64);

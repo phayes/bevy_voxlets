@@ -1,14 +1,13 @@
-//! Split each part's samples between meshlets and voxels, then draw the chosen voxel levels.
+//! Choose a voxel size for each part of a model and draw its share of the samples.
 use super::{
     gpu::{
         Formats, Growing, PREVIOUS, READ, VIEW, WRITE, binding_limit, buffer_entry, check, range,
         whole,
     },
-    ids::{ObjectId, ViewId},
-    model::{DrawModel, SURFACE},
+    ids::{Key, ViewId},
     view::{Lens, View},
 };
-use crate::common::{ALL, VoxletHandoffMode, pixel_scale};
+use crate::common::pixel_scale;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, UVec3, Vec2, Vec3, Vec4};
@@ -17,25 +16,20 @@ use std::{
     ops::Range,
     sync::{Arc, Mutex, PoisonError},
 };
-use voxlets_core::Grid;
-use voxlets_model::{GpuModel, Use};
+use voxlets_bake::GpuVoxels;
+use voxlets_core::{Fit, Grid};
 use wgpu::{self as w, BufferUsages as U};
 
 /// Sentinel for an absent row or far mesh tag.
 pub(super) const NONE: u32 = u32::MAX;
-/// The GPU must calculate this part's voxel share during the transition.
-pub(super) const UNDECIDED: u32 = u32::MAX;
-/// Workgroups per dispatch row. Must match `ROW` in `share.wesl`.
+/// Workgroups per dispatch row. Must match `ROW` in `levels.wesl`.
 const ROW: u32 = 32768;
 /// Byte stride between uniform rows, aligned for all supported devices.
 const STRIDE: u64 = 256;
 /// Bytes per indirect draw command.
 const COUNTS: u64 = 16;
-/// Transition width as a fraction of the finest voxel's pixel size at the midpoint.
-/// Must match `WIDTH` in `share.wesl`.
-pub(super) const WIDTH: f32 = 0.42;
 
-/// Grid and occupied bounds for one voxel size. Layout must match `Level` in `share.wesl`.
+/// Grid and occupied bounds for one voxel size. Layout must match `Level` in `levels.wesl`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 struct LevelRow {
@@ -49,7 +43,7 @@ struct LevelRow {
     pad2: u32,
 }
 
-/// Level range and switch settings. Layout must match `Part` in `share.wesl`.
+/// Level range and switch settings. Layout must match `Part` in `levels.wesl`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 struct PartRow {
@@ -61,7 +55,7 @@ struct PartRow {
 /// Bit 1 of [`PartRow::flags`] marks parts eligible for far meshes. Bit 0 stores the fit mode.
 const FAR: u32 = 2;
 
-/// One placed model. Layout must match `Object` in `share.wesl`.
+/// One placed model. Layout must match `Object` in `levels.wesl`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 struct ObjectRow {
@@ -78,7 +72,7 @@ struct ObjectRow {
     far: u32,
 }
 
-/// Camera or shadow map parameters. Layout must match `Eye` in `share.wesl` with trailing
+/// Camera or shadow map parameters. Layout must match `Eye` in `levels.wesl` with trailing
 /// padding to fill one uniform row. [`Frame::new`] sets the choice offsets, `first` and `count`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
@@ -107,14 +101,14 @@ impl Eye {
     /// Pass `clip_from_world` without temporal jitter and `viewport` as x, y, width and height
     /// in pixels. `sampling` pairs the phase with whether samples stay anchored to each object.
     /// `bias` scales the projected voxel size for level selection. `voxel_switch` scales the
-    /// pixel size at which parts switch to voxels and must be positive.
+    /// pixel size at which parts switch to voxels and must be positive. `surface` comes from
+    /// [`Formats::surface`].
     pub fn new(
         view: &View,
-        clip_from_world: Mat4,
-        viewport: Vec4,
+        (clip_from_world, viewport): (Mat4, Vec4),
         sampling: (u32, bool),
-        bias: f32,
-        voxel_switch: f32,
+        (bias, voxel_switch): (f32, f32),
+        surface: [u32; 2],
     ) -> Self {
         let lens = Lens::new(view);
         let origin = view.view_from_world.inverse();
@@ -123,7 +117,7 @@ impl Eye {
             clip_from_world,
             viewport,
             origin: origin.extend(if lens.perspective { 1. } else { 0. }),
-            surface: SURFACE,
+            surface,
             phase: sampling.0,
             anchored: sampling.1.into(),
             bias,
@@ -164,7 +158,7 @@ impl Eye {
     }
 }
 
-/// One object in one view. Layout must match `Sight` in `share.wesl`.
+/// One object in one view. Layout must match `Sight` in `levels.wesl`.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 struct Sight {
@@ -181,9 +175,17 @@ struct Level {
     field: w::BindGroup,
 }
 
+/// The voxels of one part, such as all the leaves of a tree.
+pub(super) struct VoxelSource<'a> {
+    /// `None` if the part has no voxels. It still takes a place in the list of parts.
+    pub voxels: Option<&'a GpuVoxels>,
+    /// Multiplies the size in pixels at which another representation changes to voxels.
+    pub switch: f32,
+    /// Whether a mesh shared by a group of models may replace the coarsest voxels.
+    pub grouped: bool,
+}
+
 struct Part {
-    /// Available representations after loading. `None` if the part cannot draw at all.
-    uses: Option<Use>,
     flags: u32,
     switch: f32,
     levels: Vec<Level>,
@@ -191,9 +193,21 @@ struct Part {
     coarsest: Option<Coarsest>,
 }
 
+/// The finest loaded voxels of a part.
+pub(super) struct Finest {
+    /// Width of a voxel in model units.
+    pub edge: f32,
+    /// Model-space bounds of occupied voxels.
+    pub low: Vec3,
+    pub high: Vec3,
+    /// The part's [`VoxelSource::switch`].
+    pub switch: f32,
+}
+
 /// Coarsest voxel level used to build far meshes.
 pub(super) struct Coarsest {
     pub grid: Grid,
+    pub fit: Fit,
     /// Model-space bounds of occupied voxels.
     pub bounds: (Vec3, Vec3),
     pub buffer: w::Buffer,
@@ -201,18 +215,7 @@ pub(super) struct Coarsest {
     pub words: u32,
 }
 
-/// A part eligible for a far mesh in the current drawing mode.
-pub(super) struct FarPart<'a> {
-    pub number: usize,
-    pub coarsest: &'a Coarsest,
-    pub fit: u32,
-    /// Multiply by [`Eye::voxel_switch`] to get the maximum pixels per model unit at which
-    /// the part draws entirely as voxels. Infinity means it always draws as voxels.
-    pub pixels_per_unit: f32,
-}
-
 /// The voxels of a loaded model.
-#[derive(Default)]
 pub(super) struct ModelVoxels {
     parts: Vec<Part>,
     /// Maximum number of loaded levels across all parts.
@@ -220,26 +223,28 @@ pub(super) struct ModelVoxels {
     /// Centre of the model-space sphere enclosing the occupied voxels of all loaded levels.
     pub center: Vec3,
     pub radius: f32,
-    /// Number of voxel-only parts with no usable level and no meshlets to fall back on.
-    pub missing: usize,
 }
 
 impl ModelVoxels {
-    pub fn new(device: &w::Device, pipelines: &Pipelines, model: &GpuModel) -> Self {
+    /// Leaves out fine levels that exceed the device's binding limit.
+    pub fn new<'a>(
+        device: &w::Device,
+        pipelines: &Pipelines,
+        parts: impl IntoIterator<Item = VoxelSource<'a>>,
+    ) -> Self {
         let most = binding_limit(device);
-        let mut missing = 0;
         let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-        let parts = model.layout.parts.iter().zip(&model.voxels);
         let parts: Vec<_> = parts
-            .map(|(part, voxels)| {
-                let policy = &part.policy;
+            .into_iter()
+            .map(|part| {
+                let voxels = part.voxels;
                 let found = voxels.iter().flat_map(|v| v.levels.iter().enumerate());
                 // Skip fine levels until the first buffer fits the device's binding limit.
                 let found = found.skip_while(|(_, level)| level.buffer.size() > most);
                 let levels: Vec<_> = found
                     .map(|(k, level)| {
                         let grid = level.grid;
-                        let bounds = voxels.as_ref().and_then(|v| v.profile.occupied_bounds(k));
+                        let bounds = voxels.and_then(|v| v.profile.occupied_bounds(k));
                         let own = bounds.unwrap_or((grid.lower, grid.upper()));
                         (low, high) = (low.min(own.0), high.max(own.1));
                         Level {
@@ -260,30 +265,23 @@ impl ModelVoxels {
                         }
                     })
                     .collect();
-                let uses = match (policy.uses, levels.is_empty()) {
-                    (Use::Voxlets, true) => {
-                        missing += 1;
-                        None
-                    }
-                    (Use::Both, true) => Some(Use::Meshlets),
-                    (uses, _) => Some(uses),
-                };
-                let last = voxels.as_ref().filter(|_| policy.far && !levels.is_empty());
+                let last = voxels.filter(|_| part.grouped && !levels.is_empty());
                 let coarsest = last.and_then(|v| {
                     let level = v.levels.last()?;
                     Some(Coarsest {
                         grid: level.grid,
+                        fit: v.fit,
                         bounds: v.profile.occupied_bounds(v.levels.len() - 1)?,
                         buffer: level.buffer.clone(),
                         words: level.words,
                     })
                 });
                 Part {
-                    uses,
                     // Fine voxels may still contain detail when the coarsest level is empty.
                     // Keep drawing those parts individually during the far mesh transition.
-                    flags: policy.fit as u32 | if coarsest.is_some() { FAR } else { 0 },
-                    switch: policy.switch,
+                    flags: voxels.map_or(0, |v| v.fit as u32)
+                        | if coarsest.is_some() { FAR } else { 0 },
+                    switch: part.switch,
                     levels,
                     coarsest,
                 }
@@ -300,33 +298,24 @@ impl ModelVoxels {
             parts,
             center: 0.5 * (low + high),
             radius: 0.5001 * (high - low).length(),
-            missing,
         }
     }
 
-    /// True when both meshlets and voxels are available for this part's transition.
-    /// Panics if the part index is out of range.
-    pub fn fades(&self, part: usize) -> bool {
-        self.parts[part].uses == Some(Use::Both)
+    /// Returns `None` if the part has no voxels to draw. Panics if there is no such part.
+    pub fn finest(&self, part: usize) -> Option<Finest> {
+        let part = &self.parts[part];
+        let row = &part.levels.first()?.row;
+        Some(Finest {
+            edge: row.edge,
+            low: row.low,
+            high: row.high,
+            switch: part.switch,
+        })
     }
 
-    /// List parts a far mesh can replace in this mode, with their switch thresholds.
-    pub fn far_parts(&self, mode: VoxletHandoffMode) -> impl Iterator<Item = FarPart<'_>> {
-        self.parts.iter().enumerate().filter_map(move |(i, part)| {
-            let pixels_per_unit = match (part.uses?, mode) {
-                (Use::Meshlets, _) | (Use::Both, VoxletHandoffMode::Mesh) => return None,
-                (Use::Voxlets, _) | (Use::Both, VoxletHandoffMode::Voxels) => f32::INFINITY,
-                (Use::Both, VoxletHandoffMode::Auto) => {
-                    (1. - 0.5 * WIDTH) * part.switch / part.levels[0].row.edge
-                }
-            };
-            Some(FarPart {
-                number: i,
-                coarsest: part.coarsest.as_ref()?,
-                fit: part.flags & !FAR,
-                pixels_per_unit,
-            })
-        })
+    /// Returns `None` if the part can't join a far mesh. Panics if there is no such part.
+    pub fn coarsest(&self, part: usize) -> Option<&Coarsest> {
+        self.parts[part].coarsest.as_ref()
     }
 }
 
@@ -340,47 +329,14 @@ pub(super) struct Object<'a> {
     pub seed: u32,
     /// Target upper limit on voxel width in pixels. The finest loaded level may exceed it.
     pub voxel_size: f32,
-    pub mode: VoxletHandoffMode,
     pub shadows: bool,
     /// Stable across frames while the object and its model stay the same.
     pub key: Key,
 }
 
-/// An object and the [`DrawModel::id`] of its model.
-pub(super) type Key = (ObjectId, u64);
-
-impl Object<'_> {
-    /// Return zero or [`ALL`] for each part, leaving transitions [`UNDECIDED`] for the GPU.
-    /// Pass the inverse of `world`. The size calculation must match `share` in `share.wesl`.
-    fn decide<'a>(&'a self, inverse: Mat4, camera: &'a Eye) -> impl Iterator<Item = u32> + 'a {
-        let inside = inverse.transform_point3(camera.origin.truncate());
-        let clip = camera.clip_from_world * self.world;
-        let image = Vec2::new(camera.viewport.z, camera.viewport.w);
-        self.voxels.parts.iter().map(move |part| {
-            match (part.uses, self.mode) {
-                (None | Some(Use::Meshlets), _) => return 0,
-                (Some(Use::Voxlets), _) => return ALL,
-                (Some(Use::Both), VoxletHandoffMode::Mesh) => return 0,
-                (Some(Use::Both), VoxletHandoffMode::Voxels) => return ALL,
-                (Some(Use::Both), VoxletHandoffMode::Auto) => {}
-            }
-            let finest = &part.levels[0].row;
-            let mut apart = 1.;
-            if camera.origin.w != 0. {
-                let nearest = inside.clamp(finest.low, finest.high);
-                apart = self.world.transform_vector3(nearest - inside).length();
-            }
-            let size = finest.edge * pixel_scale(clip, image, apart);
-            match 0.5 + (1. - size / (part.switch * camera.voxel_switch)) / WIDTH {
-                t if t <= 0. => 0,
-                t if t >= 1. => ALL,
-                _ => UNDECIDED,
-            }
-        })
-    }
-}
-
-/// The voxels' share of every part for a camera, from 0 to [`ALL`], or [`UNDECIDED`].
+/// The voxels' share of every part for a camera, from 0 to [`ALL`](crate::common::ALL). Use
+/// [`UNDECIDED`](crate::common::UNDECIDED) for shares that a shader calculates.
+#[derive(Default)]
 pub(super) struct Shares {
     values: Vec<u32>,
     /// Starting index of each object's part shares in `values`.
@@ -388,21 +344,10 @@ pub(super) struct Shares {
 }
 
 impl Shares {
-    /// Resolve parts outside the transition and leave the rest for the GPU.
-    pub fn new(objects: &[Object], camera: &Eye) -> Self {
-        let (mut values, mut first) = (vec![], vec![]);
-        for object in objects {
-            first.push(values.len() as u32);
-            values.extend(object.decide(object.world.inverse(), camera));
-        }
-        Self { values, first }
-    }
-
-    /// Append a single-part far mesh after the ordinary objects. Its `share` is the fraction
-    /// of samples it skips, from zero to [`ALL`].
-    pub fn add(&mut self, share: u32) {
+    /// Append the next object, with one share per part.
+    pub fn push(&mut self, shares: impl IntoIterator<Item = u32>) {
         self.first.push(self.values.len() as u32);
-        self.values.push(share);
+        self.values.extend(shares);
     }
 
     /// Shares in part order. Panics if the object index is out of range.
@@ -445,8 +390,8 @@ impl Memory {
     }
 
     /// Charge already loaded GPU buffers to the budget without dropping levels.
-    pub fn count(&self, model: &GpuModel) -> Reserved {
-        let levels = model.voxels.iter().flatten().flat_map(|v| &v.levels);
+    pub fn count<'a>(&self, voxels: impl IntoIterator<Item = &'a GpuVoxels>) -> Reserved {
+        let levels = voxels.into_iter().flat_map(|v| &v.levels);
         let bytes = levels.map(|l| l.buffer.size()).sum();
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) += bytes;
         Reserved {
@@ -541,9 +486,8 @@ impl Order {
     }
 }
 
-/// Pipelines for splitting samples, selecting levels and drawing voxels.
+/// Pipelines for selecting levels and drawing voxels.
 pub(super) struct Pipelines {
-    decide: w::ComputePipeline,
     fill: w::ComputePipeline,
     tables: w::BindGroupLayout,
     field: w::BindGroupLayout,
@@ -567,15 +511,8 @@ impl Pipelines {
                 source: w::ShaderSource::Wgsl(source.into()),
             })
         };
-        let layout = |groups: &[Option<&w::BindGroupLayout>]| {
-            device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-                label: LABEL,
-                bind_group_layouts: groups,
-                immediate_size: 0,
-            })
-        };
 
-        // Sharing pixels and listing voxels.
+        // Listing voxels.
         const COMPUTE: w::ShaderStages = w::ShaderStages::COMPUTE;
         let uniform = w::BufferBindingType::Uniform;
         let eye = buffer_entry(0, COMPUTE, uniform, Some(STRIDE));
@@ -583,18 +520,6 @@ impl Pipelines {
         let writes = (5..9).map(|k| buffer_entry(k, COMPUTE, WRITE, None));
         let entries = std::iter::once(eye).chain(reads).chain(writes);
         let tables = group(&entries.collect::<Vec<_>>());
-        let share = shader(voxlets_shaders::SHARE);
-        let together = layout(&[Some(&tables)]);
-        let compute = |entry| {
-            device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&together),
-                module: &share,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
 
         // Drawing voxels.
         const BOTH: w::ShaderStages = w::ShaderStages::VERTEX_FRAGMENT;
@@ -625,9 +550,14 @@ impl Pipelines {
         let shader = shader(voxlets_shaders::MODEL);
         let targets = formats.targets();
         let draw = |entry: &str, view: &w::BindGroupLayout, targets: &[_]| {
+            let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+                label: LABEL,
+                bind_group_layouts: &[Some(view), Some(&field)],
+                immediate_size: 0,
+            });
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: LABEL,
-                layout: Some(&layout(&[Some(view), Some(&field)])),
+                layout: Some(&layout),
                 vertex: w::VertexState {
                     module: &shader,
                     entry_point: Some("model_bounds"),
@@ -654,8 +584,7 @@ impl Pipelines {
             })
         };
         Self {
-            decide: compute("decide"),
-            fill: compute("fill"),
+            fill: compute(device, &tables, voxlets_shaders::LEVELS, "fill"),
             draw: [
                 draw("clipped", &views[0], &targets),
                 draw("camera", &views[0], &targets),
@@ -666,6 +595,37 @@ impl Pipelines {
             views,
         }
     }
+
+    /// Compiles a shader that calculates undecided shares. Pass WGSL source that uses the
+    /// bindings in `levels.wesl`, and an entry point that handles one object per workgroup.
+    pub fn sharing(&self, device: &w::Device, source: &str, entry: &str) -> w::ComputePipeline {
+        compute(device, &self.tables, source, entry)
+    }
+}
+
+fn compute(
+    device: &w::Device,
+    tables: &w::BindGroupLayout,
+    source: &str,
+    entry: &str,
+) -> w::ComputePipeline {
+    let module = device.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("Voxlets model voxels"),
+        source: w::ShaderSource::Wgsl(source.into()),
+    });
+    let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+        label: Some(entry),
+        bind_group_layouts: &[Some(tables)],
+        immediate_size: 0,
+    });
+    device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
 }
 
 /// One camera's buffers, kept from frame to frame.
@@ -810,7 +770,7 @@ impl Lists {
 
 /// Voxel selections and draw commands for one camera and its shadow maps.
 pub(super) struct Frame {
-    models: Vec<Arc<DrawModel>>,
+    models: Vec<Arc<ModelVoxels>>,
     draws: Vec<Draw>,
     /// Number of reserved command rows in `counts`, including unused entries.
     rows: usize,
@@ -839,10 +799,10 @@ pub(super) struct Targets<'a> {
 }
 
 impl Frame {
-    /// Upload data for splitting samples and listing voxels. Pass `views`, `eyes` and
-    /// stable `ids` in matching order, camera first. The camera decides the voxel share
-    /// for its shadow maps too. Supply a far mesh tag or [`NONE`] for each object.
-    /// Extra entries at the end of `shares` are for selecting far meshlets only.
+    /// Upload data for listing voxels. Pass `views`, `eyes` and stable `ids` in matching
+    /// order, camera first. The camera decides the voxel share for its shadow maps too.
+    /// Supply a far mesh tag or [`NONE`] for each object. `shares` can have extra entries
+    /// after the last object. They reach the GPU, but no voxels are drawn for them.
     ///
     /// Returns an error if buffers exceed device limits. Missing camera data or invalid
     /// indices can panic.
@@ -852,7 +812,7 @@ impl Frame {
         uploads: &mut Uploads,
         (views, eyes, ids): (&[View], &[Eye], &[ViewId]),
         (objects, shares, far): (&[Object], Shares, &[u32]),
-        models: &[Arc<DrawModel>],
+        models: Vec<Arc<ModelVoxels>>,
         targets: Targets,
     ) -> Result<Self> {
         // Check the state buffer size before allocating per-view lists.
@@ -889,9 +849,9 @@ impl Frame {
 
         // Store each model's parts and levels once for all its placements.
         let (mut parts, mut levels, mut first_part) = (vec![], vec![], vec![]);
-        for model in models {
+        for model in &models {
             first_part.push(parts.len() as u32);
-            for part in &model.voxels.parts {
+            for part in &model.parts {
                 parts.push(PartRow {
                     first_level: levels.len() as u32,
                     levels: part.levels.len() as u32,
@@ -916,7 +876,7 @@ impl Frame {
             far,
         });
         let rows: Vec<_> = rows.collect();
-        // Reserve row zero for `decide`, followed by one `fill` row per view.
+        // Reserve row zero for calculating shares, followed by one `fill` row per view.
         let mut eye_rows = vec![Eye {
             count: objects.len() as u32,
             ..eyes[0]
@@ -1024,7 +984,7 @@ impl Frame {
                 parts: count,
                 views: ids.to_vec(),
             },
-            models: models.to_vec(),
+            models,
             state,
             counts,
             shares,
@@ -1040,13 +1000,13 @@ impl Frame {
     }
 
     /// Return the object's CPU shares and the first share's GPU word offset.
-    /// Shares may still be [`UNDECIDED`]. An invalid object index panics.
+    /// Shares may still be undecided. An invalid object index panics.
     pub fn shares(&self, object: usize) -> (&[u32], u32) {
         let first = self.base + self.shares.first[object];
         (self.shares.of(object), first)
     }
 
-    /// GPU buffer containing the shares used to select meshlets.
+    /// GPU buffer containing the shares.
     pub fn state(&self) -> &w::Buffer {
         &self.state
     }
@@ -1061,10 +1021,12 @@ impl Frame {
         self.draws.iter().filter(|d| d.view == view).count()
     }
 
-    /// Record the sample split and voxel draw lists before selecting meshlets.
+    /// Record the voxel draw lists. If any share is undecided, pass a pipeline from
+    /// [`Pipelines::sharing`] in `share`, which runs first. Anything else that reads the
+    /// shares must come later.
     pub fn choose(
         &mut self,
-        pipelines: &Pipelines,
+        (pipelines, share): (&Pipelines, Option<&w::ComputePipeline>),
         encoder: &mut w::CommandEncoder,
         uploads: &mut Uploads,
     ) {
@@ -1073,7 +1035,7 @@ impl Frame {
             encoder.clear_buffer(&self.state, self.clear.start, Some(size));
         }
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-            label: Some("Voxlets share pixels"),
+            label: Some("Voxlets choose voxels"),
             timestamp_writes: None,
         });
         let mut run = |pipeline, row: usize, count: u32| {
@@ -1083,7 +1045,9 @@ impl Frame {
                 pass.dispatch_workgroups(count.min(ROW), count.div_ceil(ROW), 1);
             }
         };
-        run(&pipelines.decide, 0, self.objects);
+        if let Some(share) = share {
+            run(share, 0, self.objects);
+        }
         for (view, &count) in self.sights.iter().enumerate() {
             run(&pipelines.fill, 1 + view, count);
         }
@@ -1114,7 +1078,7 @@ impl Frame {
             } else {
                 pass.set_bind_group(0, &self.views[1], &[offsets[0], start]);
             }
-            let part = &self.models[draw.model].voxels.parts[draw.part];
+            let part = &self.models[draw.model].parts[draw.part];
             pass.set_bind_group(1, &part.levels[draw.level].field, &[]);
             pass.draw_indirect(&self.counts, COUNTS * draw.row as u64);
         }
@@ -1129,6 +1093,16 @@ impl Frame {
     pub fn rows(&self) -> Vec<(usize, bool)> {
         self.draws.iter().map(|d| (d.row, d.view > 0)).collect()
     }
+}
+
+/// Adds up the voxel instances drawn for the camera and for shadows. Pass the words copied
+/// from [`Frame::counts`] and the result of [`Frame::rows`].
+pub(super) fn drawn(counts: &[u32], rows: &[(usize, bool)]) -> [u64; 2] {
+    let mut totals = [0; 2];
+    for &(row, shadow) in rows {
+        totals[usize::from(shadow)] += u64::from(counts[4 * row + 1]);
+    }
+    totals
 }
 
 #[cfg(test)]

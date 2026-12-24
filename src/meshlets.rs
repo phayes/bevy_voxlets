@@ -45,35 +45,41 @@ mod atlas;
 mod draw;
 mod far;
 mod gpu;
+mod handoff;
 mod hidden;
 mod ids;
 mod materials;
+mod meshes;
 mod model;
 mod plan;
 mod quality;
+mod report;
 mod shadow;
 mod view;
 mod voxels;
 
-use draw::{ENTRIES, Frame, Lists, Pipelines, Pose, Report, Uploads};
+use draw::{ENTRIES, Frame, Lists, Pose};
 use far::{Groups, Member};
 pub use far::{VoxletFarGroup, VoxletFarMember};
 use gpu::{Formats, binding_limit};
 use hidden::Pyramid;
-use ids::{GroupId, ObjectId, ViewId};
+use ids::{GroupId, Key, ObjectId, ViewId};
 use materials::{Choices, Looks, Made, MaterialSet, Status};
 pub use materials::{FadingMaterialPlugin, VoxletModelMaterials};
-use model::DrawModel;
+use model::{DrawModel, Pipelines};
 use plan::{Fade, Gauge, Object, Plan};
 pub use quality::{FarQuality, LodQuality, ViewQuality};
-use shadow::Layer;
+use report::Report;
+use shadow::{Layer, Shadows};
 use view::{Lens, View};
-use voxels::{Eye, Key, Memory, Shares, Sizes, Targets};
+use voxels::{Eye, Memory, Sizes, Targets};
 
-/// What Bevy's cameras draw to.
+/// What Bevy's cameras draw to. In the last field, the first word disables glow. The second
+/// packs reflectance, metallic strength, occlusion and coat.
 const FORMATS: Formats = Formats {
     colors: TARGETS,
     depth: CORE_3D_DEPTH_FORMAT,
+    surface: [0, 0x00ff004d],
 };
 
 /// A combined model shared by any number of [`VoxletModel`] entities. Load a
@@ -377,6 +383,16 @@ struct Shared {
     composite: Composite,
 }
 
+/// One camera's buffers and stored shadows, kept from frame to frame.
+#[derive(Default)]
+struct Uploads {
+    meshlets: draw::Uploads,
+    voxels: voxels::Uploads,
+    shadows: Shadows,
+    /// Set when this camera has drawn models since the previous check.
+    drawn: bool,
+}
+
 #[derive(Resource, Default)]
 struct Models {
     states: HashMap<Id, (VoxletModelAsset, State)>,
@@ -588,7 +604,7 @@ impl Shared {
             .get_or_init(|| Pipelines::new(device, FORMATS).into());
         let started = match source {
             Source::Gpu(model) => {
-                let memory = self.memory.count(model);
+                let memory = self.memory.count(model.voxels.iter().flatten());
                 Started {
                     model: DrawModel::new(device, pipelines, model, memory)?.into(),
                     upload: None,
@@ -692,7 +708,7 @@ fn load(
             (State::Starting(_) | State::Loading(_), _) | (_, Some(false)) => next.loading += 1,
             (State::Ready(model), None) => {
                 next.ready += 1;
-                next.missing_parts += model.voxels.missing;
+                next.missing_parts += model.handoff.missing;
             }
         }
     }
@@ -743,11 +759,12 @@ fn load(
     models.reports.retain_mut(|report| match report.take() {
         Ok(None) => true,
         Ok(Some(totals)) => {
-            [next.camera_meshlets, next.shadow_meshlets] = totals.meshlets;
             [next.camera_voxels, next.shadow_voxels] = totals.voxels;
-            next.hidden_meshlets = totals.hidden;
-            next.late_meshlets = totals.late;
-            next.missed += totals.missed;
+            let meshlets = totals.meshlets;
+            [next.camera_meshlets, next.shadow_meshlets] = meshlets.drawn;
+            next.hidden_meshlets = meshlets.hidden;
+            next.late_meshlets = meshlets.late;
+            next.missed += meshlets.missed;
             false
         }
         // Discard unavailable reports without changing the previous counts.
@@ -762,14 +779,14 @@ fn load(
         // Only cameras that draw models keep stored shadows and depth.
         if !std::mem::take(&mut uploads.drawn) {
             uploads.shadows = default();
-            uploads.last = default();
+            uploads.meshlets.last = default();
         }
     }
     next.shadow_cache_bytes = models.shadow_bytes();
     let pyramids = models
         .uploads
         .values()
-        .filter_map(|u| u.last.pyramid.as_ref());
+        .filter_map(|u| u.meshlets.last.pyramid.as_ref());
     next.hidden_bytes = pyramids.map(Pyramid::bytes).sum();
     let voxel_lists = models.uploads.values().map(|u| u.voxels.list_bytes());
     next.list_bytes = models.lists.bytes() + voxel_lists.sum::<u64>();
@@ -826,7 +843,8 @@ fn describe(
         .unwrap_or_else(|| view.clip_from_view * own.view_from_world.as_mat4());
     let sampling = sample_mode(settings, shadow, jitter.is_some(), frame);
     let (viewport, switch) = (viewport.as_vec4(), quality.voxel_switch);
-    let eye = Eye::new(&own, steady, viewport, sampling, bias, switch);
+    let place = (steady, viewport);
+    let eye = Eye::new(&own, place, sampling, (bias, switch), FORMATS.surface);
     (own, eye)
 }
 
@@ -995,17 +1013,25 @@ fn draw_models(
     let lists = &mut models.lists;
 
     // Reuse previous depth only if the camera still uses the same viewport.
-    let last = &mut uploads.last;
+    let last = &mut uploads.meshlets.last;
     let skip = skip && viewport.z > 0 && viewport.w > 0;
     if last.pyramid.as_ref().map(Pyramid::viewport) != skip.then_some(viewport) {
         *last = default();
-        last.pyramid = skip.then(|| Pyramid::new(device, &pipelines.hidden, viewport));
+        let hidden = &pipelines.meshlets.hidden;
+        last.pyramid = skip.then(|| Pyramid::new(device, hidden, viewport));
     }
     all[0].last = last.view;
     let now_seen = (all[0].view_from_world, all[0].clip_from_view);
 
     let prepared = (|| {
         // Assign pixels first so parts drawn entirely as voxels can skip meshlet selection.
+        let objects = placed.iter().map(|&(model, object)| handoff::Object {
+            handoff: &ready[model].handoff,
+            voxels: &ready[model].voxels,
+            world: object.world,
+            mode: object.mode,
+        });
+        let mut shares = handoff::shares(&objects.collect::<Vec<_>>(), &eyes[0]);
         let objects = placed.iter().map(|&(model, object)| voxels::Object {
             model,
             voxels: &ready[model].voxels,
@@ -1013,23 +1039,20 @@ fn draw_models(
             previous: object.previous,
             seed: object.seed,
             voxel_size: voxel_size(object),
-            mode: object.mode,
             shadows: object.shadows,
             key: object.key(&ready[model]),
         });
         let objects: Vec<_> = objects.collect();
-        let mut shares = Shares::new(&objects, &eyes[0]);
 
         // Only switch to a far mesh after voxels have fully replaced the triangles.
         let members = placed
             .iter()
-            .zip(&objects)
-            .map(|(&(model, _), own)| (own.key, own.mode, &ready[model]));
+            .map(|&(model, object)| (object.key(&ready[model]), object.mode, &ready[model]));
         let members: Vec<_> = members.collect();
         let camera = (&all[0], &eyes[0], &quality);
         let choice = models.groups.choose(camera, &members, &shares);
         for mesh in &choice.meshes {
-            shares.add(mesh.left_out);
+            shares.push([mesh.left_out]);
         }
 
         let targets = Targets {
@@ -1043,18 +1066,19 @@ fn draw_models(
             &mut uploads.voxels,
             (&all, &eyes, &ids),
             (&objects, shares, &choice.tags),
-            &ready,
+            ready.iter().map(|model| model.voxels.clone()).collect(),
             targets,
         )?;
         let far_model = ready.len();
-        ready.extend(choice.model.clone());
-        materials.resize_with(ready.len(), Vec::new);
+        let meshes = ready.iter().map(|model| &model.meshes);
+        let meshes: Vec<_> = meshes.chain(&choice.shared).cloned().collect();
+        materials.resize_with(meshes.len(), Vec::new);
 
         // Fade tiny triangle placements unless the model requests full detail.
         let lens = Lens::new(&all[0]);
         let mut fades = vec![];
         let gauges = placed.iter().map(|&(model, object)| {
-            let (model, world) = (&ready[model], object.world.as_dmat4());
+            let (model, world) = (&meshes[model], object.world.as_dmat4());
             let start = fades.len();
             let gauge = Gauge::new(&all[0], &lens, world, quality.fade_out);
             if error(object) > 0. {
@@ -1073,10 +1097,10 @@ fn draw_models(
             let (gauge, own_fades) = gauges[i].clone();
             Object {
                 model,
-                sections: &ready[model].sections,
-                limits: &ready[model].limits,
-                center: ready[model].center,
-                radius: ready[model].radius,
+                sections: &meshes[model].sections,
+                limits: &meshes[model].limits,
+                center: meshes[model].center,
+                radius: meshes[model].radius,
                 world: object.world.as_dmat4(),
                 previous: object.previous.as_dmat4(),
                 shadows: object.shadows,
@@ -1119,7 +1143,7 @@ fn draw_models(
             let viewports = lights.iter().map(|(_, view, _)| view.viewport);
             let casters: Vec<_> = casters.collect();
             let views = (&all[..], &eyes[..], &ids[..]);
-            let gpu = (device, pipelines.formats.depth);
+            let gpu = (device, FORMATS.depth);
             uploads
                 .shadows
                 .update(gpu, views, viewports, &casters, stored)
@@ -1141,10 +1165,10 @@ fn draw_models(
         let plan = Plan::new(views, &objects, most);
         let meshlets = Frame::new(
             (device, &queue),
-            pipelines,
-            (&mut *uploads, lists),
+            &pipelines.meshlets,
+            (&mut uploads.meshlets, lists),
             &plan,
-            (&ready, &materials),
+            (&meshes, &materials),
             &poses,
             (
                 voxels.state(),
@@ -1204,17 +1228,19 @@ fn draw_models(
 
     let encoder = ctx.command_encoder();
     let offsets = [offset.offset, last_offset.offset];
-    voxels.choose(&pipelines.voxels, encoder, &mut uploads.voxels);
+    let choosing = (&pipelines.voxels, Some(&pipelines.share));
+    voxels.choose(choosing, encoder, &mut uploads.voxels);
     for layer in layers.iter().flatten().filter(|l| !l.ready) {
         drop(layer.begin(encoder, w::LoadOp::Clear(0.)));
     }
     // Refresh the depth copy before building the pyramid for this frame and the next.
     let see = |encoder: &mut w::CommandEncoder| {
-        if let Some(pyramid) = &uploads.last.pyramid {
-            pyramid.update(device, &pipelines.hidden, encoder, textures_depth);
+        if let Some(pyramid) = &uploads.meshlets.last.pyramid {
+            let hidden = &pipelines.meshlets.hidden;
+            pyramid.update(device, hidden, encoder, textures_depth);
         }
     };
-    let own = draw::bind_views(device, pipelines, now, before);
+    let own = draw::bind_views(device, &pipelines.meshlets, now, before);
     let light_offsets: Vec<_> = lights.iter().map(|(_, _, offset)| offset.offset).collect();
     let bindings = draw::Views {
         own: &own,
@@ -1224,7 +1250,7 @@ fn draw_models(
     };
     if let Some(meshlets) = &meshlets {
         meshlets.record(
-            (device, pipelines),
+            (device, &pipelines.meshlets),
             encoder,
             bindings,
             |e, view| canvas.begin(e, view),
@@ -1259,14 +1285,13 @@ fn draw_models(
     // Recheck hidden meshlets against this frame's depth after drawing everything else.
     if let Some(meshlets) = meshlets.as_ref().filter(|m| m.skips()) {
         see(encoder);
-        meshlets.record_hidden((device, pipelines), encoder, bindings, |e, view| {
-            canvas.begin(e, view)
-        });
+        let own = (device, &pipelines.meshlets);
+        meshlets.record_hidden(own, encoder, bindings, |e, view| canvas.begin(e, view));
         copy_depth(encoder);
-        uploads.last.view = Some(now_seen);
+        uploads.meshlets.last.view = Some(now_seen);
     } else {
         // Without fresh depth the previous view is no longer valid for visibility checks.
-        uploads.last.view = None;
+        uploads.meshlets.last.view = None;
     }
 
     // Merge cached model depths into Bevy's shadow maps.

@@ -2,9 +2,8 @@
 use super::{
     gpu::{Formats, Growing, PREVIOUS, READ, VIEW, WRITE, buffer_entry, check, range, whole},
     hidden,
-    model::{Batch, DrawModel, MATERIAL, NEW_DEPTH, PAINTED, SKIP_HIDDEN, TWO_SIDED},
+    meshes::{Batch, MATERIAL, Meshes, NEW_DEPTH, PAINTED, SKIP_HIDDEN, TWO_SIDED},
     plan::{Item, Lengths, Pair, Plan},
-    voxels,
 };
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -13,7 +12,6 @@ use std::{
     ops::Range,
     sync::{Arc, OnceLock},
 };
-use voxlets_bake::Readback;
 use wgpu::{self as w, BufferUsages as U};
 
 /// Bytes per batch in `counts`, including both indirect draw commands.
@@ -40,10 +38,11 @@ pub(super) struct Kind {
 }
 
 impl Kind {
-    pub fn new(material: &voxlets_model::Material, fades: bool) -> Self {
+    /// Set `holes` for a surface with an alpha cutoff.
+    pub fn new(holes: bool, two_sided: bool, fades: bool) -> Self {
         Self {
-            holes: material.cutoff.is_some(),
-            two_sided: material.double_sided,
+            holes,
+            two_sided,
             fades,
             far: false,
         }
@@ -93,7 +92,6 @@ pub(super) struct Pipelines {
     pub unclipped: bool,
     /// Placeholder for missing colour or normal maps.
     pub blank: w::TextureView,
-    pub voxels: voxels::Pipelines,
     pub hidden: hidden::Pipelines,
 }
 
@@ -260,7 +258,6 @@ impl Pipelines {
             views: layout(&[uniform(0, VIEW), uniform(1, PREVIOUS)]),
             unclipped: device.features().contains(w::Features::DEPTH_CLIP_CONTROL),
             blank: blank.create_view(&Default::default()),
-            voxels: voxels::Pipelines::new(device, &formats),
             hidden: hidden::Pipelines::new(device),
         }
     }
@@ -417,16 +414,12 @@ pub(super) struct Uploads {
     poses: Growing,
     counts: Growing,
     steps: Growing,
-    pub voxels: voxels::Uploads,
-    pub shadows: super::shadow::Shadows,
     pub last: hidden::Last,
-    /// Set when this camera has drawn models since the previous check.
-    pub drawn: bool,
 }
 
 /// One batch of a mesh for one view.
 struct Draw {
-    model: Arc<DrawModel>,
+    model: Arc<Meshes>,
     mesh: usize,
     view: usize,
     fades: bool,
@@ -478,7 +471,7 @@ impl Frame {
         pipelines: &Pipelines,
         (uploads, lists): (&mut Uploads, &mut Lists),
         plan: &Plan,
-        (models, materials): (&[Arc<DrawModel>], &[Vec<Material>]),
+        (models, materials): (&[Arc<Meshes>], &[Vec<Material>]),
         poses: &[Pose],
         (shares, sharpness, phase, paint): (&w::Buffer, f32, u32, bool),
     ) -> Result<Option<Self>> {
@@ -497,7 +490,7 @@ impl Frame {
                 let own = &plan.batches[i];
                 let [first_placed, first_found, first_visible] = own.first.map(|n| n as u32);
                 let [most_placed, most_found, most_visible] = own.most.map(|n| n as u32);
-                let batch = models[own.model].meshes[own.mesh].batch;
+                let batch = models[own.model].list[own.mesh].batch;
                 let skip = skip && own.view == 0;
                 let view = &plan.views[&own.view];
                 let material = materials[own.model].get(own.mesh);
@@ -765,7 +758,7 @@ impl Frame {
         for i in rows {
             let draw = &self.draws[i];
             let shadow = draw.view > 0;
-            let mesh = &draw.model.meshes[draw.mesh];
+            let mesh = &draw.model.list[draw.mesh];
             let call = COUNTS * i as u64 + call;
 
             match &draw.shading {
@@ -813,7 +806,7 @@ impl Frame {
         for i in rows {
             let draw = &self.draws[i];
             pass.set_bind_group(0, &self.pick[k], &[offset(i)]);
-            pass.set_bind_group(1, &draw.model.meshes[draw.mesh].pick[k], &[]);
+            pass.set_bind_group(1, &draw.model.list[draw.mesh].pick[k], &[]);
             match k.checked_sub(1) {
                 None => pass.dispatch_workgroups(draw.items, 1, 1),
                 Some(step) => {
@@ -822,6 +815,17 @@ impl Frame {
                 }
             }
         }
+    }
+
+    /// Buffer and byte length of this frame's counts. Copy them after recording all draws and
+    /// pass them to [`Totals::read`].
+    pub fn counts(&self) -> (&w::Buffer, u64) {
+        (&self.counts, COUNTS * self.draws.len() as u64)
+    }
+
+    /// One flag per batch in the order of [`Self::counts`], true for shadow maps.
+    pub fn shadows(&self) -> Vec<bool> {
+        self.draws.iter().map(|d| d.view > 0).collect()
     }
 
     /// Selects meshlets for one round. Plan the next dispatch after each stage.
@@ -879,20 +883,11 @@ pub(super) fn bind_views(
     })
 }
 
-/// What a frame drew, on its way back to the CPU.
-pub(super) struct Report {
-    read: Readback,
-    /// One flag per meshlet batch, true for shadow maps.
-    meshlets: Vec<bool>,
-    /// Counter row and shadow flag for each voxel draw.
-    voxels: Vec<(usize, bool)>,
-}
-
-/// Totals over a frame, for the camera and for shadows.
+/// Meshlet totals over a frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Totals {
-    pub meshlets: [u64; 2],
-    pub voxels: [u64; 2],
+    /// Meshlets drawn for the camera and for shadows.
+    pub drawn: [u64; 2],
     /// Meshlets still hidden after the second check.
     pub hidden: u64,
     /// Meshlets drawn only after the second check.
@@ -901,56 +896,20 @@ pub(super) struct Totals {
     pub missed: u64,
 }
 
-impl Report {
-    /// Records a copy of meshlet and voxel counts for CPU readback. Returns `None`
-    /// if the combined counts exceed the device's buffer size limit.
-    pub fn record(
-        device: &w::Device,
-        encoder: &mut w::CommandEncoder,
-        meshlets: Option<&Frame>,
-        voxels: &voxels::Frame,
-    ) -> Option<Self> {
-        let draws = meshlets.map_or(&[][..], |f| &f.draws);
-        let first = COUNTS * draws.len() as u64;
-        let (counts, rest) = voxels.counts();
-        // A buffer can't be empty.
-        let bytes = (first + rest).max(4);
-        if bytes > device.limits().max_buffer_size {
-            return None;
-        }
-        let read = Readback::record_with(device, encoder, bytes, |encoder, staging| {
-            if let Some(meshlets) = meshlets {
-                encoder.copy_buffer_to_buffer(&meshlets.counts, 0, staging, 0, first);
-            }
-            if rest > 0 {
-                encoder.copy_buffer_to_buffer(counts, 0, staging, first, rest);
-            }
-        });
-        Some(Self {
-            read,
-            meshlets: draws.iter().map(|d| d.view > 0).collect(),
-            voxels: voxels.rows(),
-        })
-    }
-
-    /// Returns `None` while the copy is pending or an error if readback fails.
-    pub fn take(&mut self) -> anyhow::Result<Option<Totals>> {
-        let Some(words) = self.read.take::<u32>()? else {
-            return Ok(None);
-        };
+impl Totals {
+    /// Adds up the counts from [`Frame::counts`] at the start of `words`, using the flags from
+    /// [`Frame::shadows`]. Also returns the remaining words. Panics if there are too few.
+    pub fn read<'a>(words: &'a [u32], shadows: &[bool]) -> (Self, &'a [u32]) {
         const WORDS: usize = COUNTS as usize / 4;
-        let (rows, rest) = words.split_at(WORDS * self.meshlets.len());
-        let mut totals = Totals::default();
-        for (row, &shadow) in rows.as_chunks::<WORDS>().0.iter().zip(&self.meshlets) {
+        let (rows, rest) = words.split_at(WORDS * shadows.len());
+        let mut totals = Self::default();
+        for (row, &shadow) in rows.as_chunks::<WORDS>().0.iter().zip(shadows) {
             let [instances, missed, late, hidden] = [1, 7, 9, 12].map(|i| u64::from(row[i]));
-            totals.meshlets[usize::from(shadow)] += instances + late;
+            totals.drawn[usize::from(shadow)] += instances + late;
             totals.hidden += hidden - late;
             totals.late += late;
             totals.missed += missed;
         }
-        for &(row, shadow) in &self.voxels {
-            totals.voxels[usize::from(shadow)] += u64::from(rest[4 * row + 1]);
-        }
-        Ok(Some(totals))
+        (totals, rest)
     }
 }

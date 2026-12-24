@@ -1,0 +1,385 @@
+//! Prepare mesh placements, bounds and GPU bindings for drawing a set of meshes.
+use super::{
+    draw::{ENTRIES, Kind, Pipelines},
+    gpu::{binding_limit, whole},
+    plan::{Section, chunks},
+};
+use anyhow::{Result, ensure};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec2, Vec3, Vec4};
+use std::sync::Arc;
+use voxlets_model::MeshletLimits;
+use wgpu::{self as w, util::DeviceExt};
+
+/// Keep meshlets that face away from the view.
+pub(super) const TWO_SIDED: u32 = 1;
+const COLOR_MAP: u32 = 2;
+const NORMAL_MAP: u32 = 4;
+/// Defer potentially hidden meshlets until the second visibility check.
+pub(super) const SKIP_HIDDEN: u32 = 8;
+/// The depth buffer already includes draws from this frame.
+pub(super) const NEW_DEPTH: u32 = 16;
+/// Use debug colours to distinguish meshlets, voxels and far meshes.
+pub(super) const PAINTED: u32 = 32;
+/// Fill Bevy's table of drawn objects while selecting meshlets.
+pub(super) const MATERIAL: u32 = 64;
+
+/// Must match `Batch` in `drawing.wesl`. Keep the padding for 256-byte uniform alignment.
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub(super) struct Batch {
+    pub color: Vec4,
+    pub sphere: Vec4,
+    pub low: Vec3,
+    pub first_item: u32,
+    pub high: Vec3,
+    pub first_placed: u32,
+    pub most_placed: u32,
+    pub tests: u32,
+    pub first_found: u32,
+    pub most_found: u32,
+    pub first_visible: u32,
+    pub most_visible: u32,
+    pub row: u32,
+    pub together: u32,
+    pub cutoff: f32,
+    pub normal_scale: f32,
+    pub flags: u32,
+    pub corners: u32,
+    pub surface: [u32; 2],
+    pub sharpness: f32,
+    pub phase: u32,
+    pub clip_from_view: Mat4,
+    pub image: Vec2,
+    pub near: f32,
+    pub shadow: u32,
+    pub width: f32,
+    /// Slot of the Bevy material in its bind group, and Bevy's flags for the object.
+    pub material: u32,
+    pub mesh_flags: u32,
+    pub pad: [u32; 9],
+}
+const _: () = assert!(size_of::<Batch>() == 256);
+
+/// What the shaders read for one mesh.
+pub(super) struct MeshBuffers<'a> {
+    pub groups: &'a w::Buffer,
+    pub order: &'a w::Buffer,
+    pub meshlets: &'a w::Buffer,
+    pub bounds: &'a w::Buffer,
+    /// Vertex indices grouped by meshlet.
+    pub lists: &'a w::Buffer,
+    pub triangles: &'a w::Buffer,
+    pub vertices: &'a w::Buffer,
+}
+
+/// How the built-in matte shader draws a mesh.
+pub(super) struct Surface<'a> {
+    /// Multiplies the colour map, if there is one.
+    pub color: Vec4,
+    /// Leave out pixels with a lower alpha. `None` draws every pixel.
+    pub cutoff: Option<f32>,
+    pub normal_scale: f32,
+    pub double_sided: bool,
+    pub color_map: Option<&'a w::TextureView>,
+    pub normal_map: Option<&'a w::TextureView>,
+    /// Used for both maps.
+    pub sampler: w::Sampler,
+}
+
+/// One mesh to prepare for drawing.
+pub(super) struct MeshSource<'a> {
+    pub buffers: MeshBuffers<'a>,
+    pub limits: Arc<MeshletLimits>,
+    /// Opposite corners of the box around the vertices.
+    pub bounds: (Vec3, Vec3),
+    /// Numbers of meshlets and of groups.
+    pub counts: [usize; 2],
+    /// Largest number of triangles in one meshlet.
+    pub triangles: u32,
+    pub surface: Surface<'a>,
+}
+
+/// Placements that belong together, such as all the leaves of a tree.
+pub(super) struct PartSource {
+    /// Mesh index and object-space transform of each placement.
+    pub placements: Vec<(usize, Mat4)>,
+    /// Placement width in pixels at the midpoint of the fade, or zero to never fade.
+    pub fade_out: f32,
+    /// Whether the part shares its pixels with something else, such as voxels. `fade_out`
+    /// must then be zero.
+    pub joins: bool,
+}
+
+/// One mesh and its bindings.
+pub(super) struct DrawMesh {
+    /// Starting values shared by all batches of this mesh.
+    pub batch: Batch,
+    pub kind: Kind,
+    /// Whether any part that uses this mesh has [`PartSource::joins`] set. Its shader must
+    /// then support fading.
+    pub joins: bool,
+    /// Bindings in selection order for placements, groups, meshlets and hidden meshlets.
+    pub pick: [w::BindGroup; 4],
+    pub draw: w::BindGroup,
+    /// Bindings for drawing with a Bevy material.
+    pub shape: w::BindGroup,
+}
+
+/// Placed meshes that are ready to draw.
+pub(super) struct Meshes {
+    pub sections: Vec<Section>,
+    pub list: Vec<DrawMesh>,
+    /// Per-mesh bounds on the number of groups and meshlets a view may select.
+    pub limits: Vec<Arc<MeshletLimits>>,
+    /// Centre of the sphere enclosing all placements in object coordinates.
+    pub center: Vec3,
+    pub radius: f32,
+}
+
+impl Meshes {
+    /// Binds shared far mesh buffers. Pass the maximum triangle count per meshlet and, for
+    /// every meshlet, the ratio of represented surface area to its own area in `areas`.
+    /// Each far mesh supplies its own sections and limits when planning the frame.
+    pub fn far(
+        device: &w::Device,
+        pipelines: &Pipelines,
+        buffers: &MeshBuffers,
+        (placements, areas): (&w::Buffer, &w::Buffer),
+        triangles: u32,
+    ) -> Self {
+        // The planner checks each far mesh separately. Avoid clipping the shared batch.
+        const EVERYWHERE: f32 = 1e15;
+        let batch = Batch {
+            color: Vec4::ONE,
+            sphere: Vec3::ZERO.extend(EVERYWHERE),
+            low: Vec3::splat(-EVERYWHERE),
+            high: Vec3::splat(EVERYWHERE),
+            corners: 3 * triangles,
+            surface: pipelines.formats.surface,
+            ..Zeroable::zeroed()
+        };
+        let textures = [&pipelines.blank; 2];
+        let sampler = device.create_sampler(&Default::default());
+        let textures = (textures, &sampler);
+        // Binding zero holds area ratios here in place of placement transforms.
+        let rows = (placements, areas);
+        let mesh = DrawMesh::bind(device, pipelines, buffers, rows, textures);
+        let mesh = mesh.finish(batch, Kind::far(), true);
+        Self {
+            sections: vec![],
+            limits: vec![],
+            list: vec![mesh],
+            center: Vec3::ZERO,
+            radius: 0.,
+        }
+    }
+
+    /// Returns an error if placement or meshlet lists exceed device limits. Panics if a
+    /// placement refers to a missing mesh.
+    pub fn new(
+        device: &w::Device,
+        pipelines: &Pipelines,
+        meshes: &[MeshSource],
+        parts: Vec<PartSource>,
+    ) -> Result<Self> {
+        // Group each part's placements by mesh, then sort each group by position.
+        let mut rows = vec![];
+        let mut sections = vec![];
+        // Whether each mesh fades at all, and whether something else takes over its pixels.
+        let mut fades = vec![[false; 2]; meshes.len()];
+        for (p, mut part) in parts.into_iter().enumerate() {
+            part.placements.sort_by_key(|(mesh, _)| *mesh);
+            for own in part.placements.chunk_by(|a, b| a.0 == b.0) {
+                let mesh = own[0].0;
+                let first = rows.len();
+                rows.extend(own.iter().map(|(_, transform)| *transform));
+                sort(&mut rows[first..]);
+                let first = u32::try_from(first)?;
+                let sphere = meshes[mesh].limits.sphere;
+                let chunks = chunks(&rows[first as usize..], first, sphere);
+                fades[mesh][0] |= part.joins || part.fade_out > 0.;
+                fades[mesh][1] |= part.joins;
+                sections.push(Section {
+                    mesh,
+                    part: p,
+                    fade_out: part.fade_out,
+                    chunks,
+                });
+            }
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&rows);
+        ensure!(
+            bytes.len() as u64 <= binding_limit(device),
+            "the model has {} placements, which is more than this device can use",
+            rows.len()
+        );
+        let placements = device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("Voxlets placements"),
+            contents: if rows.is_empty() {
+                bytemuck::bytes_of(&Mat4::ZERO)
+            } else {
+                bytes
+            },
+            usage: w::BufferUsages::STORAGE,
+        });
+
+        let list = meshes.iter().zip(fades);
+        let list = list
+            .map(|(mesh, fades)| DrawMesh::new(device, pipelines, mesh, fades, &placements))
+            .collect::<Result<_>>()?;
+        let all = || sections.iter().flat_map(|s: &Section| &s.chunks);
+        let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let (low, high) = all().fold(start, |(low, high), c| {
+            (low.min(c.center - c.radius), high.max(c.center + c.radius))
+        });
+        let center = if rows.is_empty() {
+            Vec3::ZERO
+        } else {
+            0.5 * (low + high)
+        };
+        let reach = all().map(|c| c.center.distance(center) + c.radius);
+        let radius = 1.0001 * reach.fold(0., f32::max);
+        Ok(Self {
+            sections,
+            list,
+            limits: meshes.iter().map(|m| m.limits.clone()).collect(),
+            center,
+            radius,
+        })
+    }
+}
+
+/// The bind groups of a [`DrawMesh`].
+struct Bound {
+    pick: [w::BindGroup; 4],
+    draw: w::BindGroup,
+    shape: w::BindGroup,
+}
+
+impl Bound {
+    fn finish(self, batch: Batch, kind: Kind, joins: bool) -> DrawMesh {
+        DrawMesh {
+            batch,
+            kind,
+            joins,
+            pick: self.pick,
+            draw: self.draw,
+            shape: self.shape,
+        }
+    }
+}
+
+impl DrawMesh {
+    fn new(
+        device: &w::Device,
+        pipelines: &Pipelines,
+        mesh: &MeshSource,
+        [fades, joins]: [bool; 2],
+        placements: &w::Buffer,
+    ) -> Result<Self> {
+        // The GPU lists must accommodate at least one complete placement.
+        let longest = mesh.counts[0].max(mesh.counts[1]) as u64;
+        ensure!(
+            longest * ENTRIES[2] <= device.limits().max_storage_buffer_binding_size,
+            "a mesh has {longest} meshlets, which is more than this device can use"
+        );
+
+        let (surface, limits) = (&mesh.surface, &mesh.limits);
+        let set = |on: bool, flag: u32| if on { flag } else { 0 };
+        let batch = Batch {
+            color: surface.color,
+            sphere: limits.sphere,
+            low: mesh.bounds.0,
+            high: mesh.bounds.1,
+            cutoff: surface.cutoff.unwrap_or(0.),
+            normal_scale: surface.normal_scale,
+            flags: set(surface.double_sided, TWO_SIDED)
+                | set(surface.color_map.is_some(), COLOR_MAP)
+                | set(surface.normal_map.is_some(), NORMAL_MAP),
+            width: limits.width,
+            corners: 3 * mesh.triangles,
+            surface: pipelines.formats.surface,
+            ..Zeroable::zeroed()
+        };
+        let textures = [surface.color_map, surface.normal_map];
+        let textures = textures.map(|map| map.unwrap_or(&pipelines.blank));
+        let textures = (textures, &surface.sampler);
+        let rows = (placements, placements);
+        let bound = Self::bind(device, pipelines, &mesh.buffers, rows, textures);
+        let kind = Kind::new(surface.cutoff.is_some(), surface.double_sided, fades);
+        Ok(bound.finish(batch, kind, joins))
+    }
+
+    /// Binds the mesh buffers and sampler. Pass the colour map first and the normal map second.
+    /// `rows` are the placements for selecting meshlets, then the buffer for drawing's binding 0.
+    fn bind(
+        device: &w::Device,
+        pipelines: &Pipelines,
+        buffers: &MeshBuffers,
+        rows: (&w::Buffer, &w::Buffer),
+        ([colors, normals], sampler): ([&w::TextureView; 2], &w::Sampler),
+    ) -> Bound {
+        let bind = |layout: &w::BindGroupLayout, buffers: &[(u32, &w::Buffer)]| {
+            let entries: Vec<_> = buffers.iter().map(whole).collect();
+            device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("Voxlets mesh"),
+                layout,
+                entries: &entries,
+            })
+        };
+        let groups = (3, buffers.groups);
+        let pick = [
+            bind(&pipelines.pick[0].mesh, &[(2, rows.0)]),
+            bind(&pipelines.pick[1].mesh, &[groups, (4, buffers.order)]),
+            bind(
+                &pipelines.pick[2].mesh,
+                &[groups, (5, buffers.meshlets), (6, buffers.bounds)],
+            ),
+            bind(&pipelines.pick[3].mesh, &[(6, buffers.bounds)]),
+        ];
+
+        let shape = [
+            (1, buffers.meshlets),
+            (2, buffers.lists),
+            (3, buffers.triangles),
+            (4, buffers.vertices),
+        ];
+        let textures = [(5, colors), (6, normals)];
+        let textures = textures.map(|(k, view)| (k, w::BindingResource::TextureView(view)));
+        let entries: Vec<_> = [(0, rows.1)]
+            .into_iter()
+            .chain(shape)
+            .map(|(k, buffer)| (k, buffer.as_entire_binding()))
+            .chain(textures)
+            .chain([(7, w::BindingResource::Sampler(sampler))])
+            .map(|(binding, resource)| w::BindGroupEntry { binding, resource })
+            .collect();
+        let draw = device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("Voxlets mesh"),
+            layout: &pipelines.mesh,
+            entries: &entries,
+        });
+        Bound {
+            pick,
+            draw,
+            shape: bind(&pipelines.shape, &shape),
+        }
+    }
+}
+
+/// Sorts placements by position so chunks tend to contain nearby copies.
+fn sort(placements: &mut [Mat4]) {
+    let points = placements.iter().map(|m| m.w_axis.truncate());
+    let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    let (low, high) = points.fold(start, |(low, high), p| (low.min(p), high.max(p)));
+    let scale = 1023. / (high - low).max_element().max(1e-30);
+    placements.sort_by_cached_key(|m| {
+        // Interleave ten bits per axis to form a Morton key.
+        let cell = ((m.w_axis.truncate() - low) * scale).as_uvec3();
+        (0..10).fold(0u32, |key, bit| {
+            let [x, y, z] = cell.to_array().map(|c| (c >> bit) & 1);
+            key | (x | y << 1 | z << 2) << (3 * bit)
+        })
+    });
+}
