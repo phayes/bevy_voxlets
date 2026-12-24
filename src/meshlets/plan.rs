@@ -173,18 +173,20 @@ pub(super) struct Gauge {
     /// Where the camera is, in the object's space. The last number is zero if its rays are
     /// parallel.
     eye: Vec4,
-    /// Pixels per unit, at a distance of one for a perspective camera.
+    /// Pixels per unit, at a distance of one for a perspective camera. Less if everything
+    /// should fade out sooner.
     scale: f32,
     pad: [f32; 3],
 }
 
 impl Gauge {
-    pub fn new(camera: &View, lens: &Lens, world: DMat4) -> Self {
+    /// `fade_out` multiplies the width at which placements fade out. It must be above zero.
+    pub fn new(camera: &View, lens: &Lens, world: DMat4, fade_out: f32) -> Self {
         let object_from_view = (camera.view_from_world * world).inverse();
         let eye = object_from_view.transform_point3(lens.eye.as_dvec3());
         Self {
             eye: eye.as_vec3().extend(lens.perspective.into()),
-            scale: lens.scale / camera.error_scale,
+            scale: lens.scale / (camera.error_scale * fade_out),
             pad: [0.; 3],
         }
     }
@@ -815,7 +817,7 @@ mod tests {
         limits.width = 0.1;
         let limits = [Arc::new(limits)];
         let world = DMat4::from_scale(DVec3::splat(0.5));
-        let found = |z: f32, camera: View| {
+        let found = |z: f32, camera: View, fade_out: f32| {
             // The object is drawn at half its size, so its placement is twice as large.
             let placement = Mat4::from_translation(Vec3::new(0., 0., -2. * z))
                 * Mat4::from_scale(Vec3::splat(2.));
@@ -828,7 +830,7 @@ mod tests {
                 },
             ];
             let lens = Lens::new(&camera);
-            let gauge = Gauge::new(&camera, &lens, world);
+            let gauge = Gauge::new(&camera, &lens, world, fade_out);
             let mut fades = vec![];
             let both = [limits[0].clone(), limits[0].clone()];
             gauge.fades((&camera, &lens), world, &sections, &both, &mut fades);
@@ -863,16 +865,21 @@ mod tests {
             (31., Some(true)),
             (33., None),
         ] {
-            assert_eq!(found(z, view(false)), fades, "{z}");
+            assert_eq!(found(z, view(false), 1.), fades, "{z}");
         }
-        // A camera that accepts larger errors loses small things sooner.
+        // A camera that accepts larger errors loses small things sooner, and so does one that
+        // fades them out at a larger size.
         let coarse = View {
             error_scale: 2.,
             ..view(false)
         };
-        assert_eq!(found(9., coarse), Some(false));
-        assert_eq!(found(12., coarse), Some(true));
-        assert_eq!(found(17., coarse), None);
+        for (camera, fade_out) in [(coarse, 1.), (view(false), 2.)] {
+            assert_eq!(found(9., camera, fade_out), Some(false));
+            assert_eq!(found(12., camera, fade_out), Some(true));
+            assert_eq!(found(17., camera, fade_out), None);
+        }
+        // The least that a camera can ask for keeps everything.
+        assert_eq!(found(1000., view(false), 1e-6), Some(false));
     }
 
     #[test]

@@ -34,8 +34,9 @@ use bevy::{
     winit::WinitPlugin,
 };
 use bevy_voxlets::{
-    ShowRepresentations, SkipHiddenMeshlets, VoxletFarGroup, VoxletFarMember, VoxletHandoffMode,
-    VoxletModel, VoxletModelAsset, VoxletModelSettings, VoxletModelStats, VoxletsPlugin,
+    LodQuality, ShowRepresentations, SkipHiddenMeshlets, VoxletFarGroup, VoxletFarMember,
+    VoxletHandoffMode, VoxletModel, VoxletModelAsset, VoxletModelSettings, VoxletModelStats,
+    VoxletsPlugin,
     models::{Model, ModelBaker, ModelConfig, ModelFile, ModelLayout, ModelPlan},
 };
 use clap::Parser;
@@ -47,6 +48,11 @@ use std::{
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
+const QUALITY: [(&str, LodQuality); 3] = [
+    ("high", LodQuality::HIGH),
+    ("medium", LodQuality::MEDIUM),
+    ("low", LodQuality::LOW),
+];
 
 #[derive(Parser, Resource, Clone)]
 struct Args {
@@ -65,9 +71,9 @@ struct Args {
     /// Copies to place along each side of a square.
     #[arg(long, default_value_t = 1)]
     copies: u32,
-    /// How far simpler triangles may be from the original, in pixels.
-    #[arg(long, default_value_t = 1.)]
-    pixel_error: f32,
+    /// How much detail to draw: high, medium or low.
+    #[arg(long, default_value = "high", value_parser = QUALITY.map(|(name, _)| name))]
+    quality: String,
     /// How to draw parts that have both meshlets and voxels: auto, meshlets or voxels.
     #[arg(long, default_value = "auto", value_parser = ["auto", "meshlets", "voxels"])]
     mode: String,
@@ -87,6 +93,13 @@ struct Args {
     /// Distances to capture from, as multiples of the model's height.
     #[arg(long, value_delimiter = ',', default_values_t = [0.3, 1.5, 6., 24.])]
     distances: Vec<f32>,
+}
+
+impl Args {
+    fn quality(&self) -> LodQuality {
+        let named = QUALITY.iter().find(|(name, _)| *name == self.quality);
+        named.unwrap().1
+    }
 }
 
 /// The box around the model.
@@ -126,6 +139,7 @@ fn main() -> Result<()> {
     app.insert_resource(DefaultOpaqueRendererMethod::deferred())
         .insert_resource(ClearColor(Color::srgb(0.76, 0.84, 0.91)))
         .insert_resource(args.clone())
+        .insert_resource(args.quality())
         .add_systems(Startup, start)
         .add_systems(Update, arrive.run_if(resource_exists::<Baking>));
     if let Some(dir) = &args.capture {
@@ -139,6 +153,7 @@ fn main() -> Result<()> {
     let exit = app
         .add_plugins((DefaultPlugins, VoxletsPlugin))
         .add_systems(Update, controls.run_if(resource_exists::<Bounds>))
+        .add_systems(Update, change_quality)
         .run();
     ensure!(exit.is_success(), "the example stopped because of an error");
     Ok(())
@@ -234,11 +249,7 @@ fn spawn(world: &mut World, model: VoxletModelAsset, bounds: Bounds) {
     let blocks = args.copies.div_ceil(args.block);
     let groups: Vec<_> = match args.far {
         Some(pitch) => (0..blocks * blocks)
-            .map(|_| {
-                let mut group = VoxletFarGroup::new(pitch);
-                group.pixel_error *= args.pixel_error;
-                world.spawn(group).id()
-            })
+            .map(|_| world.spawn(VoxletFarGroup::new(pitch)).id())
             .collect(),
         None => vec![],
     };
@@ -248,7 +259,6 @@ fn spawn(world: &mut World, model: VoxletModelAsset, bounds: Bounds) {
         let turn = Quat::from_rotation_y(2.4 * i as f32);
         let mut model = world.spawn((
             VoxletModel {
-                pixel_error: args.pixel_error,
                 mode,
                 ..VoxletModel::new(asset.clone())
             },
@@ -302,6 +312,7 @@ fn spawn(world: &mut World, model: VoxletModelAsset, bounds: Bounds) {
         world.spawn((
             Text::new(
                 "W / S   Zoom     1   Meshlets     2   Voxels     3   Automatic\n\
+                 Q   High, medium or low quality\n\
                  C   Show meshlets in orange, voxels in blue and far meshes in pink",
             ),
             Node {
@@ -346,6 +357,15 @@ fn controls(
         if keys.just_pressed(key) {
             models.iter_mut().for_each(|mut model| model.mode = mode);
         }
+    }
+}
+
+fn change_quality(keys: Res<ButtonInput<KeyCode>>, mut quality: ResMut<LodQuality>) {
+    if keys.just_pressed(KeyCode::KeyQ) {
+        let now = QUALITY.iter().position(|(_, own)| *own == *quality);
+        let (name, next) = QUALITY[now.map_or(0, |i| (i + 1) % QUALITY.len())];
+        info!("Quality: {name}");
+        *quality = next;
     }
 }
 

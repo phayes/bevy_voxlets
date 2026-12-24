@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 mod far;
 mod hidden;
 mod joined;
+mod quality;
 mod small;
 
 type Pixels = Vec<[u32; 16]>;
@@ -544,12 +545,12 @@ impl Check<'_> {
         &mut self,
         asset: &Handle<VoxletModelAsset>,
         poses: &[Transform],
-        pixel_error: f32,
+        error_scale: f32,
     ) -> Result<Pixels> {
         self.film(|world, parent| {
             for &pose in poses {
                 let mut model = VoxletModel::new(asset.clone());
-                model.pixel_error = pixel_error;
+                model.error_scale = error_scale;
                 world.spawn((model, pose, ChildOf(parent)));
             }
         })
@@ -671,6 +672,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     joined::verify(&mut check, &baker)?;
     small::verify(&mut check, &baker)?;
     far::verify(&mut check, &baker)?;
+    quality::verify(&mut check, &baker)?;
     hidden::verify(&mut check, &baker)?;
     lifecycle(&mut check, &baker)?;
 
@@ -713,7 +715,7 @@ fn counts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let mut seen = vec![];
         for pixels in [0., 0.03, 0.1, 0.4, 1.5, 6., 1000., f32::INFINITY] {
             let world = check.app.world_mut();
-            world.get_mut::<VoxletModel>(entity).unwrap().pixel_error = pixels;
+            world.get_mut::<VoxletModel>(entity).unwrap().error_scale = pixels;
             for _ in 0..3 {
                 check.app.update();
                 check.read()?;

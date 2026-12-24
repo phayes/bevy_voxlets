@@ -80,6 +80,8 @@ struct Eye {
     count: u32,
     // PAINTED_VOXELS or zero.
     paint: u32,
+    // Multiplies the size at which every part changes to voxels.
+    voxel_switch: f32,
 }
 
 // An object in a view.
@@ -124,7 +126,7 @@ fn share(object: Object, part: Part) -> u32 {
         apart = length((object.world * vec4f(nearest - inside, 0.)).xyz);
     }
     let size = finest.edge * pixel_scale(eye.clip_from_world * object.world, apart);
-    let t = clamp(0.5 + (1. - size / part.switch_size) / WIDTH, 0., 1.);
+    let t = clamp(0.5 + (1. - size / (part.switch_size * eye.voxel_switch)) / WIDTH, 0., 1.);
     return u32(round(ALL * t * t * (3. - 2. * t)));
 }
 

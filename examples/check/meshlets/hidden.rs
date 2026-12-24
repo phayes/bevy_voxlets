@@ -33,7 +33,7 @@ fn film(
     let mut spawn = |asset: &Handle<_>, pose, mode, seed| {
         let mut model = VoxletModel::new(asset.clone());
         (model.seed, model.mode) = (Some(seed), mode);
-        model.pixel_error = 0.3;
+        model.error_scale = 0.3;
         model.cast_shadows = cast_shadows;
         world.spawn((model, pose)).id()
     };

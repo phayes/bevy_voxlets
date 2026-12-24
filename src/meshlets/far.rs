@@ -1,6 +1,6 @@
 //! Draws the voxels of many models as one mesh when they are far away.
 use super::{
-    Shared,
+    Shared, ViewQuality,
     atlas::{Atlas, Mesh, Stored, TRIANGLES},
     model::DrawModel,
     plan::{ALL, Fade, Gauge, Lens, Object, Section, View, chunks, stretch},
@@ -80,7 +80,7 @@ const EARLY: f32 = 1.3;
 ///
 /// Group things that stay where they are. If a member moves, changes or goes away, the group
 /// goes back to drawing its members until a new mesh is ready. It keeps the old mesh while a
-/// new member is added.
+/// new member is added, or while the size of its cells changes.
 ///
 /// Meshes that no camera needs stay in memory until
 /// [`VoxletModelSettings::far_bytes`](super::VoxletModelSettings::far_bytes) runs short. On
@@ -93,18 +93,20 @@ const EARLY: f32 = 1.3;
 pub struct VoxletFarGroup {
     /// The width of the mesh's cells, in world units. Smaller cells keep more detail and take
     /// over sooner, but the mesh needs more memory and takes longer to draw. About a tenth of
-    /// an object's height is a good start.
+    /// an object's height is a good start. [`FarQuality::pitch_scale`](super::FarQuality)
+    /// multiplies this.
     pub pitch: f32,
-    /// How large a cell looks, in pixels, when the mesh is halfway through taking over.
-    /// Defaults to 1.75. If the models still draw triangles in place of voxels at that size,
-    /// the mesh waits until they don't.
-    pub switch: f32,
-    /// How far simpler triangles may be from the original mesh, in pixels on screen. Defaults
-    /// to 0.5. Larger values draw fewer triangles, and zero keeps every detail.
-    pub pixel_error: f32,
-    /// How wide the mesh looks, in pixels, when half of it has faded out for being too small.
-    /// Defaults to 1. Zero keeps it at any distance, and so does a `pixel_error` of zero.
-    pub fade_out: f32,
+    /// Multiplies [`ViewQuality::far_switch`] for this group. Defaults to 1, and larger values
+    /// take over sooner. If the models still draw triangles in place of voxels then, the mesh
+    /// waits until they don't.
+    pub switch_scale: f32,
+    /// Multiplies [`ViewQuality::triangle_error`] for this group. Defaults to 0.5, which keeps
+    /// the shape of a crown better than 1. Larger values draw fewer triangles, and zero keeps
+    /// every detail.
+    pub error_scale: f32,
+    /// Multiplies [`ViewQuality::fade_out`] for this group. Defaults to 1. Zero keeps the mesh
+    /// at any distance, and so does an `error_scale` of zero.
+    pub fade_scale: f32,
 }
 
 impl VoxletFarGroup {
@@ -112,9 +114,9 @@ impl VoxletFarGroup {
     pub fn new(pitch: f32) -> Self {
         Self {
             pitch,
-            switch: 1.75,
-            pixel_error: 0.5,
-            fade_out: 1.,
+            switch_scale: 1.,
+            error_scale: 0.5,
+            fade_scale: 1.,
         }
     }
 }
@@ -143,10 +145,15 @@ struct Recipe {
 }
 
 impl Recipe {
-    /// Returns whether a mesh made from `old` still shows all that it did.
-    fn keeps(&self, old: &Self) -> bool {
+    /// Returns whether everything in a mesh made from `old` is still there and looks the same.
+    fn shows(&self, old: &Self) -> bool {
         let mut own = self.members.iter();
-        self.pitch == old.pitch && old.members.iter().all(|m| own.any(|o| o == m))
+        old.members.iter().all(|m| own.any(|o| o == m))
+    }
+
+    /// Returns whether a mesh made from `old` is still worth finishing.
+    fn keeps(&self, old: &Self) -> bool {
+        self.pitch == old.pitch && self.shows(old)
     }
 }
 
@@ -155,7 +162,8 @@ impl Recipe {
 struct Place {
     low: Vec3,
     high: Vec3,
-    /// Every part is all voxels when a unit in the world covers at most this many pixels.
+    /// Every part is all voxels when a unit in the world covers at most this many pixels, times
+    /// [`Eye::voxel_switch`].
     pixels_per_unit: f32,
 }
 
@@ -189,10 +197,10 @@ fn enclose(world: Mat4, (low, high): (Vec3, Vec3)) -> (Vec3, Vec3) {
     (center - reach, center + reach)
 }
 
-/// How large a cell is, in pixels, when the mesh is halfway through taking over.
-fn halfway(settings: VoxletFarGroup, place: &Place) -> f32 {
-    let most = place.pixels_per_unit * settings.pitch / (1. + 0.5 * WIDTH);
-    settings.switch.min(most)
+/// How large a cell is, in pixels, when the mesh is halfway through taking over. That is at
+/// `switch`, or later if its parts aren't all voxels until a unit covers `pixels_per_unit`.
+fn halfway(switch: f32, pitch: f32, pixels_per_unit: f32) -> f32 {
+    switch.min(pixels_per_unit * pitch / (1. + 0.5 * WIDTH))
 }
 
 /// The mesh's share of the image, for a cell of this size in pixels.
@@ -262,8 +270,8 @@ impl Group {
         }
     }
 
-    /// Waits after there was no space for the finished mesh, while all meshes had `used` meshlets
-    /// together, with the group's old one. That one goes away, to make space for this.
+    /// Waits after there was no space for the finished mesh, while all other meshes had `used`
+    /// meshlets together. The group's old mesh is already gone by then.
     fn wait_for_space(&mut self, used: u32, error: &anyhow::Error) {
         if self.crowded.is_none() {
             tracing::warn!("a far mesh has to wait: {error:#}");
@@ -386,6 +394,8 @@ pub(super) struct Groups {
 #[derive(Default)]
 pub(super) struct Update<'a> {
     pub settings: HashMap<Entity, VoxletFarGroup>,
+    /// Multiplies the pitch of every group.
+    pub pitch_scale: f32,
     /// The models that are ready, with their groups.
     pub members: Vec<(Entity, Member, &'a Arc<DrawModel>)>,
     /// Groups with members that are on their way to the GPU.
@@ -424,6 +434,7 @@ impl Groups {
     fn follow(&mut self, update: Update) {
         let Update {
             settings,
+            pitch_scale,
             mut members,
             loading,
             ..
@@ -442,9 +453,10 @@ impl Groups {
             let (own, rest) = all.split_at(count);
             all = rest;
             // Zero stands for a pitch that can't work.
-            let right = settings.pitch.is_finite() && settings.pitch > 0.;
+            let pitch = settings.pitch * pitch_scale;
+            let right = pitch.is_finite() && pitch > 0.;
             let recipe = Recipe {
-                pitch: if right { settings.pitch } else { 0. },
+                pitch: if right { pitch } else { 0. },
                 members: own.iter().map(|(_, member, _)| member.clone()).collect(),
             };
             let group = self.groups.entry(id).or_default();
@@ -473,14 +485,21 @@ impl Groups {
                     if group.failed.as_ref().is_some_and(|old| old.pitch == 0.) {
                         group.failed = Some(recipe);
                     } else {
-                        let pitch = settings.pitch;
-                        let error = anyhow!("a pitch must be more than zero, not {pitch}");
+                        let error = anyhow!(
+                            "the pitch of a group times the pitch_scale of FarQuality must be \
+                             more than zero, not {pitch}"
+                        );
                         group.fail(recipe, &error);
                     }
                 }
             }
+            // A mesh with another pitch stays until the new one is ready, if there can be one.
+            let failed = group.failed.as_ref() == Some(&group.recipe);
             let old = group.ready.take();
-            group.ready = old.filter(|ready| group.recipe.keeps(&ready.recipe));
+            group.ready = old.filter(|ready| {
+                let recipe = &group.recipe;
+                recipe.keeps(&ready.recipe) || (!failed && recipe.shows(&ready.recipe))
+            });
             if let Some(ready) = &mut group.ready {
                 ready.eased = (ready.eased + EASE).min(ALL);
             }
@@ -574,8 +593,15 @@ impl Groups {
                     continue;
                 }
             };
-            let add = || self.atlas.add((device, queue), pipelines, &mesh);
-            match guarded(device, add) {
+            // If the old mesh is still there, it carries straight on as this one.
+            let eased = group.ready.as_ref().map_or(0, |ready| ready.eased);
+            let mut add = || self.atlas.add((device, queue), pipelines, &mesh);
+            let mut added = guarded(device, &mut add);
+            if added.is_err() && group.ready.take().is_some() {
+                // There may only have been no space for both.
+                added = guarded(device, add);
+            }
+            match added {
                 Ok(mesh) => {
                     let sphere = mesh.limits.sphere;
                     let section = Section {
@@ -584,9 +610,6 @@ impl Groups {
                         fade_out: 0.,
                         chunks: chunks(&[Mat4::IDENTITY], 0, sphere),
                     };
-                    // If only new members were added, the old mesh carries straight on as this
-                    // one.
-                    let eased = group.ready.as_ref().map_or(0, |ready| ready.eased);
                     (group.pause, group.again, group.crowded) = (0, false, None);
                     group.ready = Some(Ready {
                         section,
@@ -722,6 +745,16 @@ impl Groups {
         let mut used: u64 = others.clone().map(|(.., r)| r.mesh.bytes).sum();
         used += self.building.iter().map(|b| b.bytes).sum::<u64>();
 
+        // If all meshes fit now, a group can always replace its own, as in `shrink`, where the
+        // largest one doesn't count. Smaller cells make a larger mesh, which needs real room, or
+        // it could push out others in view.
+        let group = &self.groups[&id];
+        let old = group.ready.as_ref();
+        if old.is_some_and(|old| old.recipe.pitch <= group.recipe.pitch) {
+            let largest = others.map(|(.., r)| r.mesh.bytes).max();
+            return used - largest.unwrap_or(0) < most_bytes;
+        }
+
         let next_seen = self.groups[&id].seen;
         let spare = others.filter(|(_, g, _)| g.wanted <= 1. || (next_seen && !g.seen));
         let mut spare: Vec<_> = spare.collect();
@@ -780,7 +813,7 @@ impl Groups {
     /// `modes` is how each is drawn.
     pub fn choose(
         &mut self,
-        (camera, eye): (&View, &Eye),
+        (camera, eye, quality): (&View, &Eye, &ViewQuality),
         objects: &[(Key, VoxletHandoffMode, &Arc<DrawModel>)],
         shares: &Shares,
     ) -> Choice {
@@ -799,9 +832,18 @@ impl Groups {
             let (Some(settings), Some(place)) = (group.settings, &group.place) else {
                 continue;
             };
-            let size = |place: &Place| settings.pitch * eye.pixels_per_unit(place.low, place.high);
-            let start = (1. + 0.5 * WIDTH) * halfway(settings, place);
-            let wanted = EARLY * start / size(place);
+            // The size of a cell for this camera, now and halfway through the change. An old mesh
+            // with another pitch counts as if it had this one, so that the new mesh can take its
+            // place at any distance without a visible change of share.
+            let switch = settings.switch_scale * quality.far_switch;
+            let pitch = group.recipe.pitch;
+            let sizes = |place: &Place| {
+                let now = pitch * eye.pixels_per_unit(place.low, place.high);
+                let voxels = place.pixels_per_unit * eye.voxel_switch();
+                (now, halfway(switch, pitch, voxels))
+            };
+            let (size, half) = sizes(place);
+            let wanted = EARLY * (1. + 0.5 * WIDTH) * half / size;
             group.wanted = group.wanted.max(wanted);
             let sees = |place: &Place| {
                 let center = 0.5 * (place.low + place.high);
@@ -814,7 +856,8 @@ impl Groups {
                 continue;
             };
             let place = &ready.place;
-            let share = share(size(place), halfway(settings, place)).min(ready.eased);
+            let (size, half) = sizes(place);
+            let share = share(size, half).min(ready.eased);
             // Every sample must have one owner, so each part has to be all voxels.
             let members = ready.recipe.members.iter().map(|m| {
                 let i = *numbers.get(&m.key)?;
@@ -836,11 +879,12 @@ impl Groups {
             // If it is small enough to fade out, that applies to its own samples only.
             let world = Mat4::from_translation(ready.origin);
             let mut left_out = tag >> 16;
-            if settings.pixel_error > 0. {
-                let gauge = Gauge::new(camera, &lens, world.as_dmat4());
+            let error = (settings.error_scale * quality.triangle_error).max(0.);
+            if error > 0. {
+                let gauge = Gauge::new(camera, &lens, world.as_dmat4(), quality.fade_out);
                 let limits = &ready.mesh.limits;
                 let center = limits.sphere.truncate();
-                let faded = gauge.faded(center, limits.width, settings.fade_out);
+                let faded = gauge.faded(center, limits.width, settings.fade_scale);
                 left_out += (ALL - left_out) * faded / ALL;
             }
             if left_out == ALL {
@@ -852,7 +896,7 @@ impl Groups {
                 first_group: ready.mesh.first_group,
                 first_vertex: ready.mesh.first_vertex,
                 world,
-                error: settings.pixel_error.max(0.),
+                error,
                 left_out,
                 seed: ProxyHandoff::seed(seed(id), tag),
             });
@@ -1318,17 +1362,25 @@ mod tests {
             members: members.iter().map(|&(e, x)| member(e, x)).collect(),
         };
         let mesh = recipe(2., &[(2, 0.), (4, 1.)]);
-        for (pitch, members, kept) in [
-            (2., &[(2, 0.), (4, 1.)][..], true),
+        for (pitch, members, shown, kept) in [
+            (2., &[(2, 0.), (4, 1.)][..], true, true),
             // Added in front, between and behind.
-            (2., &[(1, 0.), (2, 0.), (3, 0.), (4, 1.), (5, 0.)], true),
-            (2., &[(2, 0.)], false),
-            (2., &[(2, 0.), (4, 1.5)], false),
-            (2., &[(2, 0.), (5, 1.)], false),
-            (1., &[(2, 0.), (4, 1.)], false),
+            (
+                2.,
+                &[(1, 0.), (2, 0.), (3, 0.), (4, 1.), (5, 0.)],
+                true,
+                true,
+            ),
+            (2., &[(2, 0.)], false, false),
+            (2., &[(2, 0.), (4, 1.5)], false, false),
+            (2., &[(2, 0.), (5, 1.)], false, false),
+            // Another pitch isn't worth finishing, but a finished mesh can stay for now.
+            (1., &[(2, 0.), (4, 1.)], true, false),
+            (1., &[(2, 0.)], false, false),
         ] {
-            let kept_ = recipe(pitch, members).keeps(&mesh);
-            assert_eq!(kept_, kept, "{pitch}, {members:?}");
+            let new = recipe(pitch, members);
+            let own = (new.shows(&mesh), new.keeps(&mesh));
+            assert_eq!(own, (shown, kept), "{pitch}, {members:?}");
         }
     }
 
@@ -1408,17 +1460,11 @@ mod tests {
 
     #[test]
     fn a_mesh_waits_until_its_members_are_all_voxels() {
-        let place = |pixels_per_unit| Place {
-            low: Vec3::ZERO,
-            high: Vec3::ONE,
-            pixels_per_unit,
-        };
-        let settings = VoxletFarGroup::new(2.);
-        assert_eq!(halfway(settings, &place(f32::INFINITY)), 1.75);
-        assert_eq!(halfway(settings, &place(100.)), 1.75);
+        assert_eq!(halfway(1.75, 2., f32::INFINITY), 1.75);
+        assert_eq!(halfway(1.75, 2., 100.), 1.75);
 
         // The parts finish at 0.5 pixels per unit, so the mesh can start with cells of 1 pixel.
-        let late = halfway(settings, &place(0.5));
+        let late = halfway(1.75, 2., 0.5);
         assert_eq!(share(1.001, late), 0);
         assert!(share(0.97, late) > 0);
         assert_eq!(share(late, late), 32768);

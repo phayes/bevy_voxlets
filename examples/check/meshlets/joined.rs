@@ -1,6 +1,7 @@
 //! Checks how combined models share pixels between meshlets and voxels.
 use super::*;
 use bevy::camera::Viewport;
+use bevy_voxlets::{LodQuality, ViewQuality};
 use std::ops::Range;
 
 const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
@@ -654,12 +655,15 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     fn bias(world: &mut World, bias: f32) {
         world.resource_mut::<VoxletSettings>().shadow_lod_bias = bias;
     }
-    let changes: [Change; 16] = [
+    fn quality(world: &mut World) -> &mut ViewQuality {
+        &mut world.resource_mut::<LodQuality>().into_inner().view
+    }
+    let changes: [Change; 20] = [
         ("moved", true, |world, [a, ..]| {
             world.get_mut::<Transform>(a).unwrap().translation.x += 0.05;
         }),
         ("coarser triangles", true, |world, [a, ..]| {
-            model(world, a).pixel_error = 9.;
+            model(world, a).error_scale = 9.;
         }),
         ("pattern", true, |world, [_, b, ..]| {
             model(world, b).seed = Some(77);
@@ -674,8 +678,14 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         }),
         ("coarser shadows", true, |world, _| bias(world, 4.)),
         ("finer shadows", true, |world, _| bias(world, 0.)),
+        ("lower quality shadows", true, |world, _| {
+            quality(world).shadow_scale = 16.;
+        }),
+        ("higher quality shadows", true, |world, _| {
+            quality(world).shadow_scale = 1.;
+        }),
         ("coarser voxels", true, |world, [a, ..]| {
-            model(world, a).voxel_size = 9.;
+            model(world, a).voxel_scale = 6.;
         }),
         ("far away", false, |world, [.., c, _]| {
             world.get_mut::<Transform>(c).unwrap().translation.x += 1.;
@@ -683,6 +693,12 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         ("back to automatic", true, |world, [a, b, ..]| {
             model(world, a).mode = VoxletHandoffMode::Auto;
             model(world, b).mode = VoxletHandoffMode::Auto;
+        }),
+        ("sooner voxels", true, |world, _| {
+            quality(world).voxel_switch = 1.1;
+        }),
+        ("later voxels", true, |world, _| {
+            quality(world).voxel_switch = 1.;
         }),
         // The light's view stays the same, but the rocks turn into voxels a little sooner.
         ("smaller image", true, |world, [.., camera]| {

@@ -1,5 +1,6 @@
 //! Checks how things that are too small to matter fade out.
 use super::*;
+use bevy_voxlets::LodQuality;
 
 /// How wide something looks in pixels when half of it is gone.
 const HALFWAY: f32 = 32.;
@@ -9,12 +10,12 @@ fn film(
     check: &mut Check,
     asset: Option<&Handle<VoxletModelAsset>>,
     pose: Transform,
-    pixel_error: f32,
+    error_scale: f32,
 ) -> Result<Pixels> {
     check.film(|world, parent| {
         if let Some(asset) = asset {
             let mut model = VoxletModel::new(asset.clone());
-            (model.seed, model.pixel_error) = (Some(SEED), pixel_error);
+            (model.seed, model.error_scale) = (Some(SEED), error_scale);
             world.spawn((model, pose, ChildOf(parent)));
         }
     })
@@ -174,22 +175,27 @@ fn stored(check: &mut Check, asset: &Handle<VoxletModelAsset>, shot: &Shot) -> R
 
     // Whole, partly gone, a little more so, then gone, and back again. The camera moves at right
     // angles to the light, whose view follows in steps of a texel. For some of the small moves
-    // it stays the same, and only the fade tells that the shadow is out of date.
+    // it stays the same, and only the fade tells that the shadow is out of date. In between, only
+    // the quality changes.
     let mut last = usize::MAX;
-    for (distance, change) in [
-        (2.2, -1),
-        (3.7, -1),
-        (3.72, -1),
-        (3.74, -1),
-        (3.76, -1),
-        (9., -1),
-        (3.76, 1),
-        (3.74, 1),
-        (3.72, 1),
-        (3.7, 1),
-        (2.2, 1),
+    for (distance, fade_out, change) in [
+        (2.2, 1., -1),
+        (3.7, 1., -1),
+        (3.7, 1.04, -1),
+        (3.7, 1., 1),
+        (3.72, 1., -1),
+        (3.74, 1., -1),
+        (3.76, 1., -1),
+        (9., 1., -1),
+        (3.76, 1., 1),
+        (3.74, 1., 1),
+        (3.72, 1., 1),
+        (3.7, 1., 1),
+        (2.2, 1., 1),
     ] {
         look(check, distance);
+        let mut quality = check.app.world_mut().resource_mut::<LodQuality>();
+        quality.view.fade_out = fade_out;
         check.app.update();
         let image = check.read()?;
         ensure!(check.stats().cached_shadow_views == 0, "{distance}: old");

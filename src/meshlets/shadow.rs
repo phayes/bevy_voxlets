@@ -34,6 +34,8 @@ pub(super) struct Values {
     pub seed: u32,
     pub error: f32,
     pub voxel_size: f32,
+    /// How large placements look when half faded out, compared with the bake settings.
+    pub fade_out: f32,
 }
 
 /// Everything that decides what a shadow map shows of the models.

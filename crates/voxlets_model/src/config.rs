@@ -40,10 +40,10 @@ pub struct VoxletSettings {
     /// Required if any part uses voxels.
     ///
     /// The finest width decides how near the camera a part can turn into voxels. With the
-    /// default [`Policy::switch`], that happens about 1,300 widths away in a 1080-pixel-high
-    /// image with a 45° view: 65 m for 5 cm voxels. If a model with many small triangles is
-    /// slow to draw at middle distances, add a finer width. Each one roughly takes four times
-    /// the space of the last.
+    /// default [`Policy::switch`] and the app's quality on high, that happens about 1,300
+    /// widths away in a 1080-pixel-high image with a 45° view: 65 m for 5 cm voxels. If a model
+    /// with many small triangles is slow to draw at middle distances, add a finer width. Each
+    /// one roughly takes four times the space of the last.
     pub edges: Vec<f32>,
     /// Rays per voxel are three times the square of this number, which can be 1 to 32.
     pub samples_per_axis: u32,
@@ -111,17 +111,19 @@ pub struct TagPolicy {
 pub struct Policy {
     /// How to draw the part. Meshlets by default.
     pub uses: Use,
-    /// How wide the finest voxel is on screen, in pixels, when a part using both is halfway
-    /// from triangles to voxels. The default is 1, where leaves look about as close to the
-    /// original either way. A larger number changes sooner, which is often faster but softer.
+    /// How soon a part using both changes from triangles to voxels, compared with others. The
+    /// app's quality settings say how wide the finest voxel is on screen halfway through the
+    /// change, and this multiplies that width. The default is 1. A larger number changes
+    /// sooner, which is often faster but softer.
     pub switch: f32,
     /// The share of surface area that simpler triangles must keep, from 0 to 1.
     /// Zero sets no limit. The default is 0.8 for parts using both and 0 for others.
     pub keep_area: f32,
-    /// How small something drawn only as triangles can look before it fades out, so that
-    /// distant twigs cost nothing. Each placement fades by itself when it covers about as
-    /// much of the image as a square with sides of this many pixels. A long thin twig can
-    /// be much longer than that. Zero never fades anything. The default is 1.
+    /// How soon something drawn only as triangles fades out, so that distant twigs cost
+    /// nothing. The app's quality settings give a width in pixels, and this multiplies it.
+    /// Each placement fades by itself when it covers about as much of the image as a square
+    /// that wide. A long thin twig can be much longer than that. Zero never fades anything.
+    /// The default is 1.
     pub fade_out: f32,
     /// Most placements in one part. A tag with more is divided into nearby groups that
     /// change detail separately. `None`, the default, never divides.
@@ -268,7 +270,7 @@ impl TagPolicy {
     fn validate(&self, place: &str) -> Result<()> {
         ensure!(
             self.switch.is_none_or(|x| x.is_finite() && x > 0.),
-            "{place}.switch must be a positive size in pixels"
+            "{place}.switch must be more than zero"
         );
         ensure!(
             self.keep_area.is_none_or(|x| (0. ..=1.).contains(&x)),

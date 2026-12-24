@@ -38,6 +38,7 @@ mod far;
 mod hidden;
 mod model;
 mod plan;
+mod quality;
 mod shadow;
 mod voxels;
 
@@ -47,6 +48,7 @@ pub use far::{VoxletFarGroup, VoxletFarMember};
 use hidden::Pyramid;
 use model::DrawModel;
 use plan::{Fade, Gauge, Lens, Object, Plan, View};
+pub use quality::{FarQuality, LodQuality, ViewQuality};
 use shadow::Layer;
 use voxels::{Eye, Memory, Shares, Sizes, Targets};
 
@@ -101,21 +103,22 @@ impl AssetLoader for Loader {
 /// Draws a combined model. It appears once its asset has loaded and reached the GPU.
 ///
 /// Cameras need the same setup as for [`Voxlet`](crate::Voxlet). Every such camera draws it,
-/// whatever its `RenderLayers`.
+/// whatever its `RenderLayers`. [`LodQuality`] sets how much detail they show.
 #[derive(Component, Clone, Debug)]
 #[require(Transform, Visibility)]
 pub struct VoxletModel {
     pub asset: Handle<VoxletModelAsset>,
     /// Whether directional lights cast its shadow. On by default.
     pub cast_shadows: bool,
-    /// How far simpler triangles may be from the original surface, in pixels on screen.
-    /// Defaults to 1. Larger values draw fewer triangles, and zero keeps every detail.
-    pub pixel_error: f32,
-    /// The largest voxel to draw, in pixels on screen. Defaults to 1.5. Smaller values draw
-    /// finer voxels, as far as the model has them.
-    pub voxel_size: f32,
+    /// Multiplies [`ViewQuality::triangle_error`] for this model. Defaults to 1. Larger values
+    /// draw fewer triangles, and zero keeps every detail.
+    pub error_scale: f32,
+    /// Multiplies [`ViewQuality::voxel_size`] for this model. Defaults to 1. Smaller values
+    /// draw finer voxels, as far as the model has them.
+    pub voxel_scale: f32,
     /// How to draw parts that have both meshlets and voxels. By default, they change from
-    /// meshlets to voxels with distance, as set when the model was baked.
+    /// meshlets to voxels with distance. [`ViewQuality::voxel_switch`] and the model's bake
+    /// settings decide where.
     pub mode: VoxletHandoffMode,
     /// Chooses the random pattern of the voxels. `None` gives every entity its own.
     pub seed: Option<u32>,
@@ -126,8 +129,8 @@ impl VoxletModel {
         Self {
             asset,
             cast_shadows: true,
-            pixel_error: 1.,
-            voxel_size: 1.5,
+            error_scale: 1.,
+            voxel_scale: 1.,
             mode: VoxletHandoffMode::Auto,
             seed: None,
         }
@@ -155,7 +158,7 @@ pub struct SkipHiddenMeshlets;
 #[extract_app(RenderApp)]
 pub struct ShowRepresentations;
 
-/// Settings for every [`VoxletModel`].
+/// Memory limits for every [`VoxletModel`]. For detail and speed, see [`LodQuality`].
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct VoxletModelSettings {
     /// How much memory to aim for in each of the three lists that the GPU fills while
@@ -242,7 +245,7 @@ pub struct VoxletModelStats {
     pub shadow_voxels: u64,
     /// Groups with a mesh to draw when they are far away. See [`VoxletFarGroup`].
     pub far_ready: usize,
-    /// Groups that a camera needs a new mesh for. Their models draw themselves meanwhile.
+    /// Groups that a camera needs a new mesh for. Meanwhile an old mesh or the models are drawn.
     pub far_waiting: usize,
     /// Groups that no mesh can be made for. The log says why.
     pub far_failed: usize,
@@ -264,8 +267,8 @@ struct Placed {
     world: Mat4,
     previous: Mat4,
     shadows: bool,
-    error: f32,
-    voxel_size: f32,
+    error_scale: f32,
+    voxel_scale: f32,
     mode: VoxletHandoffMode,
     seed: u32,
     /// The entity of its far group.
@@ -279,6 +282,7 @@ struct Scene {
     groups: HashMap<Entity, VoxletFarGroup>,
     poses: HashMap<(Entity, Id), Mat4>,
     settings: VoxletModelSettings,
+    quality: LodQuality,
     voxlets: VoxletSettings,
 }
 
@@ -322,7 +326,9 @@ pub(crate) fn install(app: &mut App) {
     app.init_asset::<VoxletModelAsset>()
         .init_asset_loader::<Loader>()
         .init_resource::<VoxletModelSettings>()
+        .init_resource::<LodQuality>()
         .add_plugins((
+            ExtractComponentPlugin::<ViewQuality>::default(),
             ExtractComponentPlugin::<SkipHiddenMeshlets>::default(),
             ExtractComponentPlugin::<ShowRepresentations>::default(),
         ));
@@ -364,7 +370,10 @@ fn extract(
     mut models: ResMut<Models>,
     items: Extract<Instances>,
     groups: Extract<Query<(Entity, &VoxletFarGroup)>>,
-    assets: Extract<Res<Assets<VoxletModelAsset>>>,
+    (assets, quality): (
+        Extract<Res<Assets<VoxletModelAsset>>>,
+        Extract<Res<LodQuality>>,
+    ),
     (settings, voxlets): (
         Extract<Res<VoxletModelSettings>>,
         Extract<Res<VoxletSettings>>,
@@ -374,6 +383,7 @@ fn extract(
     let last = std::mem::take(&mut scene.poses);
     scene.objects.clear();
     scene.settings = **settings;
+    scene.quality = **quality;
     scene.voxlets = **voxlets;
     scene.groups.clear();
     scene.groups.extend(groups.iter().map(|(id, g)| (id, *g)));
@@ -402,8 +412,8 @@ fn extract(
             world,
             previous: last.get(&(entity, id)).copied().unwrap_or(world),
             shadows: item.cast_shadows,
-            error: item.pixel_error.max(0.),
-            voxel_size: item.voxel_size.max(0.),
+            error_scale: item.error_scale,
+            voxel_scale: item.voxel_scale,
             mode: item.mode,
             seed: item.seed.unwrap_or_else(|| crate::entity_seed(entity)),
             group: member.map(|m| m.0),
@@ -572,6 +582,7 @@ fn load(
     if models.shared.pipelines.get().is_some() {
         let mut update = far::Update {
             settings: scene.groups.clone(),
+            pitch_scale: scene.quality.far.pitch_scale,
             most_bytes: scene.settings.far_bytes,
             ..default()
         };
@@ -651,7 +662,11 @@ type CameraData = (
     &'static Msaa,
     Option<&'static MainPassResolutionOverride>,
     Option<&'static MipBias>,
-    (Has<SkipHiddenMeshlets>, Has<ShowRepresentations>),
+    (
+        Has<SkipHiddenMeshlets>,
+        Has<ShowRepresentations>,
+        Option<&'static ViewQuality>,
+    ),
 );
 
 /// Describes a view for choosing meshlets and voxels. `viewport` is the part of the image to
@@ -661,7 +676,7 @@ fn describe(
     viewport: UVec4,
     jitter: Option<&TemporalJitter>,
     shadow: bool,
-    settings: VoxletSettings,
+    (settings, quality): (VoxletSettings, &ViewQuality),
     frame: u32,
 ) -> (View, Eye) {
     let image = viewport.zw().as_vec2();
@@ -670,7 +685,8 @@ fn describe(
         jitter.jitter_projection(&mut clip_from_view, image);
     }
     let world_from_view: DMat4 = view.world_from_view.to_matrix().as_dmat4();
-    let bias = settings.lod_scale(shadow);
+    let coarser = if shadow { quality.shadow_scale } else { 1. };
+    let bias = settings.lod_scale(shadow) / coarser;
     let own = View {
         view_from_world: world_from_view.inverse(),
         clip_from_view,
@@ -683,7 +699,8 @@ fn describe(
         .clip_from_world
         .unwrap_or_else(|| view.clip_from_view * own.view_from_world.as_mat4());
     let sampling = sample_mode(settings, shadow, jitter.is_some(), frame);
-    let eye = Eye::new(&own, steady, viewport.as_vec4(), sampling, bias);
+    let (viewport, switch) = (viewport.as_vec4(), quality.voxel_switch);
+    let eye = Eye::new(&own, steady, viewport, sampling, bias, switch);
     (own, eye)
 }
 
@@ -748,7 +765,7 @@ fn draw_models(
         msaa,
         resolution,
         bias,
-        (skip, paint),
+        (skip, paint, quality),
     ) = camera.into_inner();
     if *msaa != Msaa::Off || scene.objects.is_empty() {
         return;
@@ -800,12 +817,18 @@ fn draw_models(
         return;
     }
 
+    // Combine the camera's settings with those of each object.
+    let quality = quality.copied().unwrap_or(scene.quality.view).checked();
+    let error = |object: &Placed| (object.error_scale * quality.triangle_error).max(0.);
+    let voxel_size = |object: &Placed| (object.voxel_scale * quality.voxel_size).max(0.);
+
     // The camera comes first, then every shadow map.
     let lights = lights.into_iter().flat_map(|l| &l.lights);
     let lights: Vec<_> = lights.filter_map(|&l| shadows.get(l).ok()).collect();
     let viewport = view.main_pass_viewport(resolution);
     let describe = |view: &ExtractedView, viewport, jitter, shadow| {
-        describe(view, viewport, jitter, shadow, scene.voxlets, number.0)
+        let settings = (scene.voxlets, &quality);
+        describe(view, viewport, jitter, shadow, settings, number.0)
     };
     let mut all = vec![describe(view, viewport, jitter, false)];
     let shadow_maps = lights.iter();
@@ -843,7 +866,7 @@ fn draw_models(
             world: object.world,
             previous: object.previous,
             seed: object.seed,
-            voxel_size: object.voxel_size,
+            voxel_size: voxel_size(object),
             mode: object.mode,
             shadows: object.shadows,
             key: (object.entity, ready[model].id),
@@ -857,7 +880,8 @@ fn draw_models(
             .zip(&objects)
             .map(|(&(model, _), own)| (own.key, own.mode, &ready[model]));
         let members: Vec<_> = members.collect();
-        let choice = models.groups.choose((&all[0], &eyes[0]), &members, &shares);
+        let camera = (&all[0], &eyes[0], &quality);
+        let choice = models.groups.choose(camera, &members, &shares);
         for mesh in &choice.meshes {
             shares.add(mesh.left_out);
         }
@@ -885,8 +909,8 @@ fn draw_models(
         let gauges = placed.iter().map(|&(model, object)| {
             let (model, world) = (&ready[model], object.world.as_dmat4());
             let start = fades.len();
-            let gauge = Gauge::new(&all[0], &lens, world);
-            if object.error > 0. {
+            let gauge = Gauge::new(&all[0], &lens, world, quality.fade_out);
+            if error(object) > 0. {
                 let camera = (&all[0], &lens);
                 gauge.fades(camera, world, &model.sections, &model.limits, &mut fades);
             } else {
@@ -909,7 +933,7 @@ fn draw_models(
                 world: object.world.as_dmat4(),
                 previous: object.previous.as_dmat4(),
                 shadows: object.shadows,
-                error: object.error,
+                error: error(object),
                 shares,
                 first_share,
                 fades: &fades[own_fades],
@@ -929,8 +953,9 @@ fn draw_models(
                 key: (object.entity, ready[model].id),
                 world: object.world,
                 seed: object.seed,
-                error: object.error,
-                voxel_size: object.voxel_size,
+                error: error(object),
+                voxel_size: voxel_size(object),
+                fade_out: quality.fade_out,
             },
             shares: own.shares,
             fades: own.fades,

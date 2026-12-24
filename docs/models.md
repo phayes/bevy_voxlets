@@ -36,7 +36,8 @@ tree with a compute shader, then bakes and draws it without copying it to the CP
 
 Press **S** to zoom out and **W** to zoom in. Press **C** to show meshlets in orange, voxels
 in blue and far meshes in pink. For parts that have both, **1** always shows triangles, **2**
-always shows voxels, and **3** goes back to choosing by distance.
+always shows voxels, and **3** goes back to choosing by distance. Press **Q** to change the
+[quality](#choose-a-quality).
 
 To see a far mesh, draw many copies:
 
@@ -87,9 +88,9 @@ The other settings have defaults that suit most models:
 
 | Setting for a tag | What it does | Default |
 | --- | --- | --- |
-| `switch` | How wide the finest voxel looks, in pixels, halfway through the change to voxels. Larger numbers change sooner. | `1` |
+| `switch` | How soon to change to voxels, compared with other parts. `2` changes at half the distance, where the voxels look twice as large. | `1` |
 | `keep_area` | The share of its surface that a part must keep as its triangles get simpler, from 0 to 1. | `0.8` for `both`, otherwise `0` |
-| `fade_out` | How small something drawn only as triangles can look, in pixels, before it fades out. `0` never fades. | `1` |
+| `fade_out` | How soon something drawn only as triangles fades out once it is tiny. `2` starts when it looks twice as large, and `0` never fades. | `1` |
 | `split` | The most mesh placements in one part, such as twigs on a tree. Larger parts are divided by position, and the pieces change separately. | not divided |
 | `fit` | `scalar`, or `directional` for flat cards that look different from each side. | `scalar` |
 | `normal_weight`, `uv_weight` | How strongly to protect shading and textures while simplifying. | `0.5`, `1` |
@@ -104,7 +105,8 @@ settings under `voxlets` and `meshlets`, see `VoxletSettings` and `MeshletSettin
 List the finest size first. Each one must be twice the one before.
 
 **The finest size decides how soon a part can turn into voxels.** In an image 1080 pixels
-high with a 45° view, the change is halfway at about 1,300 times that size:
+high with a 45° view and high [quality](#choose-a-quality), the change is halfway at about
+1,300 times that size:
 
 | Finest voxel | Halfway to voxels at |
 | ---: | ---: |
@@ -243,8 +245,8 @@ fn plant(mut commands: Commands, assets: Res<AssetServer>) {
 ```
 
 The number is the width of the mesh's cells. About a tenth of an object's height is a good
-start. In an image 1080 pixels high with a 45° view, the mesh is halfway through taking over
-at about 750 times that width.
+start. In an image 1080 pixels high with a 45° view and high quality, the mesh is halfway
+through taking over at about 750 times that width.
 
 - **Group things that don't move.** The mesh is made again when a member moves or changes.
   Until it is ready, the group draws its members separately. Apps that shift the whole world to
@@ -262,6 +264,78 @@ at about 750 times that width.
 
 Very distant landscapes are up to your app. Far meshes fade out once they are tiny, so you
 can show a landscape texture there instead.
+
+## Choose a quality
+
+`LodQuality` sets how much detail every camera draws. Use a preset for the graphics options
+of a game, for example. It works with the same `.voxmodel` files and can change while the app
+runs.
+
+```rust
+use bevy::prelude::*;
+use bevy_voxlets::{LodQuality, ViewQuality};
+
+fn lower(mut quality: ResMut<LodQuality>) {
+    *quality = LodQuality::MEDIUM;
+}
+
+/// Marks a second camera, for a small map in the corner of the screen.
+#[derive(Component)]
+struct MapCamera;
+
+fn simplify_map(mut commands: Commands, map: Single<Entity, With<MapCamera>>) {
+    commands.entity(*map).insert(ViewQuality::LOW);
+}
+```
+
+`HIGH` is the default. `MEDIUM` and `LOW` change to voxels and far meshes sooner, draw larger
+voxels and fewer triangles, and simplify shadows more. You can also change single values.
+
+- **`view`** applies in the next frame. A camera with its own `ViewQuality` uses that instead.
+- **`far`** sets the size of the cells in far meshes, which all cameras share. After a change,
+  new meshes are made in the background, and the old ones stay until then. If there isn't
+  enough memory for finer ones, some of the old ones stay longer.
+
+Settings of a tag, a `VoxletModel` or a `VoxletFarGroup` multiply these. A part whose tag has
+`switch: 2` changes sooner than others at every quality.
+
+## What to expect
+
+GPU times in milliseconds on an M1 Max at 1920×1080, for one tree at different distances and
+high quality. They are for the whole frame, with its ground, lighting and smoothing. The
+shadows were redrawn in every frame, although models that stand still normally reuse them.
+
+| Distance, in tree heights | 0.5 | 1.5 | 3 | 12 |
+| --- | ---: | ---: | ---: | ---: |
+| Pine, 125 million triangles | 36.8 | 44.7 | 3.4 | 2.8 |
+| The same without its shadows | 2.5 | 19.4 | 1.9 | 1.8 |
+| Linden, 2.6 million triangles | 4.6 | 6.6 | 3.8 | 2.8 |
+| The same without its shadows | 2.6 | 3.3 | 2.1 | 1.8 |
+
+Presets help most where many triangles are left to draw. These are also whole frames, but
+with shadows reused as usual. Each is the average of two runs.
+
+| | High | Medium | Low |
+| --- | ---: | ---: | ---: |
+| Pine, 1.2 heights away | 20.4 | 22.6 | 22.6 |
+| Pine, 2 heights away | 22.3 | 3.1 | 4.4 |
+| 7,143 trees, 500 m away | 18.9 | 14.2 | 11.5 |
+
+One linden takes 3 to 5 ms at any of them. If a model stays slow close up, raise the `switch`
+of its tag instead.
+
+| Baking a file | Pine | Linden |
+| --- | ---: | ---: |
+| Time in the baker | 1.5 s | 2.6 s |
+| Time for the whole command | 7.5 s | 8.8 s |
+| Size of the glTF file | 6.9 MB | 76 MB |
+| Size of the `.voxmodel` file | 13.4 MB | 120 MB |
+
+The first bake after an update takes longer, because the GPU driver compiles the shaders.
+
+**Baking in a running app makes some frames late.** In an empty scene whose longest frames
+took about 10 ms, baking the example's tree took 0.3 s with frames of up to 50 ms. Baking the
+pine took 1.7 s with frames of up to 64 ms. Bake while a loading screen is up if that matters.
 
 ## Limits
 

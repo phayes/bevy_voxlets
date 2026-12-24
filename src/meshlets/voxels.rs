@@ -101,7 +101,8 @@ pub(super) struct Eye {
     first: u32,
     count: u32,
     paint: u32,
-    pad: [u32; 29],
+    voxel_switch: f32,
+    pad: [u32; 28],
 }
 const _: () = assert!(size_of::<Eye>() as u64 == STRIDE);
 /// Matches the one in `scene.wesl`.
@@ -110,13 +111,15 @@ const PAINTED_VOXELS: u32 = 2;
 impl Eye {
     /// `clip_from_world` leaves out the jitter of temporal effects. `sampling` is the pattern
     /// of samples and whether it stays fixed to each object. `bias` multiplies the size of
-    /// voxels when choosing a level.
+    /// voxels when choosing a level. `voxel_switch` multiplies the size at which parts change to
+    /// voxels, and must be above zero.
     pub fn new(
         view: &View,
         clip_from_world: Mat4,
         viewport: Vec4,
         sampling: (u32, bool),
         bias: f32,
+        voxel_switch: f32,
     ) -> Self {
         let lens = Lens::new(view);
         let origin = view.view_from_world.inverse();
@@ -130,12 +133,18 @@ impl Eye {
             anchored: sampling.1.into(),
             bias,
             shadow: view.shadow.into(),
+            voxel_switch,
             ..Zeroable::zeroed()
         }
     }
 
     pub fn phase(&self) -> u32 {
         self.phase
+    }
+
+    /// Multiplies the size at which parts change to voxels.
+    pub fn voxel_switch(&self) -> f32 {
+        self.voxel_switch
     }
 
     /// Shows voxels in a colour that tells them apart from meshlets.
@@ -202,7 +211,8 @@ pub(super) struct FarPart<'a> {
     pub number: usize,
     pub coarsest: &'a Coarsest,
     pub fit: u32,
-    /// The part is all voxels when a unit of the model covers at most this many pixels.
+    /// The part is all voxels when a unit of the model covers at most this many pixels, times
+    /// [`Eye::voxel_switch`].
     pub pixels_per_unit: f32,
 }
 
@@ -373,7 +383,7 @@ impl Object<'_> {
                 apart = self.world.transform_vector3(nearest - inside).length();
             }
             let size = finest.edge * crate::pixel_scale(clip, image, apart);
-            match 0.5 + (1. - size / part.switch) / WIDTH {
+            match 0.5 + (1. - size / (part.switch * camera.voxel_switch)) / WIDTH {
                 t if t <= 0. => 0,
                 t if t >= 1. => ALL,
                 _ => UNDECIDED,
