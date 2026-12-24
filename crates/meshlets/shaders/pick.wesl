@@ -73,6 +73,8 @@ struct Steps { groups: vec4u, meshlets: vec4u, hidden: vec4u }
 @group(1) @binding(6) var<storage, read> bounds: array<MeshletBounds>;
 
 const THREADS: u32 = 64u;
+// Threads that share a group's meshlets in `meshlets_in_view`.
+const MESHLET_THREADS: u32 = 32u;
 // Maximum workgroups per row.
 const ROW: u32 = 32768u;
 
@@ -276,12 +278,12 @@ fn meshlet_at(mesh_groups: u32, m: u32) -> Meshlet {
 }
 
 // One workgroup checks each surviving group's meshlets for detail and visibility.
-@compute @workgroup_size(THREADS)
+// It reads the view from its buffer for each test. A local copy is much slower on Apple GPUs.
+@compute @workgroup_size(MESHLET_THREADS)
 fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
     let i = id.y * ROW + id.x;
     if i >= min(atomicLoad(&counts[run.first_batch].found), run.most_found) { return; }
     let own = found[run.first_found + i];
-    let view = placed[own.x].view;
     let grow = placed[own.x].grow;
     let flags = placed[own.x].flags;
     let row = placed[own.x].batch;
@@ -291,12 +293,13 @@ fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_
     var seen = placed[own.x].last_clip_from_mesh;
     if (flags & NEW_DEPTH) != 0u { seen = placed[own.x].clip_from_mesh; }
     let first = groups[own.y].first_meshlet;
-    for (var k = thread; k < groups[own.y].meshlet_count; k += THREADS) {
+    for (var k = thread; k < groups[own.y].meshlet_count; k += MESHLET_THREADS) {
         let m = placed[own.x].mesh_meshlets + first + k;
-        if !picks_meshlet(view, &groups, meshlet_at(placed[own.x].mesh_groups, m)) { continue; }
+        let meshlet = meshlet_at(placed[own.x].mesh_groups, m);
+        if !picks_meshlet(placed[own.x].view, &groups, meshlet) { continue; }
         if any_side {
-            if !in_view(view, bounds[m]) { continue; }
-        } else if !sees_meshlet(view, bounds[m]) { continue; }
+            if !in_view(placed[own.x].view, bounds[m]) { continue; }
+        } else if !sees_meshlet(placed[own.x].view, bounds[m]) { continue; }
         if (flags & SKIP_HIDDEN) != 0u
             && hides_meshlet_reversed(pyramid, seen, grown(bounds[m], grow), 0.) {
             let n = atomicAdd(&counts[run.first_batch].hidden, 1u);
