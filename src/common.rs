@@ -15,6 +15,10 @@ pub enum VoxletHandoffMode {
     Voxels,
 }
 
+/// Voxel share when voxels draw every pixel of a part.
+#[cfg(feature = "models")]
+pub(crate) const ALL: u32 = 65535;
+
 /// Maximum screen-space scale in pixels per object-space unit at the grid centre.
 /// Match the render world's level selection even with shear or nonuniform scaling.
 pub(crate) fn pixel_scale(clip: Mat4, viewport: Vec2, depth: f32) -> f32 {

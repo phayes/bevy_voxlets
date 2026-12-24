@@ -1,6 +1,8 @@
 //! Group mesh placements for each view and size the GPU lists used to select meshlets.
+use super::view::{Lens, Stretch, View, stretch, uneven};
+use crate::common::ALL;
 use bytemuck::{Pod, Zeroable};
-use glam::{DMat3, DMat4, DVec3, Mat3A, Mat4, Vec2, Vec3, Vec3A, Vec4};
+use glam::{DMat4, DVec3, Mat3A, Mat4, Vec2, Vec3, Vec4};
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use voxlets_model::MeshletLimits;
 
@@ -19,8 +21,6 @@ const MOST_ERROR: f32 = 1e30f32.next_down();
 const FADE: f32 = 0.42;
 /// Minimum distance for estimating size on screen. Must match `pick.wesl`.
 const NEAREST: f32 = 1e-5;
-/// Voxel share when voxels draw every pixel of a part.
-pub(super) const ALL: u32 = 65535;
 
 /// Nearby placements that can be skipped together when outside the view.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,24 +49,6 @@ pub(super) struct Section {
     /// and is required for parts that also have voxels.
     pub fade_out: f32,
     pub chunks: Vec<Chunk>,
-}
-
-/// Returns an upper limit on how much a matrix stretches a vector. It is exact when the
-/// columns are at right angles. Pecania's shaders use the same formula.
-pub(super) fn stretch(m: Mat3A) -> f32 {
-    let squares = m.transpose() * m;
-    let sum = |v: Vec3A| v.abs().element_sum();
-    let most = sum(squares.x_axis)
-        .max(sum(squares.y_axis))
-        .max(sum(squares.z_axis));
-    most.sqrt()
-}
-
-/// Bounds the ratio of the largest to smallest stretch of an invertible transform.
-fn uneven(m: Mat3A) -> f32 {
-    // Transposing the inverse preserves its maximum stretch and gives an exact bound
-    // when the original matrix has perpendicular columns.
-    stretch(m) * stretch(m.inverse().transpose())
 }
 
 /// Groups consecutive placements starting at row `first`. Pass the mesh's bounding
@@ -105,21 +87,6 @@ pub(super) fn chunks(placements: &[Mat4], first: u32, sphere: Vec4) -> Vec<Chunk
         }
     };
     chunks.map(chunk).collect()
-}
-
-/// A camera or shadow map.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct View {
-    pub view_from_world: DMat4,
-    pub clip_from_view: Mat4,
-    /// Previous world-to-view and view-to-clip matrices, if available. The renderer
-    /// rechecks anything they predict is hidden against the current frame.
-    pub last: Option<(DMat4, Mat4)>,
-    /// View width and height in pixels.
-    pub image: Vec2,
-    pub shadow: bool,
-    /// Multiplier for each object's permitted error in this view.
-    pub error_scale: f32,
 }
 
 /// A model placed in the world.
@@ -322,133 +289,6 @@ pub(super) struct Plan {
     pub rounds: Vec<Range<usize>>,
     /// Maximum entries needed in each list across all rounds.
     pub lengths: Lengths,
-}
-
-/// Bounds on changes in length from object to view coordinates.
-struct Stretch {
-    /// Lower and upper bounds on the scale of a vector in any direction.
-    least: f32,
-    most: f32,
-    /// Upper bound on the ratio of largest to smallest stretch.
-    ratio: f32,
-    /// Whether the scale is nearly uniform across directions.
-    even: bool,
-    /// Upper bound on the distance from the object's origin to the eye, for rounding error.
-    offset: f32,
-}
-
-impl Stretch {
-    /// Allows a small rounding margin for uniform scale and wider bounds for uneven scale.
-    fn new(lens: &Lens, view_from_object: DMat4) -> Self {
-        let linear = Mat3A::from_mat4(view_from_object.as_mat4());
-        let own = stretch(linear);
-        let ratio = uneven(linear);
-        let even = ratio < 1.0001;
-        let wide = 3f32.sqrt();
-        let [least, most] = if even {
-            [0.999 * own, 1.001 * own]
-        } else {
-            [own / ratio / wide, own * wide]
-        };
-        Self {
-            least,
-            most,
-            ratio,
-            even,
-            offset: view_from_object.w_axis.truncate().length() as f32 + lens.eye.length(),
-        }
-    }
-
-    /// Bounds the radius in view units for a sphere given in object coordinates.
-    /// Allow for shader rounding when large translations nearly cancel and place a
-    /// copy close to the camera.
-    fn reach(&self, center: Vec3, radius: f32) -> f32 {
-        let inside = self.most * (center.length() + radius);
-        self.most * radius + 1e-6 * (inside + self.offset)
-    }
-}
-
-/// What a view can see, in its own space.
-pub(super) struct Lens {
-    /// Inward unit normals and offsets for the planes bounding the view.
-    planes: Vec<(Vec3, f32)>,
-    pub perspective: bool,
-    near: f32,
-    /// Pixels per view unit, measured one unit from the eye for perspective views.
-    scale: f32,
-    /// Origin of perspective rays in view coordinates. Zero for parallel rays.
-    pub eye: Vec3,
-}
-
-impl Lens {
-    pub fn new(view: &View) -> Self {
-        let clip = view.clip_from_view;
-        let rows = [0, 1, 2, 3].map(|i| clip.row(i));
-        let near = rows[3] - rows[2];
-        let mut planes = vec![
-            rows[3] + rows[0],
-            rows[3] - rows[0],
-            rows[3] + rows[1],
-            rows[3] - rows[1],
-            rows[2],
-        ];
-        if !view.shadow {
-            planes.push(near);
-        }
-        // Skip a far plane at infinity. It has no usable normal and excludes nothing.
-        let planes = planes.into_iter().filter_map(|p| {
-            let length = p.truncate().length();
-            (length > 1e-15).then(|| (p.truncate() / length, p.w / length))
-        });
-
-        // Perspective rays meet where clip coordinates X, Y and W are all zero.
-        let perspective = rows[3].truncate() != Vec3::ZERO;
-        let mut eye = DVec3::ZERO;
-        if perspective {
-            let [x, y, w] = [rows[0], rows[1], rows[3]].map(Vec4::as_dvec4);
-            let across = DMat3::from_cols(x.truncate(), y.truncate(), w.truncate());
-            eye = across.transpose().inverse() * -DVec3::new(x.w, y.w, w.w);
-        }
-        let near = near.as_dvec4();
-        let distance = (near.truncate().dot(eye) + near.w) / near.truncate().length();
-        let distance = distance.abs() as f32;
-
-        // Match the pixel scale in Pecania's `meshlet_view`.
-        let [mut across, mut down] = [rows[0], rows[1]].map(Vec4::truncate);
-        let mut weight = rows[3].w.abs();
-        if perspective {
-            weight = rows[3].truncate().length();
-            let ahead = rows[3].truncate() / weight;
-            across -= across.dot(ahead) * ahead;
-            down -= down.dot(ahead) * ahead;
-        }
-        let x = 0.5 * view.image.x / weight * across;
-        let y = 0.5 * view.image.y / weight * down;
-        let (xx, yy) = (x.length_squared(), y.length_squared());
-        let most = 0.5 * (xx + yy) + Vec2::new(0.5 * (xx - yy), x.dot(y)).length();
-        Self {
-            planes: planes.collect(),
-            perspective,
-            near: distance.max(1e-6),
-            scale: most.sqrt(),
-            eye: eye.as_vec3(),
-        }
-    }
-
-    fn sees(&self, center: Vec3, radius: f32) -> bool {
-        let slack = 1e-5 * (center.length() + radius);
-        let inside = |&(normal, offset): &(Vec3, f32)| {
-            normal.dot(center) + offset >= -(radius + slack + 1e-5 * offset.abs())
-        };
-        self.planes.iter().all(inside)
-    }
-
-    /// Pass a sphere in object coordinates. A false result rules out the entire sphere.
-    pub fn sees_inside(&self, view_from_object: DMat4, center: Vec3, radius: f32) -> bool {
-        let reach = Stretch::new(self, view_from_object).reach(center, radius);
-        let center = view_from_object.transform_point3(DVec3::from(center));
-        self.sees(center.as_vec3(), reach)
-    }
 }
 
 impl Plan {
@@ -713,7 +553,7 @@ fn needs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::{DQuat, Quat};
+    use glam::{DMat3, DQuat, Quat};
 
     fn section(mesh: usize, placements: &[Mat4]) -> Section {
         let sphere = Vec4::new(0., 0., 0., 1.);

@@ -52,6 +52,7 @@ mod model;
 mod plan;
 mod quality;
 mod shadow;
+mod view;
 mod voxels;
 
 use draw::{ENTRIES, Frame, Lists, Pipelines, Pose, Report, Uploads};
@@ -63,9 +64,10 @@ use ids::{GroupId, ObjectId, ViewId};
 use materials::{Choices, Looks, Made, MaterialSet, Status};
 pub use materials::{FadingMaterialPlugin, VoxletModelMaterials};
 use model::DrawModel;
-use plan::{Fade, Gauge, Lens, Object, Plan, View};
+use plan::{Fade, Gauge, Object, Plan};
 pub use quality::{FarQuality, LodQuality, ViewQuality};
 use shadow::Layer;
+use view::{Lens, View};
 use voxels::{Eye, Key, Memory, Shares, Sizes, Targets};
 
 /// What Bevy's cameras draw to.

@@ -6,10 +6,11 @@ use super::{
     gpu::{self, GpuError, guarded},
     ids::GroupId,
     model::DrawModel,
-    plan::{ALL, Fade, Gauge, Lens, Object, Section, View, chunks, stretch},
+    plan::{Fade, Gauge, Object, Section, chunks},
+    view::{Lens, View, stretch},
     voxels::{Eye, Key, NONE, Shares, WIDTH},
 };
-use crate::common::{self, VoxletHandoffMode};
+use crate::common::{self, ALL, VoxletHandoffMode};
 use anyhow::{Context, Result, anyhow, ensure};
 use bevy::prelude::{Component, Entity};
 use glam::{Mat3, Mat3A, Mat4, UVec3, Vec3, Vec4};

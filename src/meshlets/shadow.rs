@@ -2,7 +2,8 @@
 use super::{
     ids::ViewId,
     model::DrawModel,
-    plan::{Fade, Lens, View},
+    plan::Fade,
+    view::{Lens, View},
     voxels::{Eye, Key, UNDECIDED},
 };
 use glam::{Mat4, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};

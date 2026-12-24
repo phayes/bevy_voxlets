@@ -6,9 +6,9 @@ use super::{
     },
     ids::{ObjectId, ViewId},
     model::{DrawModel, SURFACE},
-    plan::{ALL, Lens, View},
+    view::{Lens, View},
 };
-use crate::common::{VoxletHandoffMode, pixel_scale};
+use crate::common::{ALL, VoxletHandoffMode, pixel_scale};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, UVec3, Vec2, Vec3, Vec4};
