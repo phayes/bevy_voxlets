@@ -13,6 +13,8 @@ LODlets is a hybrid level of detail (LOD) system that combines the best of both 
     - sparse objects are rendered using voxlets (hierarchical voxels trees)
  - At very far distances, voxlets are baked back into meshlets at runtime.
 
+This project is both a WESL and rust toolkit for building your own LOD system using meshlets, voxlets, or the hybrid lodlet system. It also ships with a ready-to-go `bevy_lodlet` crate for using LODlets in [Bevy](https://bevy.org/).
+
  --- snip: old readme ----
 
 `bevy_voxlets` is a volumetric level of detail (LOD) plugin for **Bevy**.
