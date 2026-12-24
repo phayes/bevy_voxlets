@@ -6,7 +6,9 @@ import pecania::meshlets::cull::{
     hides_meshlet_reversed, in_view, meshlet_view, picks_meshlet, sees_meshlet, visits_node,
 };
 import pecania::meshlets::layout::{Meshlet, MeshletGroup, MeshletNode};
-import package::drawing::{Batch, Item, NEW_DEPTH, Pair, Placed, SKIP_HIDDEN, TWO_SIDED};
+import package::drawing::{
+    Batch, Item, MATERIAL, NEW_DEPTH, Object, Pair, Placed, Row, SKIP_HIDDEN, TWO_SIDED,
+};
 import package::scene::{part_seed, placement_seed};
 import nibe_gpu::geom::plane::Plane;
 
@@ -54,6 +56,9 @@ struct Steps { groups: vec4u, meshlets: vec4u, hidden: vec4u }
 // Farthest depth per image region. Use this frame's pyramid for NEW_DEPTH and
 // `hidden_in_view`. Other checks use the previous frame.
 @group(0) @binding(11) var pyramid: texture_2d<f32>;
+@group(0) @binding(12) var<storage, read> objects: array<Object>;
+// Rows for Bevy's materials, with the same indices as `placed`.
+@group(0) @binding(13) var<storage, read_write> table: array<Row>;
 
 @group(1) @binding(2) var<storage, read> placements: array<mat4x4f>;
 @group(1) @binding(3) var<storage, read> groups: array<MeshletGroup>;
@@ -144,6 +149,26 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     placed[batch.first_placed + n] = Placed(
         view, flat * view_from_mesh, pair.last_clip_from_object * placements[placement],
         pair.object, placement, u32(turned != flipped), tag, item.first_group, item.groups, item.first_vertex, 0u,
+    );
+    if (batch.flags & MATERIAL) != 0u {
+        let object = objects[pair.object];
+        table[batch.first_placed + n] =
+            table_row(object.world * placements[placement], object.previous * placements[placement], tag);
+    }
+}
+
+fn table_row(world: mat4x4f, previous: mat4x4f, tag: u32) -> Row {
+    let now = transpose(world);
+    let before = transpose(previous);
+    let sides = mat3x3f(
+        cross(world[1].xyz, world[2].xyz), cross(world[2].xyz, world[0].xyz), cross(world[0].xyz, world[1].xyz),
+    );
+    let turn = sides * (1. / dot(world[0].xyz, sides[0]));
+    return Row(
+        mat3x4f(now[0], now[1], now[2]), mat3x4f(before[0], before[1], before[2]),
+        mat2x4f(vec4f(turn[0], turn[1].x), vec4f(turn[1].yz, turn[2].xy)), turn[2].z,
+        batch.mesh_flags, vec2u(0u), 0u, 0xffffffffu, 0xffff0000u | batch.material,
+        tag | u32(batch.phase != 0u), 0xffffffffu, 0u,
     );
 }
 

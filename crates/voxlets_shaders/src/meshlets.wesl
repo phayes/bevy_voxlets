@@ -6,10 +6,14 @@ import package::fade::volume_pixel;
 import package::scene::{Previous, View};
 import package::surface::{MESHLET_PAINT, gbuffer, painted, screen};
 
-@group(0) @binding(0) var<uniform> batch: Batch;
-@group(0) @binding(1) var<storage, read> placed: array<Placed>;
-@group(0) @binding(2) var<storage, read> visible: array<vec2u>;
-@group(0) @binding(3) var<storage, read> objects: array<Object>;
+@if(!materials) @group(0) @binding(0) var<uniform> batch: Batch;
+@if(!materials) @group(0) @binding(1) var<storage, read> placed: array<Placed>;
+@if(!materials) @group(0) @binding(2) var<storage, read> visible: array<vec2u>;
+@if(!materials) @group(0) @binding(3) var<storage, read> objects: array<Object>;
+// Bevy's materials use groups 0 and 3 themselves.
+@if(materials) @group(2) @binding(1) var<uniform> batch: Batch;
+@if(materials) @group(2) @binding(2) var<storage, read> placed: array<Placed>;
+@if(materials) @group(2) @binding(3) var<storage, read> visible: array<vec2u>;
 
 @group(1) @binding(0) var<storage, read> placements: array<mat4x4f>;
 @group(1) @binding(1) var<storage, read> meshlets: array<Meshlet>;
@@ -34,15 +38,15 @@ struct Corner {
     @location(5) @interpolate(flat) tag: u32,
 }
 
-// Placement, vertex index and meshlet index for one triangle corner.
-struct Source { own: Placed, vertex: u32, meshlet: u32 }
+// Placement, its row in `placed`, vertex index and meshlet index for one triangle corner.
+struct Source { own: Placed, place: u32, vertex: u32, meshlet: u32 }
 
 fn source(instance: u32, corner: u32) -> Source {
     let own = visible[batch.first_visible + instance];
     // Swap the last two corners to restore front faces after a reflection.
     var k = corner;
     if placed[own.x].mirrored != 0u && k % 3u != 0u { k = 3u * (k / 3u) + 3u - k % 3u; }
-    return Source(placed[own.x], corner_vertex(&lists, &triangles, meshlets[own.y], k), own.y);
+    return Source(placed[own.x], own.x, corner_vertex(&lists, &triangles, meshlets[own.y], k), own.y);
 }
 
 fn vec3_at(i: u32) -> vec3f { return vec3f(vertices[i], vertices[i + 1u], vertices[i + 2u]); }
@@ -124,11 +128,12 @@ fn color_at(uv: vec2f) -> vec4f {
     return select(batch.color, batch.color * own, (batch.flags & COLOR_MAP) != 0u);
 }
 
+// Locations match the order of Bevy's G-buffer targets.
 struct Output {
-    @location(0) g: vec4u,
-    @location(1) route: u32,
-    @location(2) normal: vec4f,
-    @location(3) motion: vec2f,
+    @location(2) g: vec4u,
+    @location(3) route: u32,
+    @location(0) normal: vec4f,
+    @location(1) motion: vec2f,
 }
 
 fn camera_color(uv: vec2f) -> vec4f {

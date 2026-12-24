@@ -118,60 +118,73 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let subjects = [("rock", rock(12, false)), ("card", card(&mut images))];
-    let light = Vec3::new(0.5, 0.5, 1.).normalize();
     for (name, subject) in &subjects {
-        let model = subject.bake_with(baker, &settings("both"))?;
-        let field = model.voxels[0].as_ref().unwrap();
-        let bounds = field.profile.occupied_bounds(0).unwrap();
-        let edge = field.levels[0].grid.edge;
-        let asset = check.add(model);
-        let turned =
-            Transform::from_rotation(Quat::from_rotation_y(0.7)).with_scale(Vec3::splat(0.8));
-        let mut seen = [[0; 2]; 2];
-        let (mut partial, mut hidden) = (0, 0);
-        for shot in &shots()[..3] {
-            // Move from all meshlets to all voxels.
-            for step_ in 0..24 {
-                let shot = away(shot.clone(), 1.2 * 1.086f32.powi(step_));
-                check.look(&shot);
-                // The last pose lies outside the camera view but must still cast a shadow
-                // from in front of the light's near plane.
-                let end = Mat4::from_translation(light * 9.);
-                let outside = Transform::from_matrix(step().to_matrix().inverse() * end);
-                for pose in [Transform::IDENTITY, turned, outside] {
-                    let title = format!("{name}, {}, step {step_}", shot.name);
-                    let mut image = |mode| film(check, &asset, &[pose], mode);
-                    let mesh = image(VoxletHandoffMode::Mesh)?;
-                    let voxels = image(VoxletHandoffMode::Voxels)?;
-                    let mixed = image(VoxletHandoffMode::Auto)?;
-                    let all = [&mesh, &voxels, &mixed];
-                    if pose == outside {
-                        let shadows = |p: &&Pixels| p.iter().filter(|p| p[4] != 0).count();
-                        let shadows = all.each_ref().map(shadows);
-                        ensure!(
-                            shadows.iter().all(|&n| n >= shadows[0] / 5),
-                            "{title}: casters in front of the light are missing, {shadows:?}"
-                        );
-                        hidden += shadows[0];
-                    }
-                    let share = share(&shot, pose, bounds, edge);
-                    partial += usize::from(share > 0. && share < 65535.);
-                    // Compare depth and motion, then surface data, then shadow depth.
-                    for (words, shadow) in [(0..4, false), (8..16, false), (4..5, true)] {
-                        let counts = owners(all, share, 0, words, &title)?;
-                        let seen = &mut seen[usize::from(shadow)];
-                        *seen = [seen[0] + counts[0], seen[1] + counts[1]];
-                    }
+        fade(check, baker, name, subject, |_, _| {})?;
+    }
+    println!("Meshlets and voxels share every pixel exactly, in the camera and in shadows.");
+    Ok(())
+}
+
+/// Moves the camera away from a subject until voxels replace it, and checks which of the
+/// two every pixel comes from. Use `prepare` to change the baked model before it's drawn.
+pub(super) fn fade(
+    check: &mut Check,
+    baker: &ModelBaker,
+    name: &str,
+    subject: &Subject,
+    prepare: impl FnOnce(&mut World, &Handle<VoxletModelAsset>),
+) -> Result<()> {
+    let light = Vec3::new(0.5, 0.5, 1.).normalize();
+    let model = subject.bake_with(baker, &settings("both"))?;
+    let field = model.voxels[0].as_ref().unwrap();
+    let bounds = field.profile.occupied_bounds(0).unwrap();
+    let edge = field.levels[0].grid.edge;
+    let asset = check.add(model);
+    prepare(check.app.world_mut(), &asset);
+    let turned = Transform::from_rotation(Quat::from_rotation_y(0.7)).with_scale(Vec3::splat(0.8));
+    let mut seen = [[0; 2]; 2];
+    let (mut partial, mut hidden) = (0, 0);
+    for shot in &shots()[..3] {
+        // Move from all meshlets to all voxels.
+        for step_ in 0..24 {
+            let shot = away(shot.clone(), 1.2 * 1.086f32.powi(step_));
+            check.look(&shot);
+            // The last pose lies outside the camera view but must still cast a shadow
+            // from in front of the light's near plane.
+            let end = Mat4::from_translation(light * 9.);
+            let outside = Transform::from_matrix(step().to_matrix().inverse() * end);
+            for pose in [Transform::IDENTITY, turned, outside] {
+                let title = format!("{name}, {}, step {step_}", shot.name);
+                let mut image = |mode| film(check, &asset, &[pose], mode);
+                let mesh = image(VoxletHandoffMode::Mesh)?;
+                let voxels = image(VoxletHandoffMode::Voxels)?;
+                let mixed = image(VoxletHandoffMode::Auto)?;
+                let all = [&mesh, &voxels, &mixed];
+                if pose == outside {
+                    let shadows = |p: &&Pixels| p.iter().filter(|p| p[4] != 0).count();
+                    let shadows = all.each_ref().map(shadows);
+                    ensure!(
+                        shadows.iter().all(|&n| n >= shadows[0] / 5),
+                        "{title}: casters in front of the light are missing, {shadows:?}"
+                    );
+                    hidden += shadows[0];
+                }
+                let share = share(&shot, pose, bounds, edge);
+                partial += usize::from(share > 0. && share < 65535.);
+                // Compare depth and motion, then surface data, then shadow depth.
+                for (words, shadow) in [(0..4, false), (8..16, false), (4..5, true)] {
+                    let counts = owners(all, share, 0, words, &title)?;
+                    let seen = &mut seen[usize::from(shadow)];
+                    *seen = [seen[0] + counts[0], seen[1] + counts[1]];
                 }
             }
         }
-        ensure!(
-            partial > 10 && seen.iter().flatten().all(|&n| n > 5000),
-            "{name}: too little changed over, {partial} {seen:?}"
-        );
-        ensure!(hidden > 1000, "{name}: only {hidden} shadow pixels");
     }
-    println!("Meshlets and voxels share every pixel exactly, in the camera and in shadows.");
+    ensure!(
+        partial > 10 && seen.iter().flatten().all(|&n| n > 5000),
+        "{name}: too little changed over, {partial} {seen:?}"
+    );
+    ensure!(hidden > 1000, "{name}: only {hidden} shadow pixels");
     Ok(())
 }
 

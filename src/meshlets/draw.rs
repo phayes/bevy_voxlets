@@ -1,18 +1,15 @@
 //! Select and draw meshlets for a camera and its shadow maps, then recheck hidden meshlets.
 use super::{
     hidden,
-    model::{Batch, DrawModel, NEW_DEPTH, PAINTED, SKIP_HIDDEN},
+    materials::MESH_FLAGS,
+    model::{Batch, DrawModel, MATERIAL, NEW_DEPTH, PAINTED, SKIP_HIDDEN},
     plan::{Item, Lengths, Pair, Plan},
     voxels::{self, binding_limit},
 };
-use crate::render::VIEW;
+use crate::render::{TARGETS, VIEW};
 use anyhow::{Result, ensure};
 use bevy::{
-    core_pipeline::{
-        core_3d::CORE_3D_DEPTH_FORMAT,
-        deferred::{DEFERRED_LIGHTING_PASS_ID_FORMAT, DEFERRED_PREPASS_FORMAT},
-        prepass::{MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT},
-    },
+    core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
     math::{Mat4, UVec4},
 };
 use bytemuck::{Pod, Zeroable};
@@ -22,7 +19,6 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use voxlets_bake::Readback;
-use voxlets_model::Material;
 use wgpu::{self as w, BufferUsages as U};
 
 /// Bytes per batch in `counts`, including both indirect draw commands.
@@ -34,6 +30,8 @@ const STEPS: u64 = 48;
 const STEP: u64 = 16;
 /// Bytes per entry for visible placements, groups and meshlets, in that order.
 pub(super) const ENTRIES: Lengths = [336, 8, 8];
+/// Bytes per row in Bevy's table of drawn objects.
+const TABLE_ROW: u64 = 176;
 /// Bytes to bind from Bevy's previous view uniform.
 pub(super) const PREVIOUS: u64 = 192;
 
@@ -49,13 +47,17 @@ pub(super) struct Kind {
 }
 
 impl Kind {
-    pub fn new(material: &Material, fades: bool) -> Self {
+    pub fn new(material: &voxlets_model::Material, fades: bool) -> Self {
         Self {
             holes: material.cutoff.is_some(),
             two_sided: material.double_sided,
             fades,
             far: false,
         }
+    }
+
+    pub fn fades(&self) -> bool {
+        self.fades
     }
 
     /// Selects the far mesh pipeline with coverage and fading enabled.
@@ -87,8 +89,14 @@ pub(super) struct Pipelines {
     frame: w::BindGroupLayout,
     pub mesh: w::BindGroupLayout,
     views: w::BindGroupLayout,
+    /// Mesh and frame bindings for drawing with Bevy's materials, and their entries. Keep them
+    /// small: with Bevy's own, a vertex shader may read only eight storage buffers.
+    pub shape: w::BindGroupLayout,
+    table: w::BindGroupLayout,
+    pub shape_entries: [w::BindGroupLayoutEntry; 4],
+    pub table_entries: [w::BindGroupLayoutEntry; 4],
     /// Whether the device can draw shadow casters beyond the near plane without clipping.
-    unclipped: bool,
+    pub unclipped: bool,
     /// Placeholder for missing colour or normal maps.
     pub blank: w::TextureView,
     pub voxels: voxels::Pipelines,
@@ -178,7 +186,15 @@ impl Pipelines {
         let stages = [
             stage(
                 "places",
-                &[(1, WRITE), (2, WRITE), (7, READ), (8, READ), (9, READ)],
+                &[
+                    (1, WRITE),
+                    (2, WRITE),
+                    (7, READ),
+                    (8, READ),
+                    (9, READ),
+                    (12, READ),
+                    (13, WRITE),
+                ],
                 false,
                 &[2],
             ),
@@ -234,6 +250,13 @@ impl Pipelines {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
+        let shape_entries = [1, 2, 3, 4].map(vertex);
+        let table_entries = [
+            buffer_entry(0, w::ShaderStages::VERTEX_FRAGMENT, READ, None),
+            uniform(1, size_of::<Batch>() as u64),
+            vertex(2),
+            vertex(3),
+        ];
         Self {
             pick: stages,
             plan: stage("plan", &[(1, WRITE), (5, READ), (6, WRITE)], false, &[]),
@@ -256,6 +279,10 @@ impl Pipelines {
                 texture(6),
                 sampler,
             ]),
+            shape: layout(&shape_entries),
+            shape_entries,
+            table: layout(&table_entries),
+            table_entries,
             views: layout(&[uniform(0, VIEW), uniform(1, PREVIOUS)]),
             unclipped: device.features().contains(w::Features::DEPTH_CLIP_CONTROL),
             blank: blank.create_view(&Default::default()),
@@ -291,13 +318,7 @@ impl Pipelines {
                 bind_group_layouts: if shadow { &camera[..2] } else { &camera },
                 immediate_size: 0,
             });
-            let formats = [
-                DEFERRED_PREPASS_FORMAT,
-                DEFERRED_LIGHTING_PASS_ID_FORMAT,
-                NORMAL_PREPASS_FORMAT,
-                MOTION_VECTOR_PREPASS_FORMAT,
-            ];
-            let targets = formats.map(|format| Some(w::ColorTargetState::from(format)));
+            let targets = TARGETS.map(|format| Some(w::ColorTargetState::from(format)));
             let clamped = shadow && !self.unclipped;
             debug_assert!(!(shadow && kind.far), "far meshes have no shadows");
             let shader = if kind.far { &self.far } else { &self.shader };
@@ -400,13 +421,38 @@ pub(super) struct Lists {
     own: [Growing; 3],
     /// Candidates for a second visibility check. Batch offsets match the visible list.
     hidden: Growing,
+    /// Bevy's table of drawn objects, with one row per visible placement.
+    table: Growing,
 }
 
 impl Lists {
-    /// Total allocated bytes across all lists, including hidden meshlets.
+    /// Total allocated bytes across all lists.
     pub fn bytes(&self) -> u64 {
-        self.own.iter().map(Growing::size).sum::<u64>() + self.hidden.size()
+        let own = self.own.iter().map(Growing::size).sum::<u64>();
+        own + self.hidden.size() + self.table.size()
     }
+}
+
+/// A mesh's Bevy material, ready to draw.
+pub(super) struct Material {
+    /// The material's slot in its bind group.
+    pub slot: u32,
+    pub group: w::BindGroup,
+    /// Camera and shadow pipelines, each without and with fading.
+    pub pipelines: [[w::RenderPipeline; 2]; 2],
+}
+
+/// Bindings that change with the view.
+#[derive(Clone, Copy)]
+pub(super) struct Views<'a> {
+    /// From [`bind_views`], with offsets for the camera's current and last view.
+    pub own: &'a w::BindGroup,
+    pub offsets: [u32; 2],
+    /// Bevy's prepass bindings for the camera and for shadow maps. Required to draw with
+    /// a [`Material`].
+    pub bevy: Option<[&'a w::BindGroup; 2]>,
+    /// Offset of every shadow view.
+    pub lights: &'a [u32],
 }
 
 /// Where an object is now and where it was in the last frame. Matches `drawing.wesl`.
@@ -441,6 +487,8 @@ struct Draw {
     fades: bool,
     /// Number of item rows to test, one workgroup per row.
     items: u32,
+    /// Pipeline and bindings of the Bevy material to use, if any.
+    material: Option<(w::RenderPipeline, w::BindGroup)>,
 }
 
 /// Everything to draw for one camera and its shadows.
@@ -453,6 +501,8 @@ pub(super) struct Frame {
     pick: [w::BindGroup; 4],
     plan: w::BindGroup,
     bindings: w::BindGroup,
+    /// The same for drawing with Bevy's materials.
+    table: w::BindGroup,
     empty: w::BindGroup,
     /// Whether the camera defers potentially hidden meshlets for a second check.
     skip: bool,
@@ -464,6 +514,9 @@ impl Frame {
     /// texture mip level and uses `phase` to vary the sample pattern. Set `paint` to
     /// distinguish meshlets and far meshes by colour.
     ///
+    /// `materials` holds one entry per model with a [`Material`] for each of its meshes.
+    /// Models with an empty entry use the built-in matte shader.
+    ///
     /// Returns `None` for an empty plan or an error if its buffers exceed device limits.
     /// A depth pyramid in [`Uploads::last`] enables a second visibility check.
     pub fn new(
@@ -471,7 +524,7 @@ impl Frame {
         pipelines: &Pipelines,
         (uploads, lists): (&mut Uploads, &mut Lists),
         plan: &Plan,
-        models: &[Arc<DrawModel>],
+        (models, materials): (&[Arc<DrawModel>], &[Vec<Material>]),
         poses: &[Pose],
         (shares, sharpness, phase, paint): (&w::Buffer, f32, u32, bool),
     ) -> Result<Option<Self>> {
@@ -493,8 +546,12 @@ impl Frame {
                 let batch = models[own.model].meshes[own.mesh].batch;
                 let skip = skip && own.view == 0;
                 let view = &plan.views[&own.view];
+                let material = materials[own.model].get(own.mesh);
+                let table = if material.is_some() { MATERIAL } else { 0 };
                 rows.push(Batch {
-                    flags: batch.flags | if skip { hides } else { 0 } | paint,
+                    flags: batch.flags | if skip { hides } else { 0 } | paint | table,
+                    material: material.map_or(0, |m| m.slot),
+                    mesh_flags: MESH_FLAGS,
                     first_item: own.items.start,
                     first_placed,
                     most_placed,
@@ -544,6 +601,12 @@ impl Frame {
         let longest = own.map(|b| b.first[2] + b.most[2]).max().unwrap_or(1);
         let bytes = longest.max(1) * ENTRIES[2];
         let hidden = lists.hidden.fit(device, bytes, U::empty())?;
+        let own = plan.batches.iter();
+        let own = own.filter(|b| !materials[b.model].is_empty());
+        let longest = own.map(|b| b.first[0] + b.most[0]).max().unwrap_or(1);
+        let table = lists
+            .table
+            .fit(device, longest.max(1) * TABLE_ROW, U::empty())?;
 
         let bind_with = |layout: &w::BindGroupLayout, buffers: &[(u32, &w::Buffer)], pyramid| {
             let batch = w::BindGroupEntry {
@@ -574,7 +637,15 @@ impl Frame {
             pick: [
                 bind(
                     &first.frame,
-                    &[own[0], own[1], (7, &pairs), (8, &items), (9, shares)],
+                    &[
+                        own[0],
+                        own[1],
+                        (7, &pairs),
+                        (8, &items),
+                        (9, shares),
+                        (12, &poses),
+                        (13, &table),
+                    ],
                 ),
                 bind(&second.frame, &own[..3]),
                 bind_with(
@@ -589,6 +660,19 @@ impl Frame {
                 &pipelines.frame,
                 &[(1, &placed), (2, &visible), (3, &poses)],
             ),
+            table: device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("Voxlets material meshlets"),
+                layout: &pipelines.table,
+                entries: &[
+                    whole(&(0, &table)),
+                    w::BindGroupEntry {
+                        binding: 1,
+                        resource: range(&batches, size_of::<Batch>() as u64),
+                    },
+                    whole(&(2, &placed)),
+                    whole(&(3, &visible)),
+                ],
+            }),
             empty: device.create_bind_group(&w::BindGroupDescriptor {
                 label: None,
                 layout: &pipelines.plan.mesh,
@@ -603,6 +687,10 @@ impl Frame {
                     view: b.view,
                     fades: b.fades,
                     items: b.items.len() as u32,
+                    material: materials[b.model].get(b.mesh).map(|m| {
+                        let pipelines = &m.pipelines[usize::from(b.view > 0)];
+                        (pipelines[usize::from(b.fades)].clone(), m.group.clone())
+                    }),
                 })
                 .collect(),
             rounds: plan.rounds.clone(),
@@ -615,14 +703,14 @@ impl Frame {
     /// Records camera and shadow draws. If [`Self::skips`] is true, draw the remaining
     /// objects that can hide meshlets, update depth, then call [`Self::record_hidden`].
     ///
-    /// Supply camera bindings in `views`. Let `target` open a render pass for the
+    /// Let `target` open a render pass for the
     /// requested view, possibly several times. Use `see` to refresh [`Uploads::last`]
     /// with the depth drawn so far.
     pub fn record(
         &self,
         (device, pipelines): (&w::Device, &Pipelines),
         encoder: &mut w::CommandEncoder,
-        views: (&w::BindGroup, [u32; 2]),
+        views: Views,
         target: impl for<'e> Fn(&'e mut w::CommandEncoder, usize) -> w::RenderPass<'e>,
         see: impl Fn(&mut w::CommandEncoder),
     ) {
@@ -658,7 +746,7 @@ impl Frame {
         &self,
         shared: (&w::Device, &Pipelines),
         encoder: &mut w::CommandEncoder,
-        views: (&w::BindGroup, [u32; 2]),
+        views: Views,
         target: impl for<'e> Fn(&'e mut w::CommandEncoder, usize) -> w::RenderPass<'e>,
     ) {
         if let Some(round) = self.rounds.last() {
@@ -677,7 +765,7 @@ impl Frame {
         (device, pipelines): (&w::Device, &Pipelines),
         encoder: &mut w::CommandEncoder,
         rows: Range<usize>,
-        views: (&w::BindGroup, [u32; 2]),
+        views: Views,
         target: &impl for<'e> Fn(&'e mut w::CommandEncoder, usize) -> w::RenderPass<'e>,
     ) {
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
@@ -698,23 +786,42 @@ impl Frame {
         pipelines: &Pipelines,
         pass: &mut w::RenderPass,
         rows: Range<usize>,
-        views: (&w::BindGroup, [u32; 2]),
+        views: Views,
         call: u64,
     ) {
         for i in rows {
             let draw = &self.draws[i];
             let shadow = draw.view > 0;
-            if !shadow {
-                pass.set_bind_group(2, views.0, &views.1);
-            }
             let mesh = &draw.model.meshes[draw.mesh];
+            let call = COUNTS * i as u64 + call;
+
+            // Bevy's materials decide the order of the bind groups.
+            if let Some((pipeline, group)) = &draw.material {
+                let Some(bevy) = views.bevy else {
+                    continue;
+                };
+                pass.set_pipeline(pipeline);
+                match draw.view.checked_sub(1) {
+                    Some(light) => pass.set_bind_group(0, bevy[1], &[views.lights[light]]),
+                    None => pass.set_bind_group(0, bevy[0], &views.offsets),
+                }
+                pass.set_bind_group(1, &mesh.shape, &[]);
+                pass.set_bind_group(2, &self.table, &[offset(i)]);
+                pass.set_bind_group(3, group, &[]);
+                pass.draw_indirect(&self.counts, call);
+                continue;
+            }
+
+            if !shadow {
+                pass.set_bind_group(2, views.own, &views.offsets);
+            }
             // Far meshes always check pixel coverage, even outside a fade.
             let fades = draw.fades || mesh.kind.far;
             let kind = Kind { fades, ..mesh.kind };
             pass.set_pipeline(pipelines.draw(device, shadow, kind));
             pass.set_bind_group(0, &self.bindings, &[offset(i)]);
             pass.set_bind_group(1, &mesh.draw, &[]);
-            pass.draw_indirect(&self.counts, COUNTS * i as u64 + call);
+            pass.draw_indirect(&self.counts, call);
         }
     }
 

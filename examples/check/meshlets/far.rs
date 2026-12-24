@@ -1137,6 +1137,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut meshes: Vec<Option<(Entity, Entity)>> = vec![None; 16];
     let mut last: Option<Pixels> = None;
     let mut bytes = vec![];
+    let mut covered = 0;
     // After filling the grid, replace each mesh twice in a different order.
     for step in 0..48 {
         let i = if step < 16 { step } else { 5 * step % 16 };
@@ -1163,10 +1164,18 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                 ensure!(*pixel == before, "{step}: pixel {p} of another changed");
             }
         }
-        ensure!(own > 100, "{step}: the new mesh covers {own} pixels");
+        // The rock fills about half of each cell. A random pattern that depends on the group's
+        // ID keeps as many of its pixels, 129 ± 8.
+        ensure!(own > 90, "{step}: the new mesh covers {own} pixels");
+        covered += own;
         last = Some(image);
         bytes.push(stats.far_bytes);
     }
+    let mean = covered as f32 / 48.;
+    ensure!(
+        (120. ..140.).contains(&mean),
+        "the meshes cover {mean} pixels on average"
+    );
     ensure!(bytes[15] > bytes[0], "the buffers never grew: {bytes:?}");
     // Without reuse, three rounds of allocation would triple the storage.
     ensure!(
@@ -1237,6 +1246,8 @@ fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             [1., 0.41, 0.79],
         ),
     ];
+    let materials = check.app.world().resource::<bevy_voxlets::MaterialTrial>();
+    let materials = materials.on;
     // Try several voxel sample patterns to catch occasional missing pixels.
     let voxels = (0..32).map(|seed| (cases[1], seed));
     let all = cases.iter().map(|&case| (case, SEEDS[0])).chain(voxels);
@@ -1254,12 +1265,28 @@ fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let after = view(check, &shot)?;
         ensure!(after == plain, "{name}: the colours stayed");
 
+        // Highlighting uses the built-in shader, so compare with an ordinary view from the
+        // same shader.
+        let matte = if materials {
+            let switch = |check: &mut Check, on: bool| {
+                let world = check.app.world_mut();
+                world.resource_mut::<bevy_voxlets::MaterialTrial>().on = on;
+                settle(check)
+            };
+            switch(check, false)?;
+            let matte = view(check, &shot)?;
+            switch(check, true)?;
+            matte
+        } else {
+            plain
+        };
+
         let mut covered = 0;
-        for (i, (a, b)) in plain.iter().zip(&painted).enumerate() {
+        for (i, (a, b)) in matte.iter().zip(&painted).enumerate() {
             // Only colour in words 6 to 8 may change. Preserve roughness in word 8's high byte.
             ensure!(
                 a[..6] == b[..6] && a[9..] == b[9..] && a[8] >> 24 == b[8] >> 24,
-                "{name}: more than the colour of pixel {i} changed"
+                "{name}: more than the colour of pixel {i} changed, {a:x?} {b:x?}"
             );
             if b[0] == 0 {
                 continue;

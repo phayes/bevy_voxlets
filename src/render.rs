@@ -31,6 +31,14 @@ use wgpu::{self as w, TextureFormat as F};
 
 /// Number of bytes to bind from Bevy's view uniform to cover all fields the shaders read.
 pub(crate) const VIEW: u64 = 512;
+/// Formats of Bevy's G-buffer in the order its materials write them: normals, motion
+/// vectors, surface properties and lighting pass.
+pub(crate) const TARGETS: [F; 4] = [
+    NORMAL_PREPASS_FORMAT,
+    MOTION_VECTOR_PREPASS_FORMAT,
+    DEFERRED_PREPASS_FORMAT,
+    DEFERRED_LIGHTING_PASS_ID_FORMAT,
+];
 
 /// Draw meshlets before this set so voxel rays can stop at their depth.
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
@@ -186,42 +194,21 @@ impl Pipelines {
             } else {
                 &self.shader
             };
-            let (depth, formats): (F, &[F]) = if matches!(selection, Selection::Visibility { .. }) {
-                (
-                    CORE_3D_DEPTH_FORMAT,
-                    &[F::Rg32Uint, MOTION_VECTOR_PREPASS_FORMAT],
-                )
+            let (depth, formats) = if matches!(selection, Selection::Visibility { .. }) {
+                let formats = [F::Rg32Uint, MOTION_VECTOR_PREPASS_FORMAT];
+                (CORE_3D_DEPTH_FORMAT, formats.map(Some).to_vec())
             } else if selection == Selection::Resolve {
-                (
-                    CORE_3D_DEPTH_FORMAT,
-                    &[
-                        DEFERRED_PREPASS_FORMAT,
-                        DEFERRED_LIGHTING_PASS_ID_FORMAT,
-                        NORMAL_PREPASS_FORMAT,
-                    ],
-                )
+                // The visibility pass has already written motion vectors.
+                let [normal, _, surface, lighting] = TARGETS.map(Some);
+                (CORE_3D_DEPTH_FORMAT, vec![normal, None, surface, lighting])
             } else if camera {
-                (
-                    CORE_3D_DEPTH_FORMAT,
-                    &[
-                        DEFERRED_PREPASS_FORMAT,
-                        DEFERRED_LIGHTING_PASS_ID_FORMAT,
-                        NORMAL_PREPASS_FORMAT,
-                        MOTION_VECTOR_PREPASS_FORMAT,
-                    ],
-                )
+                (CORE_3D_DEPTH_FORMAT, TARGETS.map(Some).to_vec())
             } else {
-                (F::Depth32Float, &[])
+                (F::Depth32Float, vec![])
             };
             let targets: Vec<_> = formats
-                .iter()
-                .map(|&format| {
-                    Some(w::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: w::ColorWrites::ALL,
-                    })
-                })
+                .into_iter()
+                .map(|format| format.map(w::ColorTargetState::from))
                 .collect();
             let mut constants = decoder_constants(decoder).to_vec();
             if matches!(
@@ -821,16 +808,16 @@ fn draw(
     }
     let resolve = matches!(bindings.pass, CameraPass::Resolve(_));
     let colors = [
-        Some(deferred.get_attachment()),
-        Some(route.get_attachment()),
         Some(normal.get_attachment()),
         (!resolve).then(|| motion.get_attachment()),
+        Some(deferred.get_attachment()),
+        Some(route.get_attachment()),
     ];
     {
         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("Voxlets camera"),
             timestamp_writes: probe.map(|p| p.stamp(4)),
-            color_attachments: if resolve { &colors[..3] } else { &colors },
+            color_attachments: &colors,
             depth_stencil_attachment: (!resolve).then(|| depth.get_attachment(w::StoreOp::Store)),
             ..default()
         });

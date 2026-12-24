@@ -37,6 +37,9 @@ pub const PICK: &str = include_str!(concat!(env!("OUT_DIR"), "/pick.wgsl"));
 /// Draws one instance per meshlet selected by [`PICK`].
 #[cfg(feature = "meshlets")]
 pub const MESHLETS: &str = include_str!(concat!(env!("OUT_DIR"), "/meshlets.wgsl"));
+/// Vertex shaders that draw the meshlets selected by [`PICK`] with Bevy's materials.
+#[cfg(feature = "meshlets")]
+pub const MATERIALS: &str = include_str!(concat!(env!("OUT_DIR"), "/materials.wgsl"));
 /// Draws far meshes selected by [`PICK`]. Supply 28 bytes per vertex in the layout
 /// of `voxlets_far::ColoredMesh::packed`.
 #[cfg(feature = "meshlets")]
@@ -53,6 +56,8 @@ fn shaders_validate() {
         PICK,
         #[cfg(feature = "meshlets")]
         MESHLETS,
+        #[cfg(feature = "meshlets")]
+        MATERIALS,
         #[cfg(feature = "meshlets")]
         FAR,
         #[cfg(feature = "meshlets")]

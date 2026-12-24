@@ -243,6 +243,14 @@ fn select(app: &mut App, method: VoxletTraversal, clip: bool) {
     settings.opaque_depth_clipping = clip;
 }
 
+/// Whether to run a part of the checks. Set `CHECK_PARTS` to a comma-separated list to run
+/// only some: `materials`, `surfaces`, `custom`, `joined`, `small`, `far`, `quality`,
+/// `hidden`, `reload`, `lifecycle`, `streaming` and `voxlets`.
+fn wanted(part: &str) -> bool {
+    let parts = std::env::var("CHECK_PARTS");
+    parts.map_or(true, |parts| parts.split(',').any(|own| own == part))
+}
+
 fn main() -> Result<()> {
     let mut app = App::new();
     app.insert_resource(DefaultOpaqueRendererMethod::deferred())
@@ -261,6 +269,13 @@ fn main() -> Result<()> {
                 .disable::<WinitPlugin>(),
         )
         .add_plugins(VoxletsPlugin);
+    #[cfg(feature = "models")]
+    app.insert_resource(MaterialTrial {
+        on: std::env::var_os("VOXLETS_MATERIALS").is_some(),
+        ..default()
+    });
+    #[cfg(all(feature = "bake", feature = "models"))]
+    meshlets::custom::install(&mut app);
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
@@ -328,11 +343,20 @@ fn main() -> Result<()> {
         .build(),
     ));
     #[cfg(feature = "bake")]
-    materials::verify(&mut app, camera, &probe)?;
+    if wanted("materials") {
+        materials::verify(&mut app, camera, &probe)?;
+    }
     #[cfg(all(feature = "bake", feature = "models"))]
     meshlets::verify(&mut app, camera, &probe)?;
-    lifecycle::verify(&mut app, &probe)?;
-    streaming::verify(&mut app, &probe)?;
+    if wanted("lifecycle") {
+        lifecycle::verify(&mut app, &probe)?;
+    }
+    if wanted("streaming") {
+        streaming::verify(&mut app, &probe)?;
+    }
+    if !wanted("voxlets") {
+        return Ok(());
+    }
     let world = app.world_mut();
     let asset = world.resource_mut::<Assets<VoxletAsset>>().add(slab());
     let spawn = |world: &mut World, seed, z| {

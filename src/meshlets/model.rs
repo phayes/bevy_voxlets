@@ -12,7 +12,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use voxlets_bake::Wrap;
-use voxlets_model::{GpuModel, Material, MeshletLimits};
+use voxlets_model::{GpuModel, MeshletLimits};
 use wgpu::{self as w, util::DeviceExt};
 
 const TWO_SIDED: u32 = 1;
@@ -24,6 +24,8 @@ pub(super) const SKIP_HIDDEN: u32 = 8;
 pub(super) const NEW_DEPTH: u32 = 16;
 /// Use debug colours to distinguish meshlets, voxels and far meshes.
 pub(super) const PAINTED: u32 = 32;
+/// Fill Bevy's table of drawn objects while selecting meshlets.
+pub(super) const MATERIAL: u32 = 64;
 /// Shared Bevy G-buffer words. The first disables glow. The second packs reflectance,
 /// metallic strength, occlusion and coat.
 pub(super) const SURFACE: [u32; 2] = [0, 0x00ff004d];
@@ -58,7 +60,10 @@ pub(super) struct Batch {
     pub near: f32,
     pub shadow: u32,
     pub width: f32,
-    pub pad: [u32; 11],
+    /// Slot of the Bevy material in its bind group, and Bevy's flags for the object.
+    pub material: u32,
+    pub mesh_flags: u32,
+    pub pad: [u32; 9],
 }
 const _: () = assert!(size_of::<Batch>() == 256);
 
@@ -67,9 +72,15 @@ pub(super) struct DrawMesh {
     /// Starting values shared by all batches of this mesh.
     pub batch: Batch,
     pub kind: Kind,
+    /// Index of the model's material. Far meshes have none and use zero.
+    pub material: usize,
+    /// Whether this mesh shares its pixels with voxels. Its shader must then support fading.
+    pub joins: bool,
     /// Bindings in selection order for placements, groups, meshlets and hidden meshlets.
     pub pick: [w::BindGroup; 4],
     pub draw: w::BindGroup,
+    /// Bindings for drawing with a Bevy material.
+    pub shape: w::BindGroup,
 }
 
 /// A model that is ready to draw.
@@ -84,6 +95,8 @@ pub(super) struct DrawModel {
     pub center: Vec3,
     pub radius: f32,
     pub voxels: ModelVoxels,
+    /// In the order of the model's images. Images that only voxels use are missing.
+    pub textures: Vec<Option<w::TextureView>>,
     /// Holds the voxel memory reservation until the model is dropped.
     _memory: Option<Reserved>,
 }
@@ -135,6 +148,7 @@ impl DrawModel {
             center: Vec3::ZERO,
             radius: 0.,
             voxels: ModelVoxels::default(),
+            textures: vec![],
             _memory: None,
         }
     }
@@ -153,7 +167,8 @@ impl DrawModel {
         // Group each part's placements by mesh, then sort each group by position.
         let mut rows = vec![];
         let mut sections = vec![];
-        let mut fades = vec![false; layout.meshes.len()];
+        // Whether each mesh fades at all, and whether voxels take over its pixels.
+        let mut fades = vec![[false; 2]; layout.meshes.len()];
         for (p, (part, meshes)) in layout.parts.iter().zip(&layout.part_meshes).enumerate() {
             // Disable size-based fading for parts that switch to voxels.
             let fade_out = if voxels.fades(p) {
@@ -171,7 +186,8 @@ impl DrawModel {
                 sort(&mut rows[first..]);
                 let first = u32::try_from(first)?;
                 let chunks = chunks(&rows[first as usize..], first, sphere);
-                fades[mesh] |= voxels.fades(p) || fade_out > 0.;
+                fades[mesh][0] |= voxels.fades(p) || fade_out > 0.;
+                fades[mesh][1] |= voxels.fades(p);
                 sections.push(Section {
                     mesh,
                     part: p,
@@ -222,6 +238,7 @@ impl DrawModel {
             center,
             radius,
             voxels,
+            textures: model.textures.clone(),
             _memory: Some(memory),
         })
     }
@@ -238,7 +255,7 @@ impl DrawMesh {
         device: &w::Device,
         pipelines: &Pipelines,
         model: &GpuModel,
-        (mesh, fades): (usize, bool),
+        (mesh, [fades, joins]): (usize, [bool; 2]),
         placements: &w::Buffer,
     ) -> Result<Self> {
         let layout = &model.layout;
@@ -291,11 +308,14 @@ impl DrawMesh {
             texture(material.color_texture)?,
             texture(material.normal_texture)?,
         ];
-        let textures = (textures, &sampler(device, material));
+        let sampler = sampler(device, (material.wrap, material.smooth));
+        let textures = (textures, &sampler);
         let kind = Kind::new(material, fades);
-        Ok(Self::bind(
-            device, pipelines, buffers, textures, batch, kind,
-        ))
+        Ok(Self {
+            material: surface.material,
+            joins,
+            ..Self::bind(device, pipelines, buffers, textures, batch, kind)
+        })
     }
 
     /// Binds the mesh buffers and sampler. Pass the colour map first and the normal map second.
@@ -326,19 +346,20 @@ impl DrawMesh {
             bind(&pipelines.pick[3].mesh, &[(6, buffers.bounds)]),
         ];
 
-        let textures = [(5, colors), (6, normals)];
-        let buffers = [
-            // Far meshes use binding zero for area ratios in place of placement transforms.
-            (0, buffers.areas.unwrap_or(buffers.placements)),
+        // Far meshes use binding zero for area ratios in place of placement transforms.
+        let first = (0, buffers.areas.unwrap_or(buffers.placements));
+        let shape = [
             (1, buffers.meshlets),
             (2, buffers.lists),
             (3, buffers.triangles),
             (4, buffers.vertices),
         ];
-        let buffers = buffers.map(|(k, buffer)| (k, buffer.as_entire_binding()));
+        let textures = [(5, colors), (6, normals)];
         let textures = textures.map(|(k, view)| (k, w::BindingResource::TextureView(view)));
-        let entries: Vec<_> = buffers
+        let entries: Vec<_> = [first]
             .into_iter()
+            .chain(shape)
+            .map(|(k, buffer)| (k, buffer.as_entire_binding()))
             .chain(textures)
             .chain([(7, w::BindingResource::Sampler(sampler))])
             .map(|(binding, resource)| w::BindGroupEntry { binding, resource })
@@ -351,8 +372,11 @@ impl DrawMesh {
         Self {
             batch,
             kind,
+            material: 0,
+            joins: true,
             pick,
             draw,
+            shape: bind(&pipelines.shape, &shape),
         }
     }
 }
@@ -373,8 +397,9 @@ fn sort(placements: &mut [Mat4]) {
     });
 }
 
-fn sampler(device: &w::Device, material: &Material) -> w::Sampler {
-    let [across, down] = material.wrap.map(|wrap| match wrap {
+/// Pass a material's horizontal and vertical wrap modes and whether to smooth enlarged pixels.
+pub(super) fn sampler(device: &w::Device, (wrap, smooth): ([Wrap; 2], bool)) -> w::Sampler {
+    let [across, down] = wrap.map(|wrap| match wrap {
         Wrap::Repeat => w::AddressMode::Repeat,
         Wrap::Mirror => w::AddressMode::MirrorRepeat,
         Wrap::Clamp => w::AddressMode::ClampToEdge,
@@ -383,7 +408,7 @@ fn sampler(device: &w::Device, material: &Material) -> w::Sampler {
         label: Some("Voxlets mesh"),
         address_mode_u: across,
         address_mode_v: down,
-        mag_filter: if material.smooth {
+        mag_filter: if smooth {
             w::FilterMode::Linear
         } else {
             w::FilterMode::Nearest

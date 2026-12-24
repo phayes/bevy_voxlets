@@ -4,14 +4,13 @@ use super::{
     model::{DrawModel, SURFACE},
     plan::{ALL, Lens, View},
 };
-use crate::{VoxletHandoffMode, render::VIEW};
+use crate::{
+    VoxletHandoffMode,
+    render::{TARGETS, VIEW},
+};
 use anyhow::Result;
 use bevy::{
-    core_pipeline::{
-        core_3d::CORE_3D_DEPTH_FORMAT,
-        deferred::{DEFERRED_LIGHTING_PASS_ID_FORMAT, DEFERRED_PREPASS_FORMAT},
-        prepass::{MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT},
-    },
+    core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
     math::{Mat4, UVec3, Vec2, Vec3, Vec4},
     prelude::Entity,
     render::view::RetainedViewEntity,
@@ -636,13 +635,7 @@ impl Pipelines {
         ];
         let field = group(&[buffer_entry(0, FRAGMENT, READ, None)]);
         let shader = shader(voxlets_shaders::MODEL);
-        let formats = [
-            DEFERRED_PREPASS_FORMAT,
-            DEFERRED_LIGHTING_PASS_ID_FORMAT,
-            NORMAL_PREPASS_FORMAT,
-            MOTION_VECTOR_PREPASS_FORMAT,
-        ];
-        let targets = formats.map(|format| Some(w::ColorTargetState::from(format)));
+        let targets = TARGETS.map(|format| Some(w::ColorTargetState::from(format)));
         let draw = |entry: &str, view: &w::BindGroupLayout, targets: &[_]| {
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: LABEL,

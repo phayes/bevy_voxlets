@@ -56,6 +56,9 @@ pub use far::ProxyHandoff;
 #[cfg(feature = "models")]
 mod meshlets;
 #[cfg(feature = "models")]
+#[doc(hidden)]
+pub use meshlets::MaterialTrial;
+#[cfg(feature = "models")]
 pub use meshlets::{
     FarQuality, LodQuality, ShowRepresentations, SkipHiddenMeshlets, ViewQuality, VoxletFarGroup,
     VoxletFarMember, VoxletModel, VoxletModelAsset, VoxletModelSettings, VoxletModelStats,

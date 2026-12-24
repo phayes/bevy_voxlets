@@ -89,8 +89,10 @@ fn main() {
         for package in pecania::shader_packages() {
             resolver.add_package(package);
         }
-        let compiler = Compiler::new(Default::default()).with_resolver(resolver);
-        for name in ["pick", "meshlets", "far", "pyramid"] {
+        let mut compiler = Compiler::new(Default::default()).with_resolver(resolver);
+        for name in ["pick", "meshlets", "far", "pyramid", "materials"] {
+            let materials = name == "materials";
+            compiler.options.features.set("materials", materials);
             let module = format!("package::{name}").parse().unwrap();
             let wgsl = compiler
                 .compile_module(&module)

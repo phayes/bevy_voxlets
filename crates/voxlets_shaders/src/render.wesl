@@ -372,9 +372,10 @@ fn owns(item:Instance, p:vec2f, phase:u32)->bool {
     }
     return true;
 }
+// Locations match the order of Bevy's G-buffer targets.
 struct Output {
-    @builtin(frag_depth) z:f32, @location(0) g:vec4u,
-    @location(1) route:u32, @location(2) n:vec4f, @location(3) motion:vec2f,
+    @builtin(frag_depth) z:f32, @location(2) g:vec4u,
+    @location(3) route:u32, @location(0) n:vec4f, @location(1) motion:vec2f,
 }
 fn shade(item:Instance,hit:Hit,seed:u32,field:u32)->Output {
     @if(voxlet_counts && !voxlet_index) record(hit);
@@ -390,7 +391,7 @@ fn motion(item:Instance,hit:Hit,pos:vec4f)->vec2f {
     return screen(view.stable*pos)-screen(previous.stable*vec4f(vec4f(hit.pos,1.)*item.old,1.));
 }
 struct Surface {
-    @location(0) g:vec4u, @location(1) route:u32, @location(2) n:vec4f,
+    @location(2) g:vec4u, @location(3) route:u32, @location(0) n:vec4f,
 }
 fn material(item:Instance,hit:Hit,seed:u32,field:u32)->Surface {
     var flags=0u;

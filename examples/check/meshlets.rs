@@ -19,6 +19,7 @@ use bevy_voxlets::{
 };
 use std::time::{Duration, Instant};
 
+pub(crate) mod custom;
 mod far;
 mod hidden;
 mod joined;
@@ -626,7 +627,37 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
         rounds: 0,
     };
 
-    // Compare direct GPU bakes and saved models for each material and camera setup.
+    type Part = fn(&mut Check, &ModelBaker) -> Result<()>;
+    let parts: [(&str, Part); 8] = [
+        ("surfaces", surfaces),
+        ("custom", custom::verify),
+        ("joined", joined::verify),
+        ("small", small::verify),
+        ("far", far::verify),
+        ("quality", quality::verify),
+        ("hidden", hidden::verify),
+        ("reload", lifecycle),
+    ];
+    for (name, part) in parts {
+        if wanted(name) {
+            part(&mut check, &baker)?;
+        }
+    }
+
+    let stats = check.stats();
+    ensure!(stats.missed == 0, "meshlets went missing {stats:?}");
+    app.world_mut()
+        .entity_mut(camera)
+        .remove::<(TemporalJitter, MipBias, SkipHiddenMeshlets)>()
+        .insert(saved);
+    let mut lights = app.world_mut().query::<&mut CascadeShadowConfig>();
+    *lights.single_mut(app.world_mut())? = old_cascades;
+    app.update();
+    Ok(())
+}
+
+/// Compare direct GPU bakes and saved models for each material and camera setup.
+fn surfaces(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let subjects = [
         ("rock", rock(12, false)),
@@ -635,7 +666,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
         ("facets", facets()),
     ];
     for (name, subject) in &subjects {
-        let model = subject.bake(&baker)?;
+        let model = subject.bake(baker)?;
         let bytes = baker.read(&model, [7; 16])?.to_bytes()?;
         let direct = check.add(model);
         let loaded = check.add(ModelFile::from_bytes(&bytes)?);
@@ -664,29 +695,12 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     }
     println!("Meshlets match Bevy's meshes in the camera and in shadows.");
 
-    counts(&mut check, &baker)?;
-    turned(&mut check, &baker)?;
-    zoom(&mut check, &baker)?;
-    stretched(&mut check, &baker)?;
-    crowd(&mut check, &baker)?;
-    casters(&mut check, &baker)?;
-    joined::verify(&mut check, &baker)?;
-    small::verify(&mut check, &baker)?;
-    far::verify(&mut check, &baker)?;
-    quality::verify(&mut check, &baker)?;
-    hidden::verify(&mut check, &baker)?;
-    lifecycle(&mut check, &baker)?;
-
-    let stats = check.stats();
-    ensure!(stats.missed == 0, "meshlets went missing {stats:?}");
-    app.world_mut()
-        .entity_mut(camera)
-        .remove::<(TemporalJitter, MipBias, SkipHiddenMeshlets)>()
-        .insert(saved);
-    let mut lights = app.world_mut().query::<&mut CascadeShadowConfig>();
-    *lights.single_mut(app.world_mut())? = old_cascades;
-    app.update();
-    Ok(())
+    counts(check, baker)?;
+    turned(check, baker)?;
+    zoom(check, baker)?;
+    stretched(check, baker)?;
+    crowd(check, baker)?;
+    casters(check, baker)
 }
 
 /// The GPU's meshlet count must match a separate check of every meshlet.
