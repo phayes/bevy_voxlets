@@ -14,13 +14,13 @@ def check(revision):
     )[1].split("\n## ", 1)[0]
     deps = section.split("```toml\n", 1)[1].split("```", 1)[0]
     source = section.split("```rust\n", 1)[1].split("```", 1)[0]
-    path = 'path = "../bevy_voxlets"'
+    path = 'path = "../lodlets"'
     features = ', features = ["gpu-bake"]'
     if deps.count(path) != 1 or deps.count(features) != 1:
         raise ValueError("Update the installation check for the changed manifest snippet")
     location = f"path = {json.dumps(str(ROOT))}"
     if revision:
-        location = f'git = "https://github.com/phayes/bevy_voxlets", rev = {json.dumps(revision)}'
+        location = f'git = "https://github.com/phayes/lodlets", rev = {json.dumps(revision)}'
     deps = deps.replace(path, location)
     header = """[package]
 name = "lodlets_consumer"

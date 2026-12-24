@@ -146,7 +146,7 @@ your app's manifest. Leave out `features` if you already have baked assets.
 ```toml
 [dependencies]
 bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27" }
-bevy_lodlets = { path = "../bevy_voxlets", features = ["gpu-bake"] }
+bevy_lodlets = { path = "../lodlets", features = ["gpu-bake"] }
 
 [patch.crates-io]
 naga = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }

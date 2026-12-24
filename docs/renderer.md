@@ -38,7 +38,7 @@ section from this repository's [`Cargo.toml`](../Cargo.toml) into your own, next
 
 ```toml
 [dependencies]
-lodlets = { git = "https://github.com/phayes/bevy_voxlets" }
+lodlets = { git = "https://github.com/phayes/lodlets" }
 wesl = { version = "=0.6.0", features = ["naga-ext"] }
 glam = "0.34"
 wgpu = "31"
