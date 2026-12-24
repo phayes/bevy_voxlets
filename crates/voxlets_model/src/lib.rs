@@ -9,8 +9,8 @@
 //! use voxlets_model::{Model, ModelConfig, ModelPlan};
 //!
 //! let path = Path::new("pine.glb");
-//! let model = Model::load(path)?;
 //! let (config, _) = ModelConfig::for_model(path)?;
+//! let model = Model::load(path, &config)?;
 //! let plan = ModelPlan::new(&model.scene, &config)?;
 //! print!("{}", plan.describe(&model.scene));
 //! # anyhow::Ok(())
@@ -38,6 +38,8 @@ pub use gpu::{
     Region, TriangleCount, TriangleMaterial,
 };
 pub use layout::{ModelLayout, ModelLod, ModelMesh};
-pub use model::{Image, Material, Model, Placement, Scene, Surface};
+pub use model::{
+    Image, Material, Model, Placement, Scene, Surface, VOXEL_REFLECTANCE, VOXEL_ROUGHNESS,
+};
 pub use plan::{ModelPlan, Part, TagOrigin, divide};
 pub use voxlets_bake::{Fit, Vertex, Wrap};

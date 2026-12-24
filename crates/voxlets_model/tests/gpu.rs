@@ -48,7 +48,7 @@ fn whole_trees_keep_their_triangles() {
             eprintln!("skipping {}, which isn't here", path.display());
             continue;
         }
-        let model = Model::load(&path).unwrap();
+        let model = Model::load(&path, &ModelConfig::default()).unwrap();
         let start = std::time::Instant::now();
         let source = importer.upload(&model).unwrap().finish().unwrap();
         eprintln!("{name}: {:.3}s", start.elapsed().as_secs_f32());
@@ -106,17 +106,29 @@ fn close(a: &[Vertex], b: &[Vertex]) -> bool {
 
 const MOST: usize = 4096;
 const LEAF: [[u8; 4]; 4] = [[30, 140, 20, 255], [0; 4], [40, 160, 30, 255], [0; 4]];
+/// The leaf's occlusion, roughness and metal, with an opacity that must not matter.
+const FINISH: [[u8; 4]; 2] = [[200, 90, 10, 77], [100, 250, 0, 0]];
 
 fn materials() -> Vec<Material> {
     vec![
         Material {
             tag: Some("Wood".into()),
             color: Vec4::new(0.4, 0.3, 0.2, 1.),
+            metallic: 0.25,
+            roughness: 0.9,
+            reflectance: 0.5,
             ..Default::default()
         },
         Material {
             tag: Some("Leaf".into()),
             color_texture: Some(0),
+            metallic: 0.,
+            roughness: 0.4,
+            reflectance: 0.5,
+            metallic_roughness_texture: Some(1),
+            occlusion_texture: Some(1),
+            emissive: Vec3::new(0.5, 0.25, 0.),
+            emissive_texture: Some(0),
             cutoff: Some(0.5),
             double_sided: true,
             wrap: [Wrap::Clamp; 2],
@@ -171,29 +183,35 @@ fn grow(device: &w::Device, queue: &w::Queue) -> GeneratedModel {
     drop(pass);
     queue.submit([encoder.finish()]).unwrap();
 
-    let texture = device.create_texture_with_data(
-        queue,
-        &w::TextureDescriptor {
-            label: None,
-            size: w::Extent3d {
-                width: 2,
-                height: 2,
-                depth_or_array_layers: 1,
+    let texture = |format, pixels: &[[u8; 4]]| {
+        let texture = device.create_texture_with_data(
+            queue,
+            &w::TextureDescriptor {
+                label: None,
+                size: w::Extent3d {
+                    width: 2,
+                    height: pixels.len() as u32 / 2,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format,
+                usage: w::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: w::TextureDimension::D2,
-            format: w::TextureFormat::Rgba8UnormSrgb,
-            usage: w::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        },
-        Default::default(),
-        LEAF.as_flattened(),
-    );
+            Default::default(),
+            pixels.as_flattened(),
+        );
+        texture.create_view(&Default::default())
+    };
     GeneratedModel {
         materials: materials(),
-        textures: vec![texture.create_view(&Default::default())],
+        textures: vec![
+            texture(w::TextureFormat::Rgba8UnormSrgb, &LEAF),
+            texture(w::TextureFormat::Rgba8Unorm, &FINISH),
+        ],
         meshes: vec![GeneratedMesh {
             name: Some("Tree".into()),
             vertices: vertices.into(),
@@ -251,21 +269,27 @@ fn save(device: &w::Device, queue: &w::Queue, model: &GeneratedModel) -> (Vec<u8
             json!({"attributes": attributes, "material": material})
         })
         .into();
-    let picture = glb.png(2, &LEAF);
+    let images = [glb.png(2, &LEAF), glb.png(2, &FINISH)];
+    let images = images.map(|view| json!({"bufferView": view, "mimeType": "image/png"}));
     let edge = json!({"wrapS": 33071, "wrapT": 33071});
     let bytes = glb.finish(json!({
         "scene": 0,
         "scenes": [{"nodes": [0, 1]}],
         "nodes": [{"mesh": 0}, {"mesh": 0, "translation": [5, 0, 0]}],
         "meshes": [{"name": "Tree", "primitives": parts}],
-        "images": [{"bufferView": picture, "mimeType": "image/png"}],
+        "images": images,
         "samplers": [edge],
-        "textures": [{"source": 0, "sampler": 0}],
+        "textures": [{"source": 0, "sampler": 0}, {"source": 1, "sampler": 0}],
         "materials": [
             {"extras": {"bake_tag": "Wood"}, "pbrMetallicRoughness": {
-                "baseColorFactor": [0.4, 0.3, 0.2, 1], "metallicFactor": 0}},
+                "baseColorFactor": [0.4, 0.3, 0.2, 1],
+                "metallicFactor": 0.25, "roughnessFactor": 0.9}},
             {"extras": {"bake_tag": "Leaf"}, "alphaMode": "MASK", "doubleSided": true,
-             "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0}}
+             "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 1},
+                "metallicFactor": 0, "roughnessFactor": 0.4},
+             "occlusionTexture": {"index": 1},
+             "emissiveTexture": {"index": 0}, "emissiveFactor": [0.5, 0.25, 0]}
         ]
     }));
     (bytes, live)
@@ -293,7 +317,7 @@ fn a_grown_tree_matches_the_same_tree_from_a_file() {
     };
     assert!(job.advance().is_err(), "the result must be given only once");
 
-    let model = Model::from_gltf(&file, None).unwrap();
+    let model = Model::from_gltf(&file, None, &ModelConfig::default()).unwrap();
     let uploaded = importer.upload(&model).unwrap().finish().unwrap();
     assert_eq!(uploaded.scene, model.scene);
     assert_eq!(source.scene, model.scene);
@@ -789,7 +813,7 @@ fn a_grown_tree_bakes_like_the_same_tree_from_a_file() {
     let grown = grow(&device, &queue);
     let (file, _) = save(&device, &queue, &grown);
     let source = importer.start(grown).unwrap().finish().unwrap();
-    let model = Model::from_gltf(&file, None).unwrap();
+    let model = Model::from_gltf(&file, None, &ModelConfig::default()).unwrap();
     let config = ModelConfig::from_yaml(
         "voxlets: { edges: [0.05, 0.1, 0.2] }
 tags: { Wood: { use: voxlets }, Leaf: { use: both, fit: directional, split: 1 } }",

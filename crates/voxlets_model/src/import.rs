@@ -1,6 +1,6 @@
 //! Reads glTF files, both `.glb` and `.gltf`.
 use crate::{
-    Image, Material, Model, Placement, Surface,
+    Image, Material, Model, ModelConfig, Placement, Surface,
     model::bounds,
     tangents::{self, TexturePlacement},
 };
@@ -77,12 +77,15 @@ impl RawNode {
 struct RawMaterial {
     pbr_metallic_roughness: RawPbr,
     normal_texture: Option<RawTexture>,
+    occlusion_texture: Option<RawTexture>,
+    emissive_texture: Option<RawTexture>,
 }
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct RawPbr {
     base_color_texture: Option<RawTexture>,
+    metallic_roughness_texture: Option<RawTexture>,
 }
 
 #[derive(serde::Deserialize)]
@@ -138,21 +141,25 @@ impl RawTexture {
 }
 
 impl Model {
-    /// Reads a `.glb` or `.gltf` file, and any files it refers to.
+    /// Reads a `.glb` or `.gltf` file, and any files it refers to. Pass the settings that
+    /// you will bake it with.
     ///
     /// Reads the default scene, or the first scene if no default is set. Missing data,
     /// skinning, shape keys and blended transparency return errors. Check [`Model::warnings`]
     /// for ignored features such as animations and vertex colours.
-    pub fn load(path: &Path) -> Result<Self> {
+    ///
+    /// Following the glTF standard, a material without a metalness value counts as fully
+    /// metal.
+    pub fn load(path: &Path, config: &ModelConfig) -> Result<Self> {
         let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        Self::from_gltf(&bytes, path.parent())
+        Self::from_gltf(&bytes, path.parent(), config)
             .with_context(|| format!("importing {}", path.display()))
     }
 
     /// Pass the complete `.glb` or `.gltf` bytes and the folder containing any external
     /// resources. Use `None` for a self-contained file. The same limits and errors as
     /// [`Self::load`] apply.
-    pub fn from_gltf(bytes: &[u8], folder: Option<&Path>) -> Result<Self> {
+    pub fn from_gltf(bytes: &[u8], folder: Option<&Path>, config: &ModelConfig) -> Result<Self> {
         let Gltf { document, blob } = Gltf::from_slice(bytes)?;
         let raw = Raw::read(bytes)?;
         let buffers = gltf::import_buffers(&document, folder, blob)?;
@@ -160,9 +167,10 @@ impl Model {
         let mut model = Self::default();
         let objects = objects(&document, &raw)?;
         let meshes = used_meshes(&document, &objects);
-        let materials = model.read_materials(&document, &raw, folder, &buffers, &meshes)?;
-        model.read_surfaces(&raw, &buffers, &objects, &meshes, &materials)?;
-        model.note_ignored(&document, &raw, &materials);
+        let materials = used_materials(&document, &raw, &meshes)?;
+        let materials = model.read_materials(materials, folder, &buffers, config)?;
+        model.read_surfaces(&buffers, &objects, &meshes, &materials)?;
+        model.note_ignored(&raw);
         ensure!(
             !model.scene.placements.is_empty(),
             "the scene has no triangles"
@@ -170,57 +178,36 @@ impl Model {
         Ok(model)
     }
 
-    /// Loads only the materials used by these meshes. Maps file indices to scene indices.
+    /// Loads these materials and their images. Maps file indices to scene materials.
     fn read_materials(
         &mut self,
-        document: &Document,
-        raw: &Raw,
+        materials: Vec<(gltf::Material, Maps)>,
         folder: Option<&Path>,
         buffers: &[gltf::buffer::Data],
-        meshes: &[(gltf::Mesh, String)],
-    ) -> Result<BTreeMap<usize, usize>> {
-        let used = used_materials(meshes);
+        config: &ModelConfig,
+    ) -> Result<BTreeMap<usize, Placed>> {
         let mut places = BTreeMap::new();
-        // Reuse images only when colour space and opacity handling agree.
+        // Reuse images only when their pixels need the same changes.
         let mut loaded = BTreeMap::new();
-        for (id, (material, raw)) in document.materials().zip(&raw.materials).enumerate() {
-            if !used.contains(&id) {
-                continue;
-            }
+        for (material, maps) in materials {
+            let id = material.index().context("a material has no number")?;
             let name = material.name().map(str::to_owned);
             let label = label("material", id, name.as_deref());
             let pbr = material.pbr_metallic_roughness();
-            let [color, normal] = maps(&material);
-
-            // Colour and normal maps must share coordinates, transforms and sampling settings.
-            if let (Some(a), Some(b)) = (
-                &raw.pbr_metallic_roughness.base_color_texture,
-                &raw.normal_texture,
-            ) {
-                ensure!(
-                    a.placement() == b.placement(),
-                    "{label} places its colour and normal maps differently"
-                );
+            let (smooth, wrap) = maps.sampler.unwrap_or((true, [Wrap::Repeat; 2]));
+            if maps.lost_occlusion {
+                self.warnings.push(format!(
+                    "{label}: ignoring its occlusion map, which is placed or filtered \
+                     differently from its other maps"
+                ));
             }
-            let samplers = [&color, &normal].map(|t| t.as_ref().map(|t| sampler(&t.sampler())));
-            if let [Some(a), Some(b)] = &samplers {
-                ensure!(
-                    a == b,
-                    "{label} repeats or filters its colour and normal maps differently"
-                );
-            }
-            let (smooth, wrap) = samplers
-                .into_iter()
-                .flatten()
-                .next()
-                .unwrap_or((true, [Wrap::Repeat; 2]));
 
-            let masked = material.alpha_mode() == AlphaMode::Mask;
-            let mut image = |texture: &Option<gltf::Texture>, srgb| -> Result<Option<usize>> {
+            let mut image = |texture: &Option<gltf::Texture>, uses| -> Result<Option<usize>> {
                 let Some(source) = texture.as_ref().map(|t| t.source()) else {
                     return Ok(None);
                 };
-                let key = (source.index(), srgb, srgb && masked);
+                let srgb = matches!(uses, Pixels::Colors | Pixels::Masked);
+                let key = (source.index(), uses);
                 if let Some(&id) = loaded.get(&key) {
                     return Ok(Some(id));
                 }
@@ -242,31 +229,72 @@ impl Model {
                 let mut data = gltf::image::Data::from_source(source.source(), folder, buffers)
                     .and_then(|data| pixels(data, srgb))
                     .with_context(|| format!("reading an image for {label}"))?;
-                // Force opaque pixels before shrinking so alpha cannot bias the colours.
-                if srgb && !masked {
-                    data.rgba
-                        .iter_mut()
-                        .skip(3)
-                        .step_by(4)
-                        .for_each(|a| *a = 255);
-                }
+                uses.adjust(&mut data.rgba);
                 self.images.push(data);
                 loaded.insert(key, self.images.len() - 1);
                 Ok(Some(self.images.len() - 1))
             };
-            places.insert(id, self.scene.materials.len());
-            self.scene.materials.push(Material {
+
+            let masked = material.alpha_mode() == AlphaMode::Mask;
+            let colors = if masked {
+                Pixels::Masked
+            } else {
+                Pixels::Colors
+            };
+            // A glow map can share the colour map's picture, because holes don't glow.
+            let source = |t: &Option<gltf::Texture>| t.as_ref().map(|t| t.source().index());
+            let glows = if source(&maps.emissive) == source(&maps.color) {
+                colors
+            } else {
+                Pixels::Colors
+            };
+            let strength = material.occlusion_texture().map_or(1., |t| t.strength());
+            let occlusion = if strength == 1. {
+                Pixels::Values
+            } else {
+                Pixels::Occlusion(strength.to_bits())
+            };
+            let specular = material.specular();
+            if specular.as_ref().is_some_and(|s| {
+                s.specular_texture().is_some()
+                    || s.specular_color_texture().is_some()
+                    || s.specular_color_factor() != [1.; 3]
+            }) {
+                self.warnings
+                    .push(format!("{label}: ignoring its reflection colour and maps"));
+            }
+            let glow = material.emissive_strength().unwrap_or(1.);
+            let keep_uvs = name.as_ref().is_some_and(|n| config.keep_uvs.contains(n));
+            let read = Material {
                 tag: tag(material.extras(), &label)?,
                 color: Vec4::from(pbr.base_color_factor()),
-                color_texture: image(&color, true)?,
-                normal_texture: image(&normal, false)?,
+                color_texture: image(&maps.color, colors)?,
+                normal_texture: image(&maps.normal, Pixels::Values)?,
                 normal_scale: material.normal_texture().map_or(1., |t| t.scale()),
+                metallic: pbr.metallic_factor(),
+                roughness: pbr.roughness_factor(),
+                metallic_roughness_texture: image(&maps.metallic_roughness, Pixels::Values)?,
+                reflectance: reflectance(
+                    material.ior().unwrap_or(1.5),
+                    specular.map_or(1., |s| s.specular_factor()),
+                ),
+                occlusion_texture: image(&maps.occlusion, occlusion)?,
+                emissive: glow * Vec3::from(material.emissive_factor()),
+                emissive_texture: image(&maps.emissive, glows)?,
                 cutoff: masked.then(|| material.alpha_cutoff().unwrap_or(0.5)),
                 double_sided: material.double_sided(),
                 smooth,
                 wrap,
+                keep_uvs,
                 name,
-            });
+            };
+            read.check()?;
+            let placed = Placed {
+                material: self.scene.materials.len(),
+                texture: maps.placed.or(keep_uvs.then(Default::default)),
+            };
+            places.insert(id, placed);
+            self.scene.materials.push(read);
         }
         Ok(places)
     }
@@ -274,11 +302,10 @@ impl Model {
     /// Reads each mesh, then places its surfaces in scene order.
     fn read_surfaces(
         &mut self,
-        raw: &Raw,
         buffers: &[gltf::buffer::Data],
         objects: &[Object],
         meshes: &[(gltf::Mesh, String)],
-        materials: &BTreeMap<usize, usize>,
+        materials: &BTreeMap<usize, Placed>,
     ) -> Result<()> {
         let mut plain = None;
         let mut ids = BTreeMap::new();
@@ -291,13 +318,21 @@ impl Model {
                     material.alpha_mode() != AlphaMode::Blend,
                     "{label} uses blended transparency. Use an opaque or masked material"
                 );
-                let placed = material.index().and_then(|i| raw.materials[i].placed());
-                let id = match material.index() {
-                    Some(id) => materials[&id],
-                    None => *plain.get_or_insert_with(|| {
-                        scene.materials.push(Material::default());
-                        scene.materials.len() - 1
-                    }),
+                let (id, placed) = match material.index() {
+                    Some(id) => (materials[&id].material, materials[&id].texture),
+                    None => {
+                        // The standard's own default, which is a rough metal.
+                        let id = *plain.get_or_insert_with(|| {
+                            scene.materials.push(Material {
+                                metallic: 1.,
+                                roughness: 1.,
+                                reflectance: reflectance(1.5, 1.),
+                                ..Default::default()
+                            });
+                            scene.materials.len() - 1
+                        });
+                        (id, None)
+                    }
                 };
                 let mesh_data = triangles(&primitive, buffers, placed, &scene.materials[id], id)
                     .with_context(|| label.clone())?;
@@ -336,34 +371,16 @@ impl Model {
     }
 
     /// Lists features that load but don't affect the bake.
-    fn note_ignored(&mut self, document: &Document, raw: &Raw, used: &BTreeMap<usize, usize>) {
-        for (id, material) in document.materials().enumerate() {
-            let pbr = material.pbr_metallic_roughness();
-            if !used.contains_key(&id) {
-                continue;
-            }
-            let mut ignored = vec![];
-            if pbr.metallic_roughness_texture().is_some() {
-                ignored.push("metallic and roughness map");
-            } else if pbr.metallic_factor() > 0. {
-                ignored.push("metallic value");
-            }
-            if material.occlusion_texture().is_some() {
-                ignored.push("occlusion map");
-            }
-            if material.emissive_texture().is_some() || material.emissive_factor() != [0.; 3] {
-                ignored.push("glow");
-            }
-            if !ignored.is_empty() {
-                let label = label("material", id, material.name());
-                self.warnings
-                    .push(format!("{label}: ignoring its {}", ignored.join(", ")));
-            }
-        }
+    fn note_ignored(&mut self, raw: &Raw) {
         if !raw.animations.is_empty() {
             self.warnings.push("ignoring animations".into());
         }
-        let known = ["KHR_texture_transform"];
+        let known = [
+            "KHR_texture_transform",
+            "KHR_materials_emissive_strength",
+            "KHR_materials_ior",
+            "KHR_materials_specular",
+        ];
         for name in raw
             .extensions_used
             .iter()
@@ -374,14 +391,130 @@ impl Model {
     }
 }
 
-impl RawMaterial {
-    /// Shared texture coordinates and transform, if either map is present.
-    fn placed(&self) -> Option<TexturePlacement> {
-        self.pbr_metallic_roughness
-            .base_color_texture
-            .as_ref()
-            .or(self.normal_texture.as_ref())
-            .map(RawTexture::placement)
+/// What an image's pixels are for, which decides how to change them on import.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Pixels {
+    /// Colours whose opacity doesn't matter.
+    Colors,
+    /// Colours whose opacity cuts holes.
+    Masked,
+    /// Plain numbers.
+    Values,
+    /// An occlusion map with the bits of its strength, when that isn't one.
+    Occlusion(u32),
+}
+
+impl Pixels {
+    fn adjust(self, rgba: &mut [u8]) {
+        match self {
+            // Force opaque pixels before shrinking so alpha cannot bias the colours.
+            Self::Colors => {
+                let opacity = rgba.iter_mut().skip(3).step_by(4);
+                opacity.for_each(|a| *a = 255);
+            }
+            Self::Occlusion(strength) => {
+                let strength = f32::from_bits(strength);
+                let light = rgba.iter_mut().step_by(4);
+                light.for_each(|r| {
+                    *r = (255. - strength * (255. - f32::from(*r))).round() as u8;
+                });
+            }
+            Self::Masked | Self::Values => {}
+        }
+    }
+}
+
+/// Converts an index of refraction and a strength from 0 to 1 to [`Material::reflectance`].
+fn reflectance(ior: f32, strength: f32) -> f32 {
+    let head_on = ((ior - 1.) / (ior + 1.)).powi(2) * strength;
+    (head_on / 0.16).sqrt().min(1.)
+}
+
+/// Where an imported material went, and how its meshes find their texture coordinates.
+struct Placed {
+    /// Position in [`Scene::materials`](crate::Scene::materials).
+    material: usize,
+    /// `None` if the material needs no texture coordinates.
+    texture: Option<TexturePlacement>,
+}
+
+/// The textures of a material that affect the bake, and the settings they share.
+#[derive(Default)]
+struct Maps<'a> {
+    color: Option<gltf::Texture<'a>>,
+    normal: Option<gltf::Texture<'a>>,
+    metallic_roughness: Option<gltf::Texture<'a>>,
+    occlusion: Option<gltf::Texture<'a>>,
+    emissive: Option<gltf::Texture<'a>>,
+    placed: Option<TexturePlacement>,
+    sampler: Option<(bool, [Wrap; 2])>,
+    /// The material has an occlusion map, but its settings differ from the others.
+    lost_occlusion: bool,
+}
+
+impl<'a> Maps<'a> {
+    /// Fails if the maps differ in coordinates, transforms or sampling settings. Only the
+    /// occlusion map may differ, and is then left out.
+    fn new(material: &gltf::Material<'a>, raw: &RawMaterial, label: &str) -> Result<Self> {
+        let pbr = material.pbr_metallic_roughness();
+        let own = &raw.pbr_metallic_roughness;
+        // A map multiplied by zero has no effect.
+        let glows = material.emissive_factor() != [0.; 3];
+        let mut maps = Self {
+            color: pbr.base_color_texture().map(|t| t.texture()),
+            normal: material.normal_texture().map(|t| t.texture()),
+            metallic_roughness: pbr.metallic_roughness_texture().map(|t| t.texture()),
+            occlusion: material.occlusion_texture().map(|t| t.texture()),
+            emissive: material.emissive_texture().map(|t| t.texture()),
+            ..Default::default()
+        };
+        maps.emissive = maps.emissive.filter(|_| glows);
+
+        let all = [
+            ("colour", &maps.color, &own.base_color_texture),
+            ("normal", &maps.normal, &raw.normal_texture),
+            (
+                "metallic and roughness",
+                &maps.metallic_roughness,
+                &own.metallic_roughness_texture,
+            ),
+            ("glow", &maps.emissive, &raw.emissive_texture),
+            ("occlusion", &maps.occlusion, &raw.occlusion_texture),
+        ];
+        let mut first = None;
+        for (name, texture, raw) in all {
+            let (Some(texture), Some(raw)) = (texture, raw) else {
+                continue;
+            };
+            let own = (raw.placement(), sampler(&texture.sampler()));
+            let (other, shared) = *first.get_or_insert((name, own));
+            if own != shared {
+                maps.lost_occlusion = name == "occlusion";
+                ensure!(
+                    maps.lost_occlusion,
+                    "{label} places, repeats or filters its {other} and {name} maps differently"
+                );
+            }
+        }
+        if maps.lost_occlusion {
+            maps.occlusion = None;
+        }
+        if let Some((_, (placed, sampler))) = first {
+            maps.placed = Some(placed);
+            maps.sampler = Some(sampler);
+        }
+        Ok(maps)
+    }
+
+    fn images(&self) -> impl Iterator<Item = usize> {
+        let all = [
+            &self.color,
+            &self.normal,
+            &self.metallic_roughness,
+            &self.occlusion,
+            &self.emissive,
+        ];
+        all.into_iter().flatten().map(|t| t.source().index())
     }
 }
 
@@ -411,30 +544,33 @@ fn used_meshes<'a>(document: &'a Document, objects: &[Object]) -> Vec<(gltf::Mes
         .collect()
 }
 
-/// File indices of the materials referenced by these meshes.
-fn used_materials(meshes: &[(gltf::Mesh, String)]) -> BTreeSet<usize> {
+/// Materials referenced by these meshes in file order. Fails if one has maps that disagree.
+fn used_materials<'a>(
+    document: &'a Document,
+    raw: &Raw,
+    meshes: &[(gltf::Mesh, String)],
+) -> Result<Vec<(gltf::Material<'a>, Maps<'a>)>> {
     let primitives = meshes.iter().flat_map(|(mesh, _)| mesh.primitives());
-    primitives.filter_map(|p| p.material().index()).collect()
-}
-
-/// Returns a material's colour and normal maps. The bake ignores any others.
-fn maps<'a>(material: &gltf::Material<'a>) -> [Option<gltf::Texture<'a>>; 2] {
-    let pbr = material.pbr_metallic_roughness();
-    [
-        pbr.base_color_texture().map(|t| t.texture()),
-        material.normal_texture().map(|t| t.texture()),
-    ]
+    let used: BTreeSet<_> = primitives.filter_map(|p| p.material().index()).collect();
+    let materials = document.materials().zip(&raw.materials).enumerate();
+    materials
+        .filter(|(id, _)| used.contains(id))
+        .map(|(id, (material, raw))| {
+            let label = label("material", id, material.name());
+            let maps = Maps::new(&material, raw, &label)?;
+            Ok((material, maps))
+        })
+        .collect()
 }
 
 /// Lists image indices needed for import. Pass the entire file and the document
 /// parsed from those same bytes.
 pub(crate) fn used_images(document: &Document, bytes: &[u8]) -> Result<BTreeSet<usize>> {
-    let objects = objects(document, &Raw::read(bytes)?)?;
-    let used = used_materials(&used_meshes(document, &objects));
-    let materials = document.materials().enumerate();
-    let materials = materials.filter(|(id, _)| used.contains(id));
-    let textures = materials.flat_map(|(_, m)| maps(&m)).flatten();
-    Ok(textures.map(|t| t.source().index()).collect())
+    let raw = Raw::read(bytes)?;
+    let objects = objects(document, &raw)?;
+    let materials = used_materials(document, &raw, &used_meshes(document, &objects))?;
+    let images = materials.iter().flat_map(|(_, maps)| maps.images());
+    Ok(images.collect())
 }
 
 /// Visits the default scene (or the first) with parents before children and siblings
@@ -551,7 +687,7 @@ fn triangles(
         let set = Semantic::TexCoords(placed.set);
         ensure!(
             has(set, "texture positions", &[Dimensions::Vec2], &fractions)?,
-            "textured, but has no texture positions {}",
+            "its material needs texture positions {}, but there are none",
             placed.set
         );
         let uvs = reader.read_tex_coords(placed.set);
@@ -585,7 +721,7 @@ fn triangles(
 
     // Stored tangents describe the original texture axes. Recalculate them if the
     // texture turns or flips, or if the surface needs flat normals.
-    if settings.normal_texture.is_some() {
+    if settings.has_tangents() {
         let stored = has(Semantic::Tangents, "tangents", &[Dimensions::Vec4], &floats)?
             && shaded
             && placed.is_none_or(|p| p.keeps_direction());

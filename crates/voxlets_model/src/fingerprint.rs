@@ -6,7 +6,7 @@ use std::{fs, path::Path};
 use twox_hash::XxHash3_128;
 
 /// Bump this whenever a baker change can alter the output for unchanged inputs.
-const REVISION: u32 = 2;
+const REVISION: u32 = 3;
 
 impl ModelConfig {
     /// Identifies a bake by its source and settings. Pass [`file_identity`] for a glTF
@@ -70,7 +70,8 @@ mod tests {
         assert_eq!(first, base.clone().fingerprint(b"tree 1").unwrap());
         assert_ne!(first, base.fingerprint(b"tree 2").unwrap());
 
-        let changes: [fn(&mut ModelConfig); 6] = [
+        let changes: [fn(&mut ModelConfig); 7] = [
+            |c| c.keep_uvs.extend(["Bark".into()]),
             |c| c.voxlets.edges[0] = 2.,
             |c| c.voxlets.seed = 2,
             |c| c.meshlets.group_size = 8,
@@ -110,7 +111,7 @@ mod tests {
                 ],
                 "textures": [{{"source": 2}}, {{"source": 0}}, {{"source": 1}}],
                 "images": [
-                    {{"uri": "missing roughness.png"}},
+                    {{"uri": "roughness.png"}},
                     {{"uri": "missing and unused.png"}},
                     {{"uri": "rock.png"}}
                 ],
@@ -122,6 +123,7 @@ mod tests {
         write("rock.gltf", json("a").as_bytes());
         write("rock 1.bin", &[1; 36]);
         write("rock.png", &[5]);
+        write("roughness.png", &[5]);
 
         let first = file_identity(&model).unwrap();
         assert_eq!(first, file_identity(&model).unwrap());
@@ -131,10 +133,12 @@ mod tests {
         let third = file_identity(&model).unwrap();
         write("rock.gltf", json("b").as_bytes());
         let fourth = file_identity(&model).unwrap();
-        let all = std::collections::BTreeSet::from([first, second, third, fourth]);
-        assert_eq!(all.len(), 4);
+        write("roughness.png", &[6]);
+        let fifth = file_identity(&model).unwrap();
+        let all = std::collections::BTreeSet::from([first, second, third, fourth, fifth]);
+        assert_eq!(all.len(), 5);
 
-        fs::remove_file(dir.join("rock.png")).unwrap();
+        fs::remove_file(dir.join("roughness.png")).unwrap();
         assert!(file_identity(&model).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }

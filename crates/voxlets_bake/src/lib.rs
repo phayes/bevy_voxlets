@@ -18,7 +18,7 @@ pub use gpu::{
     VoxelCopy, wait_for,
 };
 use twox_hash::XxHash3_128;
-pub use voxlets_core::{Fit, Grid, Level, MAX_LEVELS, Voxels};
+pub use voxlets_core::{Fit, Grid, Level, MAX_LEVELS, Voxels, encoding::Profile};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]

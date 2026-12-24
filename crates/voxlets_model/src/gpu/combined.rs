@@ -72,7 +72,9 @@ impl ModelBaker {
 
     /// Builds the meshlets and voxels specified by `plan`. Prepare `source` with this
     /// baker's [`Self::importer`] and create the plan from `source.scene` and `config`.
-    /// Invalid settings, an invalid layout or a failed GPU bake return an error.
+    /// Invalid settings, an invalid layout or a failed GPU bake return an error. So does a
+    /// material in [`ModelConfig::keep_uvs`] that was imported without
+    /// [`Material::keep_uvs`].
     ///
     /// This waits for the GPU many times. Inside an app, call it on a background thread.
     pub fn bake(
@@ -82,6 +84,15 @@ impl ModelBaker {
         config: &ModelConfig,
     ) -> Result<GpuModel> {
         config.validate()?;
+        for material in &source.scene.materials {
+            let name = material.name.as_deref().unwrap_or_default();
+            ensure!(
+                material.keep_uvs || !config.keep_uvs.contains(name),
+                "the settings keep texture coordinates for the material \"{name}\", but the \
+                 model was imported without them. Load the file with the same settings, or \
+                 set the material's keep_uvs"
+            );
+        }
         let layout = ModelLayout::new(source.scene.clone(), plan.parts.clone())?;
         let shared = &self.importer.0;
         let lods: Vec<_> = shared

@@ -24,6 +24,11 @@ pub(crate) const GROUPS: u32 = 8;
 
 /// Occupied bounds at each voxel size and the storage options common to all levels.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Profile {
     color: Option<u32>,
     half: bool,

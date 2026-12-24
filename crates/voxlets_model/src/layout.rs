@@ -1,7 +1,8 @@
 //! Map model parts to placements and share meshlets between parts with compatible settings.
 use crate::{Part, Scene};
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use glam::{Mat4, Vec3};
+use std::collections::BTreeSet;
 
 /// Settings for building all levels of detail from one surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,7 +12,7 @@ pub struct ModelLod {
     /// Higher values preserve surface normals more closely during simplification.
     pub normal_weight: f32,
     /// Higher values preserve texture coordinates more closely during simplification.
-    /// Zero for untextured materials.
+    /// Zero for materials that keep no texture coordinates.
     pub uv_weight: f32,
 }
 
@@ -55,14 +56,15 @@ impl ModelLayout {
                     .map(|&id| {
                         let surface = scene.placements[id].surface;
                         let material = &scene.materials[scene.surfaces[surface].material];
-                        // Untextured placements can share meshlets regardless of UV weight.
-                        let textured = material.textured();
+                        // Placements without texture coordinates can share meshlets
+                        // regardless of UV weight.
+                        let weight = part.policy.uv_weight;
                         let lod = place(
                             &mut lods,
                             ModelLod {
                                 surface,
                                 normal_weight: part.policy.normal_weight,
-                                uv_weight: if textured { part.policy.uv_weight } else { 0. },
+                                uv_weight: if material.has_uvs() { weight } else { 0. },
                             },
                         );
                         let keep_area = part.policy.keep_area;
@@ -98,25 +100,21 @@ impl ModelLayout {
     /// Marks texture slots used by meshlets, up to the highest slot referenced by any
     /// material. Slots used only for baking voxels are false.
     pub fn used_textures(&self) -> Vec<bool> {
-        let textures = |m: &crate::Material| [m.color_texture, m.normal_texture];
-        let count = self.scene.materials.iter().flat_map(textures).flatten();
-        let mut used = vec![false; count.max().map_or(0, |last| last + 1)];
+        let textures = self.scene.materials.iter().flat_map(|m| m.textures());
+        let mut used = vec![false; textures.max().map_or(0, |last| last + 1)];
         for lod in &self.lods {
             let material = self.scene.surfaces[lod.surface].material;
-            for id in textures(&self.scene.materials[material])
-                .into_iter()
-                .flatten()
-            {
+            for id in self.scene.materials[material].textures() {
                 used[id] = true;
             }
         }
         used
     }
 
-    /// Returns whether any material uses this slot for an sRGB colour texture.
+    /// Returns whether this slot holds sRGB colours instead of plain numbers.
     pub fn is_color(&self, texture: usize) -> bool {
         let mut materials = self.scene.materials.iter();
-        materials.any(|m| m.color_texture == Some(texture))
+        materials.any(|m| m.color_textures().any(|t| t == texture))
     }
 
     /// Returns whether any material uses this texture's alpha to cut holes in the surface.
@@ -183,13 +181,16 @@ fn check(scene: &Scene, parts: &[Part]) -> Result<()> {
             material.cutoff.is_none_or(|c| c.is_finite() && c >= 0.),
             "material {i} has an invalid cutoff"
         );
-        let mut textures = [material.color_texture, material.normal_texture]
-            .into_iter()
-            .flatten();
         ensure!(
-            textures.all(|t| t < MAX_TEXTURES),
+            material.textures().all(|t| t < MAX_TEXTURES),
             "material {i} uses a texture numbered {MAX_TEXTURES} or more"
         );
+    }
+    let materials = || scene.materials.iter();
+    let colors: BTreeSet<_> = materials().flat_map(|m| m.color_textures()).collect();
+    let mut values = materials().flat_map(|m| m.value_textures());
+    if let Some(texture) = values.find(|t| colors.contains(t)) {
+        bail!("texture {texture} is used both for sRGB colours and for plain numbers");
     }
     for (i, surface) in scene.surfaces.iter().enumerate() {
         let (low, high) = surface.bounds;
@@ -325,6 +326,29 @@ tags: { Wood: {}, Leaf: { use: both, split: 1, uv_weight: 2 }, Rock: { use: voxl
     }
 
     #[test]
+    fn every_kind_of_texture_is_found() {
+        let mut scene = scene();
+        scene.materials[0] = Material {
+            tag: Some("Wood".into()),
+            normal_texture: Some(5),
+            metallic_roughness_texture: Some(4),
+            occlusion_texture: Some(0),
+            emissive_texture: Some(7),
+            ..Default::default()
+        };
+        let config = ModelConfig::from_yaml(
+            "voxlets: { edges: [0.1] }
+tags: { Wood: {}, Leaf: { use: voxlets }, Rock: { use: voxlets } }",
+        );
+        let plan = ModelPlan::new(&scene, &config.unwrap()).unwrap();
+        let layout = ModelLayout::new(scene, plan.parts).unwrap();
+        let find = |test: &dyn Fn(usize) -> bool| (0..8).filter(|&i| test(i)).collect::<Vec<_>>();
+        let used = layout.used_textures();
+        assert_eq!(find(&|i| used[i]), [0, 4, 5, 7]);
+        assert_eq!(find(&|i| layout.is_color(i)), [1, 3, 7]);
+    }
+
+    #[test]
     fn different_area_limits_share_one_build() {
         let mut scene = scene();
         scene.placements[2].node_tag = Some("Bare".into());
@@ -340,7 +364,14 @@ tags: { Wood: {}, Leaf: { use: both, split: 1, uv_weight: 2 }, Rock: { use: voxl
     fn broken_layouts_are_errors() {
         let good = layout("tags: { Wood: {}, Leaf: {}, Rock: {} }");
         ModelLayout::new(good.scene.clone(), good.parts.clone()).unwrap();
-        let breaks: [fn(&mut ModelLayout); 14] = [
+        let breaks: [fn(&mut ModelLayout); 20] = [
+            |l| l.scene.materials[0].metallic = 1.5,
+            |l| l.scene.materials[0].roughness = f32::NAN,
+            |l| l.scene.materials[0].reflectance = -0.1,
+            |l| l.scene.materials[0].emissive.y = -1.,
+            |l| l.scene.materials[0].occlusion_texture = Some(1 << 16),
+            // Slot 1 already holds the leaf's colours.
+            |l| l.scene.materials[0].metallic_roughness_texture = Some(1),
             |l| l.scene.materials[0].color_texture = Some(1 << 16),
             |l| l.scene.materials[0].normal_texture = Some(usize::MAX / 2),
             |l| l.scene.materials[2].color_texture = Some(usize::MAX),

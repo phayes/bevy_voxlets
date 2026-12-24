@@ -12,11 +12,20 @@ pub struct Image {
     /// opacity byte to 255. Otherwise more opaque pixels contribute more colour
     /// when the texture shrinks.
     pub rgba: Vec<u8>,
-    /// Whether the pixels are sRGB colours. False for normal maps.
+    /// Whether the pixels are sRGB colours. False for normal maps and other plain numbers.
     pub srgb: bool,
 }
 
-/// Surface colour, cutouts and small bumps.
+/// The roughness of every voxel surface. Voxels have no metal and don't glow.
+pub const VOXEL_ROUGHNESS: f32 = 0.82;
+/// The reflectance of every voxel surface, on the scale of [`Material::reflectance`].
+pub const VOXEL_REFLECTANCE: f32 = 77. / 255.;
+
+/// How a surface looks and where it has holes. Meshlets show every property. Voxels show
+/// only the colour, holes and bumps.
+///
+/// Texture fields are indices into the model's images or GPU texture views. All textures
+/// of a material share the mesh's texture coordinates, [`Self::smooth`] and [`Self::wrap`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
@@ -25,12 +34,28 @@ pub struct Material {
     pub tag: Option<String>,
     /// Linear colour and opacity, multiplied with the colour texture.
     pub color: Vec4,
-    /// Index of the sRGB colour texture in the model's images or GPU texture views.
+    /// An sRGB texture.
     pub color_texture: Option<usize>,
-    /// Index of the tangent-space normal map in the same list. Use a linear texture.
+    /// A tangent-space normal map in a linear texture.
     pub normal_texture: Option<usize>,
     /// How strongly the normal map tilts the surface.
     pub normal_scale: f32,
+    /// From 0 for materials such as wood and stone to 1 for bare metal.
+    pub metallic: f32,
+    /// From 0 for a mirror to 1 for a completely matte surface.
+    pub roughness: f32,
+    /// A linear texture. Its green channel multiplies the roughness and its blue channel
+    /// multiplies the metallic value.
+    pub metallic_roughness_texture: Option<usize>,
+    /// How much a surface that isn't metal reflects when seen head-on, from 0 to 1.
+    /// 0.5 reflects 4% of the light, which suits most materials.
+    pub reflectance: f32,
+    /// A linear texture. Its red channel dims indirect light, down to none at 0.
+    pub occlusion_texture: Option<usize>,
+    /// Linear colour of the light that the surface gives off. Values can exceed 1.
+    pub emissive: Vec3,
+    /// An sRGB texture, multiplied with [`Self::emissive`].
+    pub emissive_texture: Option<usize>,
     /// Surfaces less opaque than this are holes. `None` ignores opacity.
     pub cutoff: Option<f32>,
     pub double_sided: bool,
@@ -38,10 +63,13 @@ pub struct Material {
     pub smooth: bool,
     /// How to sample outside the texture's 0 to 1 range, horizontally then vertically.
     pub wrap: [Wrap; 2],
+    /// Keep the mesh's texture coordinates and tangents even if this material doesn't need
+    /// them. Set this if the app will replace it with a material that does.
+    pub keep_uvs: bool,
 }
 
 impl Default for Material {
-    /// Plain white, opaque and visible from the front only.
+    /// White, opaque and visible from the front only, with the matte finish of voxels.
     fn default() -> Self {
         Self {
             name: None,
@@ -50,27 +78,71 @@ impl Default for Material {
             color_texture: None,
             normal_texture: None,
             normal_scale: 1.,
+            metallic: 0.,
+            roughness: VOXEL_ROUGHNESS,
+            metallic_roughness_texture: None,
+            reflectance: VOXEL_REFLECTANCE,
+            occlusion_texture: None,
+            emissive: Vec3::ZERO,
+            emissive_texture: None,
             cutoff: None,
             double_sided: false,
             smooth: true,
             wrap: [Wrap::Repeat; 2],
+            keep_uvs: false,
         }
     }
 }
 
 impl Material {
-    /// Whether the material uses a colour texture or a normal map.
-    pub fn textured(&self) -> bool {
-        self.color_texture.is_some() || self.normal_texture.is_some()
+    /// Every texture the material uses, in no particular order.
+    pub fn textures(&self) -> impl Iterator<Item = usize> {
+        self.color_textures().chain(self.value_textures())
     }
 
-    /// Requires colour and opacity in 0 to 1 and a finite normal map strength.
+    /// Textures that hold sRGB colours.
+    pub(crate) fn color_textures(&self) -> impl Iterator<Item = usize> + use<> {
+        [self.color_texture, self.emissive_texture]
+            .into_iter()
+            .flatten()
+    }
+
+    /// Textures that hold plain numbers instead of colours.
+    pub(crate) fn value_textures(&self) -> impl Iterator<Item = usize> + use<> {
+        let textures = [
+            self.normal_texture,
+            self.metallic_roughness_texture,
+            self.occlusion_texture,
+        ];
+        textures.into_iter().flatten()
+    }
+
+    /// Whether baked meshlets keep their texture coordinates.
+    pub fn has_uvs(&self) -> bool {
+        self.keep_uvs || self.textures().next().is_some()
+    }
+
+    /// Whether baked meshlets keep their tangents, which normal maps need.
+    pub fn has_tangents(&self) -> bool {
+        self.keep_uvs || self.normal_texture.is_some()
+    }
+
+    /// Returns an error if a number is out of range.
     pub(crate) fn check(&self) -> anyhow::Result<()> {
+        let name = self.name.as_deref().unwrap_or("without a name");
         let color = Vec4::ZERO.cmple(self.color) & self.color.cmple(Vec4::ONE);
         anyhow::ensure!(
             color.all() && self.normal_scale.is_finite(),
-            "material {} has a colour outside 0 to 1 or an invalid normal map strength",
-            self.name.as_deref().unwrap_or("without a name")
+            "material {name} has a colour outside 0 to 1 or an invalid normal map strength"
+        );
+        let fractions = [self.metallic, self.roughness, self.reflectance];
+        anyhow::ensure!(
+            fractions.iter().all(|x| (0. ..=1.).contains(x)),
+            "material {name} has a metallic, roughness or reflectance value outside 0 to 1"
+        );
+        anyhow::ensure!(
+            self.emissive.is_finite() && self.emissive.cmpge(Vec3::ZERO).all(),
+            "material {name} has a negative or invalid glow"
         );
         Ok(())
     }

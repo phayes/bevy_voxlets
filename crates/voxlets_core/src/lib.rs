@@ -41,6 +41,11 @@ impl Fit {
 
 /// Grid aligned to four-cell blocks, including empty padding on its upper side.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Grid {
     pub lower: Vec3,
     pub edge: f32,
@@ -279,6 +284,17 @@ impl Voxels {
             .map(|parent| vec![f32::MAX; parent.grid().cells() as usize / 64])
             .collect();
         Self::from_calibrated(source, levels, errors)
+    }
+
+    /// Forgets the error model, as if the field came from [`Self::exact`].
+    pub fn into_exact(self) -> Self {
+        let mut exact = self;
+        exact
+            .errors
+            .iter_mut()
+            .flatten()
+            .for_each(|e| *e = f32::MAX);
+        exact
     }
 
     /// One error per 8³ region for each adjacent pair. The coarsest level

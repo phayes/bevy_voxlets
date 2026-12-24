@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
+serde = ["dep:serde", "glam/serde"]
 # Independent Zstandard frames for the experimental stream container.
 zstd = ["dep:zstd"]
 

@@ -96,7 +96,9 @@ pub struct GeneratedModel {
     pub materials: Vec<Material>,
     /// Supply a 2D view of each entire texture. The importer doesn't check the views.
     /// Use single-sampled 2D textures with one layer and a filterable float format.
-    /// Both texture and view need `TEXTURE_BINDING` usage. Use sRGB views for colour.
+    /// Both texture and view need `TEXTURE_BINDING` usage. Use sRGB views for colour and
+    /// glow, and linear views for everything else. Metallic and roughness maps need all
+    /// of their red, green and blue channels.
     ///
     /// For textures larger than [`max_texture`](crate::VoxletSettings::max_texture),
     /// include smaller copies (mip levels) down to a size that fits.
@@ -278,9 +280,8 @@ impl Importer {
             );
         }
         for (i, m) in model.materials.iter().enumerate() {
-            let textures = [m.color_texture, m.normal_texture];
             ensure!(
-                textures.iter().flatten().all(|&t| t < model.textures.len()),
+                m.textures().all(|t| t < model.textures.len()),
                 "material {i} has no texture"
             );
         }
@@ -504,10 +505,10 @@ impl Import {
                     places: corners.checked_mul(2).with_context(label)?,
                     ..params
                 };
-                if settings.textured() {
+                if settings.has_uvs() {
                     params.flags |= KEEP_UV;
                 }
-                if settings.normal_texture.is_some() {
+                if settings.has_tangents() {
                     params.flags |= KEEP_TANGENT;
                 }
 

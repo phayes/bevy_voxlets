@@ -32,8 +32,13 @@ fn config(text: &str) -> ModelConfig {
     ModelConfig::from_yaml(text).unwrap()
 }
 
+/// Imports a self-contained file with default settings.
+fn import(bytes: &[u8]) -> anyhow::Result<Model> {
+    Model::from_gltf(bytes, None, &ModelConfig::default())
+}
+
 fn failure(bytes: &[u8]) -> String {
-    match Model::from_gltf(bytes, None) {
+    match import(bytes) {
         Ok(_) => panic!("the import should fail"),
         Err(error) => format!("{error:#}"),
     }
@@ -52,7 +57,7 @@ fn copies_share_a_mesh_and_keep_scene_order() {
             {"name": "mirrored", "mesh": 0, "scale": [-1, 1, 1]}
         ]);
     });
-    let model = Model::from_gltf(&bytes, None).unwrap();
+    let model = import(&bytes).unwrap();
     assert_eq!(model.meshes.len(), 2);
     let placements = &model.scene.placements;
     let names: Vec<_> = placements
@@ -106,7 +111,7 @@ tags: { a: {}, b: {}, c: {}, d: {}, Stump: {}, Tree: {}, Bark: {} }",
                 parent.as_object_mut().unwrap().remove(key).unwrap();
             }
         });
-        let model = Model::from_gltf(&bytes, None).unwrap();
+        let model = import(&bytes).unwrap();
         let plan = ModelPlan::new(&model.scene, &settings).unwrap();
         assert_eq!(plan.origins[0], *origin);
         let part = plan.parts.iter().find(|p| p.placements.contains(&0));
@@ -117,7 +122,7 @@ tags: { a: {}, b: {}, c: {}, d: {}, Stump: {}, Tree: {}, Bark: {} }",
 #[test]
 fn tag_mistakes_name_the_object() {
     let bytes = square(|scene| scene["nodes"][0]["extras"] = json!({"bake_tag": "Wod"}));
-    let model = Model::from_gltf(&bytes, None).unwrap();
+    let model = import(&bytes).unwrap();
     let error = ModelPlan::new(&model.scene, &config("tags: { Wood: {} }")).unwrap_err();
     let error = error.to_string();
     assert!(error.contains("Stump") && error.contains("Wod"), "{error}");
@@ -125,7 +130,7 @@ fn tag_mistakes_name_the_object() {
     let bytes = square(|scene| scene["nodes"][0]["extras"] = json!({"bake_tag": 7}));
     assert!(failure(&bytes).contains("Stump"));
 
-    let model = Model::from_gltf(&square(|_| ()), None).unwrap();
+    let model = import(&square(|_| ())).unwrap();
     let error = ModelPlan::new(&model.scene, &config("tags: { Leaf: { use: both } }"));
     let error = error.unwrap_err().to_string();
     assert!(
@@ -221,7 +226,7 @@ fn a_masked_card_bakes_with_no_special_handling() {
         }]
     }));
 
-    let model = Model::from_gltf(&bytes, None).unwrap();
+    let model = import(&bytes).unwrap();
     assert_eq!(model.warnings, Vec::<String>::new());
     let material = &model.scene.materials[0];
     assert_eq!((material.cutoff, material.smooth), (Some(0.4), false));
@@ -297,7 +302,7 @@ fn textured(edit: impl FnOnce(&mut Glb, &mut Value)) -> Vec<u8> {
 #[test]
 fn unused_materials_are_left_out() {
     // Only the unused material requests different coordinates for its two maps.
-    let model = Model::from_gltf(&textured(|_, _| ()), None).unwrap();
+    let model = import(&textured(|_, _| ())).unwrap();
     let names: Vec<_> = model.scene.materials.iter().map(|m| &m.name).collect();
     assert_eq!(names, [&Some("Used".to_owned())]);
     assert_eq!(model.scene.surfaces[0].material, 0);
@@ -312,7 +317,7 @@ fn opaque_materials_ignore_opacity() {
         ("MASK", glam::Vec4::new(0., 0., 1., 0.5)),
     ] {
         let bytes = textured(|_, s| s["materials"][1]["alphaMode"] = json!(mode));
-        let model = Model::from_gltf(&bytes, None).unwrap();
+        let model = import(&bytes).unwrap();
         let small = model.bake_material(0, 1).unwrap();
         assert_eq!(small.texels[0].rgba, expected, "{mode}");
     }
@@ -321,7 +326,7 @@ fn opaque_materials_ignore_opacity() {
 #[test]
 fn stored_tangents_need_stored_normals() {
     let tangent = |bytes: &[u8]| {
-        let model = Model::from_gltf(bytes, None).unwrap();
+        let model = import(bytes).unwrap();
         model.meshes[0].vertices[0].tangent.truncate()
     };
     assert_eq!(tangent(&textured(|_, _| ())), Vec3::Y);
@@ -383,7 +388,7 @@ fn a_crown_of_copies_splits_by_position() {
         scene["meshes"] = json!([{"primitives": parts}, {"primitives": [leaf]}]);
         scene["materials"][1]["pbrMetallicRoughness"] = json!({"baseColorFactor": [0, 1, 0, 1]});
     });
-    let model = Model::from_gltf(&bytes, None).unwrap();
+    let model = import(&bytes).unwrap();
     assert_eq!((model.meshes.len(), model.scene.placements.len()), (2, 301));
     let settings = config(
         "voxlets: { edges: [0.5] }
@@ -418,7 +423,7 @@ fn vertex_colours_cannot_cut_holes() {
     };
     let (solid, clear) = (5, 6);
     for bytes in [paint("MASK", solid), paint("OPAQUE", clear)] {
-        let model = Model::from_gltf(&bytes, None).unwrap();
+        let model = import(&bytes).unwrap();
         assert!(model.warnings[0].contains("vertex colours"));
     }
     let error = failure(&paint("MASK", clear));
@@ -431,7 +436,7 @@ fn embedded_pictures_need_no_folder() {
     let picture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4\
                    nGM4kWLEAAAEtQFfoI2A0AAAAABJRU5ErkJggg==";
     let bytes = textured(|_, s| s["images"][0] = json!({"uri": picture}));
-    let model = Model::from_gltf(&bytes, None).unwrap();
+    let model = import(&bytes).unwrap();
     assert_eq!(model.images[0].rgba, [200, 100, 50, 255]);
 
     let bytes = textured(|_, s| s["images"][0] = json!({"uri": "elsewhere.png"}));
@@ -465,14 +470,139 @@ fn maps_that_disagree_are_rejected() {
 #[test]
 fn ignored_features_are_listed() {
     let bytes = square(|scene| {
-        scene["materials"][0]["emissiveFactor"] = json!([1, 0, 0]);
-        scene["materials"][1]["pbrMetallicRoughness"] = json!({"metallicFactor": 0});
-        scene["extensionsUsed"] = json!(["KHR_materials_clearcoat"]);
+        let red = json!({"specularColorFactor": [1, 0, 0]});
+        scene["materials"][0]["extensions"] = json!({"KHR_materials_specular": red});
+        scene["materials"][1]["emissiveFactor"] = json!([1, 0, 0]);
+        scene["extensionsUsed"] = json!(["KHR_materials_clearcoat", "KHR_materials_specular"]);
     });
-    let warnings = Model::from_gltf(&bytes, None).unwrap().warnings.join("\n");
-    assert!(warnings.contains("Bark") && warnings.contains("glow"));
+    let warnings = import(&bytes).unwrap().warnings.join("\n");
+    assert!(warnings.contains("Bark") && warnings.contains("reflection colour"));
     assert!(warnings.contains("KHR_materials_clearcoat"));
     assert!(!warnings.contains("Leaf"), "{warnings}");
+    assert!(!warnings.contains("specular extension"), "{warnings}");
+}
+
+#[test]
+fn surface_values_are_read() {
+    let bytes = square(|scene| {
+        scene["materials"][0]["pbrMetallicRoughness"] =
+            json!({"metallicFactor": 0.25, "roughnessFactor": 0.4});
+        scene["materials"][0]["emissiveFactor"] = json!([1, 0.5, 0]);
+        scene["materials"][0]["extensions"] = json!({
+            "KHR_materials_emissive_strength": {"emissiveStrength": 6},
+            "KHR_materials_ior": {"ior": 2},
+            "KHR_materials_specular": {"specularFactor": 0.36}
+        });
+        scene["meshes"][0]["primitives"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"attributes": {"POSITION": 0}, "indices": 1}));
+    });
+    let materials = import(&bytes).unwrap().scene.materials;
+    let bark = &materials[0];
+    assert_eq!((bark.metallic, bark.roughness), (0.25, 0.4));
+    assert_eq!(bark.emissive, Vec3::new(6., 3., 0.));
+    // An index of 2 reflects 1/9 of the light head-on, times 0.36 is 4%.
+    assert!((bark.reflectance - 0.5).abs() < 1e-6);
+    // The standard's defaults apply to materials without values and to a missing material.
+    for material in &materials[1..] {
+        assert_eq!((material.metallic, material.roughness), (1., 1.));
+        assert!((material.reflectance - 0.5).abs() < 1e-6);
+        assert_eq!(material.emissive, Vec3::ZERO);
+    }
+    assert_eq!(materials.len(), 3);
+}
+
+#[test]
+fn surface_maps_are_read_and_shared() {
+    // One picture holds occlusion in red, roughness in green and metal in blue.
+    let maps = |strength: f32, turned: bool, glow: f32| {
+        textured(|glb, s| {
+            let packed = glb.png(1, &[[55, 100, 200, 9]]);
+            s["images"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"bufferView": packed, "mimeType": "image/png"}));
+            s["textures"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"source": 2}));
+            let material = &mut s["materials"][1];
+            material["pbrMetallicRoughness"]["metallicRoughnessTexture"] = json!({"index": 2});
+            let transform = json!({"KHR_texture_transform": {"scale": [2, 2]}});
+            material["occlusionTexture"] = json!({
+                "index": 2,
+                "strength": strength,
+                "extensions": if turned { transform } else { json!({}) }
+            });
+            material["emissiveTexture"] = json!({"index": 0});
+            material["emissiveFactor"] = json!([glow, glow, glow]);
+        })
+    };
+
+    let model = import(&maps(1., false, 1.)).unwrap();
+    assert_eq!(model.warnings, Vec::<String>::new());
+    let m = &model.scene.materials[0];
+    let packed = m.metallic_roughness_texture.unwrap();
+    assert_eq!(m.occlusion_texture, Some(packed));
+    assert_eq!(m.emissive_texture, m.color_texture);
+    let image = &model.images[packed];
+    assert_eq!(
+        (image.srgb, &image.rgba[..]),
+        (false, &[55, 100, 200, 9][..])
+    );
+    assert!(model.images[m.emissive_texture.unwrap()].srgb);
+
+    // Half the strength needs its own picture, and black glow needs none.
+    let model = import(&maps(0.5, false, 0.)).unwrap();
+    let m = &model.scene.materials[0];
+    assert_ne!(m.occlusion_texture, m.metallic_roughness_texture);
+    assert_eq!(model.images[m.occlusion_texture.unwrap()].rgba[0], 155);
+    assert_eq!(m.emissive_texture, None);
+
+    // Only the occlusion map may be placed differently, and is then left out.
+    let model = import(&maps(1., true, 1.)).unwrap();
+    assert_eq!(model.scene.materials[0].occlusion_texture, None);
+    assert!(model.warnings[0].contains("occlusion"));
+}
+
+#[test]
+fn a_roughness_map_alone_keeps_the_texture_positions() {
+    let bytes = textured(|_, s| {
+        s["materials"][1] = json!({
+            "name": "Used",
+            "pbrMetallicRoughness": {"metallicRoughnessTexture": {"index": 1}}
+        });
+    });
+    let model = import(&bytes).unwrap();
+    assert!(model.scene.materials[0].has_uvs());
+    assert_eq!(model.meshes[0].vertices[2].uv, Vec2::from(UVS[2]));
+}
+
+#[test]
+fn plain_materials_can_keep_their_texture_positions() {
+    let plain = |s: &mut Value| s["materials"][1] = json!({"name": "Used"});
+    let bytes = textured(|_, s| plain(s));
+    let vertex = |config: &str| {
+        let model = Model::from_gltf(&bytes, None, &self::config(config)).unwrap();
+        let material = &model.scene.materials[0];
+        assert_eq!(material.has_uvs(), material.has_tangents());
+        let vertex = model.meshes[0].vertices[2];
+        (vertex.uv, vertex.tangent.truncate())
+    };
+    let none = (Vec2::ZERO, Vec3::ZERO);
+    assert_eq!(vertex("keep_uvs: [Unused]"), none);
+    assert_eq!(vertex("keep_uvs: [Used]"), (Vec2::from(UVS[2]), Vec3::Y));
+
+    // They must be there to be kept.
+    let bytes = textured(|_, s| {
+        plain(s);
+        let attributes = &mut s["meshes"][0]["primitives"][0]["attributes"];
+        attributes.as_object_mut().unwrap().remove("TEXCOORD_0");
+    });
+    let error = Model::from_gltf(&bytes, None, &config("keep_uvs: [Used]")).err();
+    let error = format!("{:#}", error.unwrap());
+    assert!(error.contains("needs texture positions 0"), "{error}");
 }
 
 /// Loads a local tree or prints a skip message and returns `None` if the file is missing.
@@ -484,7 +614,7 @@ fn tree(name: &str) -> Option<Model> {
         eprintln!("skipping {}, which isn't here", path.display());
         return None;
     }
-    Some(Model::load(&path).unwrap())
+    Some(Model::load(&path, &ModelConfig::default()).unwrap())
 }
 
 #[test]

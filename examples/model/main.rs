@@ -206,8 +206,8 @@ fn make(
         let tree = grow::tree(device, queue)?;
         (baker.importer().start(tree)?, grow::config())
     } else {
-        let model = Model::from_gltf(&sample::file(), None)?;
         let config = ModelConfig::from_yaml(sample::CONFIG)?;
+        let model = Model::from_gltf(&sample::file(), None, &config)?;
         (baker.importer().upload(&model)?, config)
     };
     let source = import.finish()?;

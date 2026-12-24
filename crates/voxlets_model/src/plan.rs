@@ -1,8 +1,11 @@
 //! Matches tags to settings and divides a model into parts.
-use crate::{Model, ModelConfig, Policy, Scene, import::label};
+use crate::{Material, Model, ModelConfig, Policy, Scene, VOXEL_ROUGHNESS, import::label};
 use anyhow::{Result, ensure};
 use glam::{Vec3, Vec3A};
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 use voxlets_bake::Source;
 
 /// Where a placement's tag came from, in order of priority.
@@ -138,6 +141,53 @@ impl ModelPlan {
         }
         text
     }
+
+    /// Lists materials that will look different as voxels, because voxels are always matte,
+    /// have no metal and don't glow. Pass the scene used to make this plan. Mismatched
+    /// indices can panic.
+    pub fn warnings(&self, scene: &Scene) -> Vec<String> {
+        let mut found = BTreeSet::new();
+        for part in self.parts.iter().filter(|p| p.policy.uses.voxlets()) {
+            for id in part.contents(scene).materials {
+                let material = &scene.materials[id];
+                let lost = lost_as_voxels(material);
+                if !lost.is_empty() {
+                    let name = label("material", id, material.name.as_deref());
+                    let lost = lost.join(", ");
+                    found.insert(format!(
+                        "{} uses voxels, which can't show this about {name}: {lost}. \
+                         \"use: meshlets\" keeps it at every distance",
+                        part.label(),
+                    ));
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+}
+
+/// Describes what stands out about a material that voxels don't store.
+fn lost_as_voxels(material: &Material) -> Vec<&'static str> {
+    // Smaller differences are hard to see at the distance where voxels take over.
+    const NOTICEABLE: f32 = 0.2;
+    let mapped = material.metallic_roughness_texture.is_some();
+    let mut lost = vec![];
+    if material.metallic > NOTICEABLE {
+        lost.push(if mapped {
+            "it may be metallic"
+        } else {
+            "it is metallic"
+        });
+    }
+    if material.emissive != Vec3::ZERO {
+        lost.push("it glows");
+    }
+    if mapped {
+        lost.push("it has a roughness map");
+    } else if material.roughness < VOXEL_ROUGHNESS - NOTICEABLE {
+        lost.push("it is shiny");
+    }
+    lost
 }
 
 impl Part {
@@ -279,6 +329,28 @@ pub fn divide(points: &[Vec3], limit: usize) -> Vec<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warnings_name_what_voxels_lose() {
+        let matte = Material {
+            roughness: 1.,
+            ..Default::default()
+        };
+        let lost = |change: fn(&mut Material)| {
+            let mut material = matte.clone();
+            change(&mut material);
+            lost_as_voxels(&material).join(", ")
+        };
+        assert_eq!(lost(|_| ()), "");
+        assert_eq!(lost(|m| m.roughness = 0.4), "it is shiny");
+        assert_eq!(lost(|m| m.metallic = 1.), "it is metallic");
+        assert_eq!(lost(|m| m.emissive.z = 3.), "it glows");
+        let map = lost(|m| {
+            m.metallic = 1.;
+            m.metallic_roughness_texture = Some(0);
+        });
+        assert_eq!(map, "it may be metallic, it has a roughness map");
+    }
 
     #[test]
     fn division_keeps_neighbours_together() {

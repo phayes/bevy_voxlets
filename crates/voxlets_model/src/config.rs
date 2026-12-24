@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -149,6 +149,11 @@ pub struct ModelConfig {
     pub defaults: TagPolicy,
     /// Settings for each tag name. Names match exactly, including capitals.
     pub tags: BTreeMap<String, TagPolicy>,
+    /// Names of materials that the app will replace with ones that need texture coordinates
+    /// or tangents, such as a bark shader with its own textures. A mesh normally keeps them
+    /// only if its material in the model needs them, because they take up memory. Names that
+    /// match nothing are ignored.
+    pub keep_uvs: BTreeSet<String>,
 }
 
 impl ModelConfig {

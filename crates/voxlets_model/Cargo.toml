@@ -23,7 +23,8 @@ glam = { workspace = true, features = ["serde"] }
 wgpu = { workspace = true, optional = true }
 bevy_mikktspace = "1"
 gltf = { version = "1.4", default-features = false, features = [
-    "import", "names", "utils", "extras", "KHR_texture_transform"
+    "import", "names", "utils", "extras", "KHR_texture_transform",
+    "KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_specular"
 ] }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 serde = { version = "1", features = ["derive"] }

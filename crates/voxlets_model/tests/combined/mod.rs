@@ -277,7 +277,7 @@ fn both_workflows_give_the_same_model() {
     let (file, _) = save(&device, &queue, &grown);
     let importer = baker.importer();
     let grown = importer.start(grown).unwrap().finish().unwrap();
-    let loaded = Model::from_gltf(&file, None).unwrap();
+    let loaded = Model::from_gltf(&file, None, &config).unwrap();
     let loaded = importer.upload(&loaded).unwrap().finish().unwrap();
 
     let models = [&grown, &loaded].map(|source| bake(&baker, source, &config));
@@ -315,8 +315,40 @@ fn both_workflows_give_the_same_model() {
     let again = baker.read(&restored, [7; 16]).unwrap();
     assert_eq!(again.voxels(), a.voxels());
     assert_eq!(again.images(), a.images());
-    let image = a.images()[0].as_ref().unwrap();
-    assert_eq!(image.rgba, LEAF.as_flattened());
+    let pixels = [0, 1].map(|i| &a.images()[i].as_ref().unwrap().rgba[..]);
+    assert_eq!(pixels, [LEAF.as_flattened(), FINISH.as_flattened()]);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn plain_meshlets_keep_texture_positions_on_request() {
+    let (device, queue) = open();
+    let baker = ModelBaker::new(&device, &queue).unwrap();
+    let make = |keep_uvs| {
+        let mut vertices = square();
+        vertices
+            .iter_mut()
+            .for_each(|v| v.tangent = Vec4::new(0., 1., 0., -1.));
+        let mut model = plain(vertices, vec![[0, 1, 2], [0, 2, 3]]);
+        model.scene.materials[0].name = Some("Bark".into());
+        model.scene.materials[0].keep_uvs = keep_uvs;
+        baker.importer().upload(&model).unwrap().finish().unwrap()
+    };
+    let config = ModelConfig::from_yaml("keep_uvs: [Bark]").unwrap();
+    let kept = |source: &GpuSource, config| {
+        let model = bake(&baker, source, config);
+        let vertices: Vec<Vertex> = read(&device, &queue, &model.lods[0].vertices);
+        let mut kept = vertices.iter().map(|v| (v.uv.to_array(), v.tangent.w));
+        kept.any(|k| k == ([1., 1.], -1.))
+    };
+    assert!(kept(&make(true), &config));
+    assert!(!kept(&make(false), &ModelConfig::default()));
+
+    // Baking reports the mismatch, because the vertices are already gone.
+    let source = make(false);
+    let plan = ModelPlan::new(&source.scene, &config).unwrap();
+    let error = baker.bake(&source, &plan, &config).err().unwrap();
+    assert!(error.to_string().contains("Bark"), "{error}");
 }
 
 /// File section kind, index and contents.
@@ -364,11 +396,12 @@ fn damaged_files_are_errors() {
         rgba: vec![255; 16],
         srgb: true,
     });
-    let config = "voxlets: { edges: [0.5] }\ndefaults: { use: both }";
+    let config = "voxlets: { edges: [0.5, 1.0] }\ndefaults: { use: both }";
     let config = ModelConfig::from_yaml(config).unwrap();
     let source = baker.importer().upload(&model).unwrap().finish().unwrap();
     let model = bake(&baker, &source, &config);
-    let bytes = baker.read(&model, [1; 16]).unwrap().to_bytes().unwrap();
+    let file = baker.read(&model, [1; 16]).unwrap();
+    let bytes = file.to_bytes().unwrap();
     eprintln!("{} bytes", bytes.len());
 
     // Check single-byte changes, truncation at every offset and a trailing byte.
@@ -422,6 +455,20 @@ fn damaged_files_are_errors() {
     fails(find(7), &|b| b[0] ^= 1, "wrong size");
     let word = |bytes: &mut Vec<u8>| bytes.extend([0; 4]);
     fails(find(8), &word, "wrong length");
+
+    // Each voxel level has a section of its own at the end, coarsest first.
+    let levels = file.voxels()[0].as_ref().unwrap().levels();
+    assert_eq!(levels.len(), 2);
+    for (section, level) in good[last - 1..].iter().zip(levels.iter().rev()) {
+        assert_eq!(section.0[0], 9);
+        assert_eq!(section.1, bytemuck::cast_slice::<u32, u8>(level.words()));
+    }
+    let profile = |bytes: &mut Vec<u8>| {
+        let text = String::from_utf8(std::mem::take(bytes)).unwrap();
+        let start = text.find("\"nonempty\":[").unwrap() + 12;
+        *bytes = [&text[..start], "1", &text[start..]].concat().into_bytes();
+    };
+    fails(find(1), &profile, "don't match their description");
 
     // Meshlets that use a vertex the file no longer has.
     let mut bad = good.clone();

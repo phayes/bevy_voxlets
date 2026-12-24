@@ -170,11 +170,11 @@ fn bake(
         return Ok(());
     }
 
-    let model = Model::load(&job.model)?;
-    for warning in &model.warnings {
+    let model = Model::load(&job.model, &config)?;
+    let plan = ModelPlan::new(&model.scene, &config)?;
+    for warning in model.warnings.iter().chain(&plan.warnings(&model.scene)) {
         eprintln!("  warning: {warning}");
     }
-    let plan = ModelPlan::new(&model.scene, &config)?;
     if args.dry_run {
         print!("{}", plan.describe(&model.scene));
         let state = if current { ", which is up to date" } else { "" };
