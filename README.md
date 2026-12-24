@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/logo/logo.png" width="560" alt="Three smiling tree creatures with triangle-mesh trunks and voxel crowns">
+  <img src="assets/logo/logo.png" width="373" alt="Three smiling tree creatures with triangle-mesh trunks and voxel crowns">
 </p>
 <p align="center">
-  <img src="assets/logo/wordmarks/leafy.png" width="440" alt="LODlets">
+  <img src="assets/logo/wordmarks/leafy.png" width="293" alt="LODlets">
 </p>
 
 `bevy_voxlets` is a volumetric level of detail (LOD) plugin for **Bevy**.
