@@ -1,6 +1,6 @@
 //! Draws combined models from `.voxmodel` files, or straight from GPU buffers.
 use crate::{
-    ShadowCache, VoxletHandoffMode, VoxletSettings, common,
+    ShadowCache, VoxletHandoffMode, VoxletSettings,
     prepare::sample_mode,
     render::{Composite, TARGETS},
 };
@@ -34,6 +34,7 @@ use bevy::{
     },
     tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future},
 };
+use lodlets_core::{gpu, ids, rules, view};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
@@ -44,10 +45,8 @@ use wgpu as w;
 mod atlas;
 mod draw;
 mod far;
-mod gpu;
 mod handoff;
 mod hidden;
-mod ids;
 mod materials;
 mod meshes;
 mod model;
@@ -55,7 +54,6 @@ mod plan;
 mod quality;
 mod report;
 mod shadow;
-mod view;
 mod voxels;
 
 use draw::{ENTRIES, Frame, Lists, Pose};
@@ -530,7 +528,7 @@ fn extract(
             error_scale: item.error_scale,
             voxel_scale: item.voxel_scale,
             mode: item.mode,
-            seed: item.seed.unwrap_or_else(|| common::seed(entity.to_bits())),
+            seed: item.seed.unwrap_or_else(|| rules::seed(entity.to_bits())),
             group: member.map(|m| m.0),
             set,
             worn,

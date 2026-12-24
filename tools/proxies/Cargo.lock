@@ -562,6 +562,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lodlets_core"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "wesl",
+ "wesl-core",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1226,6 +1236,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "half",
+ "lodlets_core",
  "nibe_gpu",
  "pecania",
  "voxlets_core",

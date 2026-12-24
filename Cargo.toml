@@ -6,6 +6,7 @@ resolver = "3"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+lodlets_core = { path = "crates/lodlets_core", default-features = false }
 voxlets_core = { path = "crates/voxlets_core" }
 voxlets_bake = { path = "crates/voxlets_bake", default-features = false }
 voxlets_shaders = { path = "crates/voxlets_shaders" }
@@ -40,12 +41,13 @@ gpu-bake = ["bake", "voxlets_bake/gpu"]
 # Draw combined models from .voxmodel files.
 models = [
     "bevy/multi_threaded", "dep:anyhow", "dep:pecania", "dep:pollster", "dep:voxlets_bake",
-    "dep:voxlets_far", "dep:voxlets_model", "far-mesh", "voxlets_bake/gpu",
+    "dep:voxlets_far", "dep:voxlets_model", "far-mesh", "lodlets_core/gpu", "voxlets_bake/gpu",
     "voxlets_shaders/meshlets"
 ]
 
 [dependencies]
-voxlets_far = { path = "crates/voxlets_far", optional = true }
+lodlets_core.workspace = true
+voxlets_far ={ path = "crates/voxlets_far", optional = true }
 voxlets_model = { path = "crates/voxlets_model", optional = true }
 pecania = { workspace = true, features = ["workgroup-gpu"], optional = true }
 voxlets_bake = { workspace = true, optional = true }

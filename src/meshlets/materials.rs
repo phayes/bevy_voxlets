@@ -317,7 +317,7 @@ pub(super) fn install(app: &mut App) {
     let fade = format!(
         "{}\n{}",
         include_str!("materials/fade.wesl"),
-        voxlets_shaders::FADE
+        lodlets_core::FADE
     );
     let fading = include_str!("materials/fading.wesl");
     let shaders = [

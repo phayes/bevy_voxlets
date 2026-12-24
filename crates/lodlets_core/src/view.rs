@@ -3,7 +3,7 @@ use glam::{DMat3, DMat4, DVec3, Mat3A, Mat4, Vec2, Vec3, Vec3A, Vec4};
 
 /// A camera or shadow map.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct View {
+pub struct View {
     pub view_from_world: DMat4,
     pub clip_from_view: Mat4,
     /// Previous world-to-view and view-to-clip matrices, if available. The renderer
@@ -18,7 +18,7 @@ pub(super) struct View {
 
 /// Returns an upper limit on how much a matrix stretches a vector. It is exact when the
 /// columns are at right angles. Pecania's shaders use the same formula.
-pub(super) fn stretch(m: Mat3A) -> f32 {
+pub fn stretch(m: Mat3A) -> f32 {
     let squares = m.transpose() * m;
     let sum = |v: Vec3A| v.abs().element_sum();
     let most = sum(squares.x_axis)
@@ -28,14 +28,14 @@ pub(super) fn stretch(m: Mat3A) -> f32 {
 }
 
 /// Bounds the ratio of the largest to smallest stretch of an invertible transform.
-pub(super) fn uneven(m: Mat3A) -> f32 {
+pub fn uneven(m: Mat3A) -> f32 {
     // Transposing the inverse preserves its maximum stretch and gives an exact bound
     // when the original matrix has perpendicular columns.
     stretch(m) * stretch(m.inverse().transpose())
 }
 
 /// Bounds on changes in length from object to view coordinates.
-pub(super) struct Stretch {
+pub struct Stretch {
     /// Lower and upper bounds on the scale of a vector in any direction.
     pub least: f32,
     pub most: f32,
@@ -79,7 +79,7 @@ impl Stretch {
 }
 
 /// What a view can see, in its own space.
-pub(super) struct Lens {
+pub struct Lens {
     /// Inward unit normals and offsets for the planes bounding the view.
     planes: Vec<(Vec3, f32)>,
     pub perspective: bool,

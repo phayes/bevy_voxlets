@@ -1,7 +1,7 @@
 // Draw voxels in camera and shadow views, into Bevy's G-buffer.
 import package::bevy::{DepthOutput, SurfaceOutput, gbuffer};
-import package::scene::{Instance, PAINTED_VOXELS};
-import package::surface::{painted, VOXEL_PAINT};
+import lodlets_core::scene::{Instance, PAINTED_VOXELS};
+import lodlets_core::surface::{painted, VOXEL_PAINT};
 import package::tiles::{bins, TILE, bucket, candidate, tile_grid};
 import package::voxel_view::{full_bounds, local_ray, motion, trace, view, world};
 import package::voxels::{EMPTY, Events, Hit, PACKED, Ray, items, owns, sample_key, sample_normal, walk, word};

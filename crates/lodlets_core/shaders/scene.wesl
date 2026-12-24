@@ -1,18 +1,18 @@
 // One box of voxels in one view.
-struct Instance {
+public struct Instance {
     model:mat4x4f, inv:mat4x4f, old:mat3x4f, shift:u32, nearest:f32,
     rect:vec4f, lower:vec3f, edge:f32, dims:vec3u, flags:u32,
     seed:u32, phase:u32, material:vec2u,
 }
 // Show a combined model's voxels in `VOXEL_PAINT`. Standalone voxels use this bit
 // for blending between voxel sizes.
-const PAINTED_VOXELS:u32=2u;
+public const PAINTED_VOXELS:u32=2u;
 // Give each part a distinct pattern during the switch to voxels.
-fn part_seed(seed:u32,part:u32)->u32 { return seed^(part*0x9e3779b9u); }
+public fn part_seed(seed:u32,part:u32)->u32 { return seed^(part*0x9e3779b9u); }
 // Use a different multiplier so equal part and placement indices don't cancel out.
-fn placement_seed(seed:u32,placement:u32)->u32 { return seed^(placement*0x85ebca6bu); }
-// Match the far mesh's pixel pattern in `owns`. Must agree with `far_seed` in `common.rs`.
-fn far_seed(seed:u32,tag:u32)->u32 {
+public fn placement_seed(seed:u32,placement:u32)->u32 { return seed^(placement*0x85ebca6bu); }
+// Match the far mesh's pixel pattern in `owns`. Must agree with `far_seed` in `rules.rs`.
+public fn far_seed(seed:u32,tag:u32)->u32 {
     let high=(seed*0x9e3779b9u)>>16u;
     return (high<<16u)|(high^((tag>>1u)&32767u));
 }

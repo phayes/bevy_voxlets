@@ -1505,6 +1505,7 @@ dependencies = [
  "gltf",
  "half",
  "image",
+ "lodlets_core",
  "pecania",
  "png",
  "pollster",
@@ -3028,6 +3029,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
+]
+
+[[package]]
+name = "lodlets_core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "pollster",
+ "wesl",
+ "wesl-core",
+ "wgpu",
 ]
 
 [[package]]
@@ -4732,6 +4746,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "half",
+ "lodlets_core",
  "nibe_gpu",
  "pollster",
  "rayon",
@@ -4778,6 +4793,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "half",
+ "lodlets_core",
  "naga",
  "nibe_gpu",
  "pecania",
@@ -4842,6 +4858,7 @@ dependencies = [
 name = "voxlets_shaders"
 version = "0.1.0"
 dependencies = [
+ "lodlets_core",
  "naga",
  "nibe_gpu",
  "pecania",

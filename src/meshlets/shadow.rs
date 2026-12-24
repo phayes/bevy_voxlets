@@ -6,8 +6,8 @@ use super::{
     view::{Lens, View},
     voxels::Eye,
 };
-use crate::common::UNDECIDED;
 use glam::{Mat4, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
+use lodlets_core::rules::UNDECIDED;
 use std::collections::HashMap;
 use wgpu as w;
 

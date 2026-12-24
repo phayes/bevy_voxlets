@@ -1,7 +1,7 @@
 // Trace voxels along the rays of a camera or shadow map.
-import package::scene::Instance;
-import package::surface::screen;
-import package::view::{Previous, View};
+import lodlets_core::scene::Instance;
+import lodlets_core::surface::screen;
+import lodlets_core::view::{Previous, View};
 import package::voxels::{Events, Hit, Ray, RayBounds, packet_ray, walk};
 
 @group(0) @binding(0) var<uniform> view:View;

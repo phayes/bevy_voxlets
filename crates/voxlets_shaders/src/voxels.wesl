@@ -1,12 +1,12 @@
 // Read packed voxels, trace rays through them and choose which samples they own. Nothing here
 // depends on a camera or an output format.
-import package::fade::volume_pixel;
+import lodlets_core::fade::volume_pixel;
 import nibe_gpu::bits::rank::{mask_rank_u32, mask_rank_u64};
 import nibe_gpu::math::integer::wide::U64;
 import nibe_gpu::rand::sample::cosine_hemisphere_direction;
 import nibe_gpu::transforms::frame::orthonormal_basis;
 
-import package::scene::Instance;
+import lodlets_core::scene::Instance;
 
 @id(2) override PACKED:bool=false;
 @id(3) override GROUPED:bool=false;

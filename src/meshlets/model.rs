@@ -6,8 +6,8 @@ use super::{
     meshes::{MeshBuffers, MeshSource, Meshes, PartSource, Surface},
     voxels::{self, ModelVoxels, Reserved, VoxelSource},
 };
-use crate::common::VoxletHandoffMode;
 use anyhow::{Context, Result};
+use lodlets_core::rules::VoxletHandoffMode;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},

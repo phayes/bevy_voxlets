@@ -15,6 +15,7 @@ half.workspace = true
 wgpu.workspace = true
 
 [build-dependencies]
+lodlets_core.workspace = true
 pecania.workspace = true
 nibe_gpu.workspace = true
 workgroup = "0.1"

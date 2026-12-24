@@ -106,5 +106,5 @@ come from an Apple M1 Max unless they name another GPU.
   `resolution` in `examples/check/meshlets/joined.rs`.
 - **Checks to move:** streaming, lifecycle and materials.
 - **Examples to move:** Ridge, streaming and handoff. The grove stays as a crowd benchmark.
-- **Shared code to keep:** `sample_mode`, `Composite`, everything in `common.rs`, and the parts of
+- **Shared code to keep:** `sample_mode`, `Composite`, `far_tag`, `pixel_scale`, and the parts of
   `voxels.wesl`, `voxel_view.wesl` and `render.wesl` that trace and shade model voxels.

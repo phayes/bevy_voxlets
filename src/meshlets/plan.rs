@@ -1,8 +1,8 @@
 //! Group mesh placements for each view and size the GPU lists used to select meshlets.
 use super::view::{Lens, Stretch, View, stretch, uneven};
-use crate::common::ALL;
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat4, DVec3, Mat3A, Mat4, Vec2, Vec3, Vec4};
+use lodlets_core::rules::ALL;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use voxlets_model::MeshletLimits;
 

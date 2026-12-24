@@ -7,10 +7,10 @@ use super::{
     ids::{Key, ViewId},
     view::{Lens, View},
 };
-use crate::common::pixel_scale;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, UVec3, Vec2, Vec3, Vec4};
+use lodlets_core::rules::pixel_scale;
 use std::{
     collections::{BinaryHeap, HashMap},
     ops::Range,
@@ -334,8 +334,8 @@ pub(super) struct Object<'a> {
     pub key: Key,
 }
 
-/// The voxels' share of every part for a camera, from 0 to [`ALL`](crate::common::ALL). Use
-/// [`UNDECIDED`](crate::common::UNDECIDED) for shares that a shader calculates.
+/// The voxels' share of every part for a camera, from 0 to [`ALL`](lodlets_core::rules::ALL). Use
+/// [`UNDECIDED`](lodlets_core::rules::UNDECIDED) for shares that a shader calculates.
 #[derive(Default)]
 pub(super) struct Shares {
     values: Vec<u32>,

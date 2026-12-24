@@ -111,9 +111,6 @@ pub const BIN: &str = include_str!(concat!(env!("OUT_DIR"), "/bin.wgsl"));
 pub const COMPOSITE: &str = include_str!(concat!(env!("OUT_DIR"), "/composite.wgsl"));
 pub const RENDER: &str = include_str!(concat!(env!("OUT_DIR"), "/render.wgsl"));
 
-/// Shared integer coverage test for the matching Bevy material.
-pub const FADE: &str = include_str!("fade.wesl");
-
 pub const COUNTED: &str = include_str!(concat!(env!("OUT_DIR"), "/counted.wgsl"));
 
 #[cfg(feature = "cut-study")]

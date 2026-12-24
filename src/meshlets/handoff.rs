@@ -1,7 +1,7 @@
 //! Splits each part's samples between meshlets and voxels, so every sample has one owner.
 use super::voxels::{self, Coarsest, Eye, ModelVoxels, Shares};
-use crate::common::{ALL, UNDECIDED, VoxletHandoffMode, pixel_scale};
 use glam::{Mat4, Vec2};
+use lodlets_core::rules::{ALL, UNDECIDED, VoxletHandoffMode, pixel_scale};
 use voxlets_model::{Part, Use};
 use wgpu as w;
 

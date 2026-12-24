@@ -2,11 +2,11 @@
 // The mesh and individual voxels share the tile mask and opaque depth buffer.
 import package::proxy_common::{Grid,axis,index_of,tangents,lattice,chart_coord,fitted_alpha};
 import package::bevy::oct;
-import package::surface::screen;
+import lodlets_core::surface::screen;
 import package::voxel_view::{view,previous,world};
 import package::voxels::{key,draw};
 import package::proxy_sampling::visible_normal;
-import package::fade::volume_pixel;
+import lodlets_core::fade::volume_pixel;
 
 // In order, the voxel tag, sampling phase and two G-buffer words shared by all surfaces.
 @group(0) @binding(2) var<uniform> mask:vec4u;

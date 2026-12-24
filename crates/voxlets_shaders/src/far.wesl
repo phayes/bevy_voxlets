@@ -5,7 +5,7 @@ import package::bevy::{Output, gbuffer};
 import package::drawing::PAINTED;
 import package::fetch::{batch, source, visible};
 import package::mesh_view::{objects, previous, relinquished, view};
-import package::surface::{FAR_PAINT, painted, screen};
+import lodlets_core::surface::{FAR_PAINT, painted, screen};
 
 // Ratio of represented surface area to the meshlet's own area.
 @group(1) @binding(0) var<storage, read> areas: array<f32>;

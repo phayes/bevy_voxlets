@@ -11,6 +11,7 @@ cut-study = []
 meshlets = ["dep:pecania"]
 
 [build-dependencies]
+lodlets_core.workspace = true
 pecania = { workspace = true, optional = true }
 nibe_gpu.workspace = true
 workgroup = "0.1"

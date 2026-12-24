@@ -36,7 +36,7 @@ impl MaterialExtension for VoxletFade {
 }
 
 pub(crate) fn install(app: &mut App) {
-    let source = format!("{}\n{}", include_str!("near.wesl"), voxlets_shaders::FADE);
+    let source = format!("{}\n{}", include_str!("near.wesl"), lodlets_core::FADE);
     app.world_mut()
         .resource_mut::<Assets<Shader>>()
         .insert(

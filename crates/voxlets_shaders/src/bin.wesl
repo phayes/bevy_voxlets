@@ -1,6 +1,6 @@
-import package::scene::Instance;
+import lodlets_core::scene::Instance;
 import package::tiles::{CAP, bucket, insert_rect, order_inline, write_bins};
-import package::view::View;
+import lodlets_core::view::View;
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(2) var<storage,read> items:array<Instance>;
 

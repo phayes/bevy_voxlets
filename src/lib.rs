@@ -49,9 +49,8 @@
 //! A `VoxletFarGroup` can draw the voxels of many distant models as one mesh.
 #[cfg(feature = "bake")]
 pub mod bake;
-mod common;
-pub use common::VoxletHandoffMode;
-use common::pixel_scale;
+pub use lodlets_core::rules::VoxletHandoffMode;
+use lodlets_core::rules::{self, pixel_scale};
 #[cfg(feature = "far-mesh")]
 mod far;
 #[cfg(feature = "far-mesh")]
@@ -159,7 +158,7 @@ pub struct Voxlet {
 }
 impl Voxlet {
     fn instance_seed(&self, entity: Entity) -> u32 {
-        self.seed.unwrap_or_else(|| common::seed(entity.to_bits()))
+        self.seed.unwrap_or_else(|| rules::seed(entity.to_bits()))
     }
     pub fn new(asset: Handle<VoxletAsset>) -> Self {
         Self {

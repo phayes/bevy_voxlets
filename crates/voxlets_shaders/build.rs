@@ -8,6 +8,7 @@ const SORT_THREADS: u32 = 256;
 fn main() {
     println!("cargo:rerun-if-changed=src");
     let mut resolver = StandardResolver::new("src");
+    resolver.add_package(&lodlets_core::lodlets_core::PACKAGE);
     resolver.add_package(&nibe_gpu::nibe_gpu::PACKAGE);
     resolver.add_package(&workgroup::workgroup::PACKAGE);
     let mut compiler = Compiler::new(Default::default()).with_resolver(resolver);
@@ -87,6 +88,7 @@ fn main() {
     #[cfg(feature = "meshlets")]
     {
         let mut resolver = StandardResolver::new("src");
+        resolver.add_package(&lodlets_core::lodlets_core::PACKAGE);
         for package in pecania::shader_packages() {
             resolver.add_package(package);
         }

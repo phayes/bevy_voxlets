@@ -3,7 +3,7 @@
 // encode the voxel share. Bits 1..15 salt the pattern per placement. Bit 0
 // is ignored here. MeshTag defaults to zero (all mesh). Phase is frozen in
 // shadow maps. The camera advances its phase in lockstep with Bevy.
-fn volume_pixel(pixel: vec2f, tag: u32, phase: u32) -> bool {
+public fn volume_pixel(pixel: vec2f, tag: u32, phase: u32) -> bool {
     let threshold = tag >> 16u;
     if threshold == 65535u { return true; }
     if threshold == 0u { return false; }

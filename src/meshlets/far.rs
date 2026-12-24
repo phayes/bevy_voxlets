@@ -11,10 +11,10 @@ use super::{
     view::{Lens, View, stretch},
     voxels::{Eye, NONE, Shares},
 };
-use crate::common::{self, ALL, VoxletHandoffMode};
 use anyhow::{Context, Result, anyhow, ensure};
 use bevy::prelude::{Component, Entity};
 use glam::{Mat3, Mat3A, Mat4, UVec3, Vec3, Vec4};
+use lodlets_core::rules::{self, ALL, VoxletHandoffMode};
 use pecania::workgroup::{
     MeshletLodOptions, MeshletOptions,
     gpu::{MeshletInput, MeshletLodInput, Runtime, VertexAttributes},
@@ -861,7 +861,7 @@ impl Groups {
             let Some(members) = members.filter(|_| share > 0) else {
                 continue;
             };
-            let tag = common::far_tag(seed(id), share as u16);
+            let tag = rules::far_tag(seed(id), share as u16);
             for i in members {
                 choice.tags[i] = tag;
             }
@@ -890,7 +890,7 @@ impl Groups {
                 world,
                 error,
                 left_out,
-                seed: common::far_seed(seed(id), tag),
+                seed: rules::far_seed(seed(id), tag),
             });
         }
         if !choice.meshes.is_empty() {
@@ -955,7 +955,7 @@ impl Drawn {
 
 /// Derive a stable sampling pattern from the group's number.
 fn seed(group: GroupId) -> u32 {
-    common::seed(group.0)
+    rules::seed(group.0)
 }
 
 /// Read corner and vertex counts from a GPU report of at least nine words. Reject missing

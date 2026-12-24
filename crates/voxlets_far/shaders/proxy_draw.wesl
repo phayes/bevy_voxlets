@@ -3,7 +3,7 @@
 import package::proxy_common::{Grid,axis,index_of,chart_coord,fitted_alpha,tangents,lattice,patch_uv};
 import package::proxy_sampling::{params,eye_ray,sample_seed,threshold};
 import package::proxy_sampling::visible_normal;
-import package::fade::volume_pixel;
+import lodlets_core::fade::volume_pixel;
 
 @group(0) @binding(1) var<uniform> g:Grid;
 @group(0) @binding(2) var<storage,read> points:array<vec4f>;

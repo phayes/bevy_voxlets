@@ -10,9 +10,10 @@ aggregate-study = []
 default = ["gpu"]
 cut-study = []
 serde = ["dep:serde", "voxlets_core/serde"]
-gpu = ["dep:nibe_gpu", "dep:wgpu", "dep:voxlets_shaders"]
+gpu = ["dep:lodlets_core", "dep:nibe_gpu", "dep:wgpu", "dep:voxlets_shaders"]
 
 [dependencies]
+lodlets_core = { workspace = true, features = ["gpu"], optional = true }
 voxlets_core.workspace = true
 voxlets_shaders = { workspace = true, optional = true }
 anyhow.workspace = true

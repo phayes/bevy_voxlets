@@ -1,7 +1,7 @@
 //! Splits a bake into steps that can run between frames.
 use super::*;
 use field::{GpuLevel, GpuVoxels, REPORT};
-use readback::PAUSE;
+use lodlets_core::readback::PAUSE;
 use scene::Preparation;
 use std::{
     collections::VecDeque,

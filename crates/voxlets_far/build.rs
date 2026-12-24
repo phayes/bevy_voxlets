@@ -15,6 +15,7 @@ fn main() {
         }
     }
     let mut resolver = StandardResolver::new(&out);
+    resolver.add_package(&lodlets_core::lodlets_core::PACKAGE);
     resolver.add_package(&nibe_gpu::nibe_gpu::PACKAGE);
     resolver.add_package(&workgroup::workgroup::PACKAGE);
     resolver.add_package(&pecania::pecania::PACKAGE);

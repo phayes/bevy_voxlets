@@ -1,4 +1,4 @@
-use super::w;
+//! Copies results from the GPU without holding up the frame.
 use anyhow::{Context, Result, bail};
 use bytemuck::Pod;
 use std::{
@@ -9,9 +9,10 @@ use std::{
     thread::sleep,
     time::Duration,
 };
+use wgpu as w;
 
 /// Delay between checks for GPU completion.
-pub(super) const PAUSE: Duration = Duration::from_micros(200);
+pub const PAUSE: Duration = Duration::from_micros(200);
 
 /// Blocks this thread until the GPU finishes the submission. Use a background thread
 /// so other threads can keep presenting frames between checks.

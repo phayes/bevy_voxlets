@@ -9,7 +9,7 @@ import pecania::meshlets::layout::{Meshlet, MeshletGroup, MeshletNode};
 import package::drawing::{
     Batch, Item, MATERIAL, NEW_DEPTH, Object, Pair, Placed, Row, SKIP_HIDDEN, TWO_SIDED,
 };
-import package::scene::{part_seed, placement_seed};
+import lodlets_core::scene::{part_seed, placement_seed};
 import nibe_gpu::geom::plane::Plane;
 
 // Per-batch counts. The first four words must match the indirect draw arguments.

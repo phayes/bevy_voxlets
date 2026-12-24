@@ -10,12 +10,11 @@ use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 mod field;
 mod job;
 mod rays;
-mod readback;
 mod scene;
 mod tree;
 pub use field::{GpuLevel, GpuVoxels, VoxelCopy};
 pub use job::GpuBake;
-pub use readback::{Readback, wait_for};
+pub use lodlets_core::readback::{Readback, wait_for};
 pub use scene::{GpuInput, GpuMaterial, GpuMesh, GpuScene};
 
 /// If more triangles overlap a cell, its rays search the whole scene.

@@ -1,6 +1,6 @@
 // Choose a voxel size for every part and list the voxels to draw. Run `fill` for a camera and
 // each of its shadow maps, after setting how many samples of each part the voxels draw.
-import package::scene::{Instance, far_seed, part_seed};
+import lodlets_core::scene::{Instance, far_seed, part_seed};
 
 const NONE: u32 = 0xffffffffu;
 const THREADS: u32 = 64u;

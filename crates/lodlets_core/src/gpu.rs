@@ -5,16 +5,16 @@ use std::num::NonZeroU64;
 use wgpu::{self as w, BufferUsages as U};
 
 /// Bytes to bind for a view in this frame. They must start with `View` from `view.wesl`.
-pub(super) const VIEW: u64 = 512;
+pub const VIEW: u64 = 512;
 /// Bytes to bind for the camera in the last frame, laid out as `Previous` in `view.wesl`.
-pub(super) const PREVIOUS: u64 = 192;
+pub const PREVIOUS: u64 = 192;
 
-pub(super) const READ: w::BufferBindingType = w::BufferBindingType::Storage { read_only: true };
-pub(super) const WRITE: w::BufferBindingType = w::BufferBindingType::Storage { read_only: false };
+pub const READ: w::BufferBindingType = w::BufferBindingType::Storage { read_only: true };
+pub const WRITE: w::BufferBindingType = w::BufferBindingType::Storage { read_only: false };
 
 /// Formats of what a camera draws to. Shadow maps use the same depth format.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Formats {
+pub struct Formats {
     /// Normals, motion vectors, surface properties and lighting pass.
     pub colors: [w::TextureFormat; 4],
     pub depth: w::TextureFormat,
@@ -30,7 +30,7 @@ impl Formats {
 }
 
 /// Describes a buffer binding. Pass the bound size as `offset` for one with a dynamic offset.
-pub(super) fn buffer_entry(
+pub fn buffer_entry(
     binding: u32,
     visibility: w::ShaderStages,
     ty: w::BufferBindingType,
@@ -49,7 +49,7 @@ pub(super) fn buffer_entry(
 }
 
 /// Binds a whole buffer to a number.
-pub(super) fn whole<'a>(&(binding, buffer): &(u32, &'a w::Buffer)) -> w::BindGroupEntry<'a> {
+pub fn whole<'a>(&(binding, buffer): &(u32, &'a w::Buffer)) -> w::BindGroupEntry<'a> {
     w::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),
@@ -57,7 +57,7 @@ pub(super) fn whole<'a>(&(binding, buffer): &(u32, &'a w::Buffer)) -> w::BindGro
 }
 
 /// Binds the first `size` bytes of a buffer, for use with a dynamic offset.
-pub(super) fn range(buffer: &w::Buffer, size: u64) -> w::BindingResource<'_> {
+pub fn range(buffer: &w::Buffer, size: u64) -> w::BindingResource<'_> {
     w::BindingResource::Buffer(w::BufferBinding {
         buffer,
         offset: 0,
@@ -66,7 +66,7 @@ pub(super) fn range(buffer: &w::Buffer, size: u64) -> w::BindingResource<'_> {
 }
 
 /// Maximum bytes a shader can read through one storage buffer binding.
-pub(super) fn binding_limit(device: &w::Device) -> u64 {
+pub fn binding_limit(device: &w::Device) -> u64 {
     let limits = device.limits();
     limits
         .max_storage_buffer_binding_size
@@ -74,7 +74,7 @@ pub(super) fn binding_limit(device: &w::Device) -> u64 {
 }
 
 /// Returns the largest buffer that a shader can use, or an error if `bytes` is more.
-pub(super) fn check(device: &w::Device, bytes: u64) -> Result<u64> {
+pub fn check(device: &w::Device, bytes: u64) -> Result<u64> {
     let most = binding_limit(device);
     ensure!(
         bytes <= most,
@@ -85,7 +85,7 @@ pub(super) fn check(device: &w::Device, bytes: u64) -> Result<u64> {
 
 /// A buffer that is replaced by a larger one when it's too small.
 #[derive(Default)]
-pub(super) struct Growing(Option<w::Buffer>);
+pub struct Growing(Option<w::Buffer>);
 
 impl Growing {
     /// Allocated bytes, or zero before the first allocation.
@@ -113,7 +113,7 @@ impl Growing {
 }
 
 /// Return validation, memory and internal GPU errors through `Result`.
-pub(super) fn guarded<T>(device: &w::Device, run: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn guarded<T>(device: &w::Device, run: impl FnOnce() -> Result<T>) -> Result<T> {
     use w::ErrorFilter::{Internal, OutOfMemory, Validation};
     let scopes = [Validation, OutOfMemory, Internal].map(|kind| device.push_error_scope(kind));
     let result = run();
@@ -128,7 +128,7 @@ pub(super) fn guarded<T>(device: &w::Device, run: impl FnOnce() -> Result<T>) ->
 
 /// A potentially temporary failure reported by the GPU or driver.
 #[derive(Debug)]
-pub(super) struct GpuError(pub String);
+pub struct GpuError(pub String);
 
 impl std::fmt::Display for GpuError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
