@@ -31,34 +31,74 @@ const TABLE_ROW: u64 = 176;
 pub(super) struct Kind {
     holes: bool,
     two_sided: bool,
-    /// Whether placements can fade out or switch to voxels.
+    /// Whether placements can fade out or give up pixels to something else.
     fades: bool,
-    /// Far meshes represent a group of models. Never draw them into shadow maps.
-    far: bool,
 }
 
 impl Kind {
+    /// One-sided triangles that need a test for every pixel.
+    pub const TESTED: Self = Self {
+        holes: true,
+        two_sided: false,
+        fades: true,
+    };
+
     /// Set `holes` for a surface with an alpha cutoff.
     pub fn new(holes: bool, two_sided: bool, fades: bool) -> Self {
         Self {
             holes,
             two_sided,
             fades,
-            far: false,
         }
     }
 
     pub fn fades(&self) -> bool {
         self.fades
     }
+}
 
-    /// Selects the far mesh pipeline with coverage and fading enabled.
-    pub fn far() -> Self {
+/// WGSL that draws selected meshlets with the bindings in [`Pipelines`], and the names of its
+/// entry points. It must have an override with ID 1 that turns on fading.
+#[derive(Clone, Copy)]
+pub(super) struct Program {
+    pub source: &'static str,
+    /// Vertex shader, then the pixel shaders for solid triangles and for those that need a
+    /// test for every pixel.
+    pub camera: [&'static str; 3],
+    /// `None` if nothing drawn with this casts shadows.
+    pub shadow: Option<ShadowProgram>,
+    /// Test every pixel, even in objects that aren't fading.
+    pub always_fades: bool,
+}
+
+/// Entry points for shadow maps.
+#[derive(Clone, Copy)]
+pub(super) struct ShadowProgram {
+    pub vertex: &'static str,
+    /// Pixel shader for triangles that need a test for every pixel. Solid ones have none.
+    pub holes: &'static str,
+    /// Vertex and pixel shaders for devices that would otherwise cut off casters in front of
+    /// the near plane.
+    pub clamped: [&'static str; 2],
+}
+
+/// A compiled [`Program`].
+pub(super) struct Shader {
+    module: w::ShaderModule,
+    program: Program,
+    /// Camera and shadow pipelines, indexed by two-sided, holes and fades bits.
+    made: [[OnceLock<w::RenderPipeline>; 8]; 2],
+}
+
+impl Shader {
+    pub fn new(device: &w::Device, program: Program) -> Self {
         Self {
-            holes: true,
-            two_sided: false,
-            fades: true,
-            far: true,
+            module: device.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("Voxlets meshlets"),
+                source: w::ShaderSource::Wgsl(program.source.into()),
+            }),
+            program,
+            made: Default::default(),
         }
     }
 }
@@ -75,10 +115,8 @@ pub(super) struct Pipelines {
     /// Test placements, groups and meshlets in order, then recheck hidden meshlets.
     pub pick: [Stage; 4],
     plan: Stage,
-    shader: w::ShaderModule,
-    far: w::ShaderModule,
-    /// Camera and shadow pipelines, indexed by two-sided, holes, fades and far bits.
-    draw: [[OnceLock<w::RenderPipeline>; 16]; 2],
+    /// Draws meshes that have no material.
+    pub matte: Arc<Shader>,
     frame: w::BindGroupLayout,
     pub mesh: w::BindGroupLayout,
     views: w::BindGroupLayout,
@@ -96,22 +134,20 @@ pub(super) struct Pipelines {
 }
 
 impl Pipelines {
-    pub fn new(device: &w::Device, formats: Formats) -> Self {
+    /// `matte` draws meshes that have no material.
+    pub fn new(device: &w::Device, formats: Formats, matte: Program) -> Self {
         let layout = |entries: &[w::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
                 label: Some("Voxlets meshlets"),
                 entries,
             })
         };
-        let shader = |source: &'static str| {
-            device.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("Voxlets meshlets"),
-                source: w::ShaderSource::Wgsl(source.into()),
-            })
-        };
 
         // Bind only the buffers each stage uses to stay within device limits.
-        let pick = shader(voxlets_shaders::PICK);
+        let pick = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("Voxlets meshlets"),
+            source: w::ShaderSource::Wgsl(voxlets_shaders::PICK.into()),
+        });
         const COMPUTE: w::ShaderStages = w::ShaderStages::COMPUTE;
         let stage = |entry, frame: &[(u32, w::BufferBindingType)], pyramid, mesh: &[u32]| {
             let uniform = w::BufferBindingType::Uniform;
@@ -232,9 +268,7 @@ impl Pipelines {
             formats,
             pick: stages,
             plan: stage("plan", &[(1, WRITE), (5, READ), (6, WRITE)], false, &[]),
-            shader: shader(voxlets_shaders::MESHLETS),
-            far: shader(voxlets_shaders::FAR),
-            draw: Default::default(),
+            matte: Shader::new(device, matte).into(),
             frame: layout(&[
                 uniform(0, size_of::<Batch>() as u64),
                 vertex(1),
@@ -262,16 +296,25 @@ impl Pipelines {
         }
     }
 
-    /// Compiles the camera pipeline for far meshes before their first draw.
-    pub fn warm_far(&self, device: &w::Device) {
-        self.draw(device, false, Kind::far());
+    /// Compiles a shader's camera pipeline before the first draw of this kind.
+    pub fn warm(&self, device: &w::Device, shader: &Shader, kind: Kind) {
+        self.draw(device, shader, false, kind);
     }
 
-    /// Compiles each pipeline on first use. Far meshes require `shadow` to be false.
-    fn draw(&self, device: &w::Device, shadow: bool, kind: Kind) -> &w::RenderPipeline {
-        let bits = [kind.two_sided, kind.holes, kind.fades, kind.far].map(usize::from);
-        let slot = bits[0] + 2 * bits[1] + 4 * bits[2] + 8 * bits[3];
-        self.draw[usize::from(shadow)][slot].get_or_init(|| {
+    /// Compiles each pipeline on first use. Panics if `shadow` is true for a shader that casts
+    /// no shadows.
+    fn draw<'a>(
+        &self,
+        device: &w::Device,
+        shader: &'a Shader,
+        shadow: bool,
+        kind: Kind,
+    ) -> &'a w::RenderPipeline {
+        let program = &shader.program;
+        let fades = kind.fades || program.always_fades;
+        let bits = [kind.two_sided, kind.holes, fades].map(usize::from);
+        let slot = bits[0] + 2 * bits[1] + 4 * bits[2];
+        shader.made[usize::from(shadow)][slot].get_or_init(|| {
             let camera = [Some(&self.frame), Some(&self.mesh), Some(&self.views)];
             let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("Voxlets meshlets"),
@@ -279,36 +322,30 @@ impl Pipelines {
                 immediate_size: 0,
             });
             let targets = self.formats.targets();
-            let clamped = shadow && !self.unclipped;
-            debug_assert!(!(shadow && kind.far), "far meshes have no shadows");
-            let shader = if kind.far { &self.far } else { &self.shader };
-            let fragment = match (shadow, clamped, kind.holes || kind.fades) {
-                _ if kind.far => Some("far"),
-                (false, _, true) => Some("camera_holes"),
-                (false, _, false) => Some("camera"),
-                (true, true, _) => Some("shadow_depth"),
-                (true, false, true) => Some("shadow_holes"),
-                (true, false, false) => None,
+            let tested = kind.holes || fades;
+            let (vertex, fragment) = if shadow {
+                let own = program.shadow.expect("this shader casts no shadows");
+                match self.unclipped {
+                    true => (own.vertex, tested.then_some(own.holes)),
+                    false => (own.clamped[0], Some(own.clamped[1])),
+                }
+            } else {
+                let [vertex, solid, holes] = program.camera;
+                (vertex, Some(if tested { holes } else { solid }))
             };
-            let constants = [("1", f64::from(u8::from(kind.fades)))];
-            let vertex = match (shadow, clamped) {
-                _ if kind.far => "far_corner",
-                (false, _) => "camera_corner",
-                (true, false) => "shadow_corner",
-                (true, true) => "shadow_corner_clamped",
-            };
+            let constants = [("1", f64::from(u8::from(fades)))];
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some("Voxlets meshlets"),
                 layout: Some(&layout),
                 vertex: w::VertexState {
-                    module: shader,
+                    module: &shader.module,
                     entry_point: Some(vertex),
                     // Match selection arithmetic so positions agree with visibility tests.
                     compilation_options: pecania::geometry_pipeline_options(&[]),
                     buffers: &[],
                 },
                 fragment: fragment.map(|entry| w::FragmentState {
-                    module: shader,
+                    module: &shader.module,
                     entry_point: Some(entry),
                     compilation_options: w::PipelineCompilationOptions {
                         constants: &constants,
@@ -430,8 +467,8 @@ struct Draw {
 
 /// What draws the pixels of a batch.
 enum Shading {
-    /// The built-in shader for far meshes and debug colours.
-    Matte,
+    /// The mesh's own [`Shader`].
+    Own,
     /// Pipeline and bindings of a Bevy material.
     Material(w::RenderPipeline, w::BindGroup),
     /// The material casts no shadows, so there's nothing to draw.
@@ -457,12 +494,12 @@ pub(super) struct Frame {
 
 impl Frame {
     /// Uploads a plan. Keep `models` and `poses` in the order the plan indexes them.
-    /// Supply each part's voxel share in `shares`. The camera adds `sharpness` to the
-    /// texture mip level and uses `phase` to vary the sample pattern. Set `paint` to
-    /// distinguish meshlets and far meshes by colour.
+    /// Supply the share of pixels that each part gives up in `shares`. The camera adds
+    /// `sharpness` to the texture mip level and uses `phase` to vary the sample pattern. Set
+    /// `paint` to draw in debug colours.
     ///
     /// `materials` holds one entry per model with a [`Material`] for each of its meshes.
-    /// Models with an empty entry use the built-in matte shader.
+    /// Models with an empty entry use the [`Shader`] of each mesh.
     ///
     /// Returns `None` for an empty plan or an error if its buffers exceed device limits.
     /// A depth pyramid in [`Uploads::last`] enables a second visibility check.
@@ -637,7 +674,7 @@ impl Frame {
                 .map(|b| {
                     let material = materials[b.model].get(b.mesh);
                     let shading = match material.map(|m| (m, m.pass(b.view))) {
-                        None => Shading::Matte,
+                        None => Shading::Own,
                         Some((_, None)) => Shading::Nothing,
                         Some((material, Some(pass))) => {
                             let pipeline = &pass.pipelines[usize::from(b.fades)];
@@ -762,7 +799,7 @@ impl Frame {
             let call = COUNTS * i as u64 + call;
 
             match &draw.shading {
-                Shading::Matte => {}
+                Shading::Own => {}
                 Shading::Nothing => continue,
                 // Bevy's materials decide the order of the bind groups.
                 Shading::Material(pipeline, group) => {
@@ -784,10 +821,11 @@ impl Frame {
             if !shadow {
                 pass.set_bind_group(2, views.own, &views.offsets);
             }
-            // Far meshes always check pixel coverage, even outside a fade.
-            let fades = draw.fades || mesh.kind.far;
-            let kind = Kind { fades, ..mesh.kind };
-            pass.set_pipeline(pipelines.draw(device, shadow, kind));
+            let kind = Kind {
+                fades: draw.fades,
+                ..mesh.kind
+            };
+            pass.set_pipeline(pipelines.draw(device, &mesh.shader, shadow, kind));
             pass.set_bind_group(0, &self.bindings, &[offset(i)]);
             pass.set_bind_group(1, &mesh.draw, &[]);
             pass.draw_indirect(&self.counts, call);

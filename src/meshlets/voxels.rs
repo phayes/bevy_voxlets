@@ -419,7 +419,7 @@ pub(super) struct Sizes {
     /// Byte counts per level, finest first. Each pair gives the cost as the first loaded
     /// level and the cost including extra data when a finer level precedes it.
     pub levels: Vec<[u64; 2]>,
-    /// True if the part has no meshlets to draw when voxels are unavailable.
+    /// True if nothing else can draw the part when its voxels are unavailable.
     pub only: bool,
 }
 
@@ -439,7 +439,7 @@ impl Sizes {
 }
 
 /// Drop fine levels before removing any part's last level. If a last level must go,
-/// prefer parts with meshlets. Within each priority, drop larger levels first.
+/// prefer parts that something else can draw. Within each priority, drop larger levels first.
 struct Order {
     /// Initial number of levels skipped per part due to device limits.
     skip: Vec<usize>,

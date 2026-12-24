@@ -1,6 +1,6 @@
 //! Turns a baked model into something to draw.
 use super::{
-    draw,
+    draw::{self, Program, Shader, ShadowProgram},
     gpu::Formats,
     handoff::{self, FarPart, Handoff},
     meshes::{MeshBuffers, MeshSource, Meshes, PartSource, Surface},
@@ -16,9 +16,29 @@ use voxlets_bake::Wrap;
 use voxlets_model::GpuModel;
 use wgpu as w;
 
+/// Draws meshlets that have no material as a plain matte surface.
+const MATTE: Program = Program {
+    source: voxlets_shaders::MESHLETS,
+    camera: ["camera_corner", "camera", "camera_holes"],
+    shadow: Some(ShadowProgram {
+        vertex: "shadow_corner",
+        holes: "shadow_holes",
+        clamped: ["shadow_corner_clamped", "shadow_depth"],
+    }),
+    always_fades: false,
+};
+/// Draws far meshes, whose pixels are only partly covered.
+const FAR: Program = Program {
+    source: voxlets_shaders::FAR,
+    camera: ["far_corner", "far", "far"],
+    shadow: None,
+    always_fades: true,
+};
+
 /// Everything compiled for drawing models.
 pub(super) struct Pipelines {
     pub meshlets: draw::Pipelines,
+    pub far: Arc<Shader>,
     pub voxels: voxels::Pipelines,
     /// Splits samples between the two, from [`handoff::pipeline`].
     pub share: w::ComputePipeline,
@@ -30,7 +50,8 @@ impl Pipelines {
         Self {
             share: handoff::pipeline(device, &voxels),
             voxels,
-            meshlets: draw::Pipelines::new(device, formats),
+            meshlets: draw::Pipelines::new(device, formats, MATTE),
+            far: Shader::new(device, FAR).into(),
         }
     }
 }

@@ -2,6 +2,7 @@
 use super::{
     ViewQuality,
     atlas::{Atlas, Mesh, Stored, TRIANGLES},
+    draw::Kind,
     gpu::{self, GpuError, guarded},
     handoff::WIDTH,
     ids::{GroupId, Key},
@@ -582,7 +583,7 @@ impl Groups {
             };
             // Preserve the visible share when replacing a mesh midway through a switch.
             let eased = group.ready.as_ref().map_or(0, |ready| ready.eased);
-            let mut add = || self.atlas.add((device, queue), &pipelines.meshlets, &mesh);
+            let mut add = || self.atlas.add((device, queue), pipelines, &mesh);
             let mut added = guarded(device, &mut add);
             if added.is_err() && group.ready.take().is_some() {
                 // Retry after freeing the old mesh in case only one fits.
@@ -1000,7 +1001,8 @@ fn grid(pitch: f32, low: Vec3, high: Vec3) -> Result<(Vec3, UVec3)> {
 impl Tools {
     /// Compile the drawing shaders during setup so errors surface before baking starts.
     fn new(device: &w::Device, pipelines: &Pipelines) -> Result<Self> {
-        pipelines.meshlets.warm_far(device);
+        let meshlets = &pipelines.meshlets;
+        meshlets.warm(device, &pipelines.far, Kind::TESTED);
         let target = Target {
             color: w::TextureFormat::Rgba8Unorm,
             depth: pipelines.meshlets.formats.depth,

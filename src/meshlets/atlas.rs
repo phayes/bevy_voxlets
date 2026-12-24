@@ -1,8 +1,8 @@
 //! Share GPU buffers across far meshes so they can draw together in one call.
 use super::{
-    draw::Pipelines,
     gpu::{binding_limit, guarded},
     meshes::{MeshBuffers, Meshes},
+    model::Pipelines,
 };
 use anyhow::{Context, Result, ensure};
 use bytemuck::Pod;
@@ -352,7 +352,8 @@ impl Atlas {
             vertices: &self.buffers[VERTICES],
         };
         let rows = (&placements, &self.buffers[AREAS]);
-        Meshes::far(device, pipelines, &buffers, rows, TRIANGLES)
+        let pipelines = (&pipelines.meshlets, &pipelines.far);
+        Meshes::shared(device, pipelines, &buffers, rows, TRIANGLES)
     }
 }
 

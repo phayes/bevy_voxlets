@@ -1,6 +1,6 @@
 //! Prepare mesh placements, bounds and GPU bindings for drawing a set of meshes.
 use super::{
-    draw::{ENTRIES, Kind, Pipelines},
+    draw::{ENTRIES, Kind, Pipelines, Shader},
     gpu::{binding_limit, whole},
     plan::{Section, chunks},
 };
@@ -19,7 +19,7 @@ const NORMAL_MAP: u32 = 4;
 pub(super) const SKIP_HIDDEN: u32 = 8;
 /// The depth buffer already includes draws from this frame.
 pub(super) const NEW_DEPTH: u32 = 16;
-/// Use debug colours to distinguish meshlets, voxels and far meshes.
+/// Draw in debug colours.
 pub(super) const PAINTED: u32 = 32;
 /// Fill Bevy's table of drawn objects while selecting meshlets.
 pub(super) const MATERIAL: u32 = 64;
@@ -116,6 +116,8 @@ pub(super) struct DrawMesh {
     /// Starting values shared by all batches of this mesh.
     pub batch: Batch,
     pub kind: Kind,
+    /// Draws the mesh when no material does.
+    pub shader: Arc<Shader>,
     /// Whether any part that uses this mesh has [`PartSource::joins`] set. Its shader must
     /// then support fading.
     pub joins: bool,
@@ -138,17 +140,20 @@ pub(super) struct Meshes {
 }
 
 impl Meshes {
-    /// Binds shared far mesh buffers. Pass the maximum triangle count per meshlet and, for
-    /// every meshlet, the ratio of represented surface area to its own area in `areas`.
-    /// Each far mesh supplies its own sections and limits when planning the frame.
-    pub fn far(
+    /// Binds buffers that hold many meshes, to draw with a shader of your own that tests every
+    /// pixel. The shader sees `extra` at binding 0 instead of the placements. Pass the largest
+    /// number of triangles in a meshlet.
+    ///
+    /// The result has no sections, limits or bounds. Every object that draws one of the meshes
+    /// must supply its own when planning the frame.
+    pub fn shared(
         device: &w::Device,
-        pipelines: &Pipelines,
+        (pipelines, shader): (&Pipelines, &Arc<Shader>),
         buffers: &MeshBuffers,
-        (placements, areas): (&w::Buffer, &w::Buffer),
+        (placements, extra): (&w::Buffer, &w::Buffer),
         triangles: u32,
     ) -> Self {
-        // The planner checks each far mesh separately. Avoid clipping the shared batch.
+        // The planner checks each mesh separately. Avoid clipping the shared batch.
         const EVERYWHERE: f32 = 1e15;
         let batch = Batch {
             color: Vec4::ONE,
@@ -162,10 +167,9 @@ impl Meshes {
         let textures = [&pipelines.blank; 2];
         let sampler = device.create_sampler(&Default::default());
         let textures = (textures, &sampler);
-        // Binding zero holds area ratios here in place of placement transforms.
-        let rows = (placements, areas);
+        let rows = (placements, extra);
         let mesh = DrawMesh::bind(device, pipelines, buffers, rows, textures);
-        let mesh = mesh.finish(batch, Kind::far(), true);
+        let mesh = mesh.finish(batch, (shader, Kind::TESTED), true);
         Self {
             sections: vec![],
             limits: vec![],
@@ -258,10 +262,11 @@ struct Bound {
 }
 
 impl Bound {
-    fn finish(self, batch: Batch, kind: Kind, joins: bool) -> DrawMesh {
+    fn finish(self, batch: Batch, (shader, kind): (&Arc<Shader>, Kind), joins: bool) -> DrawMesh {
         DrawMesh {
             batch,
             kind,
+            shader: shader.clone(),
             joins,
             pick: self.pick,
             draw: self.draw,
@@ -308,7 +313,7 @@ impl DrawMesh {
         let rows = (placements, placements);
         let bound = Self::bind(device, pipelines, &mesh.buffers, rows, textures);
         let kind = Kind::new(surface.cutoff.is_some(), surface.double_sided, fades);
-        Ok(bound.finish(batch, kind, joins))
+        Ok(bound.finish(batch, (&pipelines.matte, kind), joins))
     }
 
     /// Binds the mesh buffers and sampler. Pass the colour map first and the normal map second.

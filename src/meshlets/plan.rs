@@ -46,7 +46,7 @@ pub(super) struct Section {
     /// Part index within the model.
     pub part: usize,
     /// Placement width in pixels at the midpoint of the fade. Zero disables fading
-    /// and is required for parts that also have voxels.
+    /// and is required for parts that share their pixels with something else.
     pub fade_out: f32,
     pub chunks: Vec<Chunk>,
 }
@@ -106,8 +106,8 @@ pub(super) struct Object<'a> {
     pub shadows: bool,
     /// Maximum simplification error in pixels before applying the view's multiplier.
     pub error: f32,
-    /// One voxel share per part. Use `u32::MAX` for an unknown share and [`ALL`]
-    /// to skip meshlets for a part drawn entirely as voxels.
+    /// The share of pixels that each part gives up. A part with [`ALL`] draws no meshlets. Use
+    /// [`UNDECIDED`](lodlets_core::rules::UNDECIDED) if a shader calculates the share.
     pub shares: &'a [u32],
     /// Index of this object's first share in the GPU buffer.
     pub first_share: u32,
@@ -236,7 +236,7 @@ pub(super) struct Item {
     pub pair: u32,
     pub first: u32,
     pub count: u32,
-    /// Index of this part's voxel share in the GPU buffer.
+    /// Index of this part's share in the GPU buffer.
     pub share: u32,
     pub fade_out: f32,
     pub first_group: u32,
@@ -254,7 +254,7 @@ pub(super) struct Batch {
     pub view: usize,
     pub model: usize,
     pub mesh: usize,
-    /// Whether the shader may discard pixels during a fade or a switch to voxels.
+    /// Whether the shader may discard pixels because of a fade or a part's share.
     pub fades: bool,
     pub items: Range<u32>,
     /// Largest group count per placement in this batch.
@@ -616,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn parts_that_are_all_voxels_need_no_meshlets() {
+    fn parts_that_give_up_every_pixel_need_no_meshlets() {
         let limits = [Arc::default(), Arc::default()];
         let sections = [section(0, &row(1, -5.)), section(1, &row(2, -5.))];
         let shares = |shares: &[u32]| {
