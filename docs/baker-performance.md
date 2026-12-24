@@ -27,7 +27,7 @@ The runtime and traversal methods still consume the same asset.
   mip still samples the original geometry.
 - Allow up to 4,194,304 rays per submission, subject to the device's
   dispatch and buffer limits. At the default sample count that is 21,845
-  cells. The list uses 264 bytes per cell, up to 5.5 MiB per default
+  cells. The compute shader search [gets a quarter of that](#limiting-each-submission). The list uses 264 bytes per cell, up to 5.5 MiB per default
   batch. At very low sample counts the per-axis dispatch limit can allow
   a larger list. For 65,535 cells this is 16.5 MiB. The lists are temporary.
 - Calibrate each adjacent pair on the GPU with the same six directions
@@ -130,6 +130,38 @@ two, reversing the order every round. **A game and a browser were open on the RT
 using about a third of the GPU before each round, so treat the linden's 9% as
 approximate. The M1 Max has no ray tracing hardware, so its results show Metal's own
 search. The first bake in a process can take up to half a second longer there.
+
+## Limiting each submission
+
+**Without ray queries, one submission used to keep the GPU busy for up to 291 ms on the pine
+with bark.** That freezes an app that draws while it bakes.
+
+The compute shader search now traces at most 1,048,576 rays per submission. The table shows
+median bake times for both trees with bark, and their longest submission, in milliseconds.
+
+| Tree and GPU | Bake at 4M rays | At 1M | At 262k | Longest at 4M | At 1M | At 262k |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pine, M1 Max | 868 | 915 | 1,120 | 291 | 117 | 49 |
+| Linden, M1 Max | 906 | 977 | 1,247 | 87 | 38 | 13 |
+| Pine, RTX 3050 | 559 | 568 | 614 | 177 | 72 | 26 |
+| Linden, RTX 3050 | 684 | 696 | 763 | 55 | 24 | 8 |
+
+With ray queries the longest submission is 46 ms on the M1 Max and 13 ms on the RTX 3050, so
+they keep the higher limit.
+
+**A model can still exceed these times** if many triangles overlap in the same place, because
+every ray has to test them all. In one GPU test, 300 copies of one triangle cover half the
+model. At 4M rays its longest submission took 569 ms, and 28 ms with a single copy.
+
+**Known problem: macOS can stop a submission partway when the GPU is busy.** wgpu doesn't report
+this, so the bake finishes with voxels missing. The lower limit doesn't prevent it. It makes
+`gpu_builds_trees_for_large_meshes` fail now and then when other GPU tests run beside it. See
+[issue 23](https://github.com/phayes/lodlets/issues/23).
+
+**Conditions.** 24 December 2026, voxels of 5, 10 and 20 cm, Metal on macOS and Vulkan on
+Windows 11 with NVIDIA driver 621.47. The first bake in each process was not counted. The
+results are medians of five bakes on the M1 Max and eight on the RTX 3050. The longest
+submissions come from one separate run that waited for each submission to finish.
 
 ## Preparing and uploading the model
 

@@ -26,8 +26,10 @@ struct Params {
     pad: [u32; 2],
 }
 
-/// Limit each submission to avoid long pauses in drawing and GPU timeouts.
+/// Limit each submission to avoid long pauses in drawing. The compute shader search gets a lower
+/// limit because crowded cells take it several times longer than the device's own ray tracing.
 const MOST_RAYS: u32 = 4_194_304;
+const MOST_COMPUTE_RAYS: u32 = 1_048_576;
 const MOST_MARKED: u32 = 65_535;
 const MOST_SCORED: u32 = 8_192;
 /// Maximum number of outstanding submissions per bake.
@@ -141,7 +143,11 @@ impl GpuBaker {
         // Limit each batch by rays, workgroups, grid size and space for triangle lists.
         let list = LIST_WORDS * 4;
         let most = grids.iter().map(|g| g.cells()).max().unwrap_or(0);
-        let batch = (MOST_RAYS / (3 * settings.samples * settings.samples))
+        let rays = match scene.0.rays {
+            Some(_) => MOST_RAYS,
+            None => MOST_COMPUTE_RAYS,
+        };
+        let batch = (rays / (3 * settings.samples * settings.samples))
             .min(MOST_GROUPS)
             .min(most)
             .min(u32::try_from(shared.largest() / u64::from(list)).unwrap_or(u32::MAX))
