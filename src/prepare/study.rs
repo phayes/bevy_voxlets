@@ -149,7 +149,9 @@ impl CutPlan {
             offsets[k] = start as u32;
             words.extend_from_slice(l.words());
             let payload = start + 3 * (l.grid().cells() as usize / 64);
-            for h in words[start..payload].as_chunks_mut::<3>().0 {
+            // Empty blocks have no voxels to find.
+            let headers = words[start..payload].as_chunks_mut::<3>().0.iter_mut();
+            for h in headers.filter(|h| h[0] | h[1] != 0) {
                 h[2] = payload as u32 + h[2] * l.fit().stride() as u32;
             }
         }
@@ -334,6 +336,11 @@ mod tests {
     use super::*;
 
     fn fixture() -> VoxletAsset {
+        with_blocks(|_| true)
+    }
+
+    /// Puts one voxel into every block that `filled` picks by its number.
+    fn with_blocks(filled: impl Fn(u32) -> bool) -> VoxletAsset {
         let mut g = Grid {
             lower: Vec3::splat(-2.),
             edge: 0.125,
@@ -349,14 +356,9 @@ mod tests {
                 1f32.to_bits(),
                 0,
             ];
-            levels.push(
-                Level::pack(
-                    g,
-                    Fit::Scalar,
-                    (0..g.cells() / 64).map(|i| (64 * i, record)),
-                )
-                .unwrap(),
-            );
+            let blocks = (0..g.cells() / 64).filter(|&i| filled(i));
+            let cells = blocks.map(|i| (64 * i, record));
+            levels.push(Level::pack(g, Fit::Scalar, cells).unwrap());
             g = voxlets::cluster_grid(g);
         }
         Voxels::from_calibrated([3; 16], levels, vec![vec![0., 0., 0.1, 0.4], vec![0., 0.]])
@@ -398,6 +400,22 @@ mod tests {
         let mut invalid = direct;
         invalid[1][0] = f32::NAN;
         assert!(CutPlan::new(&asset, policy, &invalid).is_err());
+    }
+
+    #[test]
+    fn blocks_can_be_empty() {
+        let filled = |i| i % 3 == 1;
+        let asset = with_blocks(filled);
+        let plan = CutPlan::new(&asset, CutPolicy::Whole(0), &[]).unwrap();
+        let (packed, map) = plan.pack(16384).unwrap();
+        assert_eq!(map.len(), 7);
+        for (i, header) in (0..).zip(map) {
+            let header = header as usize;
+            assert_eq!(packed[header], u32::from(filled(i)));
+            if filled(i) {
+                assert_eq!(packed[packed[header + 2] as usize], 0xaabbcc);
+            }
+        }
     }
 
     #[test]

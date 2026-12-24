@@ -240,7 +240,7 @@ impl Prepared {
     }
     fn source_key(&self, edges: &[f32], s: Settings) -> [u8; 16] {
         let mut key = XxHash3_128::new();
-        key.write(b"bevy_voxlets/bake/1");
+        key.write(b"bevy_voxlets/bake/2");
         key.write(&self.hash);
         for word in [s.fit as u32, s.samples, s.seed]
             .into_iter()

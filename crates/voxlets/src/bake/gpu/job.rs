@@ -397,16 +397,25 @@ impl GpuBake {
                     self.rank(encoder, id, &level.kept);
                 }
             }
-            Task::Pack => self.pack(encoder, &shared.packing.pack, |id| {
-                let level = &self.levels[id];
-                let [_, records] = level.cells();
-                vec![
-                    (3, level.marked.as_entire_binding()),
-                    (5, records.as_entire_binding()),
-                    (6, level.kept.as_entire_binding()),
-                    (7, self.done[id].buffer.as_entire_binding()),
-                ]
-            }),
+            Task::Pack => {
+                self.pack(encoder, &shared.packing.pack, |id| {
+                    let level = &self.levels[id];
+                    let [_, records] = level.cells();
+                    vec![
+                        (3, level.marked.as_entire_binding()),
+                        (5, records.as_entire_binding()),
+                        (6, level.kept.as_entire_binding()),
+                        (7, self.done[id].buffer.as_entire_binding()),
+                    ]
+                });
+                let kept = |id: usize| (1, self.levels[id].kept.as_entire_binding());
+                let both =
+                    |id: usize| vec![kept(id), (7, self.done[id].buffer.as_entire_binding())];
+                let [x, y, z] = &shared.packing.jumps;
+                self.pack(encoder, x, both);
+                self.pack(encoder, y, |id| vec![kept(id)]);
+                self.pack(encoder, z, both);
+            }
             Task::Score(id, blocks) => {
                 let [fine, coarse] = [&self.done[id - 1], &self.done[*id]];
                 let params = self.params(fine.grid, blocks);

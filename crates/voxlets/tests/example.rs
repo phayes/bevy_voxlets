@@ -12,7 +12,8 @@ use glam::{
 };
 use native::{open, read};
 use voxlets::{
-    bake::Vertex,
+    bake::{GpuBaker, GpuVoxels, Material, Source, Vertex},
+    draw::{ModelVoxels, VoxelSource, Voxels},
     renderer::{Camera, Settings},
 };
 use wgpu::{self as w, util::DeviceExt};
@@ -118,6 +119,67 @@ fn average(image: &[[u8; 4]]) -> (Vec<Vec3>, usize) {
     (sums, covered)
 }
 
+/// Looks at the bush from this far away.
+fn camera(distance: f64) -> (Camera, Vec3) {
+    let eye = distance * DVec3::new(0.3, 0.5, 0.8).normalize();
+    let view = look_at_mat4(eye, DVec3::ZERO, DVec3::Y);
+    let shape = SIZE.x as f32 / SIZE.y as f32;
+    let lens = perspective_infinite_reverse(0.8, shape, 0.1);
+    (Camera::new(view, lens, SIZE), eye.as_vec3())
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn jumps_over_empty_blocks_change_nothing() {
+    let (device, queue) = open();
+    let mut app = App::new(&device, &queue, SIZE).unwrap();
+    let (vertices, faces) = bush();
+    let leaves = Material::opaque(Vec3::new(0.16, 0.42, 0.08));
+    let source = Source::single(vertices, faces, leaves).prepare().unwrap();
+    let baker = GpuBaker::new(&device, &queue).unwrap();
+    let scene = baker.upload(&source).unwrap();
+    let job = baker.start(&scene, &[0.02], Default::default()).unwrap();
+    let baked = job.finish().unwrap().read(&baker, [1; 16]).unwrap();
+
+    // Draw with the real jumps, then with the same number of blocks for every jump.
+    let mut longer = 0;
+    let images = [None, Some(1), Some(15)].map(|blocks| {
+        let voxels = GpuVoxels::upload(&baker, &baked).unwrap();
+        for (level, own) in voxels.levels.iter().zip(baked.levels()) {
+            let mut words = own.words().to_vec();
+            let headers = 3 * (own.grid().cells() / 64) as usize;
+            let headers = words[..headers].as_chunks_mut::<3>().0.iter_mut();
+            for header in headers.filter(|h| h[0] | h[1] == 0) {
+                longer += usize::from(header[2] != 0x1111_1111);
+                header[2] = blocks.map_or(header[2], |n| n * 0x1111_1111);
+            }
+            queue.write_buffer(&level.buffer, 0, bytemuck::cast_slice(&words));
+        }
+        let part = VoxelSource {
+            voxels: Some(Voxels::Loaded(&voxels)),
+            switch: 1.,
+            grouped: false,
+        };
+        let model = ModelVoxels::new(&device, &app.pipelines, [part]).unwrap();
+        app.models = vec![model.into()];
+        let settings = Settings::default();
+        app.draw(camera(4.).0, &[Mat4::IDENTITY], &settings)
+            .unwrap();
+        read(&device, &queue, &app.screen.color)
+    });
+    assert!(longer > 100);
+
+    let [real, single, wrong] = &images;
+    let covered = average(real).1;
+    let changed = |other: &[[u8; 4]]| real.iter().zip(other).filter(|(a, b)| a != b).count();
+    let [same, holes] = [single, wrong].map(|image| changed(image));
+    eprintln!("of {covered} pixels, {same} differ without jumps and {holes} with wrong ones");
+    assert!(covered > 50_000);
+    // Rounding can move a ray that passes within a hair of a voxel's edge.
+    assert!(same * 1000 < covered);
+    assert!(holes * 10 > covered);
+}
+
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn voxels_look_like_the_original_triangles() {
@@ -126,17 +188,13 @@ fn voxels_look_like_the_original_triangles() {
     // The voxels are about as wide as a pixel at the first distance. At the others, coarser
     // ones take over.
     for distance in [7., 14., 28.] {
-        let eye = distance * DVec3::new(0.3, 0.5, 0.8).normalize();
-        let view = look_at_mat4(eye, DVec3::ZERO, DVec3::Y);
-        let shape = SIZE.x as f32 / SIZE.y as f32;
-        let lens = perspective_infinite_reverse(0.8, shape, 0.1);
-        let camera = Camera::new(view, lens, SIZE);
+        let (camera, eye) = camera(distance);
         let drawn = app
             .draw(camera, &[Mat4::IDENTITY], &Settings::default())
             .unwrap();
         assert_eq!(drawn, 1);
         let (own, own_covered) = average(&read(&device, &queue, &app.screen.color));
-        plain(&device, &queue, &app, &camera, eye.as_vec3());
+        plain(&device, &queue, &app, &camera, eye);
         let (expected, covered) = average(&read(&device, &queue, &app.screen.color));
 
         // Only compare squares where the triangles show something.

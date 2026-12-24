@@ -1,9 +1,11 @@
-// Pack baked cells for drawing. Each 4×4×4 block has a three-word header containing a
-// 64-bit occupancy mask and the number of filled cells in preceding blocks. All headers
-// come first, followed by the filled cells in block order.
+// Pack baked cells for drawing. Each 4×4×4 block has a three-word header. It starts with a
+// 64-bit occupancy mask. The third word is the number of filled cells in preceding blocks or,
+// in empty blocks, how far rays can jump from there. All headers come first, followed by the
+// filled cells in block order.
 //
 // Run `rank` on the marked cells, then `list` them for baking. After baking, run `keep` to
-// drop the cells that turned out empty, `rank` again, and `pack`.
+// drop the cells that turned out empty, `rank` again, and `pack`. Finish with `jump_x`,
+// `jump_y` and `jump_z`.
 import package::sum::running_sum;
 
 struct Params {
@@ -159,4 +161,79 @@ fn pack(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     field[base + 3u] = cell.fg;
     field[base + 4u] = cell.k;
     if params.stride == 6u { field[base + 5u] = cell.z; }
+}
+
+// The next three passes find the largest empty cube that starts at each block, for each of
+// eight directions. Bit 0 of a direction is set towards positive X, bit 1 for Y and bit 2 for Z.
+// Run them in order after `pack`. They overwrite `headers`.
+
+// The furthest jump that fits in four bits. Everything outside the field is empty.
+const MOST: i32 = 15;
+
+fn block_at(b: vec3u) -> u32 { return b.x + params.dims.x * (b.y + params.dims.y * b.z); }
+fn corner_of(block: u32) -> vec3u {
+    let row = block / params.dims.x;
+    return vec3u(block % params.dims.x, row % params.dims.y, row / params.dims.y);
+}
+fn is_filled(block: u32) -> bool { return (field[3u * block] | field[3u * block + 1u]) != 0u; }
+fn jump_in(word: u32, direction: u32) -> u32 { return (word >> (4u * direction)) & 15u; }
+
+// Two directions along X, with four bits each.
+@compute @workgroup_size(1)
+fn jump_x(@builtin(workgroup_id) group: vec3u) {
+    let block = params.start + group.x;
+    let b = vec3i(corner_of(block));
+    var word = 0u;
+    for (var direction = 0u; direction < 2u; direction++) {
+        let step = 2 * i32(direction) - 1;
+        var jump = 0;
+        for (; jump < MOST; jump++) {
+            let x = b.x + step * jump;
+            if x < 0 || x >= i32(params.dims.x) { jump = MOST; break; }
+            if is_filled(block_at(vec3u(vec3i(x, b.yz)))) { break; }
+        }
+        word |= u32(jump) << (4u * direction);
+    }
+    headers[3u * block] = word;
+}
+
+// Four directions across X and Y.
+@compute @workgroup_size(1)
+fn jump_y(@builtin(workgroup_id) group: vec3u) {
+    let block = params.start + group.x;
+    let b = vec3i(corner_of(block));
+    var word = 0u;
+    for (var direction = 0u; direction < 4u; direction++) {
+        let step = 2 * i32(direction >> 1u) - 1;
+        var jump = u32(MOST);
+        for (var k = 0; k < i32(jump); k++) {
+            let y = b.y + step * k;
+            if y < 0 || y >= i32(params.dims.y) { break; }
+            let along = headers[3u * block_at(vec3u(vec3i(b.x, y, b.z)))];
+            jump = min(jump, max(u32(k), jump_in(along, direction & 1u)));
+        }
+        word |= jump << (4u * direction);
+    }
+    headers[3u * block + 1u] = word;
+}
+
+// All eight directions.
+@compute @workgroup_size(1)
+fn jump_z(@builtin(workgroup_id) group: vec3u) {
+    let block = params.start + group.x;
+    if is_filled(block) { return; }
+    let b = vec3i(corner_of(block));
+    var word = 0u;
+    for (var direction = 0u; direction < 8u; direction++) {
+        let step = 2 * i32(direction >> 2u) - 1;
+        var jump = u32(MOST);
+        for (var k = 0; k < i32(jump); k++) {
+            let z = b.z + step * k;
+            if z < 0 || z >= i32(params.dims.z) { break; }
+            let along = headers[3u * block_at(vec3u(vec3i(b.xy, z))) + 1u];
+            jump = min(jump, max(u32(k), jump_in(along, direction & 3u)));
+        }
+        word |= jump << (4u * direction);
+    }
+    field[3u * block + 2u] = word;
 }

@@ -673,8 +673,11 @@ impl FieldCheck {
         let n = lo.count_ones() + hi.count_ones();
         let count = self.groups.element_product();
         if count == 0 {
-            // Each flat row records how many occupied cells precede its block.
-            if value != self.total {
+            // Rows with voxels record how many come before them. Empty ones say how far rays
+            // can jump in each of eight directions, which is at least one block.
+            let jumps = || (0..8).all(|direction| value >> (4 * direction) & 15 != 0);
+            let valid = if n > 0 { value == self.total } else { jumps() };
+            if !valid {
                 return Err(Error::Invalid("field block offset"));
             }
             if n > 0 {
@@ -1418,6 +1421,22 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn empty_blocks_need_a_jump_in_every_direction() {
+        let data = data(Fit::Scalar);
+        let options = Options::default();
+        let dir = write(&data, options, raw, &mut Vec::new()).unwrap();
+        let level = &data.levels()[0];
+        let headers = level.words()[..level.grid().cells() as usize / 64 * 3].as_chunks::<3>();
+        let empty = headers.0.iter().position(|h| h[0] | h[1] == 0).unwrap();
+        for direction in 0..8 {
+            let mut words = level.words().to_vec();
+            words[3 * empty + 2] &= !(15 << (4 * direction));
+            let mut check = FieldCheck::new(dir.levels()[0], options.layout);
+            assert!(check.feed(bytemuck::cast_slice(&words)).is_err());
         }
     }
 

@@ -20,6 +20,7 @@ pub mod container;
 #[cfg(feature = "gpu")]
 pub mod draw;
 pub mod encoding;
+mod jumps;
 pub mod ranges;
 #[cfg(feature = "gpu")]
 pub mod renderer;
@@ -221,14 +222,13 @@ impl Level {
             words[(idx / 64 * 3 + idx / 32 % 2) as usize] |= 1 << (idx % 32);
             words.extend_from_slice(&record[..fit.stride()]);
         }
+        let headers = &mut words[..grid.cells() as usize / 64 * 3];
         let mut off = 0;
-        for block in words[..grid.cells() as usize / 64 * 3]
-            .as_chunks_mut::<3>()
-            .0
-        {
+        for block in headers.as_chunks_mut::<3>().0 {
             block[2] = off;
             off += block[0].count_ones() + block[1].count_ones();
         }
+        jumps::store(headers, grid.dims / 4);
         Ok(Self { grid, fit, words })
     }
     /// Rebuilds a level from [`Level::words`] and its original grid and fit.
@@ -245,6 +245,13 @@ impl Level {
     pub fn fit(&self) -> Fit {
         self.fit
     }
+    /// The voxels in the format that the shaders read.
+    ///
+    /// Three words per block of 4×4×4 cells come first. Two of them have a bit for every cell
+    /// that isn't empty. In the third, a block with voxels has the number of voxels in earlier
+    /// blocks. An empty block has the number of blocks that rays can skip from there instead,
+    /// from 1 to 15, with four bits for each of eight directions. Bit 0 of a direction is set for
+    /// rays that go towards positive X, bit 1 for Y and bit 2 for Z. The voxels themselves follow.
     pub fn words(&self) -> &[u32] {
         &self.words
     }
@@ -292,10 +299,16 @@ impl Level {
         }
         let mut count = 0;
         for h in self.words[..header].as_chunks::<3>().0 {
-            if h[2] != count {
+            let own = h[0].count_ones() + h[1].count_ones();
+            if own > 0 && h[2] != count {
                 return Err(Error::Invalid("bad block offset"));
             }
-            count += h[0].count_ones() + h[1].count_ones();
+            count += own;
+        }
+        let mut headers = self.words[..header].to_vec();
+        jumps::store(&mut headers, self.grid.dims / 4);
+        if headers != self.words[..header] {
+            return Err(Error::Invalid("bad jump over empty blocks"));
         }
         if self.words.len() != header + count as usize * self.fit.stride()
             || !self.words[header..]

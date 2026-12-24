@@ -25,6 +25,8 @@ pub(super) struct Pipelines {
     pub list: w::ComputePipeline,
     pub keep: w::ComputePipeline,
     pub pack: w::ComputePipeline,
+    /// Along X, then Y, then Z.
+    pub jumps: [w::ComputePipeline; 3],
 }
 
 impl Pipelines {
@@ -36,6 +38,7 @@ impl Pipelines {
             list: pipeline("list"),
             keep: pipeline("keep"),
             pack: pipeline("pack"),
+            jumps: ["jump_x", "jump_y", "jump_z"].map(pipeline),
         }
     }
 }

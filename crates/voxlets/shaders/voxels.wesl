@@ -118,6 +118,9 @@ public fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u
     let dims=vec3i(item.dims);
     var cell=clamp(vec3i(floor((origin+d*entry)/h)),vec3i(0),dims-1);
     let forward=select(vec3i(0),vec3i(1),d>vec3f(0.));
+    // Position of this ray's jumps in the third header word of an empty block.
+    @if(!voxlet_hierarchy && !voxlet_cuts)
+    let direction=u32(4*(forward.x+2*forward.y+4*forward.z));
     let blocks_dim=item.dims/4u;
     let groups=(blocks_dim+1u)/2u;
     let count=groups.x*groups.y*groups.z;
@@ -200,8 +203,16 @@ public fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u
         let shift=(local.x&2u)+4u*(local.y&2u);
         let empty=((slices>>shift)&0x00330033u)==0u;
         let width=select(1,select(2,4,vacant),empty)*jump;
-        let block_min=cell&vec3i(-width);
-        let boundary=block_min+width*forward;
+        var low=cell&vec3i(-width);
+        var top=low+width;
+        // Empty blocks say how many blocks a ray in this direction can cross at once.
+        @if(!voxlet_hierarchy && !voxlet_cuts)
+        if vacant && (!GROUPED || header!=EMPTY) {
+            let more=4*max(i32((word(header+2u)>>direction)&15u)-1,0);
+            low-=more*(1-forward);
+            top+=more*forward;
+        }
+        let boundary=select(low,top,forward==vec3i(1));
         let next=select((vec3f(boundary)*h-origin)*inv,vec3f(1e30),parallel);
         let exit=min(end,min(next.x,min(next.y,next.z)));
         let sub=local%4u;
@@ -245,7 +256,8 @@ public fn walk(instance:u32,item:Instance,ray:Ray,region_bounds:RayBounds,seed:u
         }
         if exit>=end {break;}
         let crossed=next<=vec3f(exit);
-        let along=clamp(vec3i(floor((origin+d*exit)/h)),block_min,block_min+width-1);
+        // Jumps can reach past the grid. Rounding must not move a ray along its face out of it.
+        let along=clamp(vec3i(floor((origin+d*exit)/h)),max(low,vec3i(0)),min(top,dims)-1);
         cell=select(along,boundary+forward-1,crossed);
         // Negative coordinates wrap beyond the grid on conversion.
         if any(vec3u(cell)>=item.dims){break;}
