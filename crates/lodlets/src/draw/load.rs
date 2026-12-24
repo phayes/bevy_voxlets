@@ -127,12 +127,15 @@ impl Loader {
 }
 
 impl Loading {
-    /// Continues the upload without waiting. Returns the model once it can be drawn.
+    /// Continues the upload without waiting. Returns the model once it can be drawn, and in
+    /// every later call. After an error, the model can't be loaded this way anymore.
     pub fn advance(&mut self) -> Result<Option<Arc<DrawModel>>> {
-        let ready = match &mut self.upload {
-            Some(upload) => upload.advance()?.is_some(),
-            None => true,
-        };
-        Ok(ready.then(|| self.model.clone()))
+        if let Some(upload) = &mut self.upload {
+            if upload.advance()?.is_none() {
+                return Ok(None);
+            }
+            self.upload = None;
+        }
+        Ok(Some(self.model.clone()))
     }
 }

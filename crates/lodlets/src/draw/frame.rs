@@ -60,6 +60,7 @@ pub struct Object {
     pub id: ObjectId,
     /// Index into the list of looks.
     pub look: usize,
+    /// Must be finite and invertible. Leave out objects with a scale of zero.
     pub world: Mat4,
     /// Where the object was in the last frame.
     pub previous: Mat4,
@@ -75,8 +76,9 @@ pub struct Object {
 
 /// What a [`Renderer`] draws to.
 pub trait Canvas {
-    /// Starts a pass that keeps what is already there. View 0 is the camera, followed by its
-    /// shadow maps. Can be called several times for each view.
+    /// Starts a pass that keeps what is already there. Set the pass's viewport to the view's
+    /// [`FrameView::viewport`]. View 0 is the camera, followed by its shadow maps. Can be
+    /// called several times for each view.
     fn begin<'e>(&self, encoder: &'e mut w::CommandEncoder, view: usize) -> w::RenderPass<'e>;
 
     /// Copies the camera's depth to [`Targets::depth`].
@@ -88,7 +90,7 @@ pub trait Canvas {
 pub struct Bindings<'a> {
     /// Offsets of the camera's current and last view in the buffers of [`Targets`].
     pub offsets: [u32; 2],
-    /// Offset of each shadow view.
+    /// Offset of each shadow view, in the order of the views given to [`Renderer::prepare`].
     pub lights: &'a [u32],
     /// Bevy's prepass bindings for the camera and for shadow maps, used by materials.
     pub bevy: [&'a w::BindGroup; 2],
@@ -435,8 +437,13 @@ impl Renderer {
         })
     }
 
-    /// Records the frame's draws. Set `clip` to stop voxel rays at surfaces that are already
-    /// drawn, which is faster. Then add each of [`Frame::layers`] to its shadow map.
+    /// Records the frame's draws. Then add each of [`Frame::layers`] to its shadow map.
+    ///
+    /// Set `clip` to stop voxel rays at surfaces that are already drawn, which is faster.
+    /// Before this, [`Targets::depth`] must contain the depth of everything your app has
+    /// drawn in this frame.
+    ///
+    /// Panics if [`Bindings::lights`] has fewer entries than there are shadow maps.
     pub fn record(
         &mut self,
         (device, pipelines): (&w::Device, &Pipelines),
@@ -545,8 +552,9 @@ impl Frame {
         self.counts
     }
 
-    /// Shadows kept apart from their shadow map, with the index of the map. Combine their
-    /// depths after [`Renderer::record`].
+    /// Shadows kept apart from their shadow map. Combine their depths after
+    /// [`Renderer::record`]. The index counts shadow maps only, so 0 is the first one after
+    /// the camera.
     pub fn layers(&self) -> impl Iterator<Item = (usize, &Layer)> {
         let layers = self.layers[1..].iter().enumerate();
         layers.filter_map(|(i, layer)| Some((i, layer.as_ref()?)))

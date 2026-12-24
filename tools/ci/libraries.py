@@ -1,4 +1,4 @@
-"""Check that the libraries work without Bevy and that every shader uses the same Nibe."""
+"""Check that the libraries build alone, without Bevy, and that shaders share one Nibe."""
 from pathlib import Path
 import subprocess
 import tomllib
@@ -24,14 +24,20 @@ def main():
         bevy = {name for name in names if name.startswith("bevy")} - ALLOWED
         if bevy:
             raise SystemExit(f"{library} depends on {', '.join(sorted(bevy))}")
-        print(f"{library} needs no Bevy crate, out of {len(names)}")
+        print(f"{library} needs no Bevy crate, out of {len(names)}", flush=True)
 
-    # Pecania's shaders are linked with ours, so both have to use the same revision of Nibe.
+        # Build it alone, so that it can't rely on features that other crates turn on.
+        for features in ([], ["--no-default-features"]):
+            command = ["cargo", "check", "--locked", "--package", library, *features]
+            subprocess.run(command, cwd=ROOT, check=True)
+
+    # Pecania's shaders are linked with ours, so both have to use the same version of these.
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
-    nibe = [p["source"] for p in lock["package"] if p["name"] == "nibe_gpu"]
-    if len(nibe) != 1:
-        raise SystemExit(f"Expected one revision of Nibe, found {nibe}")
-    print("Nibe:", nibe[0])
+    for name in ("nibe_gpu", "workgroup"):
+        found = [f"{p['version']} {p['source']}" for p in lock["package"] if p["name"] == name]
+        if len(found) != 1:
+            raise SystemExit(f"Expected one version of {name}, found {found}")
+        print(name, found[0])
 
 
 if __name__ == "__main__":

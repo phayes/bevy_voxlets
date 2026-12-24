@@ -41,21 +41,19 @@ bake = ["dep:anyhow", "voxlets/bake"]
 gpu-bake = ["bake", "voxlets/gpu"]
 # Draw combined models from .voxmodel files.
 models = [
-    "bevy/multi_threaded", "dep:anyhow", "dep:lodlets", "dep:meshlets", "dep:pecania",
-    "dep:pollster", "far-mesh", "lodlets_core/gpu", "voxlets/gpu", "voxlets_shaders/meshlets"
+    "bevy/multi_threaded", "dep:anyhow", "dep:lodlets", "dep:meshlets", "far-mesh",
+    "lodlets_core/gpu", "voxlets/gpu", "voxlets_shaders/meshlets"
 ]
 
 [dependencies]
 lodlets = { workspace = true, features = ["gpu"], optional = true }
 lodlets_core.workspace = true
 meshlets = { workspace = true, features = ["gpu"], optional = true }
-pecania = { workspace = true, features = ["workgroup-gpu"], optional = true }
 anyhow = { workspace = true, optional = true }
 bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
     "std", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light"
 ] }
 glam.workspace = true
-pollster = { workspace = true, optional = true }
 voxlets.workspace = true
 voxlets_shaders.workspace = true
 wgpu.workspace = true

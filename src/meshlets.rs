@@ -22,7 +22,7 @@ use bevy::{
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
-        camera::{MipBias, TemporalJitter},
+        camera::{ExtractedCamera, MipBias, TemporalJitter},
         extract_component::{ExtractComponent, ExtractComponentPlugin},
         material_bind_groups::MaterialBindGroupAllocators,
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
@@ -634,7 +634,7 @@ fn load(
     scene: Res<Scene>,
     mut models: ResMut<Models>,
     mut stats: ResMut<VoxletModelStats>,
-    views: Query<&ExtractedView>,
+    views: Query<&ExtractedView, With<ExtractedCamera>>,
     (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
 ) {
     let models = &mut *models;

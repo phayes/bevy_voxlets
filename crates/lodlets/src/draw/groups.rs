@@ -116,8 +116,12 @@ impl FarGroup {
 }
 
 /// A model in a group, and what determines its contribution to the far mesh.
+///
+/// Use the same values as for the model's [`Object`](super::Object). Otherwise the far mesh
+/// looks different from the model or is never drawn.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
+    /// The object's ID and [`DrawModel::id`].
     pub key: Key,
     pub world: Mat4,
     pub seed: u32,
@@ -376,11 +380,12 @@ pub struct Groups {
     scratch: u64,
 }
 
-/// Group settings and model availability for one frame.
+/// Group settings and model availability for one frame. The default makes no far meshes, so
+/// set at least `pitch_scale` and `most_bytes`.
 #[derive(Default)]
 pub struct Update<'a> {
     pub settings: HashMap<GroupId, FarGroup>,
-    /// Global multiplier for group cell widths.
+    /// Pass [`FarQuality::pitch_scale`](crate::FarQuality::pitch_scale).
     pub pitch_scale: f32,
     /// Group, member and uploaded model for each ready copy.
     pub members: Vec<(GroupId, Member, &'a Arc<DrawModel>)>,
