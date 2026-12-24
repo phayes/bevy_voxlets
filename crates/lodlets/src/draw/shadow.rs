@@ -38,6 +38,9 @@ pub struct Values {
     pub fade_out: f32,
     /// The version of the materials, or zero for the built-in shader.
     pub look: u64,
+    /// Set this if the object's triangles move. Their shadows are then never stored, only
+    /// those of its voxels.
+    pub moves: bool,
 }
 
 /// Inputs that must agree across frames to reuse a shadow layer.
@@ -203,6 +206,10 @@ impl Scene {
         let (mut low, mut high) = (Vec2::ONE, -Vec2::ONE);
         for object in objects.iter().filter(|o| o.shadows) {
             let model = object.model;
+            let moves = object.values.moves;
+            if moves && object.shares.iter().all(|&share| share == 0) {
+                continue;
+            }
             let world = object.values.world;
             let view_from_object = view.view_from_world * world.as_dmat4();
             let spheres = [
@@ -210,7 +217,7 @@ impl Scene {
                 (model.voxels.center, model.voxels.radius),
             ];
             let mut seen = false;
-            for (center, radius) in spheres {
+            for &(center, radius) in &spheres[usize::from(moves)..] {
                 if lens.sees_inside(view_from_object, center, radius) {
                     seen = true;
                     let clip_from_object = view.clip_from_view * view_from_object.as_mat4();
@@ -219,12 +226,13 @@ impl Scene {
                 }
             }
             if seen {
-                if object.shares.contains(&UNDECIDED) || object.fades.contains(&Fade::Some) {
+                let fades = if moves { &[] } else { object.fades };
+                if object.shares.contains(&UNDECIDED) || fades.contains(&Fade::Some) {
                     scene.camera = Some(camera.place());
                 }
                 scene.objects.push(object.values);
                 scene.shares.extend(object.shares);
-                scene.fades.extend(object.fades);
+                scene.fades.extend(fades);
             }
         }
 

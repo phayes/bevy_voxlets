@@ -280,7 +280,7 @@ impl<S: tracing::Subscriber> Layer<S> for Errors {
 
 /// Whether to run a part of the checks. Set `CHECK_PARTS` to a comma-separated list to run
 /// only some: `materials`, `surfaces`, `looks`, `custom`, `joined`, `small`, `far`, `quality`,
-/// `hidden`, `reload`, `lifecycle`, `streaming` and `voxlets`.
+/// `hidden`, `moves`, `colors`, `reload`, `lifecycle`, `streaming` and `voxlets`.
 fn wanted(part: &str) -> bool {
     let parts = std::env::var("CHECK_PARTS");
     parts.map_or(true, |parts| parts.split(',').any(|own| own == part))
@@ -309,7 +309,12 @@ fn main() -> Result<()> {
         )
         .add_plugins(LodletsPlugin);
     #[cfg(all(feature = "bake", feature = "models"))]
-    meshlets::custom::install(&mut app);
+    {
+        meshlets::custom::install(&mut app);
+        if wanted("colors") {
+            meshlets::hooks::install(&mut app);
+        }
+    }
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }

@@ -26,7 +26,7 @@ const LATE: u64 = 32;
 const STEPS: u64 = 48;
 const STEP: u64 = 16;
 /// Bytes per entry for visible placements, groups and meshlets, in that order.
-pub const ENTRIES: Lengths = [336, 8, 8];
+pub const ENTRIES: Lengths = [384, 8, 8];
 /// Bytes per row in the table of placements for materials with their own pipelines.
 const TABLE_ROW: u64 = 176;
 
@@ -498,6 +498,7 @@ struct Draw {
     mesh: usize,
     view: usize,
     fades: bool,
+    moves: bool,
     /// Number of item rows to test, one workgroup per row.
     items: u32,
     shading: Shading,
@@ -750,6 +751,7 @@ impl Frame {
                         mesh: b.mesh,
                         view: b.view,
                         fades: b.fades,
+                        moves: b.moves,
                         items,
                         shading,
                     }
@@ -765,8 +767,10 @@ impl Frame {
     /// Records camera and shadow draws. If [`Self::skips`] is true, draw the remaining
     /// objects that can hide meshlets, update depth, then call [`Self::record_hidden`].
     ///
-    /// Let `target` open a render pass for the requested view, possibly several times. Use
-    /// `see` to refresh [`Uploads::last`] with the depth drawn so far.
+    /// Let `target` open a render pass for the requested view, possibly several times. For
+    /// shadow maps, its last argument tells whether the pass draws objects that move. They never
+    /// share a pass with those that stay still. Use `see` to refresh [`Uploads::last`] with the
+    /// depth drawn so far.
     ///
     /// Panics if something has a [`PipelineMaterial`] but [`Bindings::materials`] is `None`.
     pub fn record(
@@ -774,17 +778,19 @@ impl Frame {
         (device, pipelines): (&w::Device, &Pipelines),
         encoder: &mut w::CommandEncoder,
         views: Views,
-        target: impl for<'e> Fn(&'e mut w::CommandEncoder, usize) -> w::RenderPass<'e>,
+        target: impl for<'e> Fn(&'e mut w::CommandEncoder, usize, bool) -> w::RenderPass<'e>,
         see: impl Fn(&mut w::CommandEncoder),
     ) {
         encoder.clear_buffer(&self.counts, 0, None);
         for (r, round) in self.rounds.iter().enumerate() {
             self.choose(pipelines, encoder, round.clone());
             let mut start = round.start;
-            for own in self.draws[round.clone()].chunk_by(|a, b| a.view == b.view) {
+            let together =
+                |a: &Draw, b: &Draw| a.view == b.view && (a.view == 0 || a.moves == b.moves);
+            for own in self.draws[round.clone()].chunk_by(together) {
                 let rows = start..start + own.len();
                 start = rows.end;
-                let mut pass = target(encoder, own[0].view);
+                let mut pass = target(encoder, own[0].view, own[0].moves);
                 self.draw(device, pipelines, &mut pass, rows, views, 0);
             }
 
@@ -810,7 +816,7 @@ impl Frame {
         shared: (&w::Device, &Pipelines),
         encoder: &mut w::CommandEncoder,
         views: Views,
-        target: impl for<'e> Fn(&'e mut w::CommandEncoder, usize) -> w::RenderPass<'e>,
+        target: impl for<'e> Fn(&'e mut w::CommandEncoder, usize, bool) -> w::RenderPass<'e>,
     ) {
         if let Some(round) = self.rounds.last() {
             self.draw_hidden(shared, encoder, self.camera(round), views, &target);
@@ -829,7 +835,7 @@ impl Frame {
         encoder: &mut w::CommandEncoder,
         rows: Range<usize>,
         views: Views,
-        target: &impl for<'e> Fn(&'e mut w::CommandEncoder, usize) -> w::RenderPass<'e>,
+        target: &impl for<'e> Fn(&'e mut w::CommandEncoder, usize, bool) -> w::RenderPass<'e>,
     ) {
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
             label: Some("LODlets find hidden meshlets"),
@@ -837,7 +843,7 @@ impl Frame {
         });
         self.stage(pipelines, &mut pass, 3, rows.clone());
         drop(pass);
-        let mut pass = target(encoder, 0);
+        let mut pass = target(encoder, 0, false);
         self.draw(device, pipelines, &mut pass, rows, views, LATE);
     }
 

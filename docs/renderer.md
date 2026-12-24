@@ -140,6 +140,42 @@ there by default.
 A pipeline is compiled when something is first drawn with it, and that frame has to wait. Call
 `Pipelines::warm` for each shader while your app loads to avoid this.
 
+### Move triangles
+
+Call `rest` instead of `corner` to get a vertex before it moves. Work out how far it moves, and pass
+that to `moved_corner`. The example makes trees sway in the wind this way:
+
+```wgsl
+import meshlets::corner::{Corner, moved_corner, rest};
+
+@vertex
+fn vertex(@builtin(instance_index) instance: u32, @builtin(vertex_index) index: u32) -> Corner {
+    let at = rest(instance, index);
+    let now = sway(at.world, at.root, wind.time);
+    // The same in the last frame, for motion vectors.
+    let last = sway(at.last_world, at.last_root, wind.last_time);
+    return moved_corner(at, now, last);
+}
+```
+
+Shadow maps use `moved_shadow_corner`. Call `clamped` on its result on devices without
+`DEPTH_CLIP_CONTROL`.
+
+- **Set `Object::reach`** to the furthest that any vertex moves, in world units. LODlets uses it to
+  keep everything that could move into view. Nothing moves without it, and never further.
+- **Use only the position, the time and values for the whole object**, such as its `root`.
+  Neighbouring triangles don't always share vertices, so anything else can open cracks.
+- **Change `Object::strength`** to make the movement weaker or stronger, from 0 to 1.
+- **Voxels don't move.** With the `lodlets` library, movement gets weaker with distance and stops
+  before any part of the object starts to turn into voxels.
+
+### Change colours
+
+`surface`, `camera_hit` and `far_surface` all return a colour that you can change before you store
+it, for example for autumn or snow. Change all three in the same way, or things change colour at
+the switch. Each also gives you the position in the world: `in.world` for triangles and far meshes,
+and `world` in the result of `camera_hit`.
+
 ## Load a model
 
 Make one `Loader` for your app, and call `start` with a model on a background thread. Then call
@@ -194,7 +230,7 @@ impl Canvas for Screen {
 | --- | --- |
 | `quality` | How soon to use simpler triangles and voxels. Start with a preset of `ViewQuality`. |
 | `skip_hidden` | Leaves out triangles that are hidden behind others. Helps most in dense scenes. |
-| `store_shadows` | Keeps the shadows of objects that stand still. Combine each of `Frame::layers` with its shadow map after `record`. The example doesn't use this. |
+| `store_shadows` | Keeps the shadows of objects that stand still. Combine each of `Frame::layers` with its shadow map after `record`. Shadows of moving triangles go straight to the shadow map. The example doesn't use this. |
 
 ## Limits
 

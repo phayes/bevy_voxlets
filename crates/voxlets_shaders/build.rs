@@ -13,6 +13,7 @@ fn main() {
 
     for name in [
         "model",
+        "recolored_model",
         "bin",
         "masks",
         "composite",
@@ -44,9 +45,15 @@ fn main() {
         compiler
             .options
             .features
-            .set("voxlet_field", name != "model");
+            .set("voxlet_field", !name.ends_with("model"));
+        let recolored = name == "recolored_model";
+        compiler.options.features.set("recolor", recolored);
+        // An app appends a function that is still missing here. A test checks the result.
+        compiler.options.validate = !recolored;
         let root = if counted || index || cuts || hierarchy {
             "render"
+        } else if recolored {
+            "model"
         } else {
             name
         };
@@ -74,11 +81,23 @@ fn main() {
             resolver.add_package(package);
         }
         let mut compiler = Compiler::new(Default::default()).with_resolver(resolver);
-        for name in ["meshlets", "far", "materials", "proxy_deferred"] {
+        for name in [
+            "meshlets",
+            "far",
+            "recolored_far",
+            "materials",
+            "moving_materials",
+            "proxy_deferred",
+        ] {
+            compiler.options.validate = !["recolored_far", "moving_materials"].contains(&name);
             let features = &mut compiler.options.features;
-            features.set("materials", name == "materials");
+            features.set("materials", name.ends_with("materials"));
+            features.set("moving", name == "moving_materials");
+            features.set("recolor", name == "recolored_far");
             features.set("voxlet_proxy", name == "proxy_deferred");
-            let module = format!("package::{name}").parse().unwrap();
+            let root = name.trim_start_matches("recolored_");
+            let root = root.trim_start_matches("moving_");
+            let module = format!("package::{root}").parse().unwrap();
             let wgsl = compiler
                 .compile_module(&module)
                 .unwrap_or_else(|e| panic!("{e}"));

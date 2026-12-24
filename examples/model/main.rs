@@ -34,7 +34,8 @@ use bevy::{
 };
 use bevy_lodlets::{
     HandoffMode, LodFarGroup, LodFarMember, LodModel, LodModelAsset, LodModelSettings,
-    LodModelStats, LodQuality, LodletsPlugin, ShowRepresentations, SkipHiddenMeshlets,
+    LodModelStats, LodMovement, LodQuality, LodletsPlugin, ShadowCache, ShowRepresentations,
+    SkipHiddenMeshlets, VoxletSettings,
     models::{Model, ModelBaker, ModelConfig, ModelFile, ModelLayout, ModelPlan},
 };
 use clap::Parser;
@@ -74,6 +75,12 @@ struct Args {
     /// For parts with both, switch by distance (auto) or force meshlets or voxels.
     #[arg(long, default_value = "auto", value_parser = ["auto", "meshlets", "voxels"])]
     mode: String,
+    /// Let the triangles sway in the wind.
+    #[arg(long)]
+    wind: bool,
+    /// Draw all shadows again in every frame instead of storing them.
+    #[arg(long)]
+    fresh_shadows: bool,
     /// Skip meshlets hidden behind other surfaces.
     #[arg(long)]
     skip_hidden: bool,
@@ -139,6 +146,12 @@ fn main() -> Result<()> {
         .insert_resource(args.quality())
         .add_systems(Startup, start)
         .add_systems(Update, arrive.run_if(resource_exists::<Baking>));
+    if args.fresh_shadows {
+        app.insert_resource(VoxletSettings {
+            shadow_cache: ShadowCache::Off,
+            ..default()
+        });
+    }
     if let Some(dir) = &args.capture {
         // Remove the far mesh memory budget for captures.
         app.insert_resource(LodModelSettings {
@@ -232,11 +245,19 @@ fn arrive(world: &mut World) {
     }
 }
 
+/// Bends a model that is this tall. The top moves by up to 3.4% of the height.
+fn wind(shaders: &mut Assets<Shader>, height: f32) -> LodMovement {
+    let source = format!("const HEIGHT = {height:?};\n{}", include_str!("wind.wgsl"));
+    let shader = shaders.add(LodMovement::shader_from_wgsl(&source));
+    LodMovement::new(shader, 0.034 * height)
+}
+
 fn spawn(world: &mut World, model: LodModelAsset, bounds: Bounds) {
     let args = &world.resource::<Args>().clone();
     let asset = world.resource_mut::<Assets<LodModelAsset>>().add(model);
     let size = bounds.1 - bounds.0;
     let step = size.xz().max_element();
+    let wind = args.wind.then(|| wind(&mut world.resource_mut(), size.y));
     let mode = match args.mode.as_str() {
         "meshlets" => HandoffMode::Mesh,
         "voxels" => HandoffMode::Voxels,
@@ -261,6 +282,9 @@ fn spawn(world: &mut World, model: LodModelAsset, bounds: Bounds) {
             Transform::from_xyz((x as f32 - middle) * step, 0., -(z as f32) * step)
                 .with_rotation(turn),
         ));
+        if let Some(wind) = &wind {
+            model.insert(wind.clone());
+        }
         let block = x / args.block + z / args.block * blocks;
         if let Some(&group) = groups.get(block as usize) {
             model.insert(LodFarMember(group));

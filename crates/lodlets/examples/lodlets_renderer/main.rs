@@ -13,7 +13,7 @@ mod screen;
 mod tree;
 
 use anyhow::{Context, Result};
-use app::{App, Scene, programs, settings};
+use app::{App, SWAY, Scene, programs, settings};
 use glam::{
     DVec3, Mat4, UVec2, Vec3, camera::rh::proj::directx::perspective_infinite_reverse,
     dcamera::rh::view::look_at_mat4,
@@ -46,6 +46,9 @@ fn main() -> Result<()> {
         sun: Vec3::new(0.5, 0.7, 0.35).normalize(),
         shadow_reach: 24.,
         trees: &trees,
+        sway: SWAY,
+        wind: 1.,
+        time: 2.,
         mode: HandoffMode::Auto,
         settings: FrameSettings {
             paint: !paint.is_empty(),

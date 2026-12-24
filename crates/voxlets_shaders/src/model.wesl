@@ -2,6 +2,11 @@
 import package::bevy::{DepthOutput, gbuffer};
 import voxlets::hits::{Box, VoxelHit, box_corner, camera_hit, drawn_depth, shadow_hit};
 import voxlets::voxels::items;
+@if(recolor) import lodlets_core::scene::PAINTED_VOXELS;
+
+// With the feature `recolor`, append an app's `recolor` to the compiled shader:
+//     fn recolor(color: vec3f, world: vec3f, normal: vec3f, values: array<vec4f, 4>) -> vec3f
+@if(recolor) @group(3) @binding(0) var<uniform> values: array<vec4f, 4>;
 
 @vertex
 fn corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) index: u32) -> Box {
@@ -17,7 +22,15 @@ fn clipped(in: Box) -> DepthOutput { return output(in, camera_hit(in, drawn_dept
 
 fn output(in: Box, hit: VoxelHit) -> DepthOutput {
     let n = hit.surface.normal;
-    let words = gbuffer(hit.surface.color, n, items[in.item].words);
+    @if(!recolor)
+    let color = hit.surface.color;
+    @if(recolor)
+    var color = hit.surface.color;
+    @if(recolor)
+    if (items[in.item].flags & PAINTED_VOXELS) == 0u {
+        color = max(recolor(color, hit.world, n, values), vec3f());
+    }
+    let words = gbuffer(color, n, items[in.item].words);
     return DepthOutput(hit.depth, words, 1u, vec4f(n * 0.5 + 0.5, 1.), hit.motion);
 }
 

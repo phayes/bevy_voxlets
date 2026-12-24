@@ -40,7 +40,7 @@ tree with a compute shader, then bakes and draws it without copying it to the CP
 Press **S** to zoom out and **W** to zoom in. Press **C** to show meshlets in orange, voxels
 in blue and far meshes in pink. For parts that have both, **1** always shows triangles, **2**
 always shows voxels, and **3** goes back to choosing by distance. Press **Q** to change the
-[quality](#choose-a-quality).
+[quality](#choose-a-quality). Add `--wind` to let the triangles sway.
 
 To see a far mesh, draw many copies:
 
@@ -195,7 +195,8 @@ fn plant(
 
 - **Materials must use deferred rendering** and be opaque or masked. Inserting
   `DefaultOpaqueRendererMethod::deferred()` is enough for most. They can't have their own
-  vertex shader. If a material can't be used, the model isn't drawn and the log says why.
+  vertex shader, but [triangles can still move](#7-let-triangles-move). If a material can't be
+  used, the model isn't drawn and the log says why.
 - **For new textures or normal maps**, the model must keep its texture coordinates. It does
   if the original material has textures, and tangents too if it has a normal map. Otherwise,
   list the material in the bake settings, such as `keep_uvs: [Wood]`.
@@ -203,7 +204,90 @@ fn plant(
   `StandardMaterial` does. A material with its own shaders calls one function to do the same.
   See `FadingMaterialPlugin`.
 - **Voxels and far meshes keep their baked colours**, so a very different material will
-  change at the switch.
+  change at the switch. You can [change those colours too](#8-change-the-colours-of-voxels).
+
+### 7. Let triangles move
+
+To make trees sway in the wind, write a WGSL function that says how far each point moves, and
+add a `LodMovement` to the model:
+
+```rust
+use bevy::prelude::*;
+use bevy_lodlets::{LodModel, LodMovement};
+
+const WIND: &str = "
+    fn displace(world: vec3f, root: vec3f, time: f32) -> vec3f {
+        let height = max(world.y - root.y, 0.);
+        return vec3f(0.02 * height * sin(2. * time + root.x), 0., 0.);
+    }
+";
+
+fn plant(
+    mut commands: Commands,
+    mut shaders: ResMut<Assets<Shader>>,
+    assets: Res<AssetServer>,
+) {
+    let wind = shaders.add(LodMovement::shader_from_wgsl(WIND));
+    commands.spawn((
+        LodModel::new(assets.load("pine.lodlets")),
+        // The furthest that any point moves. This pine is 10 units tall.
+        LodMovement::new(wind, 0.2),
+    ));
+}
+```
+
+- **`world` is where the point would be without wind**, `root` is the position of the entity,
+  and `time` is in seconds and starts again from zero every hour. Use nothing else, or cracks
+  can open between triangles.
+- **Give the furthest distance that a point moves.** Points never move further than that. Don't
+  make it much larger than you need, because the GPU then draws more triangles outside the
+  view.
+- **`LodMovement::strength`** makes the wind stronger or weaker at any time, from 0 to 1.
+- **Voxels don't move.** The wind gets weaker with distance and stops before any part of the
+  model starts to turn into voxels.
+- **Shadows cost more.** Those of models that stand still are stored and reused, but moving
+  ones are drawn again in every frame. This can cost far more than the movement itself:
+
+  | GPU time per frame, close up | Calm | Calm, without stored shadows | Wind |
+  | --- | ---: | ---: | ---: |
+  | A detailed pine | 3.1 ms | 36.5 ms | 38.5 ms |
+  | A linden | 3.3 ms | 4.6 ms | 4.9 ms |
+
+  Measured on an Apple M1 Max with four shadow maps. To check your own model, compare `--wind`
+  with `--fresh-shadows` in the [example](#try-it). A lower [quality](#choose-a-quality) makes
+  the wind stop closer to the camera, but hardly helps close up.
+
+### 8. Change the colours of voxels
+
+If your material changes colour, such as for autumn or snow, voxels and far meshes must change
+with it. Write the same change as a WGSL function, and add a plugin with it once:
+
+```rust
+use bevy::prelude::*;
+use bevy_lodlets::{LodColorPlugin, LodColorValues, LodletsPlugin};
+
+const SNOW: &str = "
+    fn recolor(color: vec3f, world: vec3f, normal: vec3f, values: array<vec4f, 4>) -> vec3f {
+        return mix(color, vec3f(0.9), values[0].x * smoothstep(0.4, 0.8, normal.y));
+    }
+";
+
+fn snow(time: Res<Time>, mut values: ResMut<LodColorValues>) {
+    values.0[0].x = (time.elapsed_secs() / 60.).min(1.);
+}
+
+fn main() {
+    App::new()
+        .add_plugins((DefaultPlugins, LodletsPlugin, LodColorPlugin::new(SNOW)))
+        .add_systems(Update, snow)
+        .run();
+}
+```
+
+- **Colours are linear**, not sRGB.
+- **The function runs for every voxel and far mesh.** It can't tell models or materials apart.
+  To change only leaves, check whether the colour is green.
+- **`LodColorValues`** holds 16 numbers of your choice, which you can change at any time.
 
 ## Bake a model already on the GPU
 
@@ -382,7 +466,8 @@ pine took 1.7 s with frames of up to 64 ms. Bake while a loading screen is up if
 ## Limits
 
 - **Models can't be animated.** Skinning and shape keys (morph targets) stop the bake with
-  an error. Animations are ignored with a warning.
+  an error. Animations are ignored with a warning. For wind and similar effects, see
+  [let triangles move](#7-let-triangles-move).
 - **Materials are opaque or masked.** Blended transparency is an error. Vertex colours are
   ignored with a warning.
 - **Voxels and far meshes are always matte.** They have no metal and don't glow, so shiny

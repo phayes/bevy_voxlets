@@ -1,8 +1,10 @@
 // Draw the meshlets that `pick.wesl` selected with a shader of your own. Call `corner` in the
-// vertex shader and `surface` in the pixel shader. Shadow maps use `shadow_corner`.
+// vertex shader and `surface` in the pixel shader. Shadow maps use `shadow_corner`. To move
+// vertices, start with `rest` instead.
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
-import package::drawing::{COLOR_MAP, NORMAL_MAP, PAINTED, TWO_SIDED};
-import package::fetch::{batch, facing, source, vec3_at, vertices};
+import package::drawing::{COLOR_MAP, NORMAL_MAP, PAINTED, Placed, TWO_SIDED};
+import package::fetch::{Source, batch, facing, source, vec3_at, vertices};
+import package::movement::{into_mesh, offset_before, offset_now};
 import package::mesh_view::{objects, previous, relinquished, view};
 import lodlets_core::surface::{MESHLET_PAINT, Surface, painted, screen};
 
@@ -26,7 +28,53 @@ public struct Corner {
 }
 
 public fn corner(instance: u32, index: u32) -> Corner {
-    let from_ = source(instance, index);
+    return corner_from(source(instance, index), index, vec3f(0.), vec3f(0.), vec3f(0.));
+}
+
+// A vertex before your shader moves it. See `rest`.
+public struct Rest {
+    // Its position in the world, and the origin of its object.
+    world: vec3f,
+    root: vec3f,
+    // The same in the last frame.
+    last_world: vec3f,
+    last_root: vec3f,
+    own: Source,
+    index: u32,
+}
+
+// Reads a vertex that you want to move, for example in the wind. Work out how far it moves, then
+// call `moved_corner`, or `moved_shadow_corner` for shadow maps.
+//
+// Neighbouring triangles don't always share vertices, so calculate the movement only from the
+// position, the time and values that are the same for the whole object. Anything else can open
+// cracks. Set the object's `reach` too, because without it nothing moves.
+public fn rest(instance: u32, index: u32) -> Rest {
+    let own = source(instance, index);
+    if own.vertex == NO_VERTEX { return Rest(vec3f(0.), vec3f(0.), vec3f(0.), vec3f(0.), own, index); }
+    let inside = placements[own.own.placement] * vec4f(vec3_at(12u * own.vertex), 1.);
+    let object = objects[own.own.object];
+    return Rest(
+        (object.world * inside).xyz, own.own.root, (object.previous * inside).xyz, own.own.last_root, own, index,
+    );
+}
+
+// Moves a vertex by an offset in world units. Pass the offset that it had in the last frame as
+// `last`, for motion vectors. Longer offsets than the object's `reach` get shorter. Normals stay
+// as they are.
+public fn moved_corner(at: Rest, now: vec3f, last: vec3f) -> Corner {
+    let own = at.own.own;
+    let offset = offset_now(own, now);
+    return corner_from(at.own, at.index, in_mesh(own, offset), offset, offset_before(own, last));
+}
+
+fn in_mesh(own: Placed, offset: vec3f) -> vec3f {
+    let m = objects[own.object].world * placements[own.placement];
+    return into_mesh(mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz), offset);
+}
+
+// Pass one offset in mesh space, then the same one in world space, then the last frame's.
+fn corner_from(from_: Source, index: u32, inner: vec3f, now: vec3f, last: vec3f) -> Corner {
     if from_.vertex == NO_VERTEX {
         return Corner(NO_POSITION, vec3f(0.), vec3f(0.), vec2f(0.), vec3f(0.), vec4f(0.), 0u);
     }
@@ -48,8 +96,8 @@ public fn corner(instance: u32, index: u32) -> Corner {
     let along = (m * vec4f(vec3_at(at + 8u), 0.)).xyz;
     let tangent = along / max(length(along), 1e-30);
     return Corner(
-        from_.own.clip_from_mesh * position, (object.world * inside).xyz, (object.previous * inside).xyz,
-        vec2f(vertices[at + 3u], vertices[at + 4u]), normal, vec4f(tangent, vertices[at + 11u] * mirror),
+        from_.own.clip_from_mesh * vec4f(position.xyz + inner, 1.), (object.world * inside).xyz + now,
+        (object.previous * inside).xyz + last, vec2f(vertices[at + 3u], vertices[at + 4u]), normal, vec4f(tangent, vertices[at + 11u] * mirror),
         from_.own.tag,
     );
 }
@@ -63,19 +111,32 @@ public struct ShadowCorner {
 }
 
 public fn shadow_corner(instance: u32, index: u32) -> ShadowCorner {
-    let from_ = source(instance, index);
+    return shadow_from(source(instance, index), vec3f(0.));
+}
+
+// Moves a vertex like `moved_corner`. Pass the same offset, or things don't match their shadows.
+public fn moved_shadow_corner(at: Rest, now: vec3f) -> ShadowCorner {
+    return shadow_from(at.own, in_mesh(at.own.own, offset_now(at.own.own, now)));
+}
+
+fn shadow_from(from_: Source, inner: vec3f) -> ShadowCorner {
     if from_.vertex == NO_VERTEX { return ShadowCorner(NO_POSITION, vec2f(0.), 0., 0u); }
     let at = 12u * from_.vertex;
-    let clip = from_.own.clip_from_mesh * vec4f(vec3_at(at), 1.);
+    let clip = from_.own.clip_from_mesh * vec4f(vec3_at(at) + inner, 1.);
     return ShadowCorner(clip, vec2f(vertices[at + 3u], vertices[at + 4u]), clip.z, from_.own.tag);
 }
 
-// The same for GPUs that always cut off triangles in front of the near plane. The pixel
-// shader must then write `depth`, or things close to the light cast wrong shadows.
-public fn clamped_shadow_corner(instance: u32, index: u32) -> ShadowCorner {
-    var out = shadow_corner(instance, index);
+// Prepares a corner for GPUs that always cut off triangles in front of the near plane. The
+// pixel shader must then write `depth`, or things close to the light cast wrong shadows.
+public fn clamped(corner: ShadowCorner) -> ShadowCorner {
+    var out = corner;
     out.clip.z = min(out.clip.z, 1.);
     return out;
+}
+
+// The same as `clamped(shadow_corner(..))`.
+public fn clamped_shadow_corner(instance: u32, index: u32) -> ShadowCorner {
+    return clamped(shadow_corner(instance, index));
 }
 
 // Whether voxels draw this pixel instead, or the object is fading out there. Discard it then.

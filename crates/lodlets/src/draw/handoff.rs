@@ -9,6 +9,12 @@ use wgpu as w;
 /// Must match `WIDTH` in `share.wesl`.
 pub const WIDTH: f32 = 0.42;
 
+/// Sizes of the finest voxels at which movement stops and starts to weaken, as in
+/// [`Object::sizes`]. The transition begins at `1 + WIDTH / 2`, so things stop before it.
+const STILL: f32 = 1.25;
+const FREE: f32 = 2.;
+const _: () = assert!(STILL > 1. + 0.5 * WIDTH);
+
 /// Compiles the shader that calculates [`UNDECIDED`] shares, for
 /// [`Frame::choose`](voxels::Frame::choose).
 pub fn pipeline(device: &w::Device, voxels: &voxels::Pipelines) -> w::ComputePipeline {
@@ -91,22 +97,48 @@ pub struct Object<'a> {
 
 impl Object<'_> {
     /// Return zero or [`ALL`] for each part, leaving transitions [`UNDECIDED`] for the GPU.
-    /// The size calculation must match `share` in `share.wesl`.
     fn decide<'a>(&'a self, camera: &'a Eye) -> impl Iterator<Item = u32> + 'a {
+        self.sizes(camera).map(|size| {
+            let Some(size) = size else {
+                return ALL;
+            };
+            match 0.5 + (1. - size) / WIDTH {
+                t if t <= 0. => 0,
+                t if t >= 1. => ALL,
+                _ => UNDECIDED,
+            }
+        })
+    }
+
+    /// How much of its movement the model makes, from 0 to 1. Voxels can't move, so this is
+    /// zero before any part starts to turn into them. The whole model shares one number to stay
+    /// in one piece. Parts that are always voxels don't count.
+    pub fn strength(&self, camera: &Eye) -> f32 {
+        let smallest = self.sizes(camera).flatten().fold(f32::INFINITY, f32::min);
+        let t = ((smallest - STILL) / (FREE - STILL)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    }
+
+    /// The size on screen of each part's finest voxels, as a fraction of the size at which half
+    /// of the part's samples are voxels. Infinite for parts that stay triangles, zero for those
+    /// that must turn into voxels, and `None` for those that have only voxels.
+    ///
+    /// The calculation must match `share` in `share.wesl`.
+    fn sizes<'a>(&'a self, camera: &'a Eye) -> impl Iterator<Item = Option<f32>> + 'a {
         let (clip_from_world, viewport, origin) = camera.place();
         let image = Vec2::new(viewport.z, viewport.w);
         let inside = self.world.inverse().transform_point3(origin.truncate());
         let clip = clip_from_world * self.world;
         self.handoff.uses.iter().enumerate().map(move |(p, uses)| {
             match (uses, self.mode) {
-                (None | Some(Use::Meshlets), _) => return 0,
-                (Some(Use::Voxlets), _) => return ALL,
-                (Some(Use::Both), HandoffMode::Mesh) => return 0,
-                (Some(Use::Both), HandoffMode::Voxels) => return ALL,
+                (None | Some(Use::Meshlets), _) => return Some(f32::INFINITY),
+                (Some(Use::Voxlets), _) => return None,
+                (Some(Use::Both), HandoffMode::Mesh) => return Some(f32::INFINITY),
+                (Some(Use::Both), HandoffMode::Voxels) => return Some(0.),
                 (Some(Use::Both), HandoffMode::Auto) => {}
             }
             let Some(finest) = self.voxels.finest(p) else {
-                return 0;
+                return Some(f32::INFINITY);
             };
             let mut apart = 1.;
             if origin.w != 0. {
@@ -114,11 +146,7 @@ impl Object<'_> {
                 apart = self.world.transform_vector3(nearest - inside).length();
             }
             let size = finest.edge * pixel_scale(clip, image, apart);
-            match 0.5 + (1. - size / (finest.switch * camera.voxel_switch())) / WIDTH {
-                t if t <= 0. => 0,
-                t if t >= 1. => ALL,
-                _ => UNDECIDED,
-            }
+            Some(size / (finest.switch * camera.voxel_switch()))
         })
     }
 }

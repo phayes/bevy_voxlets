@@ -9,7 +9,7 @@ const UNDECIDED: u32 = 0xffffffffu;
 const WIDTH: f32 = 0.42;
 
 fn share(object: Object, part: Part) -> u32 {
-    // Match `Object::decide` in `handoff.rs`. Measure the finest voxel at the nearest point
+    // Match `Object::sizes` in `handoff.rs`. Measure the finest voxel at the nearest point
     // of the occupied box. Use distance so turning the camera does not change the split.
     let finest = levels[part.first_level];
     var apart = 1.;

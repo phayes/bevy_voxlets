@@ -128,6 +128,20 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     var view = meshlet_view(view_from_mesh, flat, batch.image, batch.near, pair.threshold);
     if batch.shadow != 0u { view.frustum.planes[5] = Plane(vec3f(0.), 1.); }
 
+    // Keep anything that movement could bring into view.
+    let object = objects[pair.object];
+    let furthest = pair.reach * unpack2x16unorm(pair.strengths).x;
+    var grow = vec3f(0.);
+    if furthest > 0. {
+        let turn = inverse_turn(object.world * placements[placement]);
+        // Allow for rounding when the vertex shader does the same.
+        let most = 1.001 * furthest;
+        grow = most * vec3f(length(turn[0]), length(turn[1]), length(turn[2]));
+        for (var i = 0u; i < 6u; i++) {
+            view.frustum.planes[i].offset += most * length(turn * view.frustum.planes[i].normal);
+        }
+    }
+
     // Accept all triangle orientations when testing the whole placement.
     let whole = MeshletBounds(batch.sphere, vec4f(0., 0., 0., 1.), batch.low, 0., batch.high);
     if !in_view(view, whole) { return; }
@@ -148,22 +162,26 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     let flipped = flat[0].x * flat[1].y - flat[0].y * flat[1].x < 0.;
     placed[batch.first_placed + n] = Placed(
         view, flat * view_from_mesh, pair.last_clip_from_object * placements[placement],
-        pair.object, placement, u32(turned != flipped), tag, item.first_group, item.groups, item.first_vertex, 0u,
+        pair.object, placement, u32(turned != flipped), tag, item.first_group, item.groups, item.first_vertex,
+        pair.strengths, object.world[3].xyz, pair.reach, object.previous[3].xyz, 0u, grow, 0u,
     );
     if (batch.flags & MATERIAL) != 0u {
-        let object = objects[pair.object];
         table[batch.first_placed + n] =
             table_row(object.world * placements[placement], object.previous * placements[placement], tag);
     }
 }
 
+// The inverse transpose of a transform, without its translation. Its columns are the rows of
+// the inverse.
+fn inverse_turn(m: mat4x4f) -> mat3x3f {
+    let sides = mat3x3f(cross(m[1].xyz, m[2].xyz), cross(m[2].xyz, m[0].xyz), cross(m[0].xyz, m[1].xyz));
+    return sides * (1. / dot(m[0].xyz, sides[0]));
+}
+
 fn table_row(world: mat4x4f, previous: mat4x4f, tag: u32) -> Row {
     let now = transpose(world);
     let before = transpose(previous);
-    let sides = mat3x3f(
-        cross(world[1].xyz, world[2].xyz), cross(world[2].xyz, world[0].xyz), cross(world[0].xyz, world[1].xyz),
-    );
-    let turn = sides * (1. / dot(world[0].xyz, sides[0]));
+    let turn = inverse_turn(world);
     return Row(
         mat3x4f(now[0], now[1], now[2]), mat3x4f(before[0], before[1], before[2]),
         mat2x4f(vec4f(turn[0], turn[1].x), vec4f(turn[1].yz, turn[2].xy)), turn[2].z,
@@ -198,6 +216,9 @@ fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_
     if i >= min(atomicLoad(&counts[batch.row].found), batch.most_found) { return; }
     let own = found[batch.first_found + i];
     let view = placed[own.x].view;
+    let grow = placed[own.x].grow;
+    // Movement can turn triangles towards the camera, so don't skip any that face away.
+    let any_side = (batch.flags & TWO_SIDED) != 0u || grow.x > 0.;
     // The mesh transform must match the frame that supplied the depth pyramid.
     var seen = placed[own.x].last_clip_from_mesh;
     if (batch.flags & NEW_DEPTH) != 0u { seen = placed[own.x].clip_from_mesh; }
@@ -205,11 +226,11 @@ fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_
     for (var k = thread; k < groups[own.y].meshlet_count; k += THREADS) {
         let m = first + k;
         if !picks_meshlet(view, &groups, meshlets[m]) { continue; }
-        if (batch.flags & TWO_SIDED) != 0u {
+        if any_side {
             if !in_view(view, bounds[m]) { continue; }
         } else if !sees_meshlet(view, bounds[m]) { continue; }
         if (batch.flags & SKIP_HIDDEN) != 0u
-            && hides_meshlet_reversed(pyramid, seen, bounds[m], 0.) {
+            && hides_meshlet_reversed(pyramid, seen, grown(bounds[m], grow), 0.) {
             let n = atomicAdd(&counts[batch.row].hidden, 1u);
             if n >= batch.most_visible {
                 atomicAdd(&counts[batch.row].missed, 1u);
@@ -227,6 +248,11 @@ fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_
     }
 }
 
+// Bounds for testing depth, which use only the box.
+fn grown(own: MeshletBounds, grow: vec3f) -> MeshletBounds {
+    return MeshletBounds(own.sphere, own.cone, own.low - grow, own.area, own.high + grow);
+}
+
 // Draw `visible` before this pass. Each thread rechecks one hidden meshlet and
 // writes newly visible ones over the previous list.
 @compute @workgroup_size(THREADS)
@@ -234,7 +260,8 @@ fn hidden_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_in
     let i = (id.y * ROW + id.x) * THREADS + thread;
     if i >= min(atomicLoad(&counts[batch.row].hidden), batch.most_visible) { return; }
     let own = hidden[batch.first_visible + i];
-    if hides_meshlet_reversed(pyramid, placed[own.x].clip_from_mesh, bounds[own.y], 0.) { return; }
+    let now = grown(bounds[own.y], placed[own.x].grow);
+    if hides_meshlet_reversed(pyramid, placed[own.x].clip_from_mesh, now, 0.) { return; }
     let n = atomicAdd(&counts[batch.row].late, 1u);
     visible[batch.first_visible + n] = own;
 }

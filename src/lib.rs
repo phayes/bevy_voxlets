@@ -67,9 +67,9 @@ pub use lodlets::{FarQuality, Quality, ViewQuality, draw::FarGroup};
 pub use meshlets::MatteMeshlets;
 #[cfg(feature = "models")]
 pub use meshlets::{
-    CameraQuality, FadingMaterialPlugin, LodFarGroup, LodFarMember, LodModel, LodModelAsset,
-    LodModelMaterials, LodModelSettings, LodModelStats, LodQuality, ShowRepresentations,
-    SkipHiddenMeshlets,
+    CameraQuality, FadingMaterialPlugin, LodColorPlugin, LodColorValues, LodFarGroup, LodFarMember,
+    LodModel, LodModelAsset, LodModelMaterials, LodModelSettings, LodModelStats, LodMovement,
+    LodQuality, ShowRepresentations, SkipHiddenMeshlets,
 };
 mod near;
 mod ownership;

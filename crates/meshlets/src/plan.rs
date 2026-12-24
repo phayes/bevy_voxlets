@@ -91,6 +91,48 @@ pub fn chunks(placements: &[Mat4], first: u32, sphere: Vec4) -> Vec<Chunk> {
     chunks.map(chunk).collect()
 }
 
+/// How far a shader may move an object's vertices. By default it can't.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Movement {
+    /// The furthest that any vertex may move, in world units. Nothing moves unless this is a
+    /// finite number above zero.
+    pub reach: f32,
+    /// How much of its movement the object makes, now and in the last frame, from 0 to 1.
+    pub strengths: [f32; 2],
+}
+
+impl Movement {
+    /// Movement at full strength.
+    pub fn new(reach: f32) -> Self {
+        Self {
+            reach,
+            strengths: [1.; 2],
+        }
+    }
+
+    /// Whether anything can move in this frame.
+    pub fn moves(&self) -> bool {
+        self.furthest() > 0.
+    }
+
+    /// The reach, or zero if it isn't valid.
+    fn limit(&self) -> f32 {
+        let valid = self.reach.is_finite() && self.reach > 0.;
+        if valid { self.reach } else { 0. }
+    }
+
+    /// The furthest that any vertex moves in this frame. Must match `pick.wesl`.
+    fn furthest(&self) -> f32 {
+        self.limit() * f32::from(self.packed() as u16) / f32::from(u16::MAX)
+    }
+
+    /// Both strengths, with the current one in the low half.
+    fn packed(&self) -> u32 {
+        let half = |s: f32| u32::from((s.clamp(0., 1.) * f32::from(u16::MAX)).round() as u16);
+        half(self.strengths[0]) | half(self.strengths[1]) << 16
+    }
+}
+
 /// A model placed in the world.
 #[derive(Clone, Debug)]
 pub struct Object<'a> {
@@ -116,6 +158,7 @@ pub struct Object<'a> {
     /// One fade state per chunk in section order, from [`Gauge::fades`].
     pub fades: &'a [Fade],
     pub gauge: Gauge,
+    pub movement: Movement,
     pub seed: u32,
     /// Starting group and vertex indices in shared buffers. Use zero for dedicated buffers.
     pub first_group: u32,
@@ -270,6 +313,9 @@ pub struct Pair {
     seed: u32,
     first_share: u32,
     gauge: Gauge,
+    reach: f32,
+    strengths: u32,
+    pad: [u32; 2],
 }
 
 /// Matches `Item` in `drawing.wesl`.
@@ -299,6 +345,8 @@ pub struct Batch {
     pub mesh: usize,
     /// Whether the shader may discard pixels because of a fade or a part's share.
     pub fades: bool,
+    /// Whether the objects in it move. See [`Movement::moves`].
+    pub moves: bool,
     pub items: Range<u32>,
     /// Largest group count per placement in this batch.
     pub tests: u32,
@@ -338,14 +386,17 @@ impl Plan {
     /// Plans batches in the supplied view order. For drawing, put shadow maps first
     /// and the camera (view zero) last. Pass list capacities in entries as `most`.
     /// A single placement can exceed these limits because it must fit in one batch.
+    ///
+    /// Set the last value of a view to leave out objects that stay still, for example because
+    /// their shadows are already stored. Batches with moving objects come last in each view.
     pub fn new<'v>(
-        views: impl IntoIterator<Item = (usize, &'v View)>,
+        views: impl IntoIterator<Item = (usize, &'v View, bool)>,
         objects: &[Object],
         most: Lengths,
     ) -> Self {
         let mut plan = Self::default();
         let mut batches = vec![];
-        for (v, view) in views {
+        for (v, view, only_moving) in views {
             let lens = Lens::new(view);
             let projection = Projection {
                 clip_from_view: view.clip_from_view,
@@ -354,19 +405,24 @@ impl Plan {
                 shadow: view.shadow,
             };
             plan.views.insert(v, projection);
+            let view_scale = Stretch::new(&lens, view.view_from_world).most;
 
             // Collect visible chunks by model, mesh and whether they can fade.
             let mut meshes = BTreeMap::<_, Vec<Need>>::new();
             for (o, object) in objects.iter().enumerate() {
-                if view.shadow && !object.shadows {
+                let moves = object.movement.moves();
+                if view.shadow && !object.shadows || only_moving && !moves {
                     continue;
                 }
                 let view_from_object = view.view_from_world * object.world;
                 let threshold = (object.error * view.error_scale).min(MOST_ERROR);
                 let pair = plan.pairs.len() as u32;
-                let count = needs(&lens, view_from_object, threshold, object, |mesh, need| {
+                // Allow for rounding when the vertex shader does the same.
+                let extra = 1.001 * view_scale * object.movement.furthest();
+                let place = (view_from_object, extra);
+                let count = needs(&lens, place, threshold, object, |mesh, need| {
                     // Keep batches that can skip the fade check separate.
-                    let own = meshes.entry((object.model, mesh, need.fades));
+                    let own = meshes.entry((moves, object.model, mesh, need.fades));
                     let own = own.or_default();
                     need.split(pair, most, own);
                 });
@@ -382,12 +438,15 @@ impl Plan {
                         seed: object.seed,
                         first_share: object.first_share,
                         gauge: object.gauge,
+                        reach: object.movement.limit(),
+                        strengths: object.movement.packed(),
+                        pad: [0; 2],
                     });
                 }
             }
-            for ((model, mesh, _), mut needs) in meshes {
+            for ((moves, model, mesh, _), mut needs) in meshes {
                 needs.sort_by_key(|need| std::cmp::Reverse(need.item.groups));
-                plan.batch(v, model, mesh, &needs, most, &mut batches);
+                plan.batch((v, model, mesh, moves), &needs, most, &mut batches);
             }
         }
         plan.arrange(batches, most);
@@ -398,9 +457,7 @@ impl Plan {
     /// decreasing group count so placements with similar workloads stay together.
     fn batch(
         &mut self,
-        view: usize,
-        model: usize,
-        mesh: usize,
+        (view, model, mesh, moves): (usize, usize, usize, bool),
         needs: &[Need],
         most: Lengths,
         batches: &mut Vec<Batch>,
@@ -432,6 +489,7 @@ impl Plan {
                         model,
                         mesh,
                         fades: need.fades,
+                        moves,
                         items: at..at + 1,
                         tests: need.item.groups,
                         first: [0; 3],
@@ -512,19 +570,22 @@ impl Need {
 }
 
 /// Calls `found` for each chunk that might need meshlets and returns the number of calls.
-/// Pass the allowed simplification error in pixels. Missing fade, share or limit entries
-/// can panic when the corresponding section is visited.
+/// Pass how far things may move beyond their bounds, in view units, and the allowed
+/// simplification error in pixels. Missing fade, share or limit entries can panic when the
+/// corresponding section is visited.
 fn needs(
     lens: &Lens,
-    view_from_object: DMat4,
+    (view_from_object, extra): (DMat4, f32),
     threshold: f32,
     object: &Object,
     mut found: impl FnMut(usize, Need),
 ) -> usize {
-    if !lens.sees_inside(view_from_object, object.center, object.radius) {
+    let own = Stretch::new(lens, view_from_object);
+    let center = view_from_object.transform_point3(DVec3::from(object.center));
+    let radius = own.reach(object.center, object.radius) + extra;
+    if !lens.sees(center.as_vec3(), radius) {
         return 0;
     }
-    let own = Stretch::new(lens, view_from_object);
     let mut count = 0;
     let mut fades = object.fades;
     for section in object.sections {
@@ -543,7 +604,7 @@ fn needs(
             let center = view_from_object.transform_point3(DVec3::from(chunk.center));
             let center = center.as_vec3();
             let radius = own.reach(chunk.center, chunk.radius);
-            if !lens.sees(center, radius) {
+            if !lens.sees(center, radius + extra) {
                 continue;
             }
 
@@ -614,7 +675,8 @@ mod tests {
     }
 
     fn plan(views: &[View], objects: &[Object], most: Lengths) -> Plan {
-        Plan::new(views.iter().enumerate(), objects, most)
+        let views = views.iter().enumerate();
+        Plan::new(views.map(|(v, view)| (v, view, false)), objects, most)
     }
 
     fn view(shadow: bool) -> View {
@@ -652,6 +714,7 @@ mod tests {
             // Supply one nonfading entry for every possible chunk in these cases.
             fades: &[Fade::None; 200],
             gauge: Gauge::default(),
+            movement: Movement::default(),
             seed: 0,
             first_group: 0,
             first_vertex: 0,
@@ -829,6 +892,78 @@ mod tests {
     }
 
     #[test]
+    fn things_that_move_into_view_are_kept() {
+        // The view's side goes through x = 10 at 45 degrees. The placement's centre is 3.95 units
+        // from it, and its radius is 1, so it lies 2.95 units outside.
+        let aside = Mat4::from_translation(Vec3::new(10. + 3.95 * 2f32.sqrt(), 0., -10.));
+        let limits = [Arc::default()];
+        let sections = [section(0, &[aside])];
+        for (reach, strength, seen) in [
+            (0., 1., false),
+            (2.9, 1., false),
+            (3., 1., true),
+            (6., 0.45, false),
+            (6., 0.55, true),
+            (6., 0., false),
+            (-6., 1., false),
+            (f32::NAN, 1., false),
+            (f32::INFINITY, 1., false),
+        ] {
+            let object = Object {
+                radius: 1.,
+                center: aside.w_axis.truncate(),
+                movement: Movement {
+                    reach,
+                    strengths: [strength, 1.],
+                },
+                ..object(&sections, &limits)
+            };
+            // The reach is in world units, whatever the scale of the camera.
+            for scale in [0.5, 1., 2.] {
+                let mut view = view(false);
+                view.view_from_world = DMat4::from_scale(DVec3::splat(scale));
+                let plan = plan(&[view], std::slice::from_ref(&object), [1000; 3]);
+                let found = plan.items.len();
+                assert_eq!(found, usize::from(seen), "{reach} {strength} {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn moving_objects_are_drawn_last_and_can_be_drawn_alone() {
+        let limits = [Arc::default()];
+        let sections = [section(0, &row(1, -5.))];
+        let object = |reach, strength| Object {
+            movement: Movement {
+                reach,
+                strengths: [strength, 1.],
+            },
+            ..object(&sections, &limits)
+        };
+        // Only the first and the last object move.
+        let objects = [
+            object(1., 1.),
+            object(0., 1.),
+            object(1., 0.),
+            object(1., 0.5),
+        ];
+        let views = [view(true), view(true)];
+        let views = [(0, &views[0], false), (1, &views[1], true)];
+        let plan = Plan::new(views, &objects, [1000; 3]);
+        let batches = plan.batches.iter().map(|b| {
+            let items = &plan.items[b.items.start as usize..b.items.end as usize];
+            let objects = items.iter().map(|i| plan.pairs[i.pair as usize].object);
+            (b.view, b.moves, objects.collect::<Vec<_>>())
+        });
+        let expected = [
+            (0, false, vec![1, 2]),
+            (0, true, vec![0, 3]),
+            (1, true, vec![0, 3]),
+        ];
+        assert_eq!(batches.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
     fn small_lists_split_the_work_without_losing_any() {
         // Each placement needs five group tests and seven meshlet entries.
         let limits = MeshletLimits::from_errors(vec![f32::MAX; 5], [[f32::MAX, 0.]; 7], Vec4::W);
@@ -912,6 +1047,7 @@ mod tests {
             model: 0,
             mesh: 0,
             fades: false,
+            moves: false,
             items: 0..1,
             tests: 1,
             first: [0; 3],
@@ -1032,9 +1168,15 @@ mod tests {
             let need = |limits: &[Arc<MeshletLimits>]| {
                 let object = object(&sections, limits);
                 let mut found = None;
-                needs(&lens, view_from_object, threshold, &object, |_, need| {
-                    found = Some((need.item.groups, need.meshlets));
-                });
+                needs(
+                    &lens,
+                    (view_from_object, 0.),
+                    threshold,
+                    &object,
+                    |_, need| {
+                        found = Some((need.item.groups, need.meshlets));
+                    },
+                );
                 found
             };
             // Reserve a group test and a meshlet for the error above the threshold.
@@ -1075,7 +1217,7 @@ mod tests {
             let object = object(&sections, &limits);
             needs(
                 &Lens::new(&view(false)),
-                view_from_object,
+                (view_from_object, 0.),
                 1.,
                 &object,
                 |_, need| {
@@ -1107,7 +1249,7 @@ mod tests {
             let mut found = None;
             let object = object(&sections, &limits);
             let lens = Lens::new(&view(false));
-            needs(&lens, view_from_object, 1., &object, |_, need| {
+            needs(&lens, (view_from_object, 0.), 1., &object, |_, need| {
                 found = Some((need.item.groups, need.meshlets));
             });
             assert_eq!(found, Some((1, 1)), "{camera}");

@@ -2,7 +2,7 @@
 use crate::{
     draw::{self, ENTRIES, Lists, Material, Pipelines, Pose, Totals, Uploads, Views},
     meshes::Meshes,
-    plan::{self, Fades, Plan},
+    plan::{self, Fades, Movement, Plan},
 };
 use anyhow::Result;
 use glam::{DMat4, Mat4};
@@ -71,6 +71,9 @@ pub struct Object {
     /// Varies the pattern of fading pixels between objects.
     pub seed: u32,
     pub shadows: bool,
+    /// The furthest that your shader moves any vertex with `moved_corner`, in world units. Zero
+    /// if it moves none. Nothing moves if it's negative or not finite. Larger values draw more meshlets than are in view, so keep it small.
+    pub reach: f32,
 }
 
 /// One camera's buffers, kept from frame to frame. Use a renderer for each camera.
@@ -158,6 +161,7 @@ impl Renderer {
                 first_share: 0,
                 fades,
                 gauge,
+                movement: Movement::new(object.reach),
                 seed: object.seed,
                 first_group: 0,
                 first_vertex: 0,
@@ -166,7 +170,8 @@ impl Renderer {
         let placed: Vec<_> = placed.collect();
 
         // Shadow maps come first, as the plan requires.
-        let mut order: Vec<_> = all.iter().enumerate().collect();
+        let order = all.iter().enumerate();
+        let mut order: Vec<_> = order.map(|(v, view)| (v, view, false)).collect();
         order.rotate_left(1);
         let most = settings
             .list_bytes
@@ -223,12 +228,12 @@ impl Renderer {
             bindings,
         };
         let own = (device, pipelines);
-        meshlets.record(own, encoder, views, |e, view| canvas.begin(e, view), see);
+        meshlets.record(own, encoder, views, |e, view, _| canvas.begin(e, view), see);
 
         // Check hidden meshlets again against what this frame has drawn.
         if meshlets.skips() {
             see(encoder);
-            meshlets.record_hidden(own, encoder, views, |e, view| canvas.begin(e, view));
+            meshlets.record_hidden(own, encoder, views, |e, view, _| canvas.begin(e, view));
             self.uploads.last.view = Some(frame.seen);
         }
 

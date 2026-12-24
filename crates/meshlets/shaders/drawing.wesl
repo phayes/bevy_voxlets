@@ -80,6 +80,12 @@ struct Pair {
     // First row of this object's pixel shares.
     first_share: u32,
     gauge: Gauge,
+    // The furthest that a shader may move a vertex, in world units.
+    reach: f32,
+    // See `Placed.strengths`.
+    strengths: u32,
+    pad0: u32,
+    pad1: u32,
 }
 
 // Camera and shadow views use the same camera scale to estimate placement size.
@@ -123,7 +129,18 @@ public struct Placed {
     first_group: u32,
     groups: u32,
     first_vertex: u32,
-    pad: u32,
+    // How much of its movement the object makes, now in the low half and in the last frame in
+    // the high half. Each half goes from 0 to 65535.
+    strengths: u32,
+    // The object's origin in the world, now and in the last frame.
+    root: vec3f,
+    // The furthest that a vertex may move, in world units.
+    reach: f32,
+    last_root: vec3f,
+    pad0: u32,
+    // How much larger movement makes the mesh's bounds on every side, in mesh units.
+    grow: vec3f,
+    pad1: u32,
 }
 
 public struct Object { world: mat4x4f, previous: mat4x4f }

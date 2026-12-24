@@ -8,9 +8,9 @@ mod screen;
 #[path = "../examples/lodlets_renderer/tree.rs"]
 mod tree;
 
-use app::{App, Scene, programs, settings, shadow_camera};
+use app::{App, SWAY, Scene, programs, settings, shadow_camera};
 use glam::{
-    DVec2, DVec3, Mat4, UVec2, Vec3, Vec4Swizzles,
+    DVec2, DVec3, Mat4, UVec2, Vec3, Vec3Swizzles, Vec4Swizzles,
     camera::rh::proj::directx::perspective_infinite_reverse, dcamera::rh::view::look_at_mat4,
 };
 use lodlets::{
@@ -120,28 +120,55 @@ impl Shot {
     /// Finds the place in the world that each leaf pixel shows, and checks its motion vector
     /// against where the last camera saw that place.
     fn check_motion(&self, now: &Camera, last: &Camera) {
+        self.check_motion_in_wind((now, calm), (last, calm), 0.1);
+    }
+
+    /// The same for leaves that move. Pass what moved them in each frame, and how many pixels a
+    /// motion vector may be off. The function bends a leaf, but triangles only move its corners.
+    /// Returns the fraction of vectors that would be wrong without the wind's part.
+    fn check_motion_in_wind(
+        &self,
+        (now, moves): (&Camera, impl Fn(DVec3) -> DVec3),
+        (last, moved): (&Camera, impl Fn(DVec3) -> DVec3),
+        most: f64,
+    ) -> f64 {
         let size = SIZE.as_dvec2();
         let world_from_clip = now.clip_from_world.as_dmat4().inverse();
         let (mut count, mut wrong, mut total) = (0, 0, 0.);
+        let (mut worst, mut blown) = (0f64, 0);
         for i in (0..self.depth.len()).filter(|&i| self.leaf(i)) {
             let pixel = UVec2::new(i as u32 % SIZE.x, i as u32 / SIZE.x);
             let here = (pixel.as_dvec2() + 0.5) / size;
             let clip = (here - 0.5) * DVec2::new(2., -2.);
             let place = world_from_clip * clip.extend(f64::from(self.depth[i])).extend(1.);
-            let before = last.clip_from_world.as_dmat4() * (place / place.w);
-            let before = before.xy() / before.w * DVec2::new(0.5, -0.5) + 0.5;
+            let place = place.xyz() / place.w;
+
+            // Search for the place that moved here, then see where it was in the last frame.
+            let rest = (0..40).fold(place, |rest, _| place - moves(rest));
+            let seen = |place: DVec3| {
+                let before = last.clip_from_world.as_dmat4() * place.extend(1.);
+                before.xy() / before.w * DVec2::new(0.5, -0.5) + 0.5
+            };
+            let before = seen(rest + moved(rest));
+            blown += usize::from(((before - seen(place)) * size).length() > most);
             let own = self.motion[i].map(|n| f64::from(half::f16::from_bits(n)));
 
             // Compare in pixels.
             let expected = (here - before) * size;
             count += 1;
             total += expected.length();
-            wrong += usize::from((DVec2::from(own) * size - expected).length() > 0.1);
+            let error = (DVec2::from(own) * size - expected).length();
+            worst = worst.max(error);
+            wrong += usize::from(error > most);
         }
         let average = total / count as f64;
-        eprintln!("motion: {wrong} of {count} pixels are wrong, and {average} pixels on average");
+        eprintln!(
+            "motion: {wrong} of {count} pixels are wrong, by {worst} at worst. They moved \
+             {average} pixels on average, and wind moved {blown} too far to ignore"
+        );
         assert!(count > 1000 && average > 2.);
         assert!(1000 * wrong < count);
+        blown as f64 / count as f64
     }
 
     /// Averages colours and normals over squares, with zero for pixels that show no leaf. Also
@@ -182,8 +209,29 @@ impl Shot {
     }
 }
 
-/// Draws every triangle of one tree at the origin, without the ground.
-fn plain(device: &w::Device, queue: &w::Queue, camera: &Camera, sun: Vec3) -> Shot {
+/// The function in `wind.wesl`, for a tree at the origin.
+fn sway(world: DVec3, time: f32) -> DVec3 {
+    let time = f64::from(time);
+    let height = (world.y / 5.).clamp(0., 1.);
+    let gust = 0.6 + 0.4 * (1.3 * time).sin();
+    let bend = 0.35 * gust * height * height * DVec3::new(0.8, 0., 0.6);
+    let flutter = DVec3::new(5., 6., 7.) * time + 8. * world.zxy();
+    bend + 0.025 * height * flutter.map(f64::sin)
+}
+
+/// No wind.
+fn calm(_: DVec3) -> DVec3 {
+    DVec3::ZERO
+}
+
+/// Draws every triangle of one tree at the origin, without the ground. `moves` returns how far
+/// wind moves a point.
+fn plain(
+    device: &w::Device,
+    queue: &w::Queue,
+    camera: &Camera,
+    moves: impl Fn(DVec3) -> DVec3,
+) -> Shot {
     let screen = Screen::new(device, SIZE);
     let shader = device.create_shader_module(w::include_wgsl!("plain.wgsl"));
     let attribute = |format, offset: usize, shader_location| w::VertexAttribute {
@@ -278,8 +326,9 @@ fn plain(device: &w::Device, queue: &w::Queue, camera: &Camera, sun: Vec3) -> Sh
             let place = placement.transform;
             corners.extend(mesh.faces.as_flattened().iter().map(|&i| {
                 let own = mesh.vertices[i as usize];
+                let rest = place.transform_point3(own.position).as_dvec3();
                 Vertex {
-                    position: place.transform_point3(own.position),
+                    position: (rest + moves(rest)).as_vec3(),
                     // Placements only turn and move.
                     normal: place.transform_vector3(own.normal),
                     ..own
@@ -290,7 +339,7 @@ fn plain(device: &w::Device, queue: &w::Queue, camera: &Camera, sun: Vec3) -> Sh
         (corners.len() as u32, buffer(bytes, w::BufferUsages::VERTEX))
     });
 
-    let light = shadow_camera(sun, REACH, screen.shadow_size());
+    let light = shadow_camera(sun(), REACH, screen.shadow_size());
     let mut encoder = device.create_command_encoder(&Default::default());
     drop(screen.clear(&mut encoder));
     for (view, camera) in [camera, &light].into_iter().enumerate() {
@@ -339,28 +388,48 @@ fn camera_at(distance: f64, side: f64) -> Camera {
     Camera::new(look_at_mat4(eye, target, DVec3::Y), lens, SIZE)
 }
 
-/// Draws one tree with the example.
-fn tree_at(app: &mut App, camera: Camera, mode: HandoffMode, triangle_error: f32) -> Totals {
-    let scene = Scene {
+/// One tree without wind.
+fn scene(camera: Camera, mode: HandoffMode, triangle_error: f32) -> Scene<'static> {
+    Scene {
         camera,
         sun: sun(),
         shadow_reach: REACH,
         trees: &[Mat4::IDENTITY],
+        sway: 0.,
+        wind: 1.,
+        time: 0.,
         mode,
         settings: settings(ViewQuality {
             triangle_error,
             ..ViewQuality::HIGH
         }),
         far: None,
-    };
-    app.draw(&scene).unwrap().0.expect("a report")
+    }
+}
+
+/// Draws one tree with the example, without wind.
+fn tree_at(app: &mut App, camera: Camera, mode: HandoffMode, triangle_error: f32) -> Totals {
+    draw(app, &scene(camera, mode, triangle_error))
+}
+
+fn draw(app: &mut App, scene: &Scene) -> Totals {
+    app.draw(scene).unwrap().0.expect("a report")
 }
 
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn triangles_look_like_the_model() {
     let (device, queue) = open();
-    triangles_look_right(&device, &queue);
+    triangles_look_right(&device, &queue, None);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn triangles_move_in_the_wind() {
+    let (device, queue) = open();
+    for time in [0.5, 2.3] {
+        triangles_look_right(&device, &queue, Some(time));
+    }
 }
 
 #[test]
@@ -368,19 +437,29 @@ fn triangles_look_like_the_model() {
 fn triangles_look_the_same_with_unclipped_shadows() {
     // Devices with this feature use other shaders for shadow maps.
     match open_with(w::Features::DEPTH_CLIP_CONTROL) {
-        Some((device, queue)) => triangles_look_right(&device, &queue),
+        Some((device, queue)) => {
+            triangles_look_right(&device, &queue, None);
+            triangles_look_right(&device, &queue, Some(2.3));
+        }
         None => eprintln!("skipped, because this device lacks the feature"),
     }
 }
 
-fn triangles_look_right(device: &w::Device, queue: &w::Queue) {
+/// Compares the example with the ordinary renderer. Pass a time to draw both in the wind.
+fn triangles_look_right(device: &w::Device, queue: &w::Queue, wind: Option<f32>) {
     let mut app = start(device, queue);
     // Close up, the leaf's picture is as sharp as the formula in the ordinary renderer.
     let camera = camera(3.2);
-    let totals = tree_at(&mut app, camera, HandoffMode::Mesh, 0.);
+    let scene = Scene {
+        sway: wind.map_or(0., |_| SWAY),
+        time: wind.unwrap_or(0.),
+        ..scene(camera, HandoffMode::Mesh, 0.)
+    };
+    let totals = draw(&mut app, &scene);
     assert_eq!((totals.voxels, totals.meshlets.missed), ([0, 0], 0));
     let own = Shot::new(device, queue, &app.screen);
-    let expected = plain(device, queue, &camera, sun());
+    let moves = |world| wind.map_or(DVec3::ZERO, |time| sway(world, time));
+    let expected = plain(device, queue, &camera, moves);
 
     let far = |a: [u8; 4], b: [u8; 4]| (0..4).any(|k| a[k].abs_diff(b[k]) > 12);
     // The last number says how many out of 1000 pixels may differ.
@@ -431,7 +510,7 @@ fn leaves_keep_their_look_when_they_turn_into_voxels() {
         let camera = camera(distance);
         let totals = tree_at(&mut app, camera, mode, 1.);
         let own = Shot::new(&device, &queue, &app.screen);
-        let expected = plain(&device, &queue, &camera, sun());
+        let expected = plain(&device, &queue, &camera, calm);
         let [area, color, normal] = own.compare(&expected);
         let shadow = own.shadowed() as f32 / expected.shadowed() as f32;
         eprintln!(
@@ -451,9 +530,9 @@ fn each_pixel_of_a_leaf_is_drawn_once_while_it_changes() {
     let source = tree::bake((&device, &queue)).unwrap();
     // Draw both, then only the triangles of leaves, then only their voxels.
     let shots = [[true, true], [true, false], [false, true]].map(|[triangles, voxels]| {
-        let (mut programs, mut leaf) = programs(&device).unwrap();
+        let mut shaders = programs(&device).unwrap();
         if !triangles {
-            leaf = Program {
+            shaders.leaf = Program {
                 source: NOTHING.into(),
                 camera: ["vertex", "camera", "camera"],
                 shadow: None,
@@ -462,7 +541,7 @@ fn each_pixel_of_a_leaf_is_drawn_once_while_it_changes() {
             };
         }
         if !voxels {
-            programs.voxels = VoxelProgram {
+            shaders.programs.voxels = VoxelProgram {
                 source: NOTHING.into(),
                 vertex: "vertex",
                 camera: ["camera", "camera"],
@@ -470,7 +549,7 @@ fn each_pixel_of_a_leaf_is_drawn_once_while_it_changes() {
                 resources: None,
             };
         }
-        let mut app = App::new((&device, &queue), (programs, leaf), &source, SIZE).unwrap();
+        let mut app = App::new((&device, &queue), shaders, &source, SIZE).unwrap();
         tree_at(&mut app, camera(16.), HandoffMode::Auto, 1.);
         Shot::new(&device, &queue, &app.screen)
     });
@@ -506,6 +585,135 @@ fn motion_vectors_follow_the_camera() {
 
 #[test]
 #[ignore = "uses a native wgpu adapter"]
+fn motion_vectors_follow_the_wind() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let (last, now) = (camera(3.2), camera_at(3.25, 0.05));
+    let windy = |camera, time, mode| Scene {
+        sway: SWAY,
+        time,
+        ..scene(camera, mode, 0.)
+    };
+    draw(&mut app, &windy(last, 1., HandoffMode::Mesh));
+    draw(&mut app, &windy(now, 1.4, HandoffMode::Mesh));
+    let shot = Shot::new(&device, &queue, &app.screen);
+    let blown = shot.check_motion_in_wind((&now, |p| sway(p, 1.4)), (&last, |p| sway(p, 1.)), 3.);
+    assert!(blown > 0.7);
+
+    // Trees made of voxels stand still. Triangles that replace them were there too.
+    draw(&mut app, &windy(last, 1.5, HandoffMode::Voxels));
+    draw(&mut app, &windy(now, 1.6, HandoffMode::Mesh));
+    let shot = Shot::new(&device, &queue, &app.screen);
+    let blown = shot.check_motion_in_wind((&now, |p| sway(p, 1.6)), (&last, calm), 3.);
+    assert!(blown > 0.7);
+
+    // The wind can also change its strength between two frames.
+    let weaker = |camera, time, wind| Scene {
+        wind,
+        ..windy(camera, time, HandoffMode::Mesh)
+    };
+    draw(&mut app, &weaker(last, 1.7, 0.9));
+    draw(&mut app, &weaker(now, 1.8, 0.4));
+    let shot = Shot::new(&device, &queue, &app.screen);
+    let moves = (|p| 0.4 * sway(p, 1.8), |p| 0.9 * sway(p, 1.7));
+    let blown = shot.check_motion_in_wind((&now, moves.0), (&last, moves.1), 3.);
+    assert!(blown > 0.7);
+
+    // After a frame without any drawing, the old strength no longer counts.
+    draw(&mut app, &weaker(last, 1., 0.3));
+    app.renderer.collect(|_| true);
+    draw(&mut app, &weaker(now, 1.4, 1.));
+    let shot = Shot::new(&device, &queue, &app.screen);
+    let moves = (|p| sway(p, 1.4), |p| sway(p, 1.));
+    let blown = shot.check_motion_in_wind((&now, moves.0), (&last, moves.1), 3.);
+    assert!(blown > 0.7);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn wind_leaves_nothing_out() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let trees = [0., -3., -6.].map(|z| Mat4::from_translation(Vec3::new(0.4 * z, 0., z)));
+    // Each view cuts through the trees at its edges, and so does the shadow map.
+    let (mut fewest, mut hidden) = (f32::INFINITY, 0);
+    for (distance, side, triangle_error) in [
+        (0.6, 3.6, 0.),
+        (1.2, 0.5, 0.),
+        (2., -1.8, 1.),
+        (3., 2.6, 0.),
+        (6., -4.5, 1.),
+        (7., 0., 4.),
+    ] {
+        for time in [0.4, 1.7, 3.3] {
+            // Nothing can be skipped if leaves might have come from very far away.
+            let [own, all] = [SWAY, 1e4].map(|sway| {
+                let scene = Scene {
+                    shadow_reach: 2.5,
+                    trees: &trees,
+                    sway,
+                    time,
+                    ..scene(camera_at(distance, side), HandoffMode::Mesh, triangle_error)
+                };
+                // The second frame can use the depth of the first.
+                draw(&mut app, &scene);
+                let totals = draw(&mut app, &scene).meshlets;
+                assert_eq!(totals.missed, 0);
+                (totals, Shot::new(&device, &queue, &app.screen))
+            });
+            let share = own.0.drawn[0] as f32 / all.0.drawn[0] as f32;
+            eprintln!("{distance} {side} {time}: {:?} of {:?}", own.0, all.0);
+            assert_eq!(all.0.hidden, 0);
+            if triangle_error == 0. {
+                // The camera and the light see it from different sides, so equal numbers mean
+                // that neither skips what faces away.
+                assert_eq!(all.0.drawn[0], all.0.drawn[1]);
+            }
+            assert!(2 * own.0.drawn[1] < all.0.drawn[1]);
+            assert!(own.1.color == all.1.color && own.1.normal == all.1.normal);
+            assert!(own.1.depth == all.1.depth && own.1.motion == all.1.motion);
+            assert!(own.1.shadow == all.1.shadow);
+            (fewest, hidden) = (fewest.min(share), hidden + own.0.hidden);
+        }
+    }
+    assert!(fewest < 0.7 && hidden > 0);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn wind_dies_down_before_leaves_turn_into_voxels() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let mut moved = |distance, mode| {
+        let shots = [SWAY, 0.].map(|sway| {
+            let scene = Scene {
+                sway,
+                time: 2.3,
+                ..scene(camera(distance), mode, 1.)
+            };
+            let totals = draw(&mut app, &scene);
+            let shot = Shot::new(&device, &queue, &app.screen);
+            (shot, totals)
+        });
+        let [windy, calm] = &shots;
+        let pixels = windy.0.depth.iter().zip(&calm.0.depth);
+        let casters = windy.0.shadow.iter().zip(&calm.0.shadow);
+        let count = pixels.filter(|(a, b)| a != b).count();
+        let shadows = casters.filter(|(a, b)| a != b).count();
+        eprintln!("{distance} {mode:?}: {count} pixels and {shadows} in the shadow map moved");
+        ([count, shadows], windy.1.voxels)
+    };
+    let near = moved(6., HandoffMode::Auto);
+    assert!(near.0[0] > 10_000 && near.0[1] > 100_000 && near.1 == [0, 0]);
+    let middle = moved(9., HandoffMode::Auto);
+    assert!(middle.0[0] > 1000 && middle.1 == [0, 0]);
+    // Triangles and voxels each draw a part of the leaves here.
+    assert_eq!(moved(16., HandoffMode::Auto), ([0, 0], [1, 1]));
+    assert_eq!(moved(6., HandoffMode::Voxels), ([0, 0], [1, 1]));
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
 fn far_meshes_look_like_the_trees() {
     let (device, queue) = open();
     let mut app = start(&device, &queue);
@@ -521,6 +729,9 @@ fn far_meshes_look_like_the_trees() {
         sun: sun(),
         shadow_reach: 24.,
         trees: &trees,
+        sway: 0.,
+        wind: 0.,
+        time: 0.,
         mode: HandoffMode::Auto,
         settings: settings(ViewQuality::LOW),
         far: None,

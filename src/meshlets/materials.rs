@@ -30,7 +30,8 @@ const FADING: Handle<Shader> = uuid_handle!("d81c7b96-2e4d-4f6a-b7c1-93e08a6f2b3
 /// A [`LodModel`] normally draws each surface with a [`StandardMaterial`] made from the
 /// file. Give a material's name to draw that surface with something else, such as a
 /// [`StandardMaterial`] with other settings, an `ExtendedMaterial` or a material of your own.
-/// Triangles use the new material. Voxels and far meshes keep their baked colours.
+/// Triangles use the new material. Voxels and far meshes keep their baked colours, unless you
+/// change those with a [`LodColorPlugin`](crate::LodColorPlugin).
 ///
 /// ```
 /// use bevy::prelude::*;
@@ -58,7 +59,8 @@ const FADING: Handle<Shader> = uuid_handle!("d81c7b96-2e4d-4f6a-b7c1-93e08a6f2b3
 ///
 /// - Use deferred rendering, with an opaque or masked alpha mode. For a material that leaves
 ///   the choice to the app, insert `DefaultOpaqueRendererMethod::deferred()`.
-/// - Leave the vertex shader alone. Fragment shaders can read the position, normal, tangent
+/// - Leave the vertex shader alone. To move triangles, use
+///   [`LodMovement`](crate::LodMovement) instead. Fragment shaders can read the position, normal, tangent
 ///   and first set of texture coordinates, but no second set and no vertex colours.
 /// - For textures or a normal map on a surface that had none, list the material under
 ///   `keep_uvs` in the model's bake settings. This is only checked for a [`StandardMaterial`].
@@ -157,9 +159,15 @@ pub(super) struct MaterialSet {
     own: Arc<Own>,
     /// Replacements by material index, in increasing order.
     swaps: Arc<[(usize, UntypedHandle)]>,
+    /// The vertex shader of a [`LodMovement`](super::LodMovement), if the model has one.
+    movement: Option<Handle<Shader>>,
 }
 
 impl MaterialSet {
+    pub fn moved_by(self, movement: Option<Handle<Shader>>) -> Self {
+        Self { movement, ..self }
+    }
+
     pub fn id(&self) -> Id {
         self.own.id
     }
@@ -183,7 +191,7 @@ impl MaterialSet {
 
 impl PartialEq for MaterialSet {
     fn eq(&self, other: &Self) -> bool {
-        self.same_model(other) && self.swaps == other.swaps
+        self.same_model(other) && self.swaps == other.swaps && self.movement == other.movement
     }
 }
 
@@ -193,6 +201,7 @@ impl Hash for MaterialSet {
     fn hash<H: Hasher>(&self, state: &mut H) {
         Arc::as_ptr(&self.own).hash(state);
         self.swaps.hash(state);
+        self.movement.hash(state);
     }
 }
 
@@ -228,6 +237,7 @@ impl Choices {
             return Some(MaterialSet {
                 own: own.clone(),
                 swaps: default(),
+                movement: None,
             });
         };
         // Each entry keeps both addresses alive, so they can't belong to something new.
@@ -268,6 +278,7 @@ impl MaterialSet {
         Self {
             own: own.clone(),
             swaps: swaps.collect(),
+            movement: None,
         }
     }
 

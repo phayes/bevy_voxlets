@@ -4,7 +4,7 @@
 mod app;
 
 use anyhow::{Context, Result};
-use app::App;
+use app::{App, copies, program};
 use glam::{
     DVec3, Mat4, UVec2, Vec3, camera::rh::proj::directx::perspective_infinite_reverse,
     dcamera::rh::view::look_at_mat4,
@@ -17,7 +17,7 @@ const SIZE: UVec2 = UVec2::new(1280, 720);
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).unwrap_or("knots.png".into());
     let (device, queue) = pollster::block_on(open())?;
-    let mut app = App::new(&device, &queue, SIZE)?;
+    let mut app = App::new((&device, &queue), program()?, SIZE)?;
 
     // Depth must be reversed. wgpu uses the same clip space as Direct3D.
     let view = look_at_mat4(DVec3::new(0., 4., 6.), DVec3::new(0., 0., -4.), DVec3::Y);
@@ -32,7 +32,7 @@ fn main() -> Result<()> {
     let (knots, triangles) = (places.len(), app.mesh.triangles);
     println!("{knots} knots with {triangles} triangles each");
 
-    let totals = app.draw(camera, &places, &Settings::default())?;
+    let totals = app.draw(camera, &copies(&places), &Settings::default())?;
     println!("drew {} meshlets", totals.drawn[0]);
     save(&device, &queue, &app.screen.color, &path)?;
     println!("saved {path}");

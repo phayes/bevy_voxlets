@@ -1,14 +1,20 @@
-// Draws meshlets, with a shader of its own for leaves.
+// Draws meshlets that move in the wind, with a shader of its own for leaves.
 import package::gbuffer::{Output, store};
 import package::thin::leaf;
+import package::wind::{sway, wind};
 import meshlets::corner::{
-    Corner, ShadowCorner, casts_no_shadow, clamped_shadow_corner, corner, given_away, is_hole, motion,
-    shadow_corner, surface,
+    Corner, ShadowCorner, casts_no_shadow, clamped, given_away, is_hole, motion, moved_corner,
+    moved_shadow_corner, rest, surface,
 };
 
+// For things that never move, `corner(instance, index)` does all of this.
 @vertex
 fn vertex(@builtin(instance_index) instance: u32, @builtin(vertex_index) index: u32) -> Corner {
-    return corner(instance, index);
+    let at = rest(instance, index);
+    let now = sway(at.world, at.root, wind.time);
+    // Where the wind had moved it in the last frame, for motion vectors.
+    let last = sway(at.last_world, at.last_root, wind.last_time);
+    return moved_corner(at, now, last);
 }
 
 // For triangles that cover all of their pixels.
@@ -43,9 +49,14 @@ fn leaf_tested(in: Corner, @builtin(front_facing) front: bool) -> Output {
 
 fn vein(uv: vec2f) -> f32 { return 1. + leaf.vein * (1. - smoothstep(0., 0.06, abs(uv.x - 0.5))); }
 
+fn swaying_shadow(instance: u32, index: u32) -> ShadowCorner {
+    let at = rest(instance, index);
+    return moved_shadow_corner(at, sway(at.world, at.root, wind.time));
+}
+
 @vertex
 fn shadow(@builtin(instance_index) instance: u32, @builtin(vertex_index) index: u32) -> ShadowCorner {
-    return shadow_corner(instance, index);
+    return swaying_shadow(instance, index);
 }
 
 @fragment
@@ -56,7 +67,7 @@ fn shadow_tested(in: ShadowCorner) {
 // For GPUs that always cut off triangles in front of the near plane.
 @vertex
 fn shadow_clamped(@builtin(instance_index) instance: u32, @builtin(vertex_index) index: u32) -> ShadowCorner {
-    return clamped_shadow_corner(instance, index);
+    return clamped(swaying_shadow(instance, index));
 }
 
 @fragment

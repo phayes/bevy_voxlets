@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod custom;
 mod far;
 mod hidden;
+pub(crate) mod hooks;
 mod joined;
 mod looks;
 mod quality;
@@ -633,7 +634,7 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     };
 
     type Part = fn(&mut Check, &ModelBaker) -> Result<()>;
-    let parts: [(&str, Part); 9] = [
+    let parts: [(&str, Part); 11] = [
         ("surfaces", surfaces),
         ("looks", looks::verify),
         ("custom", custom::verify),
@@ -642,6 +643,8 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
         ("far", far::verify),
         ("quality", quality::verify),
         ("hidden", hidden::verify),
+        ("moves", hooks::moves),
+        ("colors", hooks::colors),
         ("reload", lifecycle),
     ];
     for (name, part) in parts {

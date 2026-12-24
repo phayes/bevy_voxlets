@@ -26,6 +26,8 @@ const SHADERS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/lodlets_ren
 /// How much light shines through leaves, and how much lighter their veins are. Must match
 /// `Leaf` in `thin.wesl`.
 pub const LEAF: [f32; 2] = [0.6, 0.35];
+/// The furthest that the function in `wind.wesl` moves anything, in world units.
+pub const SWAY: f32 = 0.4;
 
 /// What `light.wgsl` reads.
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -46,6 +48,12 @@ pub struct Scene<'a> {
     /// How far from the origin there are shadows.
     pub shadow_reach: f32,
     pub trees: &'a [Mat4],
+    /// The furthest that wind may move any part of a tree. Use [`SWAY`], or zero for no wind.
+    pub sway: f32,
+    /// How strong the wind is, from 0 to 1.
+    pub wind: f32,
+    /// The time in seconds, for the wind.
+    pub time: f32,
     pub mode: HandoffMode,
     pub settings: FrameSettings,
     /// Cell width of the far meshes, or `None` to always draw single trees.
@@ -57,7 +65,7 @@ pub struct App {
     queue: w::Queue,
     pub screen: Screen,
     loader: Loader,
-    renderer: Renderer,
+    pub renderer: Renderer,
     model: Arc<DrawModel>,
     /// The leaf shader, and for each of the model's meshes whether it's a leaf.
     leaf: Arc<Shader>,
@@ -65,8 +73,20 @@ pub struct App {
     /// The camera and then the shadow map, and the camera in the last frame.
     views: w::Buffer,
     previous: w::Buffer,
-    last: Option<Camera>,
+    /// The time now and in the last frame.
+    wind: w::Buffer,
+    /// The camera and the time in the last frame.
+    last: Option<(Camera, f32)>,
     own: Own,
+}
+
+/// This app's shaders, from [`programs`].
+pub struct Shaders {
+    pub programs: Programs,
+    /// Draws leaves.
+    pub leaf: Program,
+    /// What `wind.wesl` reads.
+    pub wind: w::Buffer,
 }
 
 /// This app's own pipelines and bindings.
@@ -84,7 +104,7 @@ impl App {
     /// shaders from [`programs`].
     pub fn new(
         (device, queue): (&w::Device, &w::Queue),
-        (programs, leaf): (Programs, Program),
+        shaders: Shaders,
         source: &Source,
         size: UVec2,
     ) -> Result<Self> {
@@ -93,8 +113,8 @@ impl App {
             depth: DEPTH,
             words: [0; 2],
         };
-        let leaf = Shader::new(device, leaf);
-        let loader = Loader::new(formats, programs);
+        let leaf = Shader::new(device, shaders.leaf);
+        let loader = Loader::new(formats, shaders.programs);
 
         // An app would load models on another thread, and keep drawing in the meantime.
         let mut loading = loader.start(source, (device, queue), 1 << 30)?;
@@ -137,6 +157,7 @@ impl App {
             model,
             views: uniform(2 * u64::from(VIEW)),
             previous: uniform(size_of::<PreviousUniform>() as u64),
+            wind: shaders.wind,
             last: None,
             device: device.clone(),
             queue: queue.clone(),
@@ -154,7 +175,10 @@ impl App {
         let shadow = shadow_camera(scene.sun, scene.shadow_reach, self.screen.shadow_size());
 
         // Describe the camera and the shadow map to the shaders.
-        let last = self.last.replace(*camera).unwrap_or(*camera);
+        let own = (*camera, scene.time);
+        let (last, last_time) = self.last.replace(own).unwrap_or(own);
+        let wind = [scene.time, last_time];
+        queue.write_buffer(&self.wind, 0, bytemuck::cast_slice(&wind));
         let views = [ViewUniform::new(camera), ViewUniform::new(&shadow)];
         queue.write_buffer(&self.views, 0, bytemuck::cast_slice(&views));
         let previous = PreviousUniform::new(&last);
@@ -168,7 +192,7 @@ impl App {
         };
         queue.write_buffer(&self.own.light, 0, bytemuck::bytes_of(&light));
 
-        // Nothing moves here, so every object was in the same place in the last frame.
+        // Trees sway but stay where they are, so their transforms never change.
         let objects = scene.trees.iter().zip(0..).map(|(&world, id)| Object {
             id: ObjectId(id),
             look: 0,
@@ -179,6 +203,8 @@ impl App {
             shadows: true,
             error_scale: 1.,
             voxel_scale: 1.,
+            reach: scene.sway,
+            strength: scene.wind,
         });
         let objects: Vec<_> = objects.collect();
 
@@ -284,9 +310,8 @@ fn tile(world: Mat4) -> GroupId {
     GroupId(u64::from(at.x) << 32 | u64::from(at.z))
 }
 
-/// Compiles this app's shaders together with the modules that they import. The second result
-/// draws leaves.
-pub fn programs(device: &w::Device) -> Result<(Programs, Program)> {
+/// Compiles this app's shaders together with the modules that they import.
+pub fn programs(device: &w::Device) -> Result<Shaders> {
     let mut resolver = StandardResolver::new(SHADERS);
     for package in lodlets::shader_packages() {
         resolver.add_package(package);
@@ -297,33 +322,40 @@ pub fn programs(device: &w::Device) -> Result<(Programs, Program)> {
         Ok(source.to_string())
     };
 
-    // The app's own settings for leaves, in bind group 3.
+    // The app's own settings for leaves and for the wind, in bind group 3.
+    let uniform = |binding, visibility| w::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: w::BindingType::Buffer {
+            ty: w::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
     let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: None,
-        entries: &[w::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: w::ShaderStages::FRAGMENT,
-            ty: w::BindingType::Buffer {
-                ty: w::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        }],
+        entries: &[
+            uniform(0, w::ShaderStages::FRAGMENT),
+            uniform(1, w::ShaderStages::VERTEX),
+        ],
     });
     // Uniform buffers need whole blocks of 16 bytes on some devices.
-    let leaf = device.create_buffer_init(&w::util::BufferInitDescriptor {
-        label: None,
-        contents: bytemuck::cast_slice(&[LEAF, [0.; 2]]),
-        usage: w::BufferUsages::UNIFORM,
+    let [leaf, wind] = [LEAF, [0.; 2]].map(|own| {
+        device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&[own, [0.; 2]]),
+            usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        })
+    });
+    let entries = [(0, &leaf), (1, &wind)].map(|(binding, buffer)| w::BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
     });
     let group = device.create_bind_group(&w::BindGroupDescriptor {
         label: None,
         layout: &layout,
-        entries: &[w::BindGroupEntry {
-            binding: 0,
-            resource: leaf.as_entire_binding(),
-        }],
+        entries: &entries,
     });
     let resources = Some(Resources { layout, group });
 
@@ -336,11 +368,10 @@ pub fn programs(device: &w::Device) -> Result<(Programs, Program)> {
             clamped: ["shadow_clamped", "shadow_depth"],
         }),
         always_fades: false,
-        resources: None,
+        resources: resources.clone(),
     };
     let leaf = Program {
         camera: ["vertex", "leaf_solid", "leaf_tested"],
-        resources: resources.clone(),
         ..meshlets.clone()
     };
     let programs = Programs {
@@ -360,7 +391,11 @@ pub fn programs(device: &w::Device) -> Result<(Programs, Program)> {
             resources,
         },
     };
-    Ok((programs, leaf))
+    Ok(Shaders {
+        programs,
+        leaf,
+        wind,
+    })
 }
 
 /// A shadow map for sunlight that shows everything within `reach` of the origin.

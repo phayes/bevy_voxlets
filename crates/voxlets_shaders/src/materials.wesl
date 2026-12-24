@@ -3,8 +3,15 @@
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
 import meshlets::drawing::Row;
 import meshlets::fetch::{facing, source, vec3_at, vertices};
+@if(moving) import meshlets::movement::{into_mesh, offset_before, offset_now};
 
 @group(2) @binding(0) var<storage, read> table: array<Row>;
+
+// With the feature `moving`, append an app's `displace` to the compiled shader:
+//     fn displace(world: vec3f, root: vec3f, time: f32) -> vec3f
+// Keep this in sync with Bevy's prepass globals.
+@if(moving) struct Globals { time: f32, delta_time: f32, frame_count: u32 }
+@if(moving) @group(0) @binding(1) var<uniform> globals: Globals;
 
 struct Corner {
     @builtin(position) @invariant clip: vec4f,
@@ -45,6 +52,16 @@ fn material_corner(@builtin(instance_index) instance: u32, @builtin(vertex_index
     out.world = vec4f(position * m, 1.);
     out.before = vec4f(position * table[from_.place].previous, 1.);
     out.row = from_.place;
+    @if(moving)
+    if from_.own.strengths != 0u {
+        let now = offset_now(from_.own, displace(out.world.xyz, from_.own.root, globals.time));
+        let last_time = globals.time - globals.delta_time;
+        let last = offset_before(from_.own, displace(out.before.xyz, from_.own.last_root, last_time));
+        let inner = into_mesh(mat3x3f(turned[0], turned[1], turned[2]), now);
+        out.clip = from_.own.clip_from_mesh * vec4f(position.xyz + inner, 1.);
+        out.world += vec4f(now, 0.);
+        out.before += vec4f(last, 0.);
+    }
     return out;
 }
 
@@ -66,6 +83,14 @@ fn shadow(instance: u32, corner: u32) -> Shadow {
     out.clip = from_.own.clip_from_mesh * position;
     out.uv = vec2f(vertices[at + 3u], vertices[at + 4u]);
     out.world = vec4f(position * table[from_.place].world, 1.);
+    @if(moving)
+    if from_.own.strengths != 0u {
+        let turned = transpose(table[from_.place].world);
+        let now = offset_now(from_.own, displace(out.world.xyz, from_.own.root, globals.time));
+        let inner = into_mesh(mat3x3f(turned[0], turned[1], turned[2]), now);
+        out.clip = from_.own.clip_from_mesh * vec4f(position.xyz + inner, 1.);
+        out.world += vec4f(now, 0.);
+    }
     out.depth = out.clip.z;
     out.row = from_.place;
     return out;

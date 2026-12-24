@@ -4,9 +4,9 @@
 #[path = "../examples/meshlets_only/app.rs"]
 mod app;
 
-use app::{App, COLOR, DEPTH};
+use app::{App, COLOR, DEPTH, compile, copies, program};
 use glam::{
-    DVec3, Mat4, UVec2, Vec3, camera::rh::proj::directx::perspective_infinite_reverse,
+    DMat4, DVec3, Mat4, UVec2, Vec3, camera::rh::proj::directx::perspective_infinite_reverse,
     dcamera::rh::view::look_at_mat4,
 };
 use meshlets::{
@@ -167,7 +167,7 @@ fn compare(a: &[[u8; 4]], b: &[[u8; 4]]) -> [usize; 2] {
 #[ignore = "uses a native wgpu adapter"]
 fn meshlets_look_like_the_original_triangles() {
     let (device, queue) = open();
-    let mut app = App::new(&device, &queue, SIZE).unwrap();
+    let mut app = App::new((&device, &queue), program().unwrap(), SIZE).unwrap();
     let camera = camera(DVec3::new(0., 3., 5.));
     let places = (0..9).map(|i| {
         let place = Vec3::new((i % 3) as f32 - 1., 0., (i / 3) as f32 - 2.);
@@ -185,7 +185,7 @@ fn meshlets_look_like_the_original_triangles() {
             error,
             ..Default::default()
         };
-        let totals = app.draw(camera, &places, &settings).unwrap();
+        let totals = app.draw(camera, &copies(&places), &settings).unwrap();
         assert!(totals.drawn[0] > 100 && totals.missed == 0, "{totals:?}");
         let own = read(&device, &queue, &app);
         plain(&device, &queue, &app, &camera, &places);
@@ -229,7 +229,7 @@ fn solid_things_need_no_shader_that_fades() {
 #[ignore = "uses a native wgpu adapter"]
 fn skipping_hidden_meshlets_keeps_the_image() {
     let (device, queue) = open();
-    let mut app = App::new(&device, &queue, SIZE).unwrap();
+    let mut app = App::new((&device, &queue), program().unwrap(), SIZE).unwrap();
     // A large copy close to the camera hides much of the crowd behind it.
     let crowd = (0..400).map(|i| {
         let place = Vec3::new((i % 20) as f32 - 9.5, 0., -(i / 20) as f32);
@@ -240,7 +240,7 @@ fn skipping_hidden_meshlets_keeps_the_image() {
         glam::Quat::from_rotation_x(1.5),
         Vec3::new(0., 0., 3.),
     );
-    let places: Vec<_> = crowd.chain([front]).collect();
+    let objects = copies(&crowd.chain([front]).collect::<Vec<_>>());
 
     let mut hidden = 0;
     // Move the camera so that meshlets come out from behind the front copy.
@@ -250,18 +250,102 @@ fn skipping_hidden_meshlets_keeps_the_image() {
             skip_hidden: true,
             ..Default::default()
         };
-        let some = app.draw(camera, &places, &settings).unwrap();
+        let some = app.draw(camera, &objects, &settings).unwrap();
         let own = read(&device, &queue, &app);
         hidden += some.hidden;
 
         // Draw everything for comparison, with a renderer that has no earlier frame.
         settings.skip_hidden = false;
-        let mut other = App::new(&device, &queue, SIZE).unwrap();
-        let all = other.draw(camera, &places, &settings).unwrap();
+        let mut other = App::new((&device, &queue), program().unwrap(), SIZE).unwrap();
+        let all = other.draw(camera, &objects, &settings).unwrap();
         assert_eq!(some.drawn[0] + some.hidden, all.drawn[0]);
         let expected = read(&device, &queue, &other);
         assert!(own == expected, "the image changed in step {step}");
         eprintln!("step {step}: {some:?}");
     }
     assert!(hidden > 500);
+}
+
+/// How far `moved.wesl` moves an object with this origin.
+fn offset(root: Vec3) -> Vec3 {
+    let towards_middle = |x: f32| if x > 0. { -2.5 } else { 2.5 };
+    if root.x.abs() > root.y.abs() {
+        Vec3::new(towards_middle(root.x), 0., 0.)
+    } else {
+        Vec3::new(0., towards_middle(root.y), 0.)
+    }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn moving_in_the_shader_looks_like_moving_the_object() {
+    let (device, queue) = open();
+    let shader = compile(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests"),
+        "package::moved",
+    );
+    let mut app = App::new((&device, &queue), shader.unwrap(), SIZE).unwrap();
+    let mut other = App::new((&device, &queue), program().unwrap(), SIZE).unwrap();
+
+    // Some of these start out of view, and some behind the wall. The rest turn another side
+    // towards the camera when they move.
+    let small = (0..140).map(|i| {
+        let place = Vec3::new(
+            1.2 * ((i % 14) as f32 - 6.5),
+            1.2 * ((i / 14) as f32 - 4.5),
+            2. - (i * 5 % 7) as f32,
+        );
+        let mirror = if i % 2 == 0 { 0.7 } else { -0.7 };
+        Mat4::from_translation(place)
+            * Mat4::from_rotation_y(i as f32)
+            * Mat4::from_rotation_x(0.7 * i as f32)
+            * Mat4::from_scale(Vec3::new(mirror, 1., 0.4))
+    });
+    let small: Vec<_> = small.collect();
+    // Many copies together make a wall without holes in the left half of the image. They stay
+    // where they are, because they have no reach.
+    let wall = (0..200).map(|i| {
+        let (x, y) = ((i % 10) as f32, (i / 10 % 10) as f32);
+        Mat4::from_translation(Vec3::new(0.35 * x - 4.1, 0.4 * y - 1.8, 4.))
+            * Mat4::from_rotation_x(1.5 + i as f32)
+            * Mat4::from_rotation_y(i as f32)
+    });
+    let wall: Vec<_> = wall.collect();
+    let mut objects = copies(&[&small[..], &wall].concat());
+    for object in &mut objects[..small.len()] {
+        object.reach = 2.5;
+    }
+    let ends = small.iter().map(|&place| {
+        let root = place.w_axis.truncate();
+        Mat4::from_translation(offset(root)) * place
+    });
+    let ends = copies(&ends.chain(wall).collect::<Vec<_>>());
+
+    let mut hidden = 0;
+    for step in 0..6 {
+        let mut camera = camera(DVec3::new(0.4 * f64::from(step), 0.5, 8.));
+        // A camera can have a scale of its own. Offsets are in world units all the same.
+        if step >= 4 {
+            let view = DMat4::from_scale(DVec3::splat(3.)) * camera.view_from_world;
+            camera = Camera::new(view, camera.clip_from_view, SIZE);
+        }
+        // Draw every triangle, because a moving object keeps the detail of its first place.
+        let mut settings = Settings {
+            error: 0.,
+            skip_hidden: true,
+            ..Default::default()
+        };
+        let moved = app.draw(camera, &objects, &settings).unwrap();
+        settings.skip_hidden = false;
+        let expected = other.draw(camera, &ends, &settings).unwrap();
+        assert!(moved.missed == 0 && expected.missed == 0);
+        hidden += moved.hidden;
+
+        let own = read(&device, &queue, &app);
+        let [covered, wrong] = compare(&read(&device, &queue, &other), &own);
+        eprintln!("step {step}: {wrong} of {covered} pixels differ, {moved:?}, {expected:?}");
+        assert!(covered > 50_000);
+        assert!(wrong < 20, "something is missing");
+    }
+    assert!(hidden > 10_000);
 }

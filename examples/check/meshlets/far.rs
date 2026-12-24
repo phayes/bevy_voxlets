@@ -8,7 +8,7 @@ const PITCH: f32 = 0.05;
 const SEEDS: [u32; 3] = [0x5a17_93c1, 0x0bad_cafe, 0x7777_1234];
 
 /// Spawn one model per paired transform and sample seed, optionally in a far group.
-fn spawn(
+pub(super) fn spawn(
     check: &mut Check,
     asset: &Handle<LodModelAsset>,
     poses: &[Transform],
@@ -28,7 +28,7 @@ fn spawn(
     models.collect()
 }
 
-fn despawn(check: &mut Check, entities: Vec<Entity>) {
+pub(super) fn despawn(check: &mut Check, entities: Vec<Entity>) {
     for entity in entities {
         check.app.world_mut().despawn(entity);
     }

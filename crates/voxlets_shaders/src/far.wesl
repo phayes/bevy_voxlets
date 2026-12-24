@@ -2,6 +2,10 @@
 import package::bevy::{Output, gbuffer};
 import lodlets::far::{FarCorner, far_corner, far_motion, far_surface};
 import meshlets::fetch::batch;
+@if(recolor) import meshlets::drawing::PAINTED;
+
+// See `model.wesl`.
+@if(recolor) @group(3) @binding(0) var<uniform> values: array<vec4f, 4>;
 
 @vertex
 fn corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) index: u32) -> FarCorner {
@@ -12,5 +16,13 @@ fn corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) index: 
 fn far(in: FarCorner) -> Output {
     let own = far_surface(in);
     let n = own.normal;
-    return Output(gbuffer(own.color, n, batch.words), 1u, vec4f(n * 0.5 + 0.5, 1.), far_motion(in));
+    @if(!recolor)
+    let color = own.color;
+    @if(recolor)
+    var color = own.color;
+    @if(recolor)
+    if (batch.flags & PAINTED) == 0u {
+        color = max(recolor(color, in.world, n, values), vec3f());
+    }
+    return Output(gbuffer(color, n, batch.words), 1u, vec4f(n * 0.5 + 0.5, 1.), far_motion(in));
 }

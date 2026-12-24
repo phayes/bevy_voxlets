@@ -42,14 +42,18 @@ use lodlets::{
     },
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 use wgpu as w;
 
+mod hooks;
 mod materials;
 mod quality;
 
+use hooks::Recolor;
+pub use hooks::{LodColorPlugin, LodColorValues, LodMovement};
 use materials::{Choices, Looks, Made, MaterialSet, Status};
 pub use materials::{FadingMaterialPlugin, LodModelMaterials};
 pub use quality::{CameraQuality, LodQuality};
@@ -65,8 +69,17 @@ fn formats() -> Formats {
 }
 
 /// Shaders that fill Bevy's G-buffer and shadow maps. Meshlets without a material get a plain
-/// matte surface.
-fn programs() -> Programs {
+/// matte surface. Pass how to change the colours of voxels and far meshes, if an app does.
+fn programs(recolor: Option<Recolor>) -> Programs {
+    let [mut model, mut far] = [voxlets_shaders::MODEL, voxlets_shaders::FAR].map(Cow::from);
+    if let Some(own) = &recolor {
+        let sources = [
+            voxlets_shaders::RECOLORED_MODEL,
+            voxlets_shaders::RECOLORED_FAR,
+        ];
+        [model, far] = sources.map(|source| format!("{source}\n{}", own.source).into());
+    }
+    let resources = recolor.map(|own| own.resources);
     Programs {
         meshlets: Program {
             source: voxlets_shaders::MESHLETS.into(),
@@ -80,18 +93,18 @@ fn programs() -> Programs {
             resources: None,
         },
         far: Program {
-            source: voxlets_shaders::FAR.into(),
+            source: far,
             camera: ["corner", "far", "far"],
             shadow: None,
             always_fades: true,
-            resources: None,
+            resources: resources.clone(),
         },
         voxels: draw::VoxelProgram {
-            source: voxlets_shaders::MODEL.into(),
+            source: model,
             vertex: "corner",
             camera: ["clipped", "camera"],
             shadow: "shadow",
-            resources: None,
+            resources,
         },
     }
 }
@@ -354,6 +367,8 @@ struct Placed {
     voxel_scale: f32,
     mode: HandoffMode,
     seed: u32,
+    /// The reach and strength of its [`LodMovement`], or zeros.
+    movement: [f32; 2],
     /// Entity holding this model's optional far group.
     group: Option<Entity>,
     /// Index of the materials to draw with, in [`Scene::sets`]. `None` until they exist.
@@ -411,7 +426,7 @@ struct Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
-            loader: Loader::new(formats(), programs()),
+            loader: Loader::new(formats(), programs(None)),
             composite: default(),
         }
     }
@@ -472,6 +487,7 @@ type Instances<'w, 's> = Query<
         &'static InheritedVisibility,
         Option<&'static LodFarMember>,
         Option<&'static LodModelMaterials>,
+        Option<&'static LodMovement>,
     ),
 >;
 
@@ -521,7 +537,7 @@ fn extract(
     };
     models.states.retain(|id, (asset, _)| current(id, asset));
 
-    for (entity, item, transform, visible, member, names) in &items {
+    for (entity, item, transform, visible, member, names, movement) in &items {
         let world = transform.to_matrix();
         if !visible.get() || !world.inverse().is_finite() {
             continue;
@@ -532,7 +548,9 @@ fn extract(
         }
 
         // Objects with equal materials share a set. Forget old materials of a replaced model.
+        let movement = movement.filter(|movement| movement.moves());
         let set = choices.choose(made, id, names);
+        let set = set.map(|set| set.moved_by(movement.map(|m| m.shader.clone())));
         let (previous, worn) = last.get(&(entity, id)).cloned().unwrap_or((world, None));
         let worn = worn.filter(|worn| set.as_ref().is_some_and(|set| worn.same_model(set)));
         let set = set.map(|set| {
@@ -552,6 +570,7 @@ fn extract(
             voxel_scale: item.voxel_scale,
             mode: item.mode,
             seed: item.seed.unwrap_or_else(|| draw::seed(entity.to_bits())),
+            movement: movement.map_or([0.; 2], |m| [m.reach, m.strength]),
             group: member.map(|m| m.0),
             set,
             worn,
@@ -906,6 +925,12 @@ fn draw_models(
         let Some(look) = look else {
             continue;
         };
+        // The built-in shader doesn't move anything.
+        let [reach, strength] = if paint || matte {
+            [0.; 2]
+        } else {
+            object.movement
+        };
         objects.push(Object {
             id: object.object_id(),
             look,
@@ -916,6 +941,8 @@ fn draw_models(
             shadows: object.shadows,
             error_scale: object.error_scale,
             voxel_scale: object.voxel_scale,
+            reach,
+            strength,
         });
     }
     if objects.is_empty() {

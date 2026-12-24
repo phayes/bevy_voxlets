@@ -7,7 +7,7 @@ use super::{
     hidden::Pyramid,
     ids::{Key, ObjectId, ViewId},
     model::{DrawModel, Pipelines},
-    plan::{Batch, Fades, Object as MeshObject, Plan},
+    plan::{Batch, Fades, Movement, Object as MeshObject, Plan},
     report::{Report, Totals},
     shadow::{self, Layer, Shadows},
     view::FrameView,
@@ -63,6 +63,16 @@ pub struct Object {
     pub error_scale: f32,
     /// Multiplies [`ViewQuality::voxel_size`].
     pub voxel_scale: f32,
+    /// The furthest that your shader moves any vertex with `moved_corner`, in world units. Zero
+    /// if it moves none. Nothing moves if it's negative or not finite.
+    ///
+    /// Larger values draw more meshlets than are in view, so keep it small. Voxels don't move,
+    /// so the movement gets weaker and stops before any part of the object turns into them.
+    /// Shadows of moving triangles are never stored.
+    pub reach: f32,
+    /// Multiplies the movement, from 0 to 1. You can change it from frame to frame, for example
+    /// when the wind dies down.
+    pub strength: f32,
 }
 
 /// How much a frame draws.
@@ -83,6 +93,8 @@ struct Uploads {
     meshlets: draw::Uploads,
     voxels: voxels::Uploads,
     shadows: Shadows,
+    /// How much of its movement each moving object made in the last frame.
+    strengths: HashMap<Key, f32>,
     /// Set when this camera has drawn models since the previous check.
     drawn: bool,
 }
@@ -133,8 +145,9 @@ impl Renderer {
         });
         self.uploads.retain(|&view, _| exists(view));
         for uploads in self.uploads.values_mut() {
-            // Only cameras that draw models keep stored shadows and depth.
+            // Only cameras that draw models keep anything from the last frame.
             if !std::mem::take(&mut uploads.drawn) {
+                uploads.strengths.clear();
                 uploads.shadows = Default::default();
                 uploads.meshlets.last = Default::default();
             }
@@ -224,7 +237,25 @@ impl Renderer {
             world: object.world,
             mode: object.mode,
         });
-        let mut shares = handoff::shares(&placed.collect::<Vec<_>>(), &eyes[0]);
+        let placed: Vec<_> = placed.collect();
+        let mut shares = handoff::shares(&placed, &eyes[0]);
+
+        // Objects that had no strength in the last frame start with this one.
+        let last_strengths = std::mem::take(&mut uploads.strengths);
+        let movements = objects.iter().zip(&placed).map(|(object, own)| {
+            if object.reach <= 0. {
+                return Movement::default();
+            }
+            let now = object.strength.clamp(0., 1.) * own.strength(&eyes[0]);
+            let key = key(object);
+            let last = last_strengths.get(&key).copied().unwrap_or(now);
+            uploads.strengths.insert(key, now);
+            Movement {
+                reach: object.reach,
+                strengths: [now, last],
+            }
+        });
+        let movements: Vec<_> = movements.collect();
 
         // Only switch to a far mesh after voxels have fully replaced the triangles.
         let members = objects
@@ -295,6 +326,7 @@ impl Renderer {
                 first_share,
                 fades,
                 gauge,
+                movement: movements[i],
                 seed: object.seed,
                 first_group: 0,
                 first_vertex: 0,
@@ -318,6 +350,7 @@ impl Renderer {
                     voxel_size: voxel_size(object),
                     fade_out: quality.fade_out,
                     look: versions[object.look],
+                    moves: own.movement.moves(),
                 },
                 shares: own.shares,
                 fades: own.fades,
@@ -344,7 +377,9 @@ impl Renderer {
         }
 
         let most = ENTRIES.map(|bytes| (most / bytes).max(1));
-        let mut views: Vec<_> = all.iter().enumerate().filter(|(v, _)| drawn(*v)).collect();
+        // Moving objects need new shadows even where the others are stored.
+        let views = all.iter().enumerate();
+        let mut views: Vec<_> = views.map(|(v, view)| (v, view, !drawn(v))).collect();
         // Process the camera last so its lists survive until the voxel pass.
         views.rotate_left(1);
         let plan = Plan::new(views, &placed, most);
@@ -437,7 +472,7 @@ impl Renderer {
                 (device, &pipelines.meshlets),
                 encoder,
                 views,
-                |e, view| begin(target, e, view),
+                |e, view, moves| begin(target, e, view, moves),
                 |e| {
                     canvas.copy_depth(e);
                     see(e);
@@ -457,7 +492,7 @@ impl Renderer {
                 Some(light) => [bindings.lights[light], 0],
                 None => bindings.offsets,
             };
-            let mut pass = begin(target, encoder, view);
+            let mut pass = begin(target, encoder, view, false);
             voxels.draw(&pipelines.voxels, &mut pass, view, offsets, clip);
             drop(pass);
             if view == 0 {
@@ -470,7 +505,9 @@ impl Renderer {
         if let Some(meshlets) = skips {
             see(encoder);
             let own = (device, &pipelines.meshlets);
-            meshlets.record_hidden(own, encoder, views, |e, view| begin(target, e, view));
+            meshlets.record_hidden(own, encoder, views, |e, view, moves| {
+                begin(target, e, view, moves)
+            });
             canvas.copy_depth(encoder);
         }
         // Without fresh depth the previous view is no longer valid for visibility checks.
@@ -483,13 +520,15 @@ impl Renderer {
     }
 }
 
-/// Starts a pass for a view's stored shadows if it has any, or else on the canvas.
+/// Starts a pass for a view's stored shadows if it has any, or else on the canvas. Shadows of
+/// things that move always go on the canvas.
 fn begin<'e>(
     (canvas, layers): (&impl Canvas, &[Option<Layer>]),
     encoder: &'e mut w::CommandEncoder,
     view: usize,
+    moves: bool,
 ) -> w::RenderPass<'e> {
-    let Some(layer) = &layers[view] else {
+    let Some(layer) = layers[view].as_ref().filter(|_| !moves) else {
         return canvas.begin(encoder, view);
     };
     let mut pass = layer.begin(encoder, w::LoadOp::Load);

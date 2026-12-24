@@ -946,6 +946,7 @@ impl Drawn {
             first_share,
             fades: &[Fade::None],
             gauge: Gauge::default(),
+            movement: Default::default(),
             seed: self.seed,
             first_group: self.first_group,
             first_vertex: self.first_vertex,

@@ -138,8 +138,17 @@ struct Materials {
     standard: Option<[Handle<Shader>; 2]>,
 }
 
-/// The material and view, the vertex layout, and whether the pipeline fades.
-type Key = (ErasedMaterialPipelineKey, usize, bool);
+/// The material and view, the geometry, and whether the pipeline fades.
+type Key = (ErasedMaterialPipelineKey, Geometry, bool);
+
+/// What a pipeline's vertices have and do.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Geometry {
+    /// Index into [`Materials::vertices`].
+    vertices: usize,
+    /// The vertex shader if the model moves.
+    movement: Option<Handle<Shader>>,
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -458,14 +467,17 @@ impl Materials {
              Call fade in its shaders and add a FadingMaterialPlugin"
         );
         let surface = &set.surfaces()[surface];
-        let vertices = usize::from(surface.has_uvs()) + usize::from(surface.has_tangents());
+        let geometry = Geometry {
+            vertices: usize::from(surface.has_uvs()) + usize::from(surface.has_tangents()),
+            movement: set.movement.clone(),
+        };
         let fades = [false, mesh.kind.fades() && able];
 
         // Request both before waiting for either.
-        let camera = self.pass(world, id, own, (CAMERA, vertices, fades))?;
+        let camera = self.pass(world, id, own, (CAMERA, &geometry, fades))?;
         let casts = own.shadows_enabled;
         let shadow = if casts {
-            self.pass(world, id, own, (SHADOW, vertices, fades))?
+            self.pass(world, id, own, (SHADOW, &geometry, fades))?
         } else {
             None
         };
@@ -491,9 +503,9 @@ impl Materials {
         world: &World,
         id: UntypedAssetId,
         own: &Arc<MaterialProperties>,
-        (view, vertices, fades): (MeshPipelineKey, usize, [bool; 2]),
+        (view, geometry, fades): (MeshPipelineKey, &Geometry, [bool; 2]),
     ) -> Result<Option<Pass>> {
-        let both = fades.map(|fades| self.pipeline(world, id, own, (view, vertices, fades)));
+        let both = fades.map(|fades| self.pipeline(world, id, own, (view, geometry, fades)));
         let [plain, fading] = both;
         Ok(plain?.zip(fading?).map(|(plain, fading)| Pass {
             two_sided: plain.1 || fading.1,
@@ -508,7 +520,7 @@ impl Materials {
         world: &World,
         id: UntypedAssetId,
         own: &Arc<MaterialProperties>,
-        (view, vertices, fades): (MeshPipelineKey, usize, bool),
+        (view, geometry, fades): (MeshPipelineKey, &Geometry, bool),
     ) -> Result<Option<(w::RenderPipeline, bool)>> {
         let camera = view.contains(MeshPipelineKey::DEFERRED_PREPASS);
         let mut key =
@@ -532,7 +544,7 @@ impl Materials {
             type_id: id.type_id(),
         };
 
-        let key = (key, vertices, fades);
+        let key = (key, geometry.clone(), fades);
         let entry = match self.pipelines.get(&key) {
             Some(&entry) => entry,
             None => {
@@ -570,14 +582,15 @@ impl Materials {
         &self,
         world: &World,
         own: &Arc<MaterialProperties>,
-        (key, vertices, fades): &Key,
+        (key, geometry, fades): &Key,
         camera: bool,
     ) -> Result<RenderPipelineDescriptor> {
         let specializer = PrepassPipelineSpecializer {
             pipeline: world.prepass.clone(),
             properties: own.clone(),
         };
-        let mut pipeline = specializer.specialize(key.clone(), &self.vertices[*vertices])?;
+        let vertices = &self.vertices[geometry.vertices];
+        let mut pipeline = specializer.specialize(key.clone(), vertices)?;
 
         // Bevy fills in for a missing deferred shader with plain magenta.
         let missing = &world.prepass.default_prepass_shader;
@@ -597,7 +610,8 @@ impl Materials {
         if *fades {
             self.fade(&mut pipeline, key.type_id, missing)?;
         }
-        adapt(world.pipelines, &mut pipeline, camera)?;
+        let shader = geometry.movement.clone().unwrap_or(VERTEX);
+        adapt(world.pipelines, &mut pipeline, shader, camera)?;
         Ok(pipeline)
     }
 
@@ -654,7 +668,12 @@ fn check(own: &MaterialProperties, joins: bool) -> Result<()> {
 }
 
 /// Replaces the vertex stage and geometry of one of Bevy's prepass pipelines with ours.
-fn adapt(own: &Pipelines, pipeline: &mut RenderPipelineDescriptor, camera: bool) -> Result<()> {
+fn adapt(
+    own: &Pipelines,
+    pipeline: &mut RenderPipelineDescriptor,
+    shader: Handle<Shader>,
+    camera: bool,
+) -> Result<()> {
     // Bevy's own vertex shader reads one buffer and has no other special needs.
     ensure!(
         pipeline.layout.len() == 4 && pipeline.immediate_size == 0,
@@ -672,7 +691,7 @@ fn adapt(own: &Pipelines, pipeline: &mut RenderPipelineDescriptor, camera: bool)
         (false, false) => "material_shadow_clamped",
     };
     pipeline.vertex = VertexState {
-        shader: VERTEX,
+        shader,
         entry_point: Some(entry.into()),
         ..default()
     };

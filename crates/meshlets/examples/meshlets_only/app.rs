@@ -49,22 +49,49 @@ pub struct App {
     last: Option<Camera>,
 }
 
+/// Compiles the example's own shader.
+pub fn program() -> Result<Program> {
+    compile(SHADERS, "package::draw")
+}
+
+/// Compiles a shader in this folder together with the modules that it imports. It needs the
+/// same entry points as `draw.wesl`.
+pub fn compile(folder: &str, module: &str) -> Result<Program> {
+    let mut resolver = StandardResolver::new(folder);
+    for package in meshlets::shader_packages() {
+        resolver.add_package(package);
+    }
+    let compiler = Compiler::new(Default::default()).with_resolver(resolver);
+    let source = compiler.compile_module(&module.parse()?)?;
+    Ok(Program {
+        source: source.to_string().into(),
+        camera: ["vertex", "solid", "tested"],
+        shadow: None,
+        always_fades: false,
+        resources: None,
+    })
+}
+
+/// One copy of the mesh for each place. They stay where they are from frame to frame.
+pub fn copies(places: &[Mat4]) -> Vec<Object> {
+    let copy = |(&world, seed)| Object {
+        look: 0,
+        world,
+        previous: world,
+        seed,
+        shadows: false,
+        reach: 0.,
+    };
+    places.iter().zip(0..).map(copy).collect()
+}
+
 impl App {
-    pub fn new(device: &w::Device, queue: &w::Queue, size: UVec2) -> Result<Self> {
-        // Compile the shader together with the modules that it imports.
-        let mut resolver = StandardResolver::new(SHADERS);
-        for package in meshlets::shader_packages() {
-            resolver.add_package(package);
-        }
-        let compiler = Compiler::new(Default::default()).with_resolver(resolver);
-        let source = compiler.compile_module(&"package::draw".parse()?)?;
-        let program = Program {
-            source: source.to_string().into(),
-            camera: ["vertex", "solid", "tested"],
-            shadow: None,
-            always_fades: false,
-            resources: None,
-        };
+    /// Prepares the mesh and draws it with this shader from [`program`] or [`compile`].
+    pub fn new(
+        (device, queue): (&w::Device, &w::Queue),
+        program: Program,
+        size: UVec2,
+    ) -> Result<Self> {
         let formats = Formats {
             colors: vec![COLOR],
             depth: DEPTH,
@@ -152,22 +179,19 @@ impl App {
         })
     }
 
-    /// Draws one copy of the mesh at each place. Returns how much the frame drew.
-    pub fn draw(&mut self, camera: Camera, places: &[Mat4], settings: &Settings) -> Result<Totals> {
+    /// Draws objects such as those from [`copies`]. Returns how much the frame drew.
+    pub fn draw(
+        &mut self,
+        camera: Camera,
+        objects: &[Object],
+        settings: &Settings,
+    ) -> Result<Totals> {
         let (device, queue) = (&self.device, &self.queue);
         let last = self.last.replace(camera).unwrap_or(camera);
         let (view, previous) = (ViewUniform::new(&camera), PreviousUniform::new(&last));
         queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&view));
         queue.write_buffer(&self.previous, 0, bytemuck::bytes_of(&previous));
 
-        // Nothing moves here, so every object was in the same place in the last frame.
-        let objects = places.iter().zip(0..).map(|(&world, seed)| Object {
-            look: 0,
-            world,
-            previous: world,
-            seed,
-            shadows: false,
-        });
         let look = Look {
             meshes: self.meshes.clone(),
             materials: vec![],
@@ -178,7 +202,7 @@ impl App {
             &self.pipelines,
             &[FrameView::new(ViewId([0; 3]), camera)],
             settings,
-            (vec![look], &objects.collect::<Vec<_>>()),
+            (vec![look], objects),
             Targets {
                 view: &self.view,
                 previous: &self.previous,
