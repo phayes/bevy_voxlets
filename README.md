@@ -5,6 +5,15 @@
   <img src="assets/logo/wordmarks/leafy.png" width="293" alt="LODlets">
 </p>
 
+LODlets is a hybrid level of detail (LOD) system that combines the best of both meshlets and voxlets.  
+
+ - Close up, all geometry is rendered using full meshes 
+ - At middle differences, solid objects are rendered using meshlets, and sparse objects are rendered using voxlets (hierarchical voxels trees)
+ - At very far distances, voxlets are baked back into meshlets at runtime.
+
+
+ --- snip: old readme ----
+
 `bevy_voxlets` is a volumetric level of detail (LOD) plugin for **Bevy**.
 It currently needs [forks of Bevy and wgpu](docs/implementation.md#add-to-a-bevy-app),
 based on Bevy's development version after 0.20.
