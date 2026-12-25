@@ -66,6 +66,8 @@ pub struct App {
     pub screen: Screen,
     pub loader: Loader,
     pub renderer: Renderer,
+    /// The trees, kept from frame to frame.
+    objects: lodlets::draw::Scene,
     /// Limits for loading voxels, and what was going on before the last frame.
     pub streaming: Streaming,
     pub streamed: StreamStats,
@@ -157,6 +159,7 @@ impl App {
             screen,
             loader,
             renderer: Renderer::default(),
+            objects: Default::default(),
             streaming: Streaming::default(),
             streamed: StreamStats::default(),
             model,
@@ -200,12 +203,11 @@ impl App {
         };
         queue.write_buffer(&self.own.light, 0, bytemuck::bytes_of(&light));
 
-        // Trees sway but stay where they are, so their transforms never change.
+        // Trees that stay the same cost nothing. An app would only pass on what changes.
         let objects = scene.trees.iter().zip(0..).map(|(&world, id)| Object {
             id: ObjectId(id),
             look: 0,
             world,
-            previous: world,
             mode: scene.mode,
             seed: lodlets::draw::seed(id),
             shadows: true,
@@ -217,6 +219,14 @@ impl App {
             custom: [id as u32, 0],
         });
         let objects: Vec<_> = objects.collect();
+        for &object in &objects {
+            self.objects.insert(object);
+        }
+        // IDs count up from zero, so the last ones belong to trees that are gone.
+        for id in objects.len()..self.objects.len() {
+            self.objects.remove(ObjectId(id as u64));
+        }
+        self.objects.advance();
 
         // Trees that are close together share a far mesh.
         let members = objects.iter().map(|object| {
@@ -264,7 +274,7 @@ impl App {
                 FrameView::new(ViewId([1, 0, 0]), shadow),
             ],
             &scene.settings,
-            (vec![look], &objects),
+            (vec![Some(look)], &self.objects),
             Targets {
                 view: &self.views,
                 previous: &self.previous,

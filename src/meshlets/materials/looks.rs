@@ -263,7 +263,7 @@ fn prepare(
         match models.looks[new] {
             Status::Ready(_) => {
                 object.worn = Some(set.clone());
-                if let Some((_, worn)) = scene.last.get_mut(&(object.entity, object.id)) {
+                if let Some(worn) = scene.last.get_mut(&(object.entity, object.id)) {
                     *worn = object.worn.clone();
                 }
             }

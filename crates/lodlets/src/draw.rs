@@ -14,6 +14,7 @@ mod handoff;
 mod load;
 mod model;
 mod report;
+mod scene;
 mod shadow;
 
 pub use frame::{Counts, Frame, FrameSettings, Look, Object, Renderer};
@@ -30,6 +31,7 @@ pub use meshlets::draw::{
 };
 pub use model::{DrawModel, Pipelines, Programs, sampler};
 pub use report::Totals;
+pub use scene::{Entry, Scene};
 pub use shadow::Layer;
 pub use voxlets::{
     draw::Program as VoxelProgram,

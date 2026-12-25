@@ -9,6 +9,7 @@ use super::{
     model::{DrawModel, Pipelines},
     plan::{Fades, Movement, Object as MeshObject, Plan},
     report::{Report, Totals},
+    scene::Scene,
     shadow::{self, Layer, Shadows},
     streamer::Wants,
     view::{FrameView, Lens},
@@ -52,14 +53,14 @@ pub struct Look {
 }
 
 /// A model placed in the world.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Object {
     pub id: ObjectId,
-    /// Index into the list of looks.
+    /// Index into the list of looks that you pass to [`Renderer::prepare`]. Give a look the same
+    /// number in every frame.
     pub look: usize,
     /// Must be finite and invertible. Leave out objects with a scale of zero.
     pub world: Mat4,
-    /// Where the object was in the last frame.
-    pub previous: Mat4,
     pub mode: HandoffMode,
     /// Varies the pattern of samples between objects.
     pub seed: u32,
@@ -229,31 +230,52 @@ impl Renderer {
     /// maps, and then the result to [`Self::record`]. Prepare each camera at most once per
     /// submission, because its next frame overwrites the same buffers.
     ///
+    /// Call [`Scene::advance`] once per frame before preparing any camera. Objects whose look is
+    /// `None` aren't drawn. Use that for looks that aren't ready.
+    ///
     /// Returns an error if a list is too long for the device. Panics without a camera, or if
-    /// an object's look doesn't exist.
+    /// an object's look is outside the list.
     pub fn prepare(
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
         pipelines: &Pipelines,
         views: &[FrameView],
         settings: &FrameSettings,
-        (looks, objects): (Vec<Look>, &[Object]),
+        (looks, scene): (Vec<Option<Look>>, &Scene),
         targets: Targets,
     ) -> Result<Frame> {
         let mut clock = Clock::start();
+        let (mut models, mut materials, mut versions) = (vec![], vec![], vec![]);
+        // Where each look is in these lists.
+        let mut rows = vec![];
+        for look in looks {
+            rows.push(look.as_ref().map(|_| models.len()));
+            let Some(look) = look else { continue };
+            models.push(look.model);
+            materials.push(look.materials);
+            versions.push(look.version);
+        }
+        let (mut objects, mut previous) = (vec![], vec![]);
+        for (_, own) in scene.iter() {
+            let Some(look) = rows[own.object.look] else {
+                continue;
+            };
+            let mut object = Object { look, ..own.object };
+            if materials[look].is_empty() {
+                // The built-in shader doesn't move anything.
+                object.reach = 0.;
+            }
+            objects.push(object);
+            previous.push(own.previous);
+        }
         let quality = &settings.quality;
         let error = |object: &Object| (object.error_scale * quality.triangle_error).max(0.);
         let voxel_size = |object: &Object| (object.voxel_scale * quality.voxel_size).max(0.);
         let mut poses: Vec<_> = objects
             .iter()
-            .map(|object| Pose::new(object.world, object.previous, object.custom))
+            .zip(&previous)
+            .map(|(object, &previous)| Pose::new(object.world, previous, object.custom))
             .collect();
-        let (mut models, mut materials, mut versions) = (vec![], vec![], vec![]);
-        for look in looks {
-            models.push(look.model);
-            materials.push(look.materials);
-            versions.push(look.version);
-        }
         let key = |object: &Object| -> Key { (object.id, models[object.look].id) };
         // Use the same voxels for the whole frame.
         let fields: Vec<_> = models.iter().map(|model| model.voxels.current()).collect();
@@ -334,11 +356,12 @@ impl Renderer {
         }
         clock.lap("prepare: far meshes");
 
-        let placed = objects.iter().map(|object| voxels::Object {
+        let placed = objects.iter().zip(&previous);
+        let placed = placed.map(|(object, &previous)| voxels::Object {
             model: object.look,
             voxels: &fields[object.look],
             world: object.world,
-            previous: object.previous,
+            previous,
             seed: object.seed,
             voxel_size: voxel_size(object),
             shadows: object.shadows,
@@ -387,7 +410,7 @@ impl Renderer {
                 center: model.center,
                 radius: model.radius,
                 world: object.world.as_dmat4(),
-                previous: object.previous.as_dmat4(),
+                previous: previous[i].as_dmat4(),
                 shadows: object.shadows,
                 error: error(object),
                 shares,

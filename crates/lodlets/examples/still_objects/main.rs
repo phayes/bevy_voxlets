@@ -30,8 +30,8 @@ use lodlets::{
     ViewQuality,
     draw::{
         Bindings, Camera, Canvas, DrawModel, Formats, FrameSettings, FrameView, HandoffMode,
-        Loader, Look, Material, Object, ObjectId, PreviousUniform, Renderer, Shader, Streaming,
-        Targets, ViewId, ViewUniform,
+        Loader, Look, Material, Object, ObjectId, PreviousUniform, Renderer, Scene, Shader,
+        Streaming, Targets, ViewId, ViewUniform,
     },
 };
 use screen::{COLORS, DEPTH, Screen};
@@ -250,7 +250,10 @@ fn run(
     let read = buffer(bytes, usage);
 
     let side = f64::from(count).sqrt().ceil() as u32;
-    let places: Vec<_> = (0..count).map(|i| place(i, side)).collect();
+    let mut scene = Scene::default();
+    for id in 0..count {
+        scene.insert(object(id, place(id, side)));
+    }
     let half = 0.5 * f64::from(side) * f64::from(SPACING);
     let frame_settings = FrameSettings {
         store_shadows: true,
@@ -289,7 +292,7 @@ fn run(
         let views: Vec<_> = views.collect();
         loader.update(device, &mut renderer.wants, &Streaming::default());
 
-        // Everything from here on is what an app does in every frame today.
+        // Everything from here on is what an app does in every frame.
         let start = Instant::now();
         let mut steps = vec![];
         let mut clock = start;
@@ -298,8 +301,8 @@ fn run(
             steps.push((name, now - clock));
             clock = now;
         };
-        let objects: Vec<_> = (0..).zip(&places).map(|(id, &p)| object(id, p)).collect();
-        lap("app: list the objects");
+        scene.advance();
+        lap("app: update the scene");
 
         let pipelines = loader.pipelines().context("no model is loaded")?;
         let materials = leaves.iter().map(|&own| match own {
@@ -317,7 +320,7 @@ fn run(
             pipelines,
             &views,
             &frame_settings,
-            (vec![look], &objects),
+            (vec![Some(look)], &scene),
             Targets {
                 view: &view_rows,
                 previous: &previous,
@@ -424,7 +427,6 @@ fn object(id: u32, world: Mat4) -> Object {
         id: ObjectId(id.into()),
         look: 0,
         world,
-        previous: world,
         mode: HandoffMode::Auto,
         seed: lodlets::draw::seed(id.into()),
         shadows: true,

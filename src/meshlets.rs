@@ -329,7 +329,6 @@ struct Placed {
     entity: Entity,
     id: Id,
     world: Mat4,
-    previous: Mat4,
     shadows: bool,
     error_scale: f32,
     voxel_scale: f32,
@@ -371,8 +370,8 @@ struct Scene {
     /// For each set, why the model's meshes can't be drawn with it.
     lacks: Vec<Option<String>>,
     groups: HashMap<Entity, LodFarGroup>,
-    /// Where each entity was in the last frame, and the materials it had.
-    last: HashMap<(Entity, Id), (Mat4, Option<MaterialSet>)>,
+    /// The materials that each entity had in the last frame.
+    last: HashMap<(Entity, Id), Option<MaterialSet>>,
     settings: LodModelSettings,
     quality: LodQuality,
     drawing: LodDrawSettings,
@@ -409,6 +408,73 @@ impl Default for Shared {
     }
 }
 
+/// The objects that cameras draw, kept from frame to frame.
+#[derive(Default)]
+struct Kept {
+    scene: draw::Scene,
+    /// The model of each object in the scene.
+    ids: HashMap<ObjectId, Id>,
+    /// Numbers that sets of materials keep for as long as something uses them. Each one is the
+    /// index of a look.
+    looks: HashMap<MaterialSet, usize>,
+}
+
+impl Kept {
+    /// Passes on what changed, once per frame.
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "sets are compared by address and handles, which never change"
+    )]
+    fn update(&mut self, scene: &Scene) {
+        // Keep the numbers of sets that are still in use, and fill the gaps with new ones.
+        let mut used = vec![false; scene.sets.len()];
+        for set in scene.objects.iter().filter_map(|o| o.set) {
+            used[set] = true;
+        }
+        let used = scene.sets.iter().zip(used).filter(|(_, used)| *used);
+        let used: Vec<_> = used.map(|(set, _)| set).collect();
+        let all: HashSet<_> = used.iter().copied().collect();
+        self.looks.retain(|set, _| all.contains(set));
+        let taken: HashSet<_> = self.looks.values().copied().collect();
+        let mut free = (0..).filter(|number| !taken.contains(number));
+        for set in used {
+            if !self.looks.contains_key(set) {
+                self.looks.extend(free.next().map(|n| (set.clone(), n)));
+            }
+        }
+        let numbers: Vec<_> = scene.sets.iter().map(|s| self.looks.get(s)).collect();
+
+        let mut old = std::mem::take(&mut self.ids);
+        for object in &scene.objects {
+            let Some(&look) = object.set.and_then(|set| numbers[set]) else {
+                continue;
+            };
+            let id = object.object_id();
+            if old.remove(&id).is_some_and(|model| model != object.id) {
+                self.scene.remove(id);
+            }
+            self.ids.insert(id, object.id);
+            self.scene.insert(Object {
+                id,
+                look,
+                world: object.world,
+                mode: object.mode,
+                seed: object.seed,
+                shadows: object.shadows,
+                error_scale: object.error_scale,
+                voxel_scale: object.voxel_scale,
+                reach: object.movement[0],
+                strength: object.movement[1],
+                custom: object.custom,
+            });
+        }
+        for id in old.into_keys() {
+            self.scene.remove(id);
+        }
+        self.scene.advance();
+    }
+}
+
 #[derive(Resource, Default)]
 struct Models {
     states: HashMap<Id, (LodModelAsset, State)>,
@@ -418,6 +484,7 @@ struct Models {
     /// What to draw meshes with, in the order of [`Scene::sets`].
     looks: Vec<Status>,
     renderer: Renderer,
+    kept: Kept,
     /// Cameras with a preparation error. Log once until preparation succeeds again.
     too_large: HashSet<ViewId>,
 }
@@ -535,7 +602,7 @@ fn extract(
         let movement = movement.filter(|movement| movement.moves());
         let set = choices.choose(made, id, names);
         let set = set.map(|set| set.moved_by(movement.map(|m| m.shader.clone())));
-        let (previous, worn) = last.get(&(entity, id)).cloned().unwrap_or((world, None));
+        let worn = last.get(&(entity, id)).cloned().flatten();
         let worn = worn.filter(|_| set.is_some());
         let set = set.map(|set| {
             *numbers.entry(set).or_insert_with_key(|set| {
@@ -543,12 +610,11 @@ fn extract(
                 scene.sets.len() - 1
             })
         });
-        scene.last.insert((entity, id), (world, worn.clone()));
+        scene.last.insert((entity, id), worn.clone());
         scene.objects.push(Placed {
             entity,
             id,
             world,
-            previous,
             shadows: item.cast_shadows,
             error_scale: item.error_scale,
             voxel_scale: item.voxel_scale,
@@ -563,7 +629,7 @@ fn extract(
     }
     choices.trim();
     let worn = |asset: &LodModelAsset| {
-        let mut worn = scene.last.values().filter_map(|(_, worn)| worn.as_ref());
+        let mut worn = scene.last.values().flatten();
         worn.any(|worn| worn.asset().is(asset))
     };
     models.replaced.retain(|(asset, _)| worn(asset));
@@ -728,6 +794,7 @@ fn load(
     next.shadow_cache_bytes = models.renderer.shadow_bytes();
     next.hidden_bytes = models.renderer.hidden_bytes();
     next.list_bytes = models.renderer.list_bytes();
+    models.kept.update(&scene);
     *stats = next;
 }
 
@@ -885,54 +952,30 @@ fn draw_models(
         return;
     };
 
-    // Assign one look per ready set of materials.
-    let mut numbers = HashMap::new();
-    let mut looks = vec![];
-    let mut objects = vec![];
-    for object in &scene.objects {
-        let Some(set) = object.set else {
-            continue;
-        };
-        let look = *numbers.entry(set).or_insert_with(|| {
-            let (model, own) = models.ready(&scene, set)?;
-            // Debug colours need the built-in shader.
-            let (materials, version) = if paint || matte {
-                (vec![], 0)
-            } else {
-                (own.materials(&groups)?, own.version)
-            };
-            looks.push(Look {
-                model: model.clone(),
-                materials,
-                version,
-            });
-            Some(looks.len() - 1)
-        });
-        let Some(look) = look else {
-            continue;
-        };
-        // The built-in shader doesn't move anything.
-        let [reach, strength] = if paint || matte {
-            [0.; 2]
+    // Leave gaps for sets of materials that aren't ready.
+    let looks = |set: usize| {
+        let (model, own) = models.ready(&scene, set)?;
+        // Debug colours need the built-in shader.
+        let (materials, version) = if paint || matte {
+            (vec![], 0)
         } else {
-            object.movement
+            (own.materials(&groups)?, own.version)
         };
-        objects.push(Object {
-            id: object.object_id(),
-            look,
-            world: object.world,
-            previous: object.previous,
-            mode: object.mode,
-            seed: object.seed,
-            shadows: object.shadows,
-            error_scale: object.error_scale,
-            voxel_scale: object.voxel_scale,
-            reach,
-            strength,
-            custom: object.custom,
-        });
+        Some(Look {
+            model: model.clone(),
+            materials,
+            version,
+        })
+    };
+    let numbers = scene.sets.iter().enumerate();
+    let numbers = numbers.filter_map(|(set, own)| Some((set, *models.kept.looks.get(own)?)));
+    let numbers: Vec<_> = numbers.collect();
+    let count = numbers.iter().map(|(_, number)| number + 1).max();
+    let mut all_looks: Vec<_> = (0..count.unwrap_or(0)).map(|_| None).collect();
+    for (set, number) in numbers {
+        all_looks[number] = looks(set);
     }
-    if objects.is_empty() {
+    if all_looks.iter().all(Option::is_none) {
         return;
     }
 
@@ -970,7 +1013,7 @@ fn draw_models(
         pipelines,
         &all,
         &settings,
-        (looks, &objects),
+        (all_looks, &models.kept.scene),
         targets,
     );
     let mut frame = match frame {

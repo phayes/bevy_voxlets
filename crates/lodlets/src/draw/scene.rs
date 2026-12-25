@@ -1,0 +1,278 @@
+//! Keeps objects from frame to frame, so that those that stay the same cost no uploads.
+use super::{frame::Object, ids::ObjectId};
+use glam::Mat4;
+use std::collections::HashMap;
+
+/// An object in its slot.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    pub object: Object,
+    /// Where the object was in the last frame.
+    pub previous: Mat4,
+    /// The number of the first frame with this object. What cameras remember about the slot from
+    /// earlier frames belongs to another one.
+    pub born: u64,
+    /// Where the last frame showed the object, or `None` if it's new.
+    shown: Option<Mat4>,
+    /// Whether the slot is already in [`Scene::edited`].
+    edited: bool,
+}
+
+/// Objects that stay until you remove them.
+///
+/// Each object keeps its slot, a number that shaders use too. The slot of a removed object goes
+/// to one that is added later.
+#[derive(Default)]
+pub struct Scene {
+    slots: Vec<Option<Entry>>,
+    numbers: HashMap<ObjectId, u32>,
+    free: Vec<u32>,
+    /// Slots with changes since the last call to [`Self::advance`].
+    edited: Vec<u32>,
+    /// Slots of objects that moved in the current frame. They stand still in the next one,
+    /// unless they move again.
+    moving: Vec<u32>,
+    /// Slots whose rows differ from those of the last frame, in increasing order.
+    changed: Vec<u32>,
+    frame: u64,
+}
+
+impl Scene {
+    /// Adds an object, or changes the one with the same ID.
+    ///
+    /// To show another model at once, without motion from where the old one was, call
+    /// [`Self::remove`] first.
+    pub fn insert(&mut self, object: Object) {
+        if self.edit(object.id, |own| *own = object) {
+            return;
+        }
+        let slot = self.free.pop().unwrap_or(self.slots.len() as u32);
+        if slot as usize == self.slots.len() {
+            self.slots.push(None);
+        }
+        self.numbers.insert(object.id, slot);
+        self.slots[slot as usize] = Some(Entry {
+            object,
+            previous: object.world,
+            born: self.frame + 1,
+            shown: None,
+            edited: true,
+        });
+        self.edited.push(slot);
+    }
+
+    /// Changes an object, but never its ID. Returns false if there is no such object.
+    pub fn edit(&mut self, id: ObjectId, change: impl FnOnce(&mut Object)) -> bool {
+        let Some(&slot) = self.numbers.get(&id) else {
+            return false;
+        };
+        let own = self.slots[slot as usize].as_mut();
+        let own = own.expect("numbers point to objects");
+        let old = own.object;
+        change(&mut own.object);
+        own.object.id = id;
+        if own.object == old {
+            return true;
+        }
+        if !std::mem::replace(&mut own.edited, true) {
+            self.edited.push(slot);
+        }
+        true
+    }
+
+    /// Returns false if there is no such object.
+    pub fn remove(&mut self, id: ObjectId) -> bool {
+        let Some(slot) = self.numbers.remove(&id) else {
+            return false;
+        };
+        self.slots[slot as usize] = None;
+        self.free.push(slot);
+        true
+    }
+
+    /// Starts a frame with all changes so far. Call this once per frame, before preparing any
+    /// camera.
+    pub fn advance(&mut self) {
+        self.frame += 1;
+        self.changed.clear();
+        self.changed.append(&mut self.edited);
+        self.changed.append(&mut self.moving);
+        // A slot can be here several times, for example if its object moved and was then replaced.
+        self.changed.sort_unstable();
+        self.changed.dedup();
+        let (slots, moving) = (&mut self.slots, &mut self.moving);
+        self.changed.retain(|&slot| {
+            let Some(own) = &mut slots[slot as usize] else {
+                return false;
+            };
+            let world = own.object.world;
+            own.edited = false;
+            own.previous = own.shown.replace(world).unwrap_or(world);
+            if own.previous != world {
+                moving.push(slot);
+            }
+            true
+        });
+    }
+
+    /// The number of the current frame, which counts calls to [`Self::advance`].
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// Slots to upload in this frame, in increasing order. Slots of removed objects aren't in it.
+    pub fn changed(&self) -> &[u32] {
+        &self.changed
+    }
+
+    /// The number of slots, including empty ones.
+    pub fn slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.numbers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.numbers.is_empty()
+    }
+
+    /// Finds an object's slot.
+    pub fn slot(&self, id: ObjectId) -> Option<u32> {
+        self.numbers.get(&id).copied()
+    }
+
+    /// Returns `None` for an empty slot.
+    pub fn get(&self, slot: u32) -> Option<&Entry> {
+        self.slots.get(slot as usize)?.as_ref()
+    }
+
+    /// All objects with their slots.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &Entry)> {
+        let slots = (0..).zip(&self.slots);
+        slots.filter_map(|(slot, own)| Some((slot, own.as_ref()?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3;
+    use lodlets_core::rules::HandoffMode;
+
+    fn at(x: f32) -> Mat4 {
+        Mat4::from_translation(Vec3::new(x, 0., 0.))
+    }
+
+    fn object(id: u64, x: f32) -> Object {
+        Object {
+            id: ObjectId(id),
+            look: 0,
+            world: at(x),
+            mode: HandoffMode::Auto,
+            seed: 0,
+            shadows: true,
+            error_scale: 1.,
+            voxel_scale: 1.,
+            reach: 0.,
+            strength: 0.,
+            custom: [0; 2],
+        }
+    }
+
+    fn scene(count: u64) -> Scene {
+        let mut scene = Scene::default();
+        (0..count).for_each(|id| scene.insert(object(id, id as f32)));
+        scene.advance();
+        scene
+    }
+
+    #[test]
+    fn still_objects_change_only_once() {
+        let mut scene = scene(3);
+        assert_eq!(scene.changed(), [0, 1, 2]);
+        for _ in 0..100 {
+            // Setting the same values again changes nothing.
+            scene.insert(object(1, 1.));
+            assert!(scene.edit(ObjectId(2), |own| own.world = at(2.)));
+            scene.advance();
+            assert!(scene.changed().is_empty());
+        }
+        assert!(
+            scene
+                .iter()
+                .all(|(_, own)| own.previous == own.object.world)
+        );
+    }
+
+    #[test]
+    fn motion_ends_in_the_frame_after_a_move() {
+        let mut scene = scene(2);
+        let id = ObjectId(1);
+        // Only the last of several moves in one frame counts.
+        scene.edit(id, |own| own.world = at(7.));
+        scene.edit(id, |own| own.world = at(5.));
+        scene.advance();
+        let own = |scene: &Scene| {
+            let own = scene.get(1).unwrap();
+            (own.previous, own.object.world)
+        };
+        assert_eq!((scene.changed(), own(&scene)), (&[1][..], (at(1.), at(5.))));
+
+        scene.edit(id, |own| own.world = at(6.));
+        scene.advance();
+        assert_eq!((scene.changed(), own(&scene)), (&[1][..], (at(5.), at(6.))));
+
+        scene.advance();
+        assert_eq!((scene.changed(), own(&scene)), (&[1][..], (at(6.), at(6.))));
+        scene.advance();
+        assert!(scene.changed().is_empty());
+    }
+
+    #[test]
+    fn a_reused_slot_starts_again() {
+        let mut scene = scene(2);
+        scene.edit(ObjectId(0), |own| own.world = at(9.));
+        scene.advance();
+        assert!(scene.remove(ObjectId(0)));
+        assert!(!scene.remove(ObjectId(0)));
+        scene.insert(object(5, 3.));
+        assert_eq!(scene.slot(ObjectId(5)), Some(0));
+        assert_eq!((scene.len(), scene.slots()), (2, 2));
+        scene.advance();
+        let own = scene.get(0).unwrap();
+        assert_eq!((own.previous, own.born), (at(3.), scene.frame()));
+        assert_eq!(scene.changed(), [0]);
+        assert_eq!(scene.get(1).unwrap().born, 1);
+
+        scene.remove(ObjectId(5));
+        scene.advance();
+        assert!(scene.changed().is_empty() && scene.get(0).is_none());
+        assert!(!scene.edit(ObjectId(5), |_| ()));
+    }
+
+    #[test]
+    fn only_removal_forgets_the_past() {
+        let mut scene = scene(1);
+        scene.edit(ObjectId(0), |own| (own.look, own.world) = (1, at(4.)));
+        scene.advance();
+        let own = scene.get(0).unwrap();
+        assert_eq!((own.previous, own.born), (at(0.), 1));
+
+        scene.remove(ObjectId(0));
+        scene.insert(object(0, 6.));
+        scene.advance();
+        let own = scene.get(0).unwrap();
+        assert_eq!((own.previous, own.born), (at(6.), 3));
+
+        // Nothing can change the ID.
+        scene.edit(ObjectId(0), |own| {
+            (own.id, own.custom) = (ObjectId(8), [1, 2])
+        });
+        scene.advance();
+        let own = scene.get(0).unwrap();
+        assert_eq!((own.object.id, own.born), (ObjectId(0), 3));
+        assert_eq!(scene.changed(), [0]);
+    }
+}

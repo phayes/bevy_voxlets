@@ -216,8 +216,10 @@ archive or a network, implement `voxlets::ranges::RangeSource`.
    a buffer, each at a multiple of 512 bytes. Write a `PreviousUniform` for last frame's camera
    into another.
 2. **Update the far meshes** with `renderer.groups.update`. Skip this if you don't use them.
-3. **Prepare** the frame with `renderer.prepare`. Pass the camera first and then its shadow maps,
-   every object, and your settings. This uploads lists, and draws nothing yet.
+3. **Prepare** the frame. Keep your objects in a `Scene`, and pass on only what changed with
+   `insert`, `edit` and `remove`. Call `scene.advance` once per frame, and then `renderer.prepare`
+   for each camera. Pass the camera first and then its shadow maps, the scene, and your settings.
+   This uploads lists, and draws nothing yet.
 4. **Draw your own things**, such as the ground. Then copy the depth to a texture that shaders
    can read.
 5. **Record** LODlets' draws with `renderer.record`.
@@ -245,7 +247,8 @@ impl Canvas for Screen {
 
 - **Keep IDs stable.** An `ObjectId` or `ViewId` must mean the same thing in every frame. LODlets
   remembers earlier choices for each one.
-- **Pass last frame's transform** in `Object::previous`, or motion vectors are wrong.
+- **Call `scene.advance` exactly once per frame**, before you prepare any camera. The scene
+  remembers where objects were in the last frame, and motion vectors are wrong without this.
 - **Prepare each camera once per submission.** Its next frame overwrites the same buffers.
 - **Group far meshes by place.** A group turns into one mesh only when all of it is far away.
   The example puts trees on the same 32 by 32 units of ground in one group.
