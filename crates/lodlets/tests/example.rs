@@ -568,7 +568,7 @@ fn leaves_keep_their_look_when_they_turn_into_voxels() {
     }
 }
 
-/// Compares a divided tree with one that never merges the voxels of its parts.
+/// Compares the same split tree with voxel merging enabled and disabled.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn divided_trees_are_drawn_as_one_from_afar() {
@@ -599,9 +599,9 @@ fn divided_trees_are_drawn_as_one_from_afar() {
             (totals, app.counts.draws, shot)
         });
         let [(together, draws, own), (alone, other_draws, expected)] = &shots;
-        // Neither the number of parts nor how they are drawn changes the number of draw calls.
+        // Merging should preserve the draw count at each distance.
         assert_eq!(draws, other_draws);
-        // The triangles never change.
+        // Both versions draw the same number of meshlets.
         assert_eq!(together.meshlets, alone.meshlets);
         if together.voxels != [1, 1] {
             assert!(turned.is_none(), "the parts came back");
@@ -620,7 +620,7 @@ fn divided_trees_are_drawn_as_one_from_afar() {
         assert!((area - 1.).abs() < 0.03 && color < 4. && normal < 8.);
         assert!((shadow - 1.).abs() < 0.03);
     }
-    // The last leaves turn at about 19 units.
+    // The last leaves switch to voxels about 19 units from the camera.
     let turned = turned.unwrap();
     assert!((17. ..24.).contains(&turned), "drawn as one from {turned}");
 }

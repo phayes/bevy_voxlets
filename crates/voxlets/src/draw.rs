@@ -136,8 +136,7 @@ impl Eye {
         self.voxel_switch
     }
 
-    /// Multiplies the projected voxel size when choosing which voxels to draw. Higher values give
-    /// finer ones.
+    /// Scales the voxel width in pixels when choosing detail. Higher values favor finer voxels.
     pub fn bias(&self) -> f32 {
         self.bias
     }
@@ -206,8 +205,8 @@ pub(crate) struct Field {
 }
 
 impl Field {
-    /// Copies the buffer before the next frame. Pass whether it holds a compact format, and the
-    /// reservation for its memory. The buffer needs `COPY_SRC` usage.
+    /// Queues a copy for the next frame. Pass a `COPY_SRC` buffer, whether it uses the compact
+    /// format, and its memory reservation.
     pub fn new(
         pipelines: &Pipelines,
         (buffer, packed): (&w::Buffer, bool),
@@ -239,16 +238,15 @@ pub struct VoxelSource<'a> {
     pub switch: f32,
     /// Whether a mesh shared by a group of models may replace the coarsest voxels.
     pub grouped: bool,
-    /// How many of the parts right after this one are left out while this one is drawn. Use this
-    /// for voxels that show several parts at once, which are faster to draw than separate ones.
-    /// Those parts can't merge others.
+    /// Number of following parts these voxels replace when drawn. Use zero for ordinary parts.
+    /// Put the merged part first. Its pieces can't merge other parts.
     pub merges: usize,
 }
 
 struct Part {
     flags: u32,
     switch: f32,
-    /// The [`VoxelSource::merges`].
+    /// Number of following pieces, from [`VoxelSource::merges`].
     merges: usize,
     /// All levels, loaded or not, with the finest first.
     levels: Vec<LevelRow>,
@@ -313,8 +311,8 @@ fn level_row(grid: Grid, bounds: Option<(Vec3, Vec3)>) -> LevelRow {
 }
 
 impl ModelVoxels {
-    /// Prepares a model's voxels for drawing with these pipelines. Other [`Pipelines`] can't draw
-    /// them.
+    /// Prepares voxels for use only with the supplied [`Pipelines`]. Returns an error if merges
+    /// overlap or extend past the last part.
     ///
     /// Leaves out voxels too fine for the device's largest binding. Returns an error if the
     /// coarsest ones are too large as well, or not in memory.
@@ -353,9 +351,9 @@ impl ModelVoxels {
             });
             fields.push(loaded);
         }
-        let mut ends = own.iter().enumerate().map(|(p, part)| p + part.merges);
+        let mut following = own.iter().zip((0..own.len()).rev());
         ensure!(
-            ends.all(|last| last < own.len()),
+            following.all(|(part, rest)| part.merges <= rest),
             "a part merges more parts than there are"
         );
         let merged = own.iter().enumerate().filter(|(_, part)| part.merges > 0);
@@ -452,7 +450,7 @@ impl ModelVoxels {
             "the coarsest voxels are too large for this device"
         );
 
-        // Far meshes copy these voxels, so a part that can join one keeps this buffer too.
+        // Keep the source buffer for parts that can supply voxels to far meshes.
         let [memory, second] = [0; 2].map(|_| memory.reserve(bytes.len() as u64));
         let buffer = device.create_buffer(&w::BufferDescriptor {
             label: Some("Voxlets model voxels"),
@@ -495,8 +493,8 @@ impl ModelVoxels {
         ready.by_ref().last().map_or(0, |(k, _)| k)
     }
 
-    /// Whether all parts that this one merges have finer voxels loaded than it has. False for parts
-    /// that merge nothing. Panics if there is no such part.
+    /// True if every piece has a finer level loaded than the merged part. Returns false for
+    /// ordinary parts. Panics if `part` is out of range.
     pub fn lags(&self, part: usize) -> bool {
         let merges = self.parts[part].merges;
         let own = self.loaded_level(part);
@@ -562,22 +560,22 @@ pub struct Object<'a> {
     /// Whether the camera drew the last frame with the object in the same place. See
     /// [`Uploads::knows`].
     pub known: bool,
-    /// What to do with the parts that a merged one shows.
+    /// Whether to skip, load or draw the pieces of a merged part.
     pub pieces: Pieces,
 }
 
-/// What an object does with the parts that a merged one shows, while the merged one has a share.
-/// See [`VoxelSource::merges`].
+/// How to handle individual pieces when their merged part has a nonzero voxel share. See
+/// [`VoxelSource::merges`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Pieces {
-    /// Leave them out.
+    /// Skip the pieces without requesting their voxels.
     #[default]
     Skip,
-    /// Leave them out, but ask for their voxels. Use this if they could be drawn soon.
+    /// Request voxels without drawing the pieces yet. Use this before switching back.
     Load,
-    /// Draw them instead of the merged part wherever [`ModelVoxels::lags`] is true for it, and ask
-    /// for the voxels of both. Use this until the merged part has voxels that are fine enough.
+    /// When [`ModelVoxels::lags`] is true and no far mesh participates, draw the finer pieces
+    /// while requesting voxels for both versions.
     Draw,
 }
 
@@ -587,9 +585,8 @@ impl Object<'_> {
         self.crowd.map_or(1, |many| many.crowd.count as usize)
     }
 
-    /// The parts that it could draw, given their shares and the object's far mesh tag or [`NONE`].
-    /// Only the camera can omit voxels replaced by a far mesh. Shadow maps still need the
-    /// individual parts. This must not leave out any that `fill` in `levels.wesl` draws.
+    /// Include every part that `fill` in `levels.wesl` might draw. A far mesh tag other than
+    /// [`NONE`] can replace voxels in the camera view, but shadow maps still need them.
     fn drawn(&self, shares: &[u32], far: u32, camera: bool) -> impl Iterator<Item = &Part> {
         let parts = &self.voxels.parts;
         let divided = self.pieces == Pieces::Draw && far == NONE;
@@ -708,7 +705,7 @@ pub struct Pipelines {
     spread: w::ComputePipeline,
     tables: w::BindGroupLayout,
     spreads: w::BindGroupLayout,
-    /// The voxels of all models that were made with these pipelines.
+    /// Shared voxel storage for models created with these pipelines.
     pool: Arc<Pool>,
     /// For ordinary voxels and for those in a compact format.
     draw: [OnceLock<Draws>; 2],
@@ -941,7 +938,7 @@ impl History {
     }
 }
 
-/// One draw call for one of a slice's lists in one view.
+/// One draw list for a single depth slice in one view.
 struct Draw {
     view: usize,
     /// Nearer slices have lower numbers and are drawn earlier.
@@ -954,9 +951,9 @@ struct Draw {
     row: usize,
 }
 
-/// Voxels that one draw call can draw together.
+/// Voxels that share a buffer and format can share a draw call.
 struct Kind {
-    /// Which of the [`Pool`]'s buffers they are in.
+    /// Buffer index in the [`Pool`].
     block: usize,
     packed: bool,
     field: w::BindGroup,
@@ -974,7 +971,7 @@ struct Lists {
     /// Range of those rows for each view, counted in the same way.
     spread_ranges: Vec<Range<usize>>,
     draws: Vec<Draw>,
-    /// First list entry and phase for each draw call.
+    /// List offset and sampling phase for each draw.
     starts: Vec<[u32; 2]>,
     items: u64,
     entries: u64,
@@ -984,9 +981,9 @@ struct Lists {
 impl Lists {
     /// Supply a far mesh tag or [`NONE`] per object. `seen(view, object)` must include
     /// every object whose voxels could be visible in that view. `cuts` specifies the depths that
-    /// divide each view into slices, and `phases` moves each view's pattern of samples. `passes`
-    /// limits the number of passes used to draw the camera's slices from near to far. Each slice
-    /// gets `kinds` lists.
+    /// divide each view into slices. `phases` shifts each view's sampling pattern. `passes`
+    /// limits camera passes from near to far. Each slice has one list per buffer and format
+    /// combination (`kinds` in total).
     ///
     /// Returns an error if a list is too long for the device.
     fn new(
@@ -996,7 +993,7 @@ impl Lists {
         (shares, far): (&Shares, &[u32]),
         seen: impl Fn(usize, usize) -> bool,
     ) -> Result<Self> {
-        // Count the parts that each object could draw. View zero is the camera.
+        // Count boxes separately for the camera (view zero) and shadow maps.
         let count = |o: usize, camera| objects[o].drawn(shares.of(o), far[o], camera).count();
         let counts = (0..objects.len()).map(|o| [count(o, true), count(o, false)]);
         let counts: Vec<_> = counts.collect();
@@ -1010,7 +1007,7 @@ impl Lists {
             let own = (0..objects.len()).filter(|&o| boxes(o) > 0 && seen(view, o));
             let own: Vec<_> = own.collect();
 
-            // Any list could end up with every box of every object.
+            // Reserve enough space in each list for every visible box.
             let all = |o: usize| boxes(o) * objects[o].count();
             let room = own.iter().map(|&o| all(o)).sum::<usize>();
             for &object in &own {
@@ -1050,7 +1047,7 @@ impl Lists {
                 lists.draws.push(Draw {
                     view,
                     slice,
-                    // Rays only stop in the camera's view.
+                    // Only camera rays can stop at depths recorded by earlier passes.
                     pass: if view == 0 {
                         slices::pass(slice, slices, passes)
                     } else {
@@ -1122,10 +1119,10 @@ impl Frame {
     /// no further effect. Multiple passes require `clip`. Use 1 to draw from near to far in one
     /// pass. Use 0 to draw each view, including shadow maps, in one pass in no particular order.
     ///
-    /// Submits the voxels of new models to the GPU at once.
+    /// Immediately submits pending voxel copies to the GPU.
     ///
-    /// Returns an error if buffers exceed device limits, or if a model was made with other
-    /// `pipelines`. Missing camera data or invalid indices can panic.
+    /// Returns an error if buffers exceed device limits or a model uses different `pipelines`.
+    /// Missing camera data or invalid indices can panic.
     pub fn new(
         (device, queue): (&w::Device, &w::Queue),
         pipelines: &Pipelines,
@@ -1233,7 +1230,7 @@ impl Frame {
         let mut lists = list(&cuts);
         let long = |lists: &Lists| 4 * lists.entries > SLICED_BYTES;
         if cuts.iter().any(|cuts| slices::count(cuts) > 1) && lists.as_ref().map_or(true, long) {
-            // Every slice has lists that are long enough for all objects.
+            // Use one slice per view to avoid reserving space for every box repeatedly.
             cuts.fill(Cuts::default());
             lists = list(&cuts);
         }
@@ -1516,7 +1513,7 @@ impl Frame {
         if let Some(own) = &pipelines.program.resources {
             pass.set_bind_group(3, &own.group, &[]);
         }
-        // Other voxels must not take the place of these before the GPU has drawn them.
+        // Keep buffer slots alive until the GPU finishes drawing these models.
         let models = self.models.clone();
         pass.on_submitted_work_done(move || drop(models));
 

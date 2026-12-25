@@ -53,15 +53,15 @@ pub struct Part {
     pub policy: Policy,
     /// Positions in [`Scene::placements`], in increasing order.
     pub placements: Vec<usize>,
-    /// How many of the parts right after this one it merges. Zero for ordinary parts.
+    /// Number of following parts this part replaces. Zero for ordinary parts.
     ///
-    /// A merged part repeats the placements of those parts and has only voxels. It replaces them
-    /// once they have all turned into voxels, because a single set of voxels is faster to draw.
+    /// A merged part contains only voxels and repeats the placements of the next `merges` parts.
+    /// It can replace them once they all draw entirely as voxels.
     pub merges: usize,
 }
 
-/// Groups the model's placements into parts. Each placement belongs to exactly one part, and also
-/// to a merged one if its group was split.
+/// Groups placements into parts. Each placement belongs to one ordinary part and may also appear
+/// in a merged part for distant views.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelPlan {
     pub parts: Vec<Part>,
@@ -112,7 +112,7 @@ impl ModelPlan {
                 .into_iter()
                 .map(|set| set.into_iter().map(|i| placements[i]).collect())
                 .collect();
-            // From far away, all of them can be drawn as one.
+            // Put the optional merged part immediately before its pieces.
             let merge = policy.merge && policy.uses == Use::Both;
             if merge && compact(scene, &placements, &policy, config) {
                 let voxels = Policy {
@@ -187,18 +187,16 @@ impl ModelPlan {
     }
 }
 
-/// Whether a divided group is small enough to share one set of voxels from afar. Larger groups can
-/// be much further from the camera at one end than at the other, so one voxel size wouldn't suit
-/// them. Returns false if there are no voxel sizes.
+/// Whether one voxel grid suits the whole group. Widely separated pieces may need different
+/// levels of detail. Returns false without voxel sizes.
 fn compact(scene: &Scene, placements: &[usize], policy: &Policy, config: &ModelConfig) -> bool {
-    // The longest side, in the finest voxels, for a part that changes at the usual distance.
-    // About this far away, one of those voxels covers a pixel.
+    // Maximum span in finest voxels when `switch` is 1.
     const LONGEST: f32 = 1024.;
     let Some(&edge) = config.voxlets.edges.first() else {
         return false;
     };
 
-    // Enclose the corners of every placement's box.
+    // Transform all eight corners of each placement's bounds to account for rotation.
     let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
     for &id in placements {
         let placement = &scene.placements[id];

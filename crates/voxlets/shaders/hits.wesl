@@ -9,8 +9,8 @@ import package::voxels::{
 };
 
 @group(0) @binding(4) var depth_before: texture_depth_2d;
-// Each draw uses a list of indices into `items`. The first word gives the list offset. The second
-// moves the pattern of samples from frame to frame.
+// Each draw reads indices into `items` from `lists`. `list_start.x` gives the offset into
+// `lists` and `list_start.y` shifts the sampling pattern between frames.
 @group(0) @binding(18) var<storage, read> lists: array<u32>;
 @group(0) @binding(19) var<uniform> list_start: vec4u;
 

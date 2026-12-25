@@ -141,13 +141,12 @@ pub struct Policy {
     /// Maximum placements per part, at least 1. Larger groups split by position so
     /// nearby placements change detail together. Defaults to `None` (no splitting).
     pub split: Option<u32>,
-    /// Whether a split group that turns into voxels is also saved as one merged set of voxels,
-    /// which replaces the pieces once all of them have turned. It draws much faster from afar,
-    /// but takes about as much memory again. Defaults to true.
+    /// For split groups using [`Use::Both`], also bake one set of voxels for the whole group.
+    /// This speeds up distant views but roughly doubles voxel storage. Defaults to `true`.
     ///
-    /// Groups that are too spread out are never merged: those longer than 1024 of the finest
-    /// voxels, divided by [`Self::switch`], or too large for one voxel grid. Turn this off if
-    /// you split a model because it's too large for the GPU to bake at once.
+    /// The group must fit in one grid and span at most `1024 / switch` of the finest voxels
+    /// along each axis (see [`Self::switch`]). Disable merging if you split the group because
+    /// your GPU can't bake it all at once.
     pub merge: bool,
     /// How much of a voxel looks solid. The default, scalar, uses one value for all
     /// views. Use directional for flat sheets that look thin edge-on.

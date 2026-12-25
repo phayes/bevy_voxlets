@@ -24,7 +24,7 @@ pub struct Object<'a> {
     pub values: Values,
     /// Fraction of each part drawn as voxels, or `UNDECIDED` during a transition.
     pub shares: &'a [u32],
-    /// The [`Part::merges`](crate::Part::merges) of each part.
+    /// Number of pieces each part combines, from [`Part::merges`](crate::Part::merges).
     pub merges: &'a [usize],
     /// Fade state for each chunk of placements as seen by the camera.
     pub fades: &'a [Fade],
@@ -449,8 +449,8 @@ impl Scene {
                     });
                 }
                 scene.objects.push(object.values);
-                // Leave out merged parts. Their shares follow from the others, but jump from zero
-                // to everything when the last of those finishes its change.
+                // Track only the pieces. The merged share jumps from zero to full when the last
+                // piece switches, even if the shadow barely changes.
                 let shares = object.shares.iter().zip(object.merges);
                 let shares = shares.filter(|(_, merges)| **merges == 0);
                 scene.shares.extend(shares.map(|(share, _)| share));
@@ -605,7 +605,7 @@ mod tests {
         assert!(voxels().matches(&voxels(), false));
     }
 
-    /// A merged part appears at once when the last of its pieces finishes its change.
+    /// Switching to merged voxels alone shouldn't invalidate a cached shadow.
     #[test]
     fn merged_parts_do_not_need_new_shadows() {
         let (view, eye) = seer(

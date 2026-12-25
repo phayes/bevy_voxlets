@@ -366,7 +366,7 @@ fn parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         transform: Mat4::from_translation(Vec3::new(0., -0.3, -2.5)),
         ..pole.scene.placements[0].clone()
     });
-    // Always draw the cards on their own, to tell which of them are voxels.
+    // Keep cards separate so we can tell which ones use voxels.
     let config = format!(
         "{EDGES}\n\
          defaults: {{ use: both, split: 1, merge: false, switch: 1.5, fit: directional }}\n\
@@ -429,8 +429,8 @@ fn many_parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         Mat4::from_scale_rotation_translation(Vec3::splat(0.06), Quat::IDENTITY, place)
     };
     subject.placements = (0..ACROSS * ACROSS).map(place).collect();
-    // In a one-unit view, a voxel spans 0.025 times the image width at this midpoint. Always draw
-    // the rocks on their own, so that the images can be compared pixel by pixel.
+    // At the transition midpoint, a voxel spans 2.5% of a one-unit view's width. Keep rocks
+    // separate for pixel-by-pixel comparisons.
     let config = format!(
         "{EDGES}\ndefaults: {{ use: both, split: 1, merge: false, switch: {} }}",
         0.025 * SIDE as f32

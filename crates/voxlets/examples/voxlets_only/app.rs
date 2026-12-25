@@ -116,14 +116,14 @@ impl App {
         let commands = self.record(camera, places, settings)?;
         self.queue.submit([commands]);
 
-        // Waiting for every frame is slow. An app would use what earlier frames report.
+        // This example waits for the current count. For smoother rendering, use earlier reports.
         self.device.poll(w::PollType::wait_indefinitely())?;
         let reports = self.renderer.collect(&mut self.wants);
         let [bushes, _] = *reports.last().context("no report")?;
         Ok(bushes)
     }
 
-    /// Records the commands that draw a bush at each place. Submit them before the next call.
+    /// Records one bush per placement. Submit the commands before recording the next frame.
     pub fn record(
         &mut self,
         camera: Camera,

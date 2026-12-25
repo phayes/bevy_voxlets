@@ -14,12 +14,11 @@ pub const WIDTH: f32 = 0.42;
 const STILL: f32 = 1.25;
 const FREE: f32 = 2.;
 const _: () = assert!(STILL > 1. + 0.5 * WIDTH);
-/// The size at which a merged part starts to load the voxels of its pieces again. They take over
-/// from it at `1 - WIDTH / 2`.
+/// Start reloading individual pieces as the camera approaches, before they replace the merged
+/// part at `1 - WIDTH / 2`.
 const BACK: f32 = 0.5;
-/// How much wider than asked for a merged part's voxels can be when it takes over. `fill` in
-/// `levels.wesl` can keep voxels 10% wider than that, and those must be fine enough, or objects
-/// could change back and forth.
+/// Allow merged voxels up to 20% wider than requested. This covers the shader's 10% margin in
+/// `levels.wesl` so the two representations don't alternate between frames.
 const ENOUGH: f32 = 1.2;
 
 /// Compiles the shader that calculates [`UNDECIDED`] shares, for
@@ -34,7 +33,7 @@ pub struct Handoff {
     uses: Vec<Option<Use>>,
     /// `None` for parts without voxels.
     finest: Vec<Option<Finest>>,
-    /// The [`Part::merges`] of each part.
+    /// Number of pieces each part combines, from [`Part::merges`].
     merges: Vec<usize>,
 }
 
@@ -65,8 +64,8 @@ impl Handoff {
         }
     }
 
-    /// Draws merged parts wherever all parts that they merge are entirely voxels. The other shares
-    /// stay the same, so that those parts draw no triangles.
+    /// Enable a merged part only once every piece uses voxels exclusively. Keep each piece's
+    /// full voxel share so it draws no triangles.
     fn merge(&self, shares: &mut [u32]) {
         for (p, &count) in self.merges.iter().enumerate().filter(|own| *own.1 > 0) {
             let ready = shares[p + 1..=p + count].iter().all(|&share| share == ALL);
@@ -79,8 +78,8 @@ impl Handoff {
     }
 
     /// The size on screen of each part's finest voxels, as a fraction of the size at which half
-    /// of the part's samples are voxels. Infinite for merged parts and those that stay triangles,
-    /// zero for those that must turn into voxels, and `None` for those that have only voxels.
+    /// of its samples use voxels. Merged, empty and triangle-only parts give infinity, as do
+    /// forced triangles. Forced voxels give zero and ordinary voxel-only parts give `None`.
     ///
     /// The calculation must match `share` in `share.wesl`.
     fn sizes<'a>(
@@ -131,7 +130,7 @@ impl Handoff {
         shares
     }
 
-    /// Whether merged parts could soon change back into the parts that they merge.
+    /// Whether the camera may soon be close enough to draw individual pieces again.
     fn divides(&self, world: Mat4, mode: HandoffMode, camera: &Eye) -> bool {
         self.merges.iter().any(|&count| count > 0) && {
             let mut sizes = self.sizes(world, mode, camera).flatten();
@@ -139,9 +138,8 @@ impl Handoff {
         }
     }
 
-    /// Whether a merged part's voxels would be too coarse for a while, although the parts that it
-    /// merges have finer ones. `loaded` has the voxels that are there now. `scale` gives the pixels
-    /// that one unit of the model covers at a point.
+    /// Whether a merged part still looks too coarse and all its pieces have finer voxels loaded.
+    /// `scale` gives pixels per model unit at the part's center.
     fn waits(&self, loaded: &ModelVoxels, voxel_size: f32, scale: impl Fn(Vec3) -> f32) -> bool {
         (0..self.merges.len()).any(|part| {
             let finest = self.finest[part].filter(|_| loaded.lags(part));
@@ -161,7 +159,7 @@ impl Handoff {
         t * t * (3. - 2. * t)
     }
 
-    /// For each part, how many of the next ones it merges. Zero for ordinary parts.
+    /// How many following parts each part replaces. Zero for ordinary parts.
     pub fn merges(&self) -> &[usize] {
         &self.merges
     }
@@ -179,7 +177,7 @@ impl Handoff {
         voxels: &'a ModelVoxels,
         mode: HandoffMode,
     ) -> impl Iterator<Item = FarPart<'a>> {
-        // How large each part can be on screen while it's entirely voxels.
+        // Maximum pixels per model unit for voxels alone, before camera scaling.
         let limit = move |i: usize| match (self.uses[i]?, mode) {
             (Use::Meshlets, _) | (Use::Both, HandoffMode::Mesh) => None,
             (Use::Voxlets, _) | (Use::Both, HandoffMode::Voxels) => Some(f32::INFINITY),
@@ -193,7 +191,7 @@ impl Handoff {
             .enumerate()
             .filter_map(move |(i, merges)| {
                 let mut pixels_per_unit = limit(i)?;
-                // A merged part is only drawn while those that it merges are.
+                // Every piece must qualify, so use the lowest limit.
                 for own in i + 1..=i + merges {
                     pixels_per_unit = pixels_per_unit.min(limit(own)?);
                 }
@@ -237,9 +235,9 @@ impl Object<'_> {
         self.handoff.strength(self.world, self.mode, camera)
     }
 
-    /// What to do with the parts that merged ones show. Pass the voxels that are loaded now and the
-    /// `voxel_size` in [`voxels::Object`]. `seen` is whether the camera might see the object. If
-    /// not, nothing asks for finer voxels, so there is no point in waiting for them.
+    /// Chooses whether to skip, load or draw the individual pieces. Pass the current voxels and
+    /// [`voxels::Object`]'s `voxel_size`. Set `seen` if the camera might see this object.
+    /// Otherwise it won't request finer voxels, so we skip the wait.
     pub fn pieces(
         &self,
         camera: &Eye,
@@ -262,8 +260,8 @@ impl Object<'_> {
     }
 
     /// The voxels that parts need once they start to turn into them, for parts that are close to
-    /// that point. The same goes for merged parts that are about to take over. Loading these now
-    /// avoids showing coarser ones at first. `voxel_size` is the one in [`voxels::Object`].
+    /// that point. Also request merged voxels before the last piece switches to avoid a blurry
+    /// first frame. Use the same `voxel_size` as in [`voxels::Object`].
     pub fn soon<'a>(&'a self, camera: &'a Eye, voxel_size: f32) -> impl Iterator<Item = Want> + 'a {
         let handoff = self.handoff;
         let sizes = handoff.sizes(self.world, self.mode, camera);
@@ -271,7 +269,7 @@ impl Object<'_> {
         (0..sizes.len()).filter_map(move |part| {
             let (size, near) = match handoff.merges[part] {
                 0 => (sizes[part]?, 1. + 0.5 * WIDTH..FREE),
-                // The largest of its parts decides when it takes over.
+                // The last piece to switch determines when the merged part can appear.
                 merges => {
                     let own = sizes[part + 1..=part + merges].iter().flatten();
                     let most = own.copied().fold(0., f32::max);
@@ -304,7 +302,7 @@ pub struct Tile<'a> {
 }
 
 impl Tile<'_> {
-    /// Limits how many pixels wide one unit of any object's model is.
+    /// Lower and upper bounds on pixels per model unit across the tile.
     fn scales(&self, camera: &Eye) -> [f32; 2] {
         let (clip_from_world, viewport, origin) = camera.place();
         let image = Vec2::new(viewport.z, viewport.w);
@@ -320,8 +318,8 @@ impl Tile<'_> {
         [least, most]
     }
 
-    /// Like [`Object::pieces`], for all of the objects at once. They only wait for voxels that
-    /// even the farthest of them needs.
+    /// Like [`Object::pieces`] for the whole tile. Wait for finer merged voxels only if even the
+    /// smallest projected scale requires them.
     pub fn pieces(
         &self,
         camera: &Eye,
@@ -340,8 +338,7 @@ impl Tile<'_> {
         }
     }
 
-    /// Whether [`Handoff::divides`] is true for any of the objects. It can also be true if it's
-    /// close.
+    /// Whether any object may soon need its pieces. Tile bounds can trigger loading early.
     fn divides(&self, camera: &Eye) -> bool {
         let handoff = self.handoff;
         self.mode == HandoffMode::Auto && handoff.merges.iter().any(|&count| count > 0) && {
@@ -356,14 +353,14 @@ impl Tile<'_> {
         }
     }
 
-    /// Returns the share of each part and [`Object::strength`] if they are certain to be the same
-    /// for all objects. None of these ever wants voxels soon, as in [`Object::soon`].
+    /// Returns each part's voxel share and [`Object::strength`] when all objects are sure to
+    /// agree and none needs advance loading through [`Object::soon`].
     pub fn alike(&self, camera: &Eye) -> Option<(Vec<u32>, f32)> {
         let [least, most] = self.scales(camera);
         let mut strength = 1.;
         let shares = self.handoff.uses.iter().enumerate().map(|(p, uses)| {
             match (uses, self.mode) {
-                // The other parts decide this below.
+                // Compute the merged share once all piece shares are known.
                 _ if self.handoff.merges[p] > 0 => return Some(0),
                 // These draw nothing here.
                 (None | Some(Use::Meshlets), _) => return Some(0),

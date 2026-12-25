@@ -1,6 +1,6 @@
 // Choose a voxel size for every part and list the voxels to draw. Run `fill` for a camera and
-// each of its shadow maps, after setting how many samples of each part the voxels draw. Voxels of
-// all models, parts and sizes share a list if one draw call can draw them.
+// each shadow map after setting each part's voxel share. Models and voxel sizes can share a draw
+// list when they use the same buffer and format.
 import lodlets_core::scene::{Instance, Row, far_seed, part_seed};
 
 const NONE: u32 = 0xffffffffu;
@@ -18,8 +18,8 @@ public struct Level {
     empty: u32,
     // Bounds of occupied voxels only.
     low: vec3f,
-    // Where the voxels start in their buffer, in words, and which of a slice's lists they go to.
-    // Neither has a meaning if the voxels aren't loaded.
+    // For loaded voxels, `field` is the buffer offset in 32-bit words and `list` selects a draw
+    // list within the slice. Ignore both for unloaded voxels.
     field: u32,
     high: vec3f,
     list: u32,
@@ -29,15 +29,15 @@ public struct Part {
     // Finest first.
     first_level: u32,
     levels: u32,
-    // DIRECTIONAL selects per-axis coverage. FAR includes this part in far meshes. LAGS means that
-    // all parts that this one merges have finer voxels in memory.
+    // DIRECTIONAL selects per-axis coverage. FAR marks parts eligible for far meshes. LAGS means
+    // every piece has finer voxels loaded than the merged part.
     flags: u32,
     // The size in pixels of the finest voxel halfway through the change to voxels. Only
     // shaders that calculate shares read this.
     switch_size: f32,
     // This level and all coarser ones are in memory.
     loaded: u32,
-    // How many of the next parts are left out while this one is drawn.
+    // Number of following pieces this part replaces when drawn.
     merges: u32,
 }
 
@@ -45,11 +45,11 @@ const DIRECTIONAL: u32 = 1u;
 const FAR: u32 = 2u;
 const LAGS: u32 = 4u;
 
-// Leave them out.
+// Skip the individual pieces entirely.
 const SKIP_PIECES: u32 = 0u;
-// Leave them out, but ask for their voxels.
+// Request the pieces' voxels without drawing them.
 const LOAD_PIECES: u32 = 1u;
-// Draw them instead of a merged part with LAGS, and ask for the voxels of both.
+// Prefer finer pieces when LAGS is set and no far mesh participates. Request both versions.
 const DRAW_PIECES: u32 = 2u;
 
 public struct Eye {
@@ -88,8 +88,8 @@ public struct Sight {
     // Row of `objects`.
     object: u32,
     first_item: u32,
-    // First list offset for this view. Each slice has `lists` lists, which all have space for
-    // `room` indices into `items`.
+    // Offset of this view's first list. Each slice has `lists` lists, each holding up to `room`
+    // indices into `items`.
     first_list: u32,
     room: u32,
     first_count: u32,
@@ -105,9 +105,9 @@ public struct Sight {
     // Tag for `volume_pixel` identifying camera samples left to voxels during the change
     // to a far mesh. NONE when no far mesh participates.
     far: u32,
-    // The most boxes that the object can draw. It has room for this many in `items`.
+    // Maximum number of boxes reserved for this object in `items`.
     boxes: u32,
-    // What to do with the parts that a merged one shows: SKIP_PIECES, LOAD_PIECES or DRAW_PIECES.
+    // How to handle individual pieces when their merged part has a voxel share.
     pieces: u32,
 }
 
@@ -188,7 +188,7 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
     let previous = transpose(object.previous);
     var boxes = 0u;
     var next = 0u;
-    // An earlier part shows all parts before this one.
+    // First index past the pieces covered by the current merged part.
     var merged = 0u;
     for (var p = 0u; p < sight.parts; p = next) {
         next = p + 1u;
@@ -196,8 +196,8 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         var own = state[sight.first_share + p];
         if own == 0u || part.levels == 0u { continue; }
 
-        // Skip the parts that this one shows, or go through them only to ask for their voxels.
-        // While they are finer, it can be the other way around. Far meshes never leave them out.
+        // Hidden parts still request voxels. Without a far mesh, finer pieces can replace the
+        // merged part while it loads.
         var hidden = p < merged;
         if part.merges != 0u {
             if sight.pieces == DRAW_PIECES && (part.flags & LAGS) != 0u && sight.far == NONE {

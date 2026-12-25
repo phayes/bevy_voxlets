@@ -181,14 +181,14 @@ fn jumps_over_empty_blocks_change_nothing() {
     assert!(holes * 10 > covered);
 }
 
-/// All voxels share a buffer, so new ones could take the place of dropped ones too early.
+/// A recorded frame must keep its voxels even if another model uses the same shared buffer.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn new_voxels_leave_recorded_frames_alone() {
     let (device, queue) = open();
     let mut app = App::new(&device, &queue, SIZE).unwrap();
     let baker = GpuBaker::new(&device, &queue).unwrap();
-    // Both bushes take the same space. The other models don't matter, so drop them.
+    // Clear unrelated models so the equal-sized bushes can compete for the same space.
     app.models.clear();
     let [green, red] = [Vec3::new(0.16, 0.42, 0.08), Vec3::new(0.6, 0.05, 0.05)].map(|color| {
         let (vertices, faces) = bush();
@@ -217,7 +217,7 @@ fn new_voxels_leave_recorded_frames_alone() {
     app.draw(camera, &places, &settings).unwrap();
     let expected = read(&device, &queue, &app.screen.color);
 
-    // Record another frame, then drop the model and draw a new one before submitting it.
+    // Record green, then drop the model and draw red before submitting the green frame.
     let commands = app.record(camera, &places, &settings).unwrap();
     app.models.clear();
     let _old = std::mem::take(&mut app.renderer);
@@ -228,7 +228,7 @@ fn new_voxels_leave_recorded_frames_alone() {
     queue.submit([commands]);
     assert!(read(&device, &queue, &app.screen.color) == expected);
 
-    // Its space can be used again after that.
+    // Once the green frame finishes, its buffer space is available again.
     app.models = model(&app, &green);
     let _old = std::mem::take(&mut app.renderer);
     app.draw(camera, &places, &settings).unwrap();

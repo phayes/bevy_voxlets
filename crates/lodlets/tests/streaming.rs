@@ -263,7 +263,7 @@ fn voxels_are_ready_before_they_are_needed() {
     }
 }
 
-/// When a divided tree changes between separate and merged voxels, the new ones must be there.
+/// The requested detail should be ready before either switch between merged and separate voxels.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn merged_voxels_are_ready_before_they_are_needed() {
@@ -271,7 +271,7 @@ fn merged_voxels_are_ready_before_they_are_needed() {
     let bytes = save(&device, &queue, Some(16));
     let (mut bed, file) = Bed::with((device, queue), bytes, true);
     let mut changes = [0; 2];
-    // Move away until the whole tree is voxels, and come back.
+    // Move away until the entire tree uses voxels, then return.
     for (direction, (from, to)) in [(14f64, 24f64), (24., 14.)].into_iter().enumerate() {
         bed.distance = from;
         bed.settle();
@@ -297,14 +297,14 @@ fn merged_voxels_are_ready_before_they_are_needed() {
     assert_eq!(changes, [1, 1]);
 }
 
-/// After a jump, a divided tree must not trade the fine voxels that it has for coarse merged ones.
+/// A camera jump shouldn't replace detailed pieces with blurry merged voxels.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn merged_voxels_wait_until_they_are_fine_enough() {
     let (device, queue) = open();
     let bytes = save(&device, &queue, Some(16));
     let (mut bed, file) = Bed::with((device, queue), bytes, true);
-    // Load the voxels of the pieces, but not the merged ones.
+    // Load fine voxels for the individual pieces first.
     bed.distance = 11.;
     assert!(bed.settle().loaded > 0);
 
@@ -313,7 +313,7 @@ fn merged_voxels_wait_until_they_are_fine_enough() {
             bed.trees = vec![Mat4::IDENTITY; 9];
         }
         let trees = bed.trees.len() as u64;
-        // The pieces stay while nothing arrives.
+        // Pause loading. The renderer should keep drawing the individual pieces.
         file.set(Mode::Hold);
         bed.distance = FAR;
         for _ in 0..5 {
@@ -321,7 +321,7 @@ fn merged_voxels_wait_until_they_are_fine_enough() {
             assert!(bed.frame().voxels[0] > trees);
         }
         assert_eq!(bed.app.counts.crowds > 0, crowd);
-        // From far away, the coarsest merged voxels will do.
+        // At this distance even the coarsest merged voxels are fine enough.
         bed.distance = 2000.;
         bed.frame();
         assert_eq!(bed.frame().voxels[0], trees);
@@ -332,7 +332,7 @@ fn merged_voxels_wait_until_they_are_fine_enough() {
             continue;
         }
 
-        // The merged voxels take over once they are there.
+        // Resume loading so the merged part can take over.
         file.set(Mode::Open);
         bed.settle();
         assert_eq!(bed.frame().voxels[0], trees);

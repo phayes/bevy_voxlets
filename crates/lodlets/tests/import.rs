@@ -412,7 +412,7 @@ tags: { Bark: { use: meshlets }, Leaf: { use: both, split: 64 } }",
     covered.sort_unstable();
     assert_eq!(covered, (0..300).collect::<Vec<_>>());
 
-    // One more part has the voxels of all of them.
+    // The merged part covers all 300 placements.
     let merged = plan.parts.iter().position(|p| p.merges > 0).unwrap();
     let (merged, pieces) = plan.parts[merged..].split_first().unwrap();
     assert_eq!((merged.policy.uses, merged.merges), (Use::Voxlets, 5));
@@ -420,7 +420,7 @@ tags: { Bark: { use: meshlets }, Leaf: { use: both, split: 64 } }",
     let places = &merged.source(&model, &settings).unwrap().placements;
     assert_eq!((places.len(), plan.parts.len()), (300, 7));
 
-    // The row is about 300 units long, so smaller voxels or an earlier change leave it divided.
+    // Smaller voxels or a higher `switch` can put this 300-unit row over the merge limit.
     let merges = |edge: f32, switch: f32| {
         let settings = config(&format!(
             "voxlets: {{ edges: [{edge}] }}
@@ -432,7 +432,7 @@ tags: {{ Bark: {{ use: meshlets }}, Leaf: {{ use: both, split: 64, switch: {swit
     assert_eq!([merges(0.32, 1.), merges(0.27, 1.)], [5, 0]);
     assert_eq!([merges(0.5, 1.5), merges(0.5, 1.9)], [5, 0]);
 
-    // The settings can also turn it off.
+    // Disable merging even though the row fits.
     let settings = config(
         "voxlets: { edges: [0.5] }
 defaults: { merge: false }
@@ -445,7 +445,7 @@ tags: { Bark: { use: meshlets }, Leaf: { use: both, split: 64 } }",
 
 #[test]
 fn groups_too_large_for_one_grid_stay_divided() {
-    // Copies of a leaf on the corners of a cube, 900 of the finest voxels apart.
+    // Place a leaf at each corner of a cube with 90-unit edges.
     let bytes = square(|scene| {
         let corner = |i: usize| json!([(i & 1) * 90, (i >> 1 & 1) * 90, (i >> 2) * 90]);
         scene["scenes"][0]["nodes"] = (0..8).collect();
@@ -786,7 +786,7 @@ tags:
         .collect();
     assert_eq!(foliage.len(), 10);
     let text = plan.describe(&pine.scene);
-    // The wood, the foliage parts and the one that merges them.
+    // Count the wood, individual foliage parts and merged foliage.
     assert_eq!(text.lines().count(), 12);
     let wood = text.lines().find(|l| l.contains("Wood")).unwrap();
     assert!(

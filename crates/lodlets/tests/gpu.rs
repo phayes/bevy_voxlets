@@ -355,8 +355,7 @@ tags: { Wood: {}, Leaf: { use: both, split: 1 } }",
     .unwrap();
     let plan = ModelPlan::new(&source.scene, &config).unwrap();
     assert_eq!(plan, ModelPlan::new(&model.scene, &config).unwrap());
-    // Both trees share one wood part, but each has its own foliage part. One more merges the
-    // foliage.
+    // The trees share one wood part and have two individual foliage parts plus a merged one.
     let parts = plan.parts.iter().map(|p| (p.placements.clone(), p.merges));
     let mut parts: Vec<_> = parts.collect();
     parts.sort();
@@ -914,7 +913,7 @@ tags:
     )
     .unwrap();
     let plan = ModelPlan::new(&source.scene, &config).unwrap();
-    // The wood, the foliage of each tree, and both foliage parts together.
+    // Count the shared wood, two sets of foliage and their merged copy.
     assert_eq!(plan.parts.len(), 4);
     for part in &plan.parts {
         bake_both(&importer, &baker, &config, part, &model, &source);

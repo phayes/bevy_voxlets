@@ -76,7 +76,7 @@ impl DrawModel {
         (model, voxels): (&GpuModel, &[Option<Voxels>]),
     ) -> Result<Self> {
         let layout = &model.layout;
-        // Far meshes use the merged part instead of those that it merges.
+        // Include only the merged copy of each group in far meshes.
         let mut merged = 0;
         let parts = layout.parts.iter().zip(voxels).enumerate();
         let sources = parts.map(|(p, (part, &voxels))| {

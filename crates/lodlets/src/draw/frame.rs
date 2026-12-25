@@ -317,8 +317,8 @@ impl Renderer {
     /// For each camera and shadow map, the device needs 8 bytes per part of every object in the
     /// scene, all in one binding, to remember voxel sizes.
     ///
-    /// If a model or finer voxels were loaded since the last frame, this submits their copies to
-    /// the queue at once. The rest waits for your submission.
+    /// This immediately submits GPU copies for newly loaded models and finer voxels. You still
+    /// submit the frame's draw commands.
     ///
     /// The device must be able to bind 208 bytes for every slot of the scene, even for objects
     /// out of view. With wgpu's default limits, that is enough for about 640,000.

@@ -210,7 +210,7 @@ public fn key(pixel:vec2f,shift:u32,seed:u32)->u32 {
 public fn sample_key(item:Instance,p:vec2f,phase:u32)->u32 {
     return key(p,item.shift,item.seed)^(phase*0x9e3779b9u);
 }
-// The key for shadow maps, which never changes over time.
+// Keep shadow sampling independent of the frame's phase.
 public fn shadow_key(item:Instance,p:vec2f)->u32 {
     return key(p,item.shift,item.seed)^0x81798ba7u;
 }

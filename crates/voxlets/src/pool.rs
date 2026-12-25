@@ -1,7 +1,6 @@
-//! Keeps the voxels of many models in a few large buffers, so that one draw call can show them all.
+//! Stores voxels from multiple models in shared GPU buffers so they can draw together.
 //!
-//! [`Pool::add`] only picks a place for new voxels. [`Pool::flush`] then copies them there, so call
-//! it before drawing.
+//! [`Pool::add`] reserves space. Call [`Pool::flush`] before drawing to copy the voxels into it.
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
@@ -9,27 +8,26 @@ use std::{
 };
 use wgpu::{self as w, BufferUsages as U};
 
-/// The smallest buffer to allocate, in bytes. Buffers are multiples of this.
+/// Round buffer allocations up in steps of this many bytes, subject to the size limit.
 const STEP: u64 = 64 << 10;
-/// The largest buffer to share, in bytes. A buffer is copied when it grows, which needs memory for
-/// both copies for a moment.
+/// Maximum shared buffer size in bytes. Resizing temporarily requires both buffers.
 const MOST: u64 = 512 << 20;
 
-/// Large buffers with the voxels of any number of models. Threads can share it.
+/// Thread-safe storage for multiple models' voxels.
 pub(crate) struct Pool {
     layout: w::BindGroupLayout,
-    /// The most bytes in one buffer.
+    /// Shared buffer size limit in bytes for this device.
     most: u64,
-    /// Submitting work can drop [`Slot`]s, so never hold this then.
+    /// Release before submitting work. Submission can drop a [`Slot`], which locks this state.
     state: Mutex<State>,
-    /// Held for a whole flush, so that flushes reach the GPU in order.
+    /// Serialize flushes so GPU copies run in order.
     flushing: Mutex<()>,
 }
 
 #[derive(Default)]
 struct State {
     blocks: Vec<Block>,
-    /// Voxels that still have to be copied to their place, oldest first.
+    /// Pending buffer copies, oldest first.
     copies: Vec<Copy>,
 }
 
@@ -39,20 +37,20 @@ struct Copy {
     start: u64,
 }
 
-/// One large buffer.
+/// One buffer and its allocation records.
 #[derive(Default)]
 struct Block {
-    /// `None` before the first flush. Shaders read it through the bind group.
+    /// Absent until the first flush and after flushing an empty block.
     buffer: Option<(w::Buffer, w::BindGroup)>,
     space: Space,
 }
 
-/// Which bytes of a buffer are in use.
+/// Tracks allocated and free ranges in bytes.
 #[derive(Debug, Default)]
 struct Space {
-    /// Everything from here on is free.
+    /// First byte after the last allocation.
     end: u64,
-    /// The sizes of free ranges before the end, by where they start. They never touch each other.
+    /// Free ranges by starting offset and length. Adjacent ranges are always combined.
     gaps: BTreeMap<u64, u64>,
 }
 
@@ -74,7 +72,7 @@ impl Space {
 
     /// Frees a range from [`Self::take`].
     fn give(&mut self, mut start: u64, mut size: u64) {
-        // Join it with the gaps on either side.
+        // Combine adjacent free ranges.
         if let Some(next) = self.gaps.remove(&(start + size)) {
             size += next;
         }
@@ -91,7 +89,7 @@ impl Space {
     }
 }
 
-/// A place in a [`Pool`]. Dropping it frees the space for other voxels.
+/// A reserved range in a [`Pool`]. Dropping it releases the space and cancels any pending copy.
 pub(crate) struct Slot {
     pool: Arc<Pool>,
     block: usize,
@@ -100,8 +98,8 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    /// Which buffer of the pool the voxels are in, as an index into the result of [`Pool::flush`].
-    /// Returns an error if they are in another pool.
+    /// Index of this slot's buffer in the result of [`Pool::flush`]. Returns an error if the
+    /// slot belongs to a different pool.
     pub fn block(&self, pool: &Pool) -> Result<usize> {
         let same = std::ptr::eq(&*self.pool, pool);
         ensure!(same, "a model was made with other pipelines");
@@ -124,7 +122,7 @@ impl Drop for Slot {
 }
 
 impl Pool {
-    /// Pass the layout of the bind groups to make, with a single storage buffer at binding 0.
+    /// The layout must have one storage buffer at binding 0.
     pub fn new(device: &w::Device, layout: w::BindGroupLayout) -> Arc<Self> {
         let most = lodlets_core::gpu::binding_limit(device).min(MOST);
         Arc::new(Self {
@@ -143,8 +141,8 @@ impl Pool {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Finds a place for all of the buffer, which must have `COPY_SRC` usage. Its size must be a
-    /// multiple of four and at most the device's binding limit.
+    /// Reserves space for the entire `COPY_SRC` buffer. Its size must be a multiple of four
+    /// bytes within the device's binding limit.
     pub fn add(self: &Arc<Self>, from: &w::Buffer) -> Slot {
         let size = from.size();
         let mut state = self.lock();
@@ -172,11 +170,10 @@ impl Pool {
         }
     }
 
-    /// Copies new voxels to their place, and returns what to bind for each buffer. Buffers without
-    /// any voxels are `None`.
+    /// Submits pending copies immediately and returns a bind group per buffer, or `None` for
+    /// empty buffers. Returns an error if the GPU rejects the submission.
     ///
-    /// This submits work to the GPU at once. Until everything recorded before it has been submitted
-    /// too, keep the [`Slot`]s that it uses.
+    /// Keep each [`Slot`] alive until you've submitted all commands that use it.
     pub fn flush(&self, device: &w::Device, queue: &w::Queue) -> Result<Vec<Option<w::BindGroup>>> {
         let _flushing = self.flushing.lock();
         let mut state = self.lock();
@@ -191,7 +188,7 @@ impl Pool {
                 own.buffer = None;
                 continue;
             }
-            // Give memory back once most of it is free.
+            // Shrink oversized buffers but leave room for small allocations.
             if used <= size && size <= 4 * used.max(STEP) {
                 continue;
             }
@@ -249,7 +246,7 @@ mod tests {
         assert_eq!(space.take(4, 200), None);
         assert_eq!(space.end, 200);
 
-        // The smallest gap that fits comes first.
+        // Adjacent gaps combine and can be reused in smaller chunks.
         space.give(a, 100);
         space.give(b, 40);
         assert_eq!(space.gaps, BTreeMap::from([(0, 140)]));
@@ -258,7 +255,7 @@ mod tests {
         assert_eq!(space.take(8, 200), None);
         assert_eq!(space.take(4, 200), Some(136));
 
-        // Freeing the last range moves the end back over the gaps before it.
+        // Freeing the last range also reclaims the gap before it.
         space.give(100, 36);
         space.give(136, 4);
         space.give(140, 60);
@@ -290,7 +287,7 @@ mod tests {
                 let (start, size) = taken.swap_remove(random(taken.len() as u32) as usize);
                 space.give(start, size);
             }
-            // Every byte is either taken, in a gap or after the end.
+            // Allocations and gaps account for every byte before the end.
             let used: u64 = taken.iter().map(|own| own.1).sum();
             assert_eq!(used + space.gaps.values().sum::<u64>(), space.end);
         }

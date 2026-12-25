@@ -47,13 +47,11 @@ pub struct ModelLayout {
 }
 
 impl ModelLayout {
-    /// Assign every scene placement to exactly one part, not counting parts that merge others.
-    /// Only parts that are always voxels can have no placements, for example if the triangles that
-    /// they were made from are unknown.
+    /// Assign each placement to one ordinary part. Merged parts repeat their pieces' placements.
+    /// Only voxel-only parts can have no placements.
     ///
-    /// Returns an error for missing or repeated placements, a merged part that doesn't match the
-    /// parts after it, invalid materials, surfaces or settings, or transforms that aren't finite,
-    /// affine and invertible.
+    /// Returns an error for missing or duplicate assignments, mismatched merged parts, invalid
+    /// materials, surfaces or settings, or transforms that aren't finite, affine and invertible.
     pub fn new(scene: Scene, parts: Vec<Part>) -> Result<Self> {
         check(&scene, &parts)?;
         let mut lods = vec![];
@@ -234,7 +232,7 @@ fn check(scene: &Scene, parts: &[Part]) -> Result<()> {
         );
     }
 
-    // Merged parts repeat the placements of the parts after them.
+    // A merged part must list exactly its pieces' placements in sorted order.
     for (i, part) in parts.iter().enumerate().filter(|(_, p)| p.merges > 0) {
         let end = part.merges.checked_add(i + 1);
         let merged = end.and_then(|end| parts.get(i + 1..end));
@@ -329,8 +327,7 @@ mod tests {
             "voxlets: { edges: [0.1] }
 tags: { Wood: {}, Leaf: { use: both, split: 1, uv_weight: 2 }, Rock: { use: voxlets } }",
         );
-        // The trees have separate leaf parts that share one set of meshlets. Another part merges
-        // their voxels.
+        // The two leaf parts share meshlets. A third part combines their voxels.
         let merges: Vec<_> = layout.parts.iter().map(|part| part.merges).collect();
         assert_eq!(merges, [2, 0, 0, 0, 0]);
         let lod = |surface, uv_weight| ModelLod {

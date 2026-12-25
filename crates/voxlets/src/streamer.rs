@@ -49,9 +49,8 @@ pub struct Settings {
     /// The coarsest voxels of each model always stay loaded, even if they need more than this.
     /// So do models that were baked on the GPU.
     ///
-    /// All voxels share a few large buffers, which also have some free space. That space isn't
-    /// counted here. It's usually up to a quarter of the voxels' size, but can be more after many
-    /// voxels were dropped.
+    /// This budget excludes unused space in shared GPU buffers. Growing a buffer typically
+    /// leaves about 25% extra space. Small allocations and unloading voxels can leave more.
     pub memory_bytes: u64,
     /// Bytes to hand to the GPU per frame. The default is 16 MiB. Voxels of one size are never
     /// split up, so a frame can exceed this with a single large one. Zero stops all uploads.
@@ -84,8 +83,7 @@ impl Default for Settings {
 /// What a [`Streamer`] is doing, and what it has done since it was made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// Parts with only coarser voxels than the views want. This includes parts that aren't drawn
-    /// yet but will be soon.
+    /// Parts awaiting finer voxels, including those requested before they appear.
     pub coarse_parts: usize,
     /// Loads running now, including those waiting for their upload.
     pub jobs: usize,
@@ -258,8 +256,8 @@ impl Streamer {
         }
     }
 
-    /// GPU memory for the voxels of all models, including those being loaded. Leaves out free space
-    /// in the buffers that they share. See [`Settings::memory_bytes`].
+    /// GPU bytes reserved for all models' voxels, including loads in progress. Excludes unused
+    /// space in shared buffers. See [`Settings::memory_bytes`].
     pub fn bytes(&self) -> u64 {
         self.fixed.bytes() + self.streamed.bytes()
     }
