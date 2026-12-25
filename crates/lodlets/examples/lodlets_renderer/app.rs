@@ -73,6 +73,11 @@ pub struct App {
     pub streamed: StreamStats,
     /// What the last frame drew.
     pub counts: Counts,
+    /// Whether the last frame could use a stored shadow map. Nothing here draws those yet.
+    pub stored: bool,
+    /// Another camera to prepare in every frame, and whether it comes first. Its image is never
+    /// drawn, so this only tests that cameras don't disturb each other.
+    pub other: Option<(Camera, bool)>,
     model: Arc<DrawModel>,
     /// The leaf shader, and for each of the model's meshes whether it's a leaf.
     leaf: Arc<Shader>,
@@ -165,6 +170,8 @@ impl App {
             streaming: Streaming::default(),
             streamed: StreamStats::default(),
             counts: Counts::default(),
+            stored: false,
+            other: None,
             model,
             views: uniform(2 * u64::from(VIEW)),
             previous: uniform(size_of::<PreviousUniform>() as u64),
@@ -259,33 +266,44 @@ impl App {
 
         // Use the leaf shader for leaves, and the plain one for everything else.
         let plain = &pipelines.meshlets.matte;
-        let materials = self.leaves.iter().map(|&leaf| {
-            let shader = if leaf { &self.leaf } else { plain };
-            Material::Shader(shader.clone())
-        });
-        let look = Look {
-            model: self.model.clone(),
-            materials: materials.collect(),
-            version: 0,
+        let look = || {
+            let materials = self.leaves.iter().map(|&leaf| {
+                let shader = if leaf { &self.leaf } else { plain };
+                Material::Shader(shader.clone())
+            });
+            Look {
+                model: self.model.clone(),
+                materials: materials.collect(),
+                version: 0,
+            }
         };
         let depth_view = self.screen.depth_copy.create_view(&Default::default());
-        let mut frame = self.renderer.prepare(
-            (device, queue),
-            pipelines,
-            &[
-                FrameView::new(ViewId([0, 0, 0]), *camera),
-                FrameView::new(ViewId([1, 0, 0]), shadow),
-            ],
-            &scene.settings,
-            (vec![Some(look)], &self.objects),
-            Targets {
-                view: &self.views,
-                previous: &self.previous,
-                depth: &depth_view,
-            },
-        )?;
-
+        let mut prepare = |number: u64, camera: Camera| {
+            self.renderer.prepare(
+                (device, queue),
+                pipelines,
+                &[
+                    FrameView::new(ViewId([number, 0, 0]), camera),
+                    FrameView::new(ViewId([number, 1, 0]), shadow),
+                ],
+                &scene.settings,
+                (vec![Some(look())], &self.objects),
+                Targets {
+                    view: &self.views,
+                    previous: &self.previous,
+                    depth: &depth_view,
+                },
+            )
+        };
+        if let Some((other, true)) = self.other {
+            prepare(1, other)?;
+        }
+        let mut frame = prepare(0, *camera)?;
+        if let Some((other, false)) = self.other {
+            prepare(1, other)?;
+        }
         self.counts = frame.counts();
+        self.stored = frame.layers().any(|(_, layer)| layer.ready);
 
         // Draw the app's own things first. Copy their depth, so that voxel rays stop there.
         let mut encoder = device.create_command_encoder(&Default::default());

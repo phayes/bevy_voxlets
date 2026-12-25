@@ -1,6 +1,7 @@
 //! Groups nearby models so their distant voxels can share one far mesh.
 use super::{
     atlas::{Atlas, Mesh, Stored, TRIANGLES},
+    covers::Covers,
     draw::Kind,
     gpu::{self, GpuError, Row, guarded},
     handoff::WIDTH,
@@ -8,6 +9,8 @@ use super::{
     meshes::Meshes,
     model::{DrawModel, Pipelines},
     plan::{Fade, Gauge, Object, Section, chunks},
+    scene::Scene,
+    tiles::Tiles,
     view::{Lens, Seen, View, stretch},
     voxels::{Eye, NONE, Shares},
 };
@@ -32,7 +35,10 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     ops::Range,
     slice::from_ref,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{self, AtomicU64},
+    },
     thread::JoinHandle,
 };
 use voxlets::bake::Readback;
@@ -204,6 +210,8 @@ fn share(size: f32, halfway: f32) -> u32 {
 
 /// A mesh that is ready to draw.
 struct Ready {
+    /// Tells finished meshes apart. No two have the same number.
+    number: u64,
     /// Its number in [`Groups::rows`], which is new in every frame.
     row: u32,
     mesh: Stored,
@@ -386,6 +394,8 @@ pub struct Groups {
     broken: bool,
     /// Bytes reserved for baking, including the mesh being painted.
     scratch: u64,
+    /// The members of finished meshes.
+    covers: Covers,
 }
 
 /// Group settings and model availability for one frame. The default makes no far meshes, so
@@ -623,7 +633,9 @@ impl Groups {
                         chunks: chunks(&[Mat4::IDENTITY], 0, sphere),
                     };
                     (group.pause, group.again, group.crowded) = (0, false, None);
+                    static NEXT: AtomicU64 = AtomicU64::new(0);
                     group.ready = Some(Ready {
+                        number: NEXT.fetch_add(1, atomic::Ordering::Relaxed),
                         row: 0,
                         section,
                         mesh,
@@ -828,21 +840,32 @@ impl Groups {
         }
     }
 
-    /// The members of all far meshes that are ready.
-    pub(super) fn shown(&self) -> impl Iterator<Item = Key> {
-        let ready = self.groups.values().filter_map(|g| g.ready.as_ref());
-        ready.flat_map(|ready| ready.recipe.members.iter().map(|member| member.key))
+    /// Finds the members of all far meshes that are ready. Pass the model of each look.
+    pub(super) fn cover(&mut self, scene: (&Scene, &Tiles), models: Vec<Option<u64>>) {
+        let ready = self.groups.iter().filter_map(|(&id, group)| {
+            let ready = group.ready.as_ref()?;
+            let members = ready.recipe.members.iter().map(|member| member.key);
+            Some((id, ready.number, members))
+        });
+        self.covers.update(scene, models, ready);
     }
 
-    /// Choose far meshes for one camera. Pass objects in the same order as `shares`,
-    /// with each object's key, drawing mode and model. For all other members, `away` must tell
-    /// whether the parts in far meshes are drawn entirely as voxels.
+    /// See [`Covers::splits`]. Call [`Self::cover`] first.
+    pub(super) fn splits(&self, tile: u32) -> bool {
+        self.covers.splits(tile)
+    }
+
+    /// Choose far meshes for one camera, after calling [`Self::cover`]. Pass objects and then
+    /// crowds in the same order as `shares`, with the key or tile, drawing mode and model of
+    /// each. For members and tiles that aren't there, `away` must tell whether the parts in far
+    /// meshes are drawn entirely as voxels. It returns the members of a tile to handle them one
+    /// by one instead.
     pub(super) fn choose(
         &mut self,
         (camera, eye, quality): (&View, &Eye, &ViewQuality),
-        objects: &[(Key, HandoffMode, &Arc<DrawModel>)],
+        objects: &[(Subject, HandoffMode, &Arc<DrawModel>)],
         shares: &Shares,
-        away: impl Fn(Key) -> bool,
+        away: impl Fn(Subject) -> Away,
     ) -> Choice {
         let mut choice = Choice {
             tags: vec![NONE; objects.len()],
@@ -853,7 +876,27 @@ impl Groups {
             return choice;
         }
         let numbers = objects.iter().enumerate().map(|(i, o)| (o.0, i));
-        let numbers: HashMap<Key, usize> = numbers.collect();
+        let numbers: HashMap<Subject, usize> = numbers.collect();
+        // Lists the objects and crowds in `subjects`, or returns false if any isn't all voxels.
+        let voxels = |subjects: &mut dyn Iterator<Item = Subject>, found: &mut Vec<usize>| {
+            let mut left: Vec<Subject> = vec![];
+            while let Some(subject) = left.pop().or_else(|| subjects.next()) {
+                if let Some(&i) = numbers.get(&subject) {
+                    let (_, mode, model) = objects[i];
+                    if !model.far_parts(mode).all(|p| shares.of(i)[p.number] == ALL) {
+                        return false;
+                    }
+                    found.push(i);
+                    continue;
+                }
+                match away(subject) {
+                    Away::Voxels => {}
+                    Away::Other => return false,
+                    Away::Members(keys) => left.extend(keys.into_iter().map(Subject::Object)),
+                }
+            }
+            true
+        };
         let lens = Lens::new(camera);
         for (&id, group) in &mut self.groups {
             let (Some(settings), Some(place)) = (group.settings, &group.place) else {
@@ -888,18 +931,15 @@ impl Groups {
                 continue;
             }
             // Every sample must have one owner. Wait until all included parts are fully voxels.
-            let members = ready.recipe.members.iter().filter_map(|m| {
-                let Some(&i) = numbers.get(&m.key) else {
-                    return (!away(m.key)).then_some(None);
-                };
-                let (_, mode, model) = objects[i];
-                let mut parts = model.far_parts(mode);
-                Some(parts.all(|p| shares.of(i)[p.number] == ALL).then_some(i))
-            });
-            let members: Option<Vec<usize>> = members.collect();
-            let Some(members) = members else {
+            let Some(cover) = self.covers.of(id) else {
                 continue;
             };
+            let tiles = cover.tiles.iter().map(|&tile| Subject::Tile(tile));
+            let others = cover.others.iter().map(|&key| Subject::Object(key));
+            let mut members = vec![];
+            if !voxels(&mut tiles.chain(others), &mut members) {
+                continue;
+            }
             let tag = rules::far_tag(seed(id), share as u16);
             for i in members {
                 choice.tags[i] = tag;
@@ -940,9 +980,27 @@ impl Groups {
     }
 }
 
+/// Something that a far mesh can stand for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Subject {
+    Object(Key),
+    /// The number of a tile whose objects are handled as one.
+    Tile(u32),
+}
+
+/// How something is drawn that isn't in a camera's list.
+pub(super) enum Away {
+    /// All parts that can be in far meshes are drawn entirely as voxels.
+    Voxels,
+    /// Some of those parts aren't, or it's gone.
+    Other,
+    /// Ask about each of these.
+    Members(Vec<Key>),
+}
+
 /// Far meshes and pixel assignments for one camera.
 pub struct Choice {
-    /// One tag per object describing the samples it keeps, or [`NONE`] if it shares none.
+    /// One tag per object and crowd describing the samples it keeps, or [`NONE`] if it shares none.
     pub tags: Vec<u32>,
     /// Buffers that contain all of the selected meshes, or `None` if none will be drawn.
     pub shared: Option<Arc<Meshes>>,
