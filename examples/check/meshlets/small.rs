@@ -172,10 +172,10 @@ fn stored(check: &mut Check, asset: &Handle<LodModelAsset>, shot: &Shot) -> Resu
     };
     let covered = |image: &Pixels| image.iter().filter(|p| p[4] != 0).count();
 
-    // Move perpendicular to the light until the rock disappears, then return. The shadow view
-    // moves in whole texels, so it stays in place during small steps. Those keep the shadow,
-    // which has a change of zero here. Larger steps must update it, and so must a change of
-    // quality in place.
+    // Move the camera away until the rock disappears, then return. The shadow map moves in whole
+    // pixels, so small steps can leave it unchanged. A zero means the renderer should reuse the
+    // map. Expect fewer shadow pixels for -1 and more for 1, even when only the fade setting
+    // changes.
     let mut last = usize::MAX;
     for (distance, fade_out, change) in [
         (2.2, 1., -1),

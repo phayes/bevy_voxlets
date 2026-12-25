@@ -275,7 +275,7 @@ impl Canvas for Screen {
 | --- | --- |
 | `quality` | How soon to use simpler triangles and voxels. Start with a preset of `ViewQuality`. |
 | `crowds` | Lets the GPU list distant objects that are all drawn alike. Leave it on. The image stays the same, apart from rounding in single pixels. |
-| `slices` | Draws voxels from near to far where many models overlap, so that nearer ones hide others. Leave it on. The image stays the same, apart from rounding in single pixels. `Counts::passes` tells how many passes the camera's voxels took. |
+| `voxel_passes` | The most passes for the camera's voxels where many models overlap, up to 8. Later passes draw what is farther away, and rays stop at what earlier ones have drawn. Start with 4. [On Apple's GPUs](dense-crowds.md#how-many-passes), also try 1. With 0, voxels are drawn in no particular order. The image stays the same, apart from rounding in single pixels. `Counts::passes` tells how many passes there were. |
 | `skip_hidden` | Leaves out triangles that are hidden behind others. Helps most in dense scenes. |
 | `store_shadows` | Keeps the shadows of objects that stand still. Combine each of `Frame::layers` with its shadow map after `record`. Shadows of moving triangles go straight to the shadow map. This helps if the light and its shadow map stay in place. The camera may move: kept shadows can be a little out of date where objects switch to voxels or fade out, by a few percent of their size on screen. The example shows how to combine the layers in `join` in `light.wgsl`, but it leaves this setting off. |
 

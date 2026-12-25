@@ -31,6 +31,16 @@ pub struct Settings {
     pub shadow_scale: f32,
     /// Tint voxels. Off by default.
     pub paint: bool,
+    /// Maximum number of passes to draw voxels in the camera's view. The default is 4. Values above
+    /// 8 have no further effect. The image stays the same apart from tiny rounding errors.
+    ///
+    /// Enable `clip` in [`Renderer::record`] to use multiple passes. Drawing nearby voxels first
+    /// lets later passes skip voxels hidden behind them. More passes can speed up dense crowds but
+    /// slow down other scenes, especially on Apple GPUs. Try 1 there.
+    ///
+    /// Set this to 1 to draw voxels from near to far in one pass. Set it to 0 to draw them in no
+    /// particular order, including in shadow maps.
+    pub passes: usize,
 }
 
 impl Default for Settings {
@@ -39,6 +49,7 @@ impl Default for Settings {
             voxel_size: 1.,
             shadow_scale: 1.,
             paint: false,
+            passes: 4,
         }
     }
 }
@@ -79,6 +90,14 @@ pub struct Frame {
     voxels: draw::Frame,
     camera: ViewId,
     views: usize,
+}
+
+impl Frame {
+    /// Returns the number of passes [`Renderer::record`] will use to draw the camera's voxels. Pass
+    /// the same `clip` value you use when recording. With `clip` off, this always returns 1.
+    pub fn passes(&self, clip: bool) -> usize {
+        self.voxels.passes(0, clip)
+    }
 }
 
 impl Renderer {
@@ -146,7 +165,7 @@ impl Renderer {
             (&all, &eyes, &ids),
             (&rows, None, self.places.stamp()),
             (models.to_vec(), &placed, shares, &vec![NONE; objects.len()]),
-            targets,
+            (targets, settings.passes),
         )?;
         Ok(Frame {
             voxels,

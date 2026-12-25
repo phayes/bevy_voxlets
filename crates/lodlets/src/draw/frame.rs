@@ -49,9 +49,16 @@ pub struct FrameSettings {
     /// Let the GPU list distant objects, which saves a lot of CPU time in large scenes. The image
     /// stays the same, apart from tiny rounding errors.
     pub crowds: bool,
-    /// Draw voxels from near to far where many models overlap, which saves GPU time. The image
-    /// stays the same, apart from tiny rounding errors.
-    pub slices: bool,
+    /// Maximum number of passes to draw voxels in the camera's view. Start with 4. Values above 8
+    /// have no further effect. The image stays the same apart from tiny rounding errors.
+    ///
+    /// Enable `clip` in [`Renderer::record`] to use multiple passes. Drawing nearby voxels first
+    /// lets later passes skip voxels hidden behind them. More passes can speed up dense crowds but
+    /// slow down other scenes, especially on Apple GPUs. Try 1 there.
+    ///
+    /// Set this to 1 to draw voxels from near to far in one pass. Set it to 0 to draw them in no
+    /// particular order, including in shadow maps.
+    pub voxel_passes: usize,
     /// Target bytes for each list of meshlets. Larger scenes are drawn in several rounds.
     pub list_bytes: u64,
 }
@@ -702,7 +709,6 @@ impl Renderer {
         let own_views =
             draw::bind_views(device, &pipelines.meshlets, targets.view, targets.previous);
         let depth = targets.depth.clone();
-        uploads.voxels.unsliced = !settings.slices;
         let mut voxels = voxels::Frame::new(
             (device, queue),
             &pipelines.voxels,
@@ -710,7 +716,7 @@ impl Renderer {
             (&all, &eyes, &ids),
             (&table.buffer, Some(&table.members), places),
             (fields.clone(), &placed, shares, &choice.tags),
-            targets,
+            (targets, settings.voxel_passes),
         )?;
         clock.lap("prepare: voxels");
         let far_model = models.len();

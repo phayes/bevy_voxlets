@@ -961,7 +961,7 @@ fn draw_models(
         paint,
         store_shadows: scene.drawing.shadow_cache != ShadowCache::Off,
         crowds: true,
-        slices: true,
+        voxel_passes: scene.drawing.voxel_passes,
         list_bytes: scene.settings.list_bytes,
     };
     let targets = Targets {

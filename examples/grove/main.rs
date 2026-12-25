@@ -97,6 +97,10 @@ struct Args {
     /// Keep every crown still, as in a landscape without wind. The camera still moves.
     #[arg(long, requires = "pairs")]
     still: bool,
+    /// Limit voxel drawing passes for the camera. Values above 8 have no further effect.
+    /// Use 1 for a single pass from near to far or 0 for no particular order, even in shadow maps.
+    #[arg(long, default_value_t = LodDrawSettings::default().voxel_passes)]
+    passes: usize,
 }
 
 fn add(world: &mut World, voxels: StoredVoxels) -> Result<Handle<LodModelAsset>> {
@@ -191,6 +195,7 @@ fn main() -> Result<()> {
     let w = app.world_mut();
     w.insert_resource(ClearColor(Color::srgb(0.77, 0.86, 0.94)));
     w.insert_resource(DirectionalLightShadowMap { size: 1024 });
+    w.resource_mut::<LodDrawSettings>().voxel_passes = a.passes;
     let fov = 38f32.to_radians();
     let focal = HEIGHT as f32 * 0.5 / (0.5 * fov).tan();
     let camera = w

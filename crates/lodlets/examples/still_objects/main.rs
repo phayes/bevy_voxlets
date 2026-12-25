@@ -9,7 +9,8 @@
 //! how much each frame uploads. The camera has four shadow maps. Every case runs twice: with a
 //! camera that stands still, which can keep its stored shadows, and with one that moves. All four
 //! shadow maps follow the moving camera exactly, so none can be kept. That is the worst case.
-//! There are no far meshes. Add `--crowds off` to let the CPU handle every tree on its own.
+//! There are no far meshes. Use `--crowds off` to let the CPU handle each tree individually.
+//! Use `--passes 1` to time a single pass that draws voxels from near to far.
 //!
 //! Use `--shadows stay` to keep the shadow maps over the same ground as the camera moves.
 //! This lets most frames reuse shadows, as they could under a fixed lamp.
@@ -77,6 +78,9 @@ struct Args {
     view: Place,
     /// See [`FrameSettings::crowds`].
     crowds: bool,
+    /// Maximum number of passes to draw the camera's voxels. Defaults to 4.
+    /// See [`FrameSettings::voxel_passes`] for how this affects performance.
+    passes: usize,
     /// True for `--shadows follow` (the default). With `stay`, the maps cover their starting area.
     shadows_follow: bool,
 }
@@ -101,6 +105,7 @@ impl Args {
             width: None,
             view: Place::Inside,
             crowds: true,
+            passes: settings(ViewQuality::HIGH).voxel_passes,
             shadows_follow: true,
         };
         let mut args = std::env::args().skip(1);
@@ -115,6 +120,7 @@ impl Args {
                 }
                 "--frames" => own.frames = value.parse()?,
                 "--models" => own.models = value.parse()?,
+                "--passes" => own.passes = value.parse()?,
                 "--width" => own.width = Some(value.parse()?),
                 "--view" => {
                     own.view = match value.as_str() {
@@ -337,6 +343,7 @@ fn run(
     let frame_settings = FrameSettings {
         store_shadows: true,
         crowds: args.crowds,
+        voxel_passes: args.passes,
         ..settings(ViewQuality::HIGH)
     };
 

@@ -25,9 +25,11 @@ pub struct Totals {
     pub meshlets: draw::Totals,
     /// Voxel instances for the camera and for shadows.
     pub voxels: [u64; 2],
-    /// Slices of the camera's view that have voxels. See [`FrameSettings::slices`].
+    /// Number of distance ranges (slices) that contain voxels in the camera's view. Only scenes
+    /// with many overlapping models use more than one slice. A single pass can draw several slices
+    /// from near to far. See [`FrameSettings::voxel_passes`].
     ///
-    /// [`FrameSettings::slices`]: super::FrameSettings::slices
+    /// [`FrameSettings::voxel_passes`]: super::FrameSettings::voxel_passes
     pub slices: usize,
 }
 

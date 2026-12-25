@@ -686,8 +686,8 @@ fn trees_look_the_same_in_a_crowd() {
     assert!(worst.iter().all(|&own| own < 30) && wrong == 0);
 }
 
-/// Draws the same frames with voxels in any order, from near to far, and from near to far on a
-/// device that can skip those behind other things.
+/// Checks that the trees look the same across draw orders and pass limits. Also checks early
+/// depth tests when the GPU can skip hidden pixels before shading them.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn trees_look_the_same_in_slices() {
@@ -696,18 +696,21 @@ fn trees_look_the_same_in_slices() {
     if early.is_none() {
         eprintln!("this device lacks early depth tests");
     }
-    let devices = [(false, &plain), (true, &plain)].into_iter();
-    let devices = devices.chain(early.iter().map(|own| (true, own)));
+    let devices = [0, 1, 4, 8].map(|allowed| (allowed, &plain)).into_iter();
+    let devices = devices.chain(early.iter().map(|own| (4, own)));
     let mut apps: Vec<_> = devices
-        .map(|(slices, own)| (slices, own, start(&own.0, &own.1)))
+        .map(|(allowed, own)| (allowed, own, start(&own.0, &own.1)))
         .collect();
-    // Close enough together for many to overlap.
+    // Move the trees closer together so many overlap in the image.
     let mut trees = forest(40);
     for tree in &mut trees {
         tree.w_axis.x *= 0.2;
         tree.w_axis.z *= 0.2;
     }
-    let (mut most, mut split, mut worst) = (0, 0, [0; 5]);
+    let mut worst = [0; 5];
+    // Track each configuration's highest slice count, highest pass count and number of frames that
+    // used more than one pass.
+    let mut used = vec![(0, 0, 0); apps.len()];
     for i in 0..40 {
         trees[100].w_axis.x += 0.3;
         let camera = camera_at(60. * 1.05f64.powi(i), 0.3 * f64::from(i));
@@ -716,12 +719,12 @@ fn trees_look_the_same_in_slices() {
             trees: &trees,
             ..scene(camera, HandoffMode::Auto, 1.)
         };
-        // With and without the trees that the GPU lists.
+        // Run once with the GPU listing distant trees and once with the CPU doing it.
         for crowds in [true, false] {
-            let shots = apps.iter_mut().map(|(slices, (device, queue), app)| {
+            let shots = apps.iter_mut().map(|(allowed, (device, queue), app)| {
                 let settings = FrameSettings {
                     crowds,
-                    slices: *slices,
+                    voxel_passes: *allowed,
                     ..own.settings
                 };
                 let totals = draw(app, &Scene { settings, ..own });
@@ -731,25 +734,37 @@ fn trees_look_the_same_in_slices() {
             let shots: Vec<_> = shots.collect();
             let (whole, expected, passes) = &shots[0];
             assert_eq!((expected.slices, *passes), (1, 1));
-            for (sliced, totals, passes) in &shots[1..] {
+            for ((sliced, totals, passes), used) in shots.iter().zip(&mut used).skip(1) {
                 assert_eq!(totals.voxels, expected.voxels);
-                // The GPU really has to use the slices.
-                assert!(totals.slices >= *passes, "{} slices", totals.slices);
+                // Changing the pass limit should leave the same number of slices occupied. Some
+                // slices can be empty, so fewer slices may contain voxels than there are passes.
+                assert_eq!(totals.slices, shots[1].1.slices);
+                assert!(
+                    totals.slices >= (*passes).min(4),
+                    "{} slices",
+                    totals.slices
+                );
                 let found = sliced.differences(whole);
                 eprintln!(
                     "{i}: {} slices, {passes} passes, {found:?} pixels differ",
                     totals.slices
                 );
-                (most, split) = (most.max(totals.slices), split + usize::from(*passes > 1));
+                used.0 = used.0.max(totals.slices);
+                used.1 = used.1.max(*passes);
+                used.2 += usize::from(*passes > 1);
                 for (worst, found) in worst.iter_mut().zip(found) {
                     *worst = found.max(*worst);
                 }
             }
         }
     }
-    eprintln!("up to {most} slices, {split} images in several passes, {worst:?} pixels at worst");
-    assert!(most == 8 && (10..80).contains(&split));
-    // Rounding may move single pixels, but never a whole box of voxels.
+    eprintln!("slices, passes and split images: {used:?}, {worst:?} pixels at worst");
+    for ((allowed, ..), (slices, passes, split)) in apps.iter().zip(&used).skip(1) {
+        assert_eq!((slices, passes), (&8, allowed));
+        // Views with few trees should take just one pass, even with a higher limit.
+        assert!(*allowed == 1 || (5..80).contains(split), "{split} images");
+    }
+    // Allow a few pixels to differ due to rounding.
     assert!(worst.iter().all(|&own| own < 30));
 }
 

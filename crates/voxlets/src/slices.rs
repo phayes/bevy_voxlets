@@ -1,12 +1,10 @@
-//! Splits a dense crowd into slices from near to far, so that voxels in front can hide others.
-//! The camera draws them in several passes. Rays stop at what earlier passes have drawn.
+//! Groups overlapping objects by distance from the camera. Drawing the nearest groups first
+//! lets later passes skip voxels hidden behind them.
 use glam::{Vec3, Vec4};
 use lodlets_core::view::View;
 
 /// The most slices of a view.
 pub const MOST: usize = 8;
-/// The most passes of a camera, which share its slices evenly.
-const PASSES: usize = 4;
 /// How often boxes of voxels have to cover the image, on average, before slices are worth it.
 const LAYERS: f32 = 4.;
 /// The area of a box, seen from any side, compared with the square of its bounding sphere's radius.
@@ -112,9 +110,10 @@ pub fn count(cuts: &Cuts) -> usize {
     1 + cuts.iter().filter(|&&cut| cut > 0.).count()
 }
 
-/// The pass that draws one of the camera's `count` slices.
-pub fn pass(slice: usize, count: usize) -> usize {
-    slice * count.min(PASSES) / count
+/// Returns the zero-based pass index for `slice`. The renderer divides the `count` slices as
+/// evenly as possible among up to `passes` passes, keeping them in near-to-far order.
+pub fn pass(slice: usize, count: usize, passes: usize) -> usize {
+    slice * count.min(passes) / count
 }
 
 #[cfg(test)]
@@ -215,14 +214,18 @@ mod tests {
 
     #[test]
     fn passes_go_from_near_to_far() {
-        let passes = |count| {
+        let passes = |count, most| {
             (0..count)
-                .map(|slice| pass(slice, count))
+                .map(|slice| pass(slice, count, most))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(passes(8), [0, 0, 1, 1, 2, 2, 3, 3]);
-        assert_eq!(passes(5), [0, 0, 1, 2, 3]);
-        assert_eq!(passes(2), [0, 1]);
-        assert_eq!(passes(1), [0]);
+        assert_eq!(passes(8, 4), [0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(passes(5, 4), [0, 0, 1, 2, 3]);
+        assert_eq!(passes(2, 4), [0, 1]);
+        assert_eq!(passes(1, 4), [0]);
+        assert_eq!(passes(4, 1), [0, 0, 0, 0]);
+        assert_eq!(passes(8, 3), [0, 0, 0, 1, 1, 1, 2, 2]);
+        // Three slices need at most three passes, even when the limit is 100.
+        assert_eq!(passes(3, 100), [0, 1, 2]);
     }
 }

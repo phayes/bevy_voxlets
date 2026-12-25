@@ -1,10 +1,12 @@
-# Dense crowds on the RTX 3050
+# Dense crowds
 
 Where the GPU's time goes when thousands of trees overlap, and what could save some of it. For
 [issue 24](https://github.com/phayes/lodlets/issues/24).
 
-All times are the GPU time in ms that a crowd adds to a 1920×1080 frame, measured on 25 December 2026
-on a laptop RTX 3050 with Vulkan. The trees are lindens, baked on that machine.
+Unless noted, times are the GPU time in ms that a crowd adds to a 1920×1080 frame, measured on
+25 December 2026. The first three sections are about a laptop RTX 3050 with Vulkan.
+[How many passes](#how-many-passes) is about an M1 Max with Metal. The trees are lindens, baked on
+each machine.
 
 ## Where the time goes
 
@@ -49,29 +51,82 @@ deep, 4 slices took 9.9 ms instead of 10.8 in a single run.
 
 - **Tiles stay on.** The CPU picks depths that split a view into eight slices with about as many
   voxels each. A shader then puts each box of voxels into its slice.
-- **The camera draws two slices per pass,** so there are four passes. The order within a pass still
-  helps the GPU skip pixels.
+- **The camera shares its slices among up to four passes,** unless you choose
+  [another number](#how-many-passes). The order within a pass still helps the GPU skip pixels.
 - **Shadow maps use slices too,** in one pass, because their rays don't stop at other surfaces.
 - **Slices are used only where boxes of voxels cover the image about four times over.** Other scenes
   are drawn in one pass, as before.
 - **Images stay the same.** The test `trees_look_the_same_in_slices` finds at most one pixel that
   differs. It also covers devices with and without early depth tests.
 
-**Its final timings are still missing.** Another program was using the GPU at the time.
+**Its final timings on the RTX 3050 are still missing.** Another program was using the GPU at the
+time.
 
-Still to do:
+## How many passes
 
-- Apple's GPUs may pay more for each extra pass. That needs a test on the M1 Max. Set
-  `FrameSettings::slices` to `false` to compare.
-- This alone probably doesn't reach 10 ms. The rays that remain need to get cheaper too.
+Set the most passes with `LodDrawSettings::voxel_passes` in Bevy, or `FrameSettings::voxel_passes` in
+your own renderer. The default is 4. With 1, voxels are still drawn from near to far. With 0, they
+are drawn in no particular order.
+
+On the M1 Max, **more passes save time in dense crowds and cost time in open landscapes**:
+
+| Scene | Before | 0 | 1 | 4 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4,096 crowns, about 11 deep | 50.7 | 42.6 | 34.2 | 31.5 | **29.7** |
+| The same with solid voxels | 26.7 | 23.0 | 19.2 | 17.7 | **17.0** |
+| 4,096 crowns, about 5 deep | | 20.0 | 19.9 | **18.5** | |
+| 4,096 crowns, about 3 deep (not sliced) | 13.3 | 13.0 | | 13.0 | |
+| 64 trees (not sliced) | 1.5 | 1.6 | | 1.5 | |
+| 100,000 trees, seen from inside | 35.1 | **34.9** | **34.9** | 43.8 | 44.1 |
+| 100,000 trees, seen from the edge | 47.4 | **47.4** | **47.4** | 51.2 | 55.1 |
+| Ridge, overlook | 51.8 | 40.6 | **40.5** | 40.9 | 42.8 |
+| Ridge, pines | 51.7 | **48.0** | 48.8 | 48.5 | 48.9 |
+
+"Before" is commit `bef491b`, without slices or early depth tests. The last four rows are whole frames
+with a camera that stands still or shadows that settled. All are medians of three to six runs, with
+the versions taking turns.
+
+- **One pass is the safe choice on Apple's GPUs.** It keeps about three quarters of the gain in the
+  deepest crowd. Its only loss is about 2% in Ridge's pines.
+- **Splitting the pass is what costs time there,** not copying the depth. Without any copies, three
+  more passes still added about 10 ms to the landscape seen from inside. Apple's GPUs draw in small
+  tiles on the chip, which they have to write out and read back between passes.
+- **How deep a crowd is doesn't tell how many passes are best.** By the estimate that turns slices
+  on, the landscape is 5 layers deep from inside and 9 from the edge. More passes help crowns that
+  are 5 deep, but not the landscape.
+- **The estimate is too high for Ridge,** at 34 to 50 layers. It counts the whole size of a tree even
+  if only some of its parts are voxels.
+- **The CPU hardly notices.** With 100,000 trees, "prepare: voxels" takes 0.35 ms instead of 0.28. If
+  the CPU handles each tree on its own, it takes 9.1 ms instead of 7.7.
+
+The RTX 3050 hasn't been timed in the landscapes yet. In the prototype, several passes saved more
+there than on the M1 Max.
+
+## Cheaper rays
+
+The goal is 10 ms for the deepest crowd on the RTX 3050. More passes alone won't get there.
+
+- **Solid voxels save the most so far.** They take 17.7 ms instead of 31.5 on the M1 Max. They look a
+  little different.
+- **Reading each block's header only once made rays slower.** The shader reads it again for every
+  voxel, even in the same block. Keeping it in a variable cost 4 to 5% on the M1 Max.
+- **Coarser voxels in the farther slices** could help, because most of them are hidden. This hasn't
+  been tried, and it would change the image.
 
 ## Measure it
 
-`grove` prints the time of each step:
+`grove` prints the time of each step, if the GPU can measure them:
 
 ```sh
 cargo run --release --locked --example grove -- linden.voxlets \
-  --count 4096 --pixels 88 --spacing 0.22 --pairs 24
+  --count 4096 --pixels 88 --spacing 0.22 --pairs 24 --passes 4
+```
+
+`still_objects` times the landscapes:
+
+```sh
+cargo run --release -p lodlets --example still_objects -- \
+  --counts 100000 --view inside --passes 1
 ```
 
 Keep the CPU's work alike in the versions you compare. When the GPU has to wait for the CPU, it runs

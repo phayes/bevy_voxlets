@@ -841,9 +841,6 @@ pub struct Uploads {
     lists: Growing,
     starts: Growing,
     history: History,
-    /// Draw every view in one pass and in no particular order. The image stays the same, but
-    /// dense crowds take longer.
-    pub unsliced: bool,
 }
 
 impl Uploads {
@@ -914,13 +911,14 @@ struct Lists {
 
 impl Lists {
     /// Supply a far mesh tag or [`NONE`] per object. `seen(view, object)` must include
-    /// every object whose voxels could be visible in that view. `cuts` has where to split each
-    /// view into slices.
+    /// every object whose voxels could be visible in that view. `cuts` specifies the depths that
+    /// divide each view into slices. `passes` limits the number of passes used to draw the camera's
+    /// slices from near to far.
     ///
     /// Returns an error if a list is too long for the device.
     fn new(
         device: &w::Device,
-        cuts: &[Cuts],
+        (cuts, passes): (&[Cuts], usize),
         objects: &[Object],
         (shares, far): (&Shares, &[u32]),
         seen: impl Fn(usize, usize) -> bool,
@@ -990,7 +988,7 @@ impl Lists {
                                 slice,
                                 // Rays only stop in the camera's view.
                                 pass: if view == 0 {
-                                    slices::pass(slice, slices)
+                                    slices::pass(slice, slices, passes)
                                 } else {
                                     0
                                 },
@@ -1062,6 +1060,10 @@ impl Frame {
     /// Supply a far mesh tag or [`NONE`] for each object. `shares` can have extra entries
     /// after the last object. They reach the GPU, but no voxels are drawn for them.
     ///
+    /// `passes` limits the number of passes used to draw the camera's voxels. Values above 8 have
+    /// no further effect. Multiple passes require `clip`. Use 1 to draw from near to far in one
+    /// pass. Use 0 to draw each view, including shadow maps, in one pass in no particular order.
+    ///
     /// Returns an error if buffers exceed device limits. Missing camera data or invalid
     /// indices can panic.
     pub fn new(
@@ -1071,7 +1073,7 @@ impl Frame {
         (views, eyes, ids): (&[View], &[Eye], &[ViewId]),
         (rows, members, places): (&w::Buffer, Option<&w::Buffer>, Stamp),
         (models, objects, shares, far): (Vec<Arc<ModelVoxels>>, &[Object], Shares, &[u32]),
-        targets: Targets,
+        (targets, passes): (Targets, usize),
     ) -> Result<Self> {
         // Check the state buffer size before allocating per-view lists.
         let count = shares.values.len() as u64;
@@ -1119,7 +1121,7 @@ impl Frame {
         };
         let seen: Vec<_> = (0..eyes.len()).map(seen).collect();
         let mut cuts = vec![Cuts::default(); eyes.len()];
-        if !uploads.unsliced {
+        if passes > 0 {
             for ((cuts, view), seen) in cuts.iter_mut().zip(views).zip(&seen) {
                 let own = objects.iter().zip(seen).filter(|(_, seen)| **seen);
                 *cuts = slices::cuts(view, own.map(|(object, _)| object.clump()));
@@ -1127,7 +1129,7 @@ impl Frame {
         }
         let list = |cuts: &[Cuts]| {
             let seen = |v: usize, o: usize| seen[v][o];
-            Lists::new(device, cuts, objects, (&shares, far), seen)
+            Lists::new(device, (cuts, passes), objects, (&shares, far), seen)
         };
         let mut lists = list(&cuts);
         let long = |lists: &Lists| 4 * lists.entries > SLICED_BYTES;

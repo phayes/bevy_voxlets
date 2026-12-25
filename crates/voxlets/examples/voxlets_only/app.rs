@@ -40,6 +40,9 @@ pub struct App {
     /// The voxels that the camera wants. An app that loads its models from files would pass
     /// this to a `Streamer`. Here, everything is on the GPU already.
     pub wants: Wants,
+    /// Number of passes used to draw the bushes in the last frame. The renderer may use several
+    /// passes when many bushes overlap.
+    pub passes: usize,
     /// The camera in this frame and in the last one, as shaders read them.
     view: w::Buffer,
     previous: w::Buffer,
@@ -97,6 +100,7 @@ impl App {
             pipelines,
             renderer: Renderer::default(),
             wants: Wants::default(),
+            passes: 0,
             view: uniform(size_of::<ViewUniform>() as u64),
             previous: uniform(size_of::<PreviousUniform>() as u64),
             last: None,
@@ -137,6 +141,7 @@ impl App {
                 depth: &depth,
             },
         )?;
+        self.passes = frame.passes(true);
 
         // An app would draw its other objects after clearing the screen. Rays stop at the
         // copied depth, so they don't search for voxels behind those objects.

@@ -72,8 +72,9 @@ fn setup(mut commands: Commands, assets: Res<AssetServer>) {
   different number for each copy.
 
 `LodDrawSettings` has a few settings for all cameras: how the random pattern changes between
-frames, whether shadows are stored for reuse, and whether to skip voxels behind other objects.
-The defaults suit most apps.
+frames, whether shadows are stored for reuse, whether to skip voxels behind other objects, and how
+many passes the voxels of dense crowds take. The defaults suit most apps. On Apple's GPUs, try
+[`voxel_passes: 1`](dense-crowds.md#how-many-passes) in open landscapes.
 
 ### Voxels without triangles
 

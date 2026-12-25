@@ -248,7 +248,7 @@ impl Shadows {
         layers.map(|layer| bytes(layer.size)).sum()
     }
 
-    /// Drops all stored shadows, so that every map is drawn again.
+    /// Discards this camera's cached shadows. The renderer redraws each shadow map when needed.
     pub fn clear(&mut self) {
         self.views.clear();
     }

@@ -180,6 +180,44 @@ fn jumps_over_empty_blocks_change_nothing() {
     assert!(holes * 10 > covered);
 }
 
+/// Checks that drawing bushes from near to far in up to 8 passes produces the same image as
+/// drawing them in no particular order, apart from tiny rounding errors.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn passes_change_nothing() {
+    let (device, queue) = open();
+    let mut app = App::new(&device, &queue, SIZE).unwrap();
+    let (camera, eye) = camera(7.);
+    // Arrange the bushes so they overlap at different distances from the camera.
+    let places: Vec<_> = (0..600)
+        .map(|i| {
+            let (sin, cos) = (2.4 * i as f32).sin_cos();
+            let away = -0.05 * i as f32 * eye.normalize();
+            Mat4::from_translation(away + 3. * Vec3::new(cos, sin, 0.))
+        })
+        .collect();
+    let mut draw = |passes| {
+        let settings = Settings {
+            passes,
+            ..Default::default()
+        };
+        let drawn = app.draw(camera, &places, &settings).unwrap();
+        (drawn, app.passes, read(&device, &queue, &app.screen.color))
+    };
+
+    let (all, one, whole) = draw(0);
+    let (_, covered) = average(&whole);
+    assert!(one == 1 && all > 300 && covered > 100_000);
+    for (allowed, expected) in [(1, 1), (4, 4), (8, 8), (100, 8)] {
+        let (drawn, passes, image) = draw(allowed);
+        assert_eq!((drawn, passes), (all, expected));
+        let changed = image.iter().zip(&whole).filter(|(a, b)| a != b).count();
+        eprintln!("{passes} passes: {changed} of {covered} pixels differ");
+        // Allow rounding to change fewer than one in every 10,000 covered pixels.
+        assert!(changed * 10_000 < covered);
+    }
+}
+
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn voxels_look_like_the_original_triangles() {
