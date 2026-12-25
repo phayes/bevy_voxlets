@@ -71,6 +71,8 @@ pub struct App {
     /// Limits for loading voxels, and what was going on before the last frame.
     pub streaming: Streaming,
     pub streamed: StreamStats,
+    /// How much memory far meshes may use, in bytes.
+    pub far_bytes: u64,
     /// What the last frame drew.
     pub counts: Counts,
     /// Whether the last frame could use a stored shadow map. Nothing here draws those yet.
@@ -169,6 +171,7 @@ impl App {
             objects: Default::default(),
             streaming: Streaming::default(),
             streamed: StreamStats::default(),
+            far_bytes: 512 << 20,
             counts: Counts::default(),
             stored: false,
             other: None,
@@ -260,7 +263,7 @@ impl App {
                 pitch_scale: 1.,
                 members,
                 loading: Default::default(),
-                most_bytes: 512 << 20,
+                most_bytes: self.far_bytes,
             },
         );
 
