@@ -90,8 +90,8 @@ compare hit probabilities, depth distributions and temporal stability.
 ## Starting evidence
 
 The [forest probe](forest.md#ray-query-check-and-reproduction) on M1 Max
-used a [procedural box per occupied brick](../examples/forest/regions.rs)
-and [independent per-cell draws](../examples/forest/regions.wgsl). All
+used a [procedural box per occupied brick](https://github.com/phayes/lodlets/blob/05f78fc/examples/forest/regions.rs)
+and [independent per-cell draws](https://github.com/phayes/lodlets/blob/05f78fc/examples/forest/regions.wgsl). All
 62,624 orthographic rays agreed with the CPU reference within 0.001 cell
 for hit distance, with matching hits and misses. The linden had 9,296
 occupied bricks and the pine had 1,350. These counts describe the fine
