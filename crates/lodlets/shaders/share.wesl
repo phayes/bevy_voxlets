@@ -24,14 +24,14 @@ fn share(object: Row, part: Part) -> u32 {
     return u32(round(ALL * t * t * (3. - 2. * t)));
 }
 
-// One workgroup per object fills in only the shares the CPU left undecided.
+// Fill in only the shares the CPU left undecided. Use one workgroup for every THREADS objects.
 @compute @workgroup_size(THREADS)
 fn decide(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
-    let i = id.y * ROW + id.x;
+    let i = (id.y * ROW + id.x) * THREADS + thread;
     if i >= eye.count { return; }
     let sight = sights[eye.first + i];
     let object = objects[sight.object];
-    for (var p = thread; p < sight.parts; p += THREADS) {
+    for (var p = 0u; p < sight.parts; p++) {
         let row = sight.first_share + p;
         if state[row] == UNDECIDED { state[row] = share(object, parts[sight.first_part + p]); }
     }

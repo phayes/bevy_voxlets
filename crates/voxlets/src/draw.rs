@@ -26,6 +26,8 @@ use wgpu::{self as w, BufferUsages as U};
 pub const NONE: u32 = u32::MAX;
 /// Workgroups per dispatch row. Must match `ROW` in `levels.wesl`.
 const ROW: u32 = 32768;
+/// Objects per workgroup when choosing voxels. Must match `THREADS` in `levels.wesl`.
+const THREADS: u32 = 64;
 /// Byte stride between uniform rows, aligned for all supported devices.
 const STRIDE: u64 = 256;
 /// Bytes per indirect draw command.
@@ -1289,7 +1291,8 @@ impl Frame {
             if count > 0 {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &self.tables, &[(row as u64 * STRIDE) as u32]);
-                pass.dispatch_workgroups(count.min(ROW), count.div_ceil(ROW), 1);
+                let groups = count.div_ceil(THREADS);
+                pass.dispatch_workgroups(groups.min(ROW), groups.div_ceil(ROW), 1);
             }
         };
         if let Some(share) = share {
