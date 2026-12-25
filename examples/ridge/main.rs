@@ -4,8 +4,8 @@
 //! Prepare the two trees with `docs/test-assets.md`. The first start bakes the models.
 //!
 //! ```sh
-//! cargo run --release --locked --features models --example ridge
-//! cargo run --release --locked --features models --example ridge -- --wooded --view overlook
+//! cargo run --release --locked --example ridge
+//! cargo run --release --locked --example ridge -- --wooded --view overlook
 //! ```
 mod hud;
 #[path = "../common/measure.rs"]
@@ -15,7 +15,7 @@ mod sky;
 #[path = "../common/stand.rs"]
 pub mod stand;
 pub mod survey;
-#[path = "../forest/terrain.rs"]
+#[path = "../common/terrain.rs"]
 pub mod terrain;
 #[path = "../common/trail.rs"]
 mod trail;

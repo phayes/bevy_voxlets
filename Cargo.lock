@@ -912,20 +912,19 @@ dependencies = [
  "bevy",
  "bytemuck",
  "clap",
- "glam",
- "gltf",
  "half",
  "image",
  "lodlets",
  "lodlets_core",
  "meshlets",
+ "naga",
+ "pecania",
  "png",
- "serde",
  "serde_json",
  "tracing",
  "twox-hash",
  "voxlets",
- "voxlets_shaders",
+ "wesl",
  "wgpu",
 ]
 
@@ -4849,20 +4848,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
-]
-
-[[package]]
-name = "voxlets_shaders"
-version = "0.1.0"
-dependencies = [
- "lodlets",
- "lodlets_core",
- "meshlets",
- "naga",
- "nibe_gpu",
- "pecania",
- "voxlets",
- "wesl",
 ]
 
 [[package]]

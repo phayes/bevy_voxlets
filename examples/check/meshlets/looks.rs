@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = *check.app.world().resource::<VoxletSettings>();
+    let settings = *check.app.world().resource::<LodDrawSettings>();
     finishes(check, baker)?;
     built_in(check, baker)?;
     turned_around(check, baker)?;
@@ -393,12 +393,12 @@ fn holes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
     // Draws the shadow in this frame, after two frames for the change to arrive.
     let fresh = |check: &mut Check| -> Result<Vec<u32>> {
-        let mut settings = check.app.world_mut().resource_mut::<VoxletSettings>();
+        let mut settings = check.app.world_mut().resource_mut::<LodDrawSettings>();
         settings.shadow_cache = ShadowCache::Off;
         check.wait()?;
         check.app.update();
         let image = check.read()?;
-        let mut settings = check.app.world_mut().resource_mut::<VoxletSettings>();
+        let mut settings = check.app.world_mut().resource_mut::<LodDrawSettings>();
         settings.shadow_cache = ShadowCache::Auto;
         for _ in 0..6 {
             check.app.update();

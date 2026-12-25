@@ -10,7 +10,6 @@ lodlets = { path = "crates/lodlets", default-features = false }
 lodlets_core = { path = "crates/lodlets_core", default-features = false }
 meshlets = { path = "crates/meshlets", default-features = false }
 voxlets = { path = "crates/voxlets", default-features = false }
-voxlets_shaders = { path = "crates/voxlets_shaders" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.34", features = ["bytemuck"] }
@@ -26,49 +25,39 @@ name = "bevy_lodlets"
 version = "0.1.0"
 edition = "2024"
 repository = "https://github.com/phayes/lodlets"
-description = "Volumetric level of detail for opaque and alpha-masked meshes in Bevy"
+description = "Draw detailed models at any distance in Bevy, with meshlets, voxels and far meshes"
 license.workspace = true
 publish = false
 
-[features]
-aggregate-study = ["bake", "cut-study", "voxlets/aggregate-study"]
-far-mesh = []
-default = []
-# Decode Zstandard chunks in experimental .voxstream assets.
-zstd = ["voxlets/zstd"]
-cut-study = ["dep:anyhow", "voxlets_shaders/cut-study"]
-bake = ["dep:anyhow", "voxlets/bake"]
-gpu-bake = ["bake", "voxlets/gpu"]
-# Draw combined models from .lodlets files.
-models = [
-    "bevy/multi_threaded", "dep:anyhow", "dep:lodlets", "dep:meshlets", "far-mesh",
-    "lodlets_core/gpu", "voxlets/gpu", "voxlets_shaders/meshlets"
-]
-
 [dependencies]
-lodlets = { workspace = true, features = ["gpu"], optional = true }
-lodlets_core.workspace = true
-meshlets = { workspace = true, features = ["gpu"], optional = true }
-anyhow = { workspace = true, optional = true }
+lodlets = { workspace = true, features = ["gpu"] }
+lodlets_core = { workspace = true, features = ["gpu"] }
+meshlets = { workspace = true, features = ["gpu"] }
+voxlets = { workspace = true, features = ["gpu"] }
+anyhow.workspace = true
 bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
-    "std", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light"
+    "std", "multi_threaded", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light"
 ] }
-glam.workspace = true
-voxlets.workspace = true
-voxlets_shaders.workspace = true
-wgpu.workspace = true
 bytemuck.workspace = true
+wgpu.workspace = true
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
+[build-dependencies]
+lodlets.workspace = true
+lodlets_core.workspace = true
+meshlets.workspace = true
+voxlets.workspace = true
+pecania.workspace = true
+wesl = { version = "=0.6.0", features = ["naga-ext"] }
+
 [dev-dependencies]
+naga = { version = "=31.0.0", features = ["wgsl-in"] }
 bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
     "default_app", "multi_threaded", "bevy_winit", "x11", "bevy_anti_alias", "bevy_post_process",
     "png", "tonemapping_luts", "zstd_rust", "bevy_ui_render", "default_font", "bevy_log"
 ] }
 anyhow.workspace = true
 
-gltf = { version = "1.4", default-features = false, features = ["names", "utils"] }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
@@ -98,38 +87,6 @@ workspace = true
 
 [dev-dependencies.twox-hash]
 workspace = true
-
-[[example]]
-name = "stream"
-required-features = ["zstd"]
-
-[[example]]
-name = "grove"
-required-features = ["models"]
-
-[[example]]
-name = "ridge"
-required-features = ["models"]
-
-[[example]]
-name = "old_ridge"
-required-features = ["gpu-bake"]
-
-[[example]]
-name = "wooded_ridge"
-required-features = ["gpu-bake"]
-
-[[example]]
-name = "groups"
-required-features = ["aggregate-study"]
-
-[[example]]
-name = "handoff"
-required-features = ["bake"]
-
-[[example]]
-name = "model"
-required-features = ["models"]
 
 # Bevy, Pecania and LODlets must share one copy of this wgpu fork. Cargo ignores
 # this section in dependencies, so applications need the same lines.

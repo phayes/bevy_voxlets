@@ -1,5 +1,5 @@
-//! Optional adapters for CPU-resident Bevy meshes and uncompressed RGBA images.
-//! Enable `bake` for CPU baking or `gpu-bake` to also expose the WESL baker.
+//! Converts Bevy's meshes and images for the voxel baker, which this also exports. Their data
+//! must still be in main memory. Images must be uncompressed RGBA.
 use anyhow::{Context, Result, bail, ensure};
 use bevy::{
     mesh::{Mesh as BevyMesh, PrimitiveTopology, VertexAttributeValues as Attr},

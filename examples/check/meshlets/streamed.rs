@@ -72,9 +72,9 @@ fn until(check: &mut Check, name: &str, done: impl Fn(&LodStreamStats) -> bool) 
 }
 
 pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = *check.app.world().resource::<VoxletSettings>();
-    let mut own = check.app.world_mut().resource_mut::<VoxletSettings>();
-    (own.sampling, own.temporal_sampling) = (VoxletSampling::Instance, true);
+    let settings = *check.app.world().resource::<LodDrawSettings>();
+    let mut own = check.app.world_mut().resource_mut::<LodDrawSettings>();
+    own.sampling = LodSampling::Instance;
     memory(check, baker)?;
     shadows(check, baker)?;
     replaced(check, baker)?;
@@ -161,7 +161,7 @@ fn shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let assets = [check.add(model), add(check, &file)?];
     file.set(Mode::Hold);
     let store = |check: &mut Check, shadow_cache| {
-        let mut own = check.app.world_mut().resource_mut::<VoxletSettings>();
+        let mut own = check.app.world_mut().resource_mut::<LodDrawSettings>();
         std::mem::replace(&mut own.shadow_cache, shadow_cache)
     };
     let before = store(check, ShadowCache::Auto);

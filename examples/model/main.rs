@@ -4,9 +4,9 @@
 //! a tree with a compute shader. The tree's triangles stay on the GPU throughout.
 //!
 //! ```sh
-//! cargo run --release --features models --example model
-//! cargo run --release --features models --example model -- --grow
-//! cargo run --release --features models --example model -- tree.lodlets
+//! cargo run --release --example model
+//! cargo run --release --example model -- --grow
+//! cargo run --release --example model -- tree.lodlets
 //! ```
 //!
 //! Make a `.lodlets` file with `lodlets bake tree.glb`.
@@ -33,9 +33,9 @@ use bevy::{
     winit::WinitPlugin,
 };
 use bevy_lodlets::{
-    HandoffMode, LodFarGroup, LodFarMember, LodModel, LodModelAsset, LodModelSettings,
-    LodModelStats, LodMovement, LodQuality, LodletsPlugin, ShadowCache, ShowRepresentations,
-    SkipHiddenMeshlets, VoxletSettings,
+    HandoffMode, LodDrawSettings, LodFarGroup, LodFarMember, LodModel, LodModelAsset,
+    LodModelSettings, LodModelStats, LodMovement, LodQuality, LodletsPlugin, ShadowCache,
+    ShowRepresentations, SkipHiddenMeshlets,
     models::{Model, ModelBaker, ModelConfig, ModelFile, ModelLayout, ModelPlan},
 };
 use clap::Parser;
@@ -147,7 +147,7 @@ fn main() -> Result<()> {
         .add_systems(Startup, start)
         .add_systems(Update, arrive.run_if(resource_exists::<Baking>));
     if args.fresh_shadows {
-        app.insert_resource(VoxletSettings {
+        app.insert_resource(LodDrawSettings {
             shadow_cache: ShadowCache::Off,
             ..default()
         });

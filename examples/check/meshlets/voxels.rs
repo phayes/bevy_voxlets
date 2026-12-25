@@ -14,7 +14,7 @@ const COLORS: [u32; 4] = [0x0000ff, 0x00ff00, 0xff0000, 0x00ffff];
 const LARGEST: f64 = 3.;
 
 pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = *check.app.world().resource::<VoxletSettings>();
+    let settings = *check.app.world().resource::<LodDrawSettings>();
     let quality = ViewQuality {
         voxel_size: LARGEST as f32,
         shadow_scale: 1.,
@@ -416,9 +416,9 @@ fn layers(check: &mut Check) -> Result<()> {
 /// Without temporal sampling, the pattern of a half-transparent object must move with it.
 fn pan(check: &mut Check) -> Result<()> {
     const PIXELS: usize = 8;
-    let settings = *check.app.world().resource::<VoxletSettings>();
-    let mut own = check.app.world_mut().resource_mut::<VoxletSettings>();
-    (own.sampling, own.temporal_sampling) = (VoxletSampling::Instance, true);
+    let settings = *check.app.world().resource::<LodDrawSettings>();
+    let mut own = check.app.world_mut().resource_mut::<LodDrawSettings>();
+    own.sampling = LodSampling::Instance;
     let asset = veil(check)?;
     let entity = spawn(check.app.world_mut(), &asset, default(), 73);
     let mut shot = shots().remove(0);
@@ -451,7 +451,7 @@ fn behind(check: &mut Check) -> Result<()> {
     let asset = veil(check)?;
     check.look(&shots()[0]);
     let clip = |check: &mut Check, on| {
-        let mut own = check.app.world_mut().resource_mut::<VoxletSettings>();
+        let mut own = check.app.world_mut().resource_mut::<LodDrawSettings>();
         std::mem::replace(&mut own.opaque_depth_clipping, on)
     };
     let own = clip(check, true);

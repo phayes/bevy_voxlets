@@ -335,7 +335,7 @@ pub(super) fn install(app: &mut App) {
     let shaders = [
         (
             VERTEX,
-            Shader::from_wgsl(voxlets_shaders::MATERIALS, "bevy_lodlets/materials.wgsl"),
+            Shader::from_wgsl(crate::shaders::MATERIALS, "bevy_lodlets/materials.wgsl"),
         ),
         (
             FADE,

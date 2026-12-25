@@ -104,12 +104,12 @@ pub(super) fn owners(
 }
 
 pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = *check.app.world().resource::<VoxletSettings>();
+    let settings = *check.app.world().resource::<LodDrawSettings>();
     let set = |check: &mut Check, sampling| {
-        let mut own = check.app.world_mut().resource_mut::<VoxletSettings>();
-        (own.sampling, own.temporal_sampling) = (sampling, true);
+        let mut own = check.app.world_mut().resource_mut::<LodDrawSettings>();
+        own.sampling = sampling;
     };
-    set(check, VoxletSampling::Instance);
+    set(check, LodSampling::Instance);
     fades(check, baker)?;
     resolution(check, baker)?;
     single(check, baker)?;
@@ -117,7 +117,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     parts(check, baker)?;
     many_parts(check, baker)?;
     stored_shadows(check, baker)?;
-    set(check, VoxletSampling::Temporal);
+    set(check, LodSampling::Temporal);
     temporal(check, baker)?;
     check.app.insert_resource(settings);
     Ok(())
@@ -481,13 +481,10 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     fn model(world: &mut World, entity: Entity) -> Mut<'_, LodModel> {
         world.get_mut(entity).unwrap()
     }
-    fn bias(world: &mut World, bias: f32) {
-        world.resource_mut::<VoxletSettings>().shadow_lod_bias = bias;
-    }
     fn quality(world: &mut World) -> &mut ViewQuality {
         &mut world.resource_mut::<LodQuality>().into_inner().view
     }
-    let changes: [Change; 20] = [
+    let changes: [Change; 18] = [
         ("moved", true, |world, [a, ..]| {
             world.get_mut::<Transform>(a).unwrap().translation.x += 0.05;
         }),
@@ -505,8 +502,6 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             model(world, a).mode = HandoffMode::Voxels;
             model(world, b).mode = HandoffMode::Voxels;
         }),
-        ("coarser shadows", true, |world, _| bias(world, 4.)),
-        ("finer shadows", true, |world, _| bias(world, 0.)),
         ("lower quality shadows", true, |world, _| {
             quality(world).shadow_scale = 16.;
         }),
@@ -561,10 +556,10 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let shot = away(shots().remove(1), 1.5);
     check.look(&shot);
     let cache = |check: &mut Check, cache| {
-        let mut settings = check.app.world_mut().resource_mut::<VoxletSettings>();
+        let mut settings = check.app.world_mut().resource_mut::<LodDrawSettings>();
         settings.shadow_cache = cache;
     };
-    let before = check.app.world().resource::<VoxletSettings>().shadow_cache;
+    let before = check.app.world().resource::<LodDrawSettings>().shadow_cache;
     cache(check, ShadowCache::Auto);
 
     // Two rocks are switching, a third is out of view and a Bevy mesh covers some shadows.

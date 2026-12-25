@@ -181,7 +181,7 @@ fn shader(swapped: bool) -> Shader {
 }
 
 pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = *check.app.world().resource::<VoxletSettings>();
+    let settings = *check.app.world().resource::<LodDrawSettings>();
     colours(check, baker)?;
     fades(check, baker)?;
     ghosts(check, baker)?;
@@ -264,8 +264,8 @@ fn colours(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 /// A custom material that calls `fade` shares its pixels with voxels. The check must notice
 /// one that doesn't.
 fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let mut own = check.app.world_mut().resource_mut::<VoxletSettings>();
-    (own.sampling, own.temporal_sampling) = (VoxletSampling::Instance, true);
+    let mut own = check.app.world_mut().resource_mut::<LodDrawSettings>();
+    own.sampling = LodSampling::Instance;
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let subjects = [("rock", rock(12, false)), ("card", card(&mut images))];
     for (name, subject) in &subjects {

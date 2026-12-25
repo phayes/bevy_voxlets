@@ -105,27 +105,13 @@ impl Live {
 }
 impl Timer {
     pub fn install(app: &mut App, d: &w::Device, timed: bool) -> Result<Self> {
-        // An advertised API feature alone cannot establish whether a GPU
-        // has dedicated traversal hardware. Keep the actual algorithm explicit.
         let adapter = app
             .world()
             .resource::<bevy::render::renderer::RenderAdapter>();
         let info = adapter.get_info();
-        let queries = w::Features::EXPERIMENTAL_RAY_QUERY;
-        let settings = app.world().resource::<bevy_lodlets::VoxletSettings>();
         println!(
-            "GPU {} | {:?} | {} {} | ray query advertised={} enabled={} | camera {:?}, light {:?}, clip {} | pass overrides {:?}",
-            info.name,
-            info.backend,
-            info.driver,
-            info.driver_info,
-            adapter.features().contains(queries),
-            d.features().contains(queries),
-            settings.traversal,
-            settings.shadow_traversal,
-            settings.opaque_depth_clipping,
-            app.world()
-                .get_resource::<bevy_lodlets::VoxletPassExperiment>()
+            "GPU {} | {:?} | {} {}",
+            info.name, info.backend, info.driver, info.driver_info
         );
         ensure!(
             !timed || d.features().contains(w::Features::TIMESTAMP_QUERY),
@@ -306,40 +292,4 @@ pub fn report([a, b]: [Vec<f64>; 2]) -> Result<()> {
         println!("{label} {:.3} / {:.3}", p(50), p(95));
     }
     Ok(())
-}
-
-/// Camera, first two light passes, and depth snapshot interval.
-/// These intervals can overlap on a tile-based GPU.
-pub fn pass_times(
-    device: &w::Device,
-    p: &bevy_lodlets::VoxletPassProbe,
-    period: f32,
-) -> Result<[f64; 4]> {
-    Ok(pass_details(device, p, period)?.0)
-}
-
-/// Also include visibility, camera mask and two light mask intervals.
-/// In split mode the first camera pair covers only the material resolve.
-pub fn pass_details(
-    device: &w::Device,
-    p: &bevy_lodlets::VoxletPassProbe,
-    period: f32,
-) -> Result<([f64; 4], [f64; 4])> {
-    let bytes = read(device, p.readback())?;
-    let t = bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .copied()
-        .map(u64::from_ne_bytes)
-        .collect::<Vec<_>>();
-    ensure!(
-        t[0] > 0 && t[1] >= t[0],
-        "no voxlet camera timestamps {t:?}"
-    );
-    let ms = |a: usize, b: usize| t[b].saturating_sub(t[a]) as f64 * period as f64 * 1e-6;
-    Ok((
-        [ms(0, 1), ms(6, 7), ms(8, 9), ms(3, 4)],
-        [ms(12, 13), ms(14, 15), ms(16, 17), ms(18, 19)],
-    ))
 }

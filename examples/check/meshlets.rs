@@ -633,24 +633,9 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     let device = world.resource::<RenderDevice>().clone();
     let queue = app.sub_app(RenderApp).world().resource::<RenderQueue>();
     let baker = ModelBaker::new(device.wgpu_device(), queue)?;
-    let saved = {
-        let camera = world.entity(camera);
-        let projection = camera.get::<Projection>().unwrap().clone();
-        (projection, *camera.get::<Transform>().unwrap())
-    };
     // Skipping hidden meshlets must not change anything below.
     let world = app.world_mut();
     world.entity_mut(camera).insert(SkipHiddenMeshlets);
-    // Fit the shadow map closely around what the camera sees.
-    let mut lights = world.query::<&mut CascadeShadowConfig>();
-    let mut light = lights.single_mut(world)?;
-    let cascades = CascadeShadowConfigBuilder {
-        num_cascades: 1,
-        maximum_distance: 2.5,
-        minimum_distance: 0.01,
-        ..default()
-    };
-    let old_cascades = std::mem::replace(&mut *light, cascades.build());
     let mut check = Check {
         app,
         camera,
@@ -684,13 +669,6 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
 
     let stats = check.stats();
     ensure!(stats.missed == 0, "meshlets went missing {stats:?}");
-    app.world_mut()
-        .entity_mut(camera)
-        .remove::<(TemporalJitter, MipBias, SkipHiddenMeshlets)>()
-        .insert(saved);
-    let mut lights = app.world_mut().query::<&mut CascadeShadowConfig>();
-    *lights.single_mut(app.world_mut())? = old_cascades;
-    app.update();
     Ok(())
 }
 

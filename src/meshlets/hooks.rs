@@ -94,7 +94,7 @@ impl LodMovement {
     ///
     /// Add the shader to `Assets<Shader>` once and share the handle.
     pub fn shader_from_wgsl(displace: &str) -> Shader {
-        let source = format!("{}\n{displace}", voxlets_shaders::MOVING_MATERIALS);
+        let source = format!("{}\n{displace}", crate::shaders::MOVING_MATERIALS);
         Shader::from_wgsl(source, "bevy_lodlets/moving_materials.wgsl")
     }
 
@@ -148,8 +148,7 @@ impl LodMovement {
 /// Triangles need the same change in their own material. See
 /// [`LodModelMaterials`](crate::LodModelMaterials).
 ///
-/// Plain [`Voxlet`](crate::Voxlet)s and [`ShowRepresentations`](crate::ShowRepresentations)
-/// ignore the function. If it doesn't compile, wgpu reports an error when the first model loads.
+/// Cameras with [`ShowRepresentations`](crate::ShowRepresentations) ignore the function. If it doesn't compile, wgpu reports an error when the first model loads.
 pub struct LodColorPlugin {
     recolor: Cow<'static, str>,
 }

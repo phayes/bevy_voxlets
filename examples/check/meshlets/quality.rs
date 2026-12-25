@@ -19,9 +19,9 @@ struct Rocks {
 }
 
 pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = *check.app.world().resource::<VoxletSettings>();
-    let mut own = check.app.world_mut().resource_mut::<VoxletSettings>();
-    (own.sampling, own.temporal_sampling) = (VoxletSampling::Instance, true);
+    let settings = *check.app.world().resource::<LodDrawSettings>();
+    let mut own = check.app.world_mut().resource_mut::<LodDrawSettings>();
+    own.sampling = LodSampling::Instance;
     own.shadow_cache = ShadowCache::Auto;
 
     let shot = shots().remove(1);
@@ -132,13 +132,48 @@ fn same(
     ensure!(changed > 100, "{name}: only {changed} pixels changed");
     ensure!(one == all, "{name}: {} for one camera", apart(&one, &all));
     ensure!(other == all, "{name}: {} differ", apart(&other, &all));
-    if name == "shadows" {
-        let camera = |p: &[u32; 16]| (p[..4].to_vec(), p[5..].to_vec());
-        let mut pairs = all.iter().zip(&before);
-        ensure!(
-            pairs.all(|(a, b)| camera(a) == camera(b)),
-            "{name}: the camera's view changed"
-        );
+    Ok(())
+}
+
+/// `shadow_scale` must simplify shadows as much as larger pixel limits would, and leave the
+/// camera's view alone.
+fn shadows(check: &mut Check, shot: &Shot) -> Result<()> {
+    const HIGH: ViewQuality = ViewQuality::HIGH;
+    const SCALE: f32 = 8.;
+    let camera = check.camera;
+    let before = image(check, shot)?;
+    let own = ViewQuality {
+        shadow_scale: SCALE * HIGH.shadow_scale,
+        ..HIGH
+    };
+    set(check, own);
+    let all = image(check, shot)?;
+    let coarse = ViewQuality {
+        triangle_error: SCALE * HIGH.triangle_error,
+        voxel_size: SCALE * HIGH.voxel_size,
+        ..HIGH
+    };
+    set(check, coarse);
+    let coarse = image(check, shot)?;
+    set(check, HIGH);
+    ensure!(image(check, shot)? == before, "shadows: the change stayed");
+
+    let world = check.app.world_mut();
+    world.entity_mut(camera).insert(CameraQuality(own));
+    let one = image(check, shot)?;
+    let world = check.app.world_mut();
+    world.entity_mut(camera).remove::<CameraQuality>();
+    ensure!(image(check, shot)? == before, "shadows: the camera kept it");
+
+    let changed = all.iter().zip(&before).filter(|(a, b)| a[4] != b[4]);
+    let changed = changed.count();
+    println!("  shadows: {changed} pixels changed");
+    ensure!(changed > 100, "shadows: only {changed} pixels changed");
+    ensure!(one == all, "shadows: one camera looks different");
+    for (i, pixel) in all.iter().enumerate() {
+        let mut expected = before[i];
+        expected[4] = coarse[i][4];
+        ensure!(*pixel == expected, "shadows: pixel {i} is wrong");
     }
     Ok(())
 }
@@ -216,16 +251,7 @@ fn counterparts(
     let undo = |world: &mut World| scale(world, 1.);
     same(check, shot, "voxel size", own, change, undo)?;
 
-    let own = ViewQuality {
-        shadow_scale: 8.,
-        ..HIGH
-    };
-    let bias = |world: &mut World, bias| {
-        world.resource_mut::<VoxletSettings>().shadow_lod_bias = bias;
-    };
-    let change = |world: &mut World| bias(world, 3.);
-    let undo = |world: &mut World| bias(world, 0.);
-    same(check, shot, "shadows", own, change, undo)?;
+    shadows(check, shot)?;
     voxels(check.app.world_mut(), HandoffMode::Auto);
 
     // Doubling the threshold should move the far mesh from invisible to halfway visible.

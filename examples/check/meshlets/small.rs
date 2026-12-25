@@ -144,7 +144,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 /// Cached shadows must follow the rock's fade as the camera moves away.
 fn stored(check: &mut Check, asset: &Handle<LodModelAsset>, shot: &Shot) -> Result<()> {
     let cache = |check: &mut Check, cache| {
-        let mut settings = check.app.world_mut().resource_mut::<VoxletSettings>();
+        let mut settings = check.app.world_mut().resource_mut::<LodDrawSettings>();
         std::mem::replace(&mut settings.shadow_cache, cache)
     };
     let before = cache(check, ShadowCache::Auto);

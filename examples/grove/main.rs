@@ -1,11 +1,6 @@
-//! Interactive foliage viewer and a repeatable 1080p headless stand benchmark.
-#[cfg(feature = "cut-study")]
-#[path = "../common/cuts.rs"]
-mod cuts;
+//! A crowd of trees made of voxels, and a repeatable 1080p benchmark without a window.
 #[path = "../common/measure.rs"]
 pub mod measure;
-#[path = "../common/method.rs"]
-mod method;
 #[path = "../common/sway.rs"]
 mod sway;
 use anyhow::{Result, ensure};
@@ -32,7 +27,6 @@ use bevy_lodlets::{models::ModelFile, *};
 use clap::Parser;
 use std::path::PathBuf;
 use sway::Sway;
-use voxlets::StoredVoxels;
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
@@ -72,8 +66,6 @@ fn grating() -> Result<Voxels> {
 
 #[derive(Parser)]
 struct Args {
-    #[command(flatten)]
-    experiment: method::Experiment,
     /// One or more baked .voxlets files.
     #[arg(required_unless_present = "gratings", conflicts_with = "gratings")]
     files: Vec<PathBuf>,
@@ -83,23 +75,6 @@ struct Args {
     /// Timed frame pairs after warmup. Runs headless.
     #[arg(long, default_value_t = 0)]
     pairs: usize,
-    /// Write GPU pass intervals and paired frame times to CSV. Adds measurement passes.
-    #[arg(long, requires = "pairs")]
-    profile: Option<PathBuf>,
-    /// Replay the fixed candidates with a score file. Write CSVs in --study-dir.
-    #[cfg(feature = "cut-study")]
-    #[arg(long, requires_all=["pairs","study_dir"], conflicts_with_all=["method","scene_shadows","cut_tolerance","no_depth_clip","gratings","profile","work","capture","no_shadows","cell_pixels"])]
-    match_cuts: Option<PathBuf>,
-    #[cfg(feature = "cut-study")]
-    #[arg(long, requires = "match_cuts")]
-    study_dir: Option<PathBuf>,
-    /// Replay upload encodings with the same jitter, motion and lights.
-    #[cfg(feature = "cut-study")]
-    #[arg(long,requires="pairs",conflicts_with_all=["match_cuts","profile","capture","work"])]
-    compression_dir: Option<PathBuf>,
-    /// Count shader work on one extra untimed frame.
-    #[arg(long)]
-    work: bool,
     /// Add opaque obstacles in front of the trees in both replays.
     #[arg(long)]
     occluded: bool,
@@ -114,37 +89,27 @@ struct Args {
     /// Shrink centre spacing to stress interleaved instances.
     #[arg(long, default_value_t = 1.)]
     spacing: f32,
-    /// Exclude voxlets from the light passes, retaining the same Bevy setup.
+    /// Exclude the trees from the light passes, retaining the same Bevy setup.
     #[arg(long)]
     no_shadows: bool,
     #[arg(long, default_value_t = 1.5)]
     cell_pixels: f32,
-    /// Draw the crowns with `LodModel` instead of `Voxlet`.
-    #[arg(long, conflicts_with_all = ["method", "scene_shadows", "profile", "work"])]
-    models: bool,
 }
-impl Args {
-    /// Adds an object that either renderer can draw.
-    fn add(&self, world: &mut World, voxels: Voxels) -> Result<Object> {
-        Ok(if self.models {
-            let file = ModelFile::from_voxels(StoredVoxels::new(&voxels, false))?;
-            Object::Model(world.resource_mut::<Assets<LodModelAsset>>().add(file))
-        } else {
-            let asset = VoxletAsset::from(voxels);
-            Object::Voxlet(world.resource_mut::<Assets<VoxletAsset>>().add(asset))
-        })
-    }
+
+fn add(world: &mut World, voxels: StoredVoxels) -> Result<Handle<LodModelAsset>> {
+    let file = ModelFile::from_voxels(voxels)?;
+    Ok(world.resource_mut::<Assets<LodModelAsset>>().add(file))
 }
-#[derive(Clone)]
-enum Object {
-    Voxlet(Handle<VoxletAsset>),
-    Model(Handle<LodModelAsset>),
+
+fn stats(app: &App) -> LodModelStats {
+    *app.sub_app(RenderApp).world().resource()
 }
+
 /// Draws until every visible model has loaded in full detail.
 fn wait_for_models(app: &mut App) -> Result<()> {
     for _ in 0..600 {
         app.update();
-        let stats = *app.sub_app(RenderApp).world().resource::<LodModelStats>();
+        let stats = stats(app);
         let loads = stats.streaming;
         ensure!(stats.failed == 0 && loads.failed == 0 && loads.damaged == 0);
         if stats.waiting == 0 && stats.camera_voxels > 0 && loads.jobs + loads.coarse_parts == 0 {
@@ -182,14 +147,7 @@ fn main() -> Result<()> {
             && a.spacing.is_finite()
             && a.spacing > 0.
     );
-    #[cfg(feature = "cut-study")]
-    if a.match_cuts.is_some() {
-        ensure!(
-            a.files.len() == 1 && a.pairs >= 8 && a.pairs.is_multiple_of(8),
-            "use one bake and a positive multiple of eight frame pairs"
-        );
-    }
-    let headless = a.pairs > 0 || a.capture.is_some() || a.work;
+    let headless = a.pairs > 0 || a.capture.is_some();
     let mut app = App::new();
     let mut plugins = DefaultPlugins.set(RenderPlugin {
         synchronous_pipeline_compilation: headless,
@@ -207,7 +165,7 @@ fn main() -> Result<()> {
     } else {
         plugins = plugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Voxlets · independent crowns".into(),
+                title: "LODlets · independent crowns".into(),
                 resolution: bevy::window::WindowResolution::new(WIDTH, HEIGHT)
                     .with_scale_factor_override(1.),
                 ..default()
@@ -225,7 +183,6 @@ fn main() -> Result<()> {
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
-    a.experiment.install(&mut app)?;
     app.finish();
     app.cleanup();
     let w = app.world_mut();
@@ -312,29 +269,22 @@ fn main() -> Result<()> {
             a.count.is_multiple_of(4),
             "grating count must be divisible by four"
         );
-        assets.push((a.add(w, grating()?)?, Vec3::ZERO, 1.));
+        let voxels = StoredVoxels::new(&grating()?, false);
+        assets.push((add(w, voxels)?, Vec3::ZERO, 1.));
     }
     for file in &a.files {
-        let data = Voxels::decode(&std::fs::read(file)?)?;
-        let g = data.levels()[0].grid();
+        let voxels = StoredVoxels::from_bytes(&std::fs::read(file)?)?;
+        let g = voxels.levels()[0].entry.grid;
         let lo = Vec3::from_array(g.lower.to_array());
         let hi = Vec3::from_array(g.upper().to_array());
-        let object = a.add(w, data)?;
         let extent = (hi - lo).max_element();
-        // Match the bounding-sphere diameter in the source viewer.
-        #[cfg(feature = "cut-study")]
-        let extent = if a.match_cuts.is_some() {
-            (hi - lo).length()
-        } else {
-            extent
-        };
-        assets.push((object, (lo + hi) * 0.5, extent));
+        assets.push((add(w, voxels)?, (lo + hi) * 0.5, extent));
     }
     let mut trees = vec![];
     let cols = ((a.count as f32 * 2.).sqrt().ceil() as usize).min(a.count);
     let rows = a.count.div_ceil(cols);
     for i in 0..a.count {
-        let (object, center, extent) = &assets[i % assets.len()];
+        let (asset, center, extent) = &assets[i % assets.len()];
         let slot = if matches!(a.gratings, Some(Gratings::Stack)) {
             i % (a.count / 4)
         } else {
@@ -364,23 +314,11 @@ fn main() -> Result<()> {
         };
         let (joint, tip) = sway::spawn(w, placement);
         w.entity_mut(joint).insert(Tree(i));
-        let seed = Some(i as u32 + 101);
-        match object.clone() {
-            Object::Voxlet(asset) => {
-                let mut voxlet = Voxlet::new(asset);
-                voxlet.seed = seed;
-                voxlet.cast_shadows = !a.no_shadows;
-                voxlet.pixel_error = a.cell_pixels;
-                w.spawn((voxlet, ChildOf(tip)));
-            }
-            Object::Model(asset) => {
-                let mut model = LodModel::new(asset);
-                model.seed = seed;
-                model.cast_shadows = !a.no_shadows;
-                model.voxel_scale = a.cell_pixels / ViewQuality::HIGH.voxel_size;
-                w.spawn((model, ChildOf(tip)));
-            }
-        }
+        let mut model = LodModel::new(asset.clone());
+        model.seed = Some(i as u32 + 101);
+        model.cast_shadows = !a.no_shadows;
+        model.voxel_scale = a.cell_pixels / ViewQuality::HIGH.voxel_size;
+        w.spawn((model, ChildOf(tip)));
         trees.push(joint);
     }
     if !headless {
@@ -392,35 +330,7 @@ fn main() -> Result<()> {
     }
     let device = app.world().resource::<RenderDevice>().clone();
     let queue = app.world().resource::<RenderQueue>().clone();
-    #[cfg(feature = "cut-study")]
-    if let Some(path) = &a.match_cuts {
-        let Object::Voxlet(handle) = &assets[0].0 else {
-            anyhow::bail!("--match-cuts can't be used with --models");
-        };
-        let asset = app
-            .world()
-            .resource::<Assets<VoxletAsset>>()
-            .get(handle)
-            .unwrap()
-            .clone();
-        return matched::run(&mut app, &a, camera, cuts::candidates(&asset, path)?);
-    }
-    #[cfg(feature = "cut-study")]
-    if let Some(dir) = &a.compression_dir {
-        return compression::run(&mut app, &a, camera, &trees, dir);
-    }
     let timer = measure::Timer::install(&mut app, device.wgpu_device(), a.pairs > 0)?;
-    let mut passes = vec![];
-    let mut indices = vec![];
-    let probe = if a.profile.is_some() {
-        ensure!(a.pairs > 0, "--profile needs a positive pair count");
-        let p = VoxletPassProbe::new(device.wgpu_device())
-            .ok_or_else(|| anyhow::anyhow!("GPU pass profiling requires timestamp queries"))?;
-        app.sub_app_mut(RenderApp).insert_resource(p.clone());
-        Some(p)
-    } else {
-        None
-    };
     let mut results = [vec![], vec![]];
     // Reset the temporal history when switching scenes. Warm up both replays.
     let rounds = if a.pairs == 0 { 1 } else { 2 };
@@ -436,7 +346,7 @@ fn main() -> Result<()> {
         app.world_mut()
             .entity_mut(camera)
             .insert(TemporalAntiAliasing::default());
-        if a.models && enabled {
+        if enabled {
             wait_for_models(&mut app)?;
         }
         for i in 0..(48 + a.pairs) {
@@ -458,107 +368,28 @@ fn main() -> Result<()> {
             if i >= 48 {
                 let period = queue.get_timestamp_period();
                 samples.push(timer.time(device.wgpu_device(), period)?);
-                if a.models {
-                    // Time only frames that draw every crown in full detail.
-                    let stats = *app.sub_app(RenderApp).world().resource::<LodModelStats>();
-                    let loads = stats.streaming;
-                    ensure!(
-                        stats.waiting == 0
-                            && loads.jobs == 0
-                            && loads.coarse_parts == 0
-                            && stats.missed == 0
-                            && (stats.camera_voxels > 0) == enabled,
-                        "frame {i} doesn't draw every crown in full detail: {stats:?}"
-                    );
-                } else if enabled {
-                    let stats = *app.sub_app(RenderApp).world().resource::<VoxletStats>();
-                    a.experiment.verify(stats)?;
-                    if let Some(p) = &probe {
-                        passes.push(measure::pass_details(device.wgpu_device(), p, period)?);
-                        indices.push(stats);
-                    }
-                }
+                // Time only frames that draw every crown in full detail.
+                let stats = stats(&app);
+                let loads = stats.streaming;
+                ensure!(
+                    stats.waiting == 0
+                        && loads.jobs == 0
+                        && loads.coarse_parts == 0
+                        && stats.missed == 0
+                        && (stats.camera_voxels > 0) == enabled,
+                    "frame {i} doesn't draw every crown in full detail: {stats:?}"
+                );
             }
         }
-        if a.models {
-            let stats = *app.sub_app(RenderApp).world().resource::<LodModelStats>();
-            println!("{stats:?}");
-            ensure!(stats.ready == if enabled { assets.len() } else { 0 });
-            continue;
-        }
-        let stats = *app.sub_app(RenderApp).world().resource::<VoxletStats>();
+        let stats = stats(&app);
         println!("{stats:?}");
-        ensure!(stats.instances == if enabled { a.count } else { 0 });
-        if enabled {
-            ensure!(stats.assets > 0 && stats.batches > 0);
-            a.experiment.verify(stats)?;
-        }
+        ensure!(stats.ready == if enabled { assets.len() } else { 0 });
     }
     if a.pairs > 0 {
-        if let Some(path) = a.profile {
-            use std::io::Write;
-            let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-            writeln!(
-                f,
-                "frame,empty_ms,full_ms,delta_ms,camera_ms,shadow0_ms,shadow1_ms,copy_interval_ms,indexed_views,query_instances,packed_bytes,index_bytes,index_prepare_us,visibility_ms,camera_mask_ms,shadow0_mask_ms,shadow1_mask_ms,visibility_bytes,camera_mask_bytes,shadow_mask_bytes"
-            )?;
-            for (i, ([camera, s0, s1, copy], [vis, cm, sm0, sm1])) in passes.into_iter().enumerate()
-            {
-                let (empty, full) = (results[0][i], results[1][i]);
-                let s = indices[i];
-                writeln!(
-                    f,
-                    "{i},{empty},{full},{},{camera},{s0},{s1},{copy},{},{},{},{},{},{vis},{cm},{sm0},{sm1},{},{},{}",
-                    full - empty,
-                    s.indexed_views,
-                    s.query_instances,
-                    s.packed_bytes,
-                    s.index_bytes,
-                    s.index_prepare_us,
-                    s.visibility_bytes,
-                    s.camera_mask_bytes,
-                    s.shadow_mask_bytes
-                )?;
-            }
-            f.flush()?;
-        }
         measure::report(results)?;
-    }
-    app.sub_app_mut(RenderApp)
-        .world_mut()
-        .remove_resource::<VoxletPassProbe>();
-    if a.work {
-        let counts = VoxletWorkProbe::new(device.wgpu_device());
-        let staging = counts.readback().clone();
-        app.sub_app_mut(RenderApp).insert_resource(counts);
-        app.update();
-        let data = measure::read(device.wgpu_device(), &staging)?;
-        app.sub_app_mut(RenderApp)
-            .world_mut()
-            .remove_resource::<VoxletWorkProbe>();
-        println!("pass,rays,intersections,steps,empty_jumps,coarse_steps,hits,reserved,selections");
-        for (label, bytes) in ["camera", "shadows"]
-            .into_iter()
-            .zip(data.as_chunks::<32>().0)
-        {
-            let counts = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(u32::from_ne_bytes)
-                .map(|x| x.to_string())
-                .collect::<Vec<_>>();
-            println!("{label},{}", counts.join(","));
-        }
     }
     if let Some(path) = a.capture {
         timer.capture(&mut app, device.wgpu_device(), &path)?;
     }
     Ok(())
 }
-
-#[cfg(feature = "cut-study")]
-mod compression;
-#[cfg(feature = "cut-study")]
-mod matched;

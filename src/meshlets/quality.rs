@@ -9,7 +9,7 @@ use lodlets::{Quality, ViewQuality};
 ///
 /// Start with [`Self::HIGH`], [`Self::MEDIUM`] or [`Self::LOW`] and adjust individual
 /// settings at runtime. See [`Quality`] for what they do. The same `.lodlets` files work at
-/// every quality. Plain [`Voxlet`](crate::Voxlet) entities ignore these settings.
+/// every quality.
 ///
 /// Changes to `view` apply in the next frame, except to cameras with a [`CameraQuality`].
 ///
@@ -32,9 +32,6 @@ impl LodQuality {
 
 /// Add this to a camera to replace [`LodQuality`]'s `view` for that camera and its shadows,
 /// for example on a minimap.
-///
-/// [`VoxletSettings::shadow_lod_bias`](crate::VoxletSettings::shadow_lod_bias) also applies to
-/// shadows.
 #[derive(Component, ExtractComponent, Deref, DerefMut, Clone, Copy, Debug, PartialEq)]
 #[extract_app(RenderApp)]
 pub struct CameraQuality(pub ViewQuality);

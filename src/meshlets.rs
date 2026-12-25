@@ -1,8 +1,6 @@
 //! Draws combined models from `.lodlets` files, or straight from GPU buffers.
 use crate::{
-    HandoffMode, ShadowCache, VoxletSettings,
-    prepare::sample_mode,
-    render::{Composite, TARGETS},
+    HandoffMode, LodDrawSettings, LodSampling, ShadowCache, composite::Composite, shaders,
 };
 use bevy::{
     app::SubApp,
@@ -10,8 +8,14 @@ use bevy::{
     core_pipeline::{
         Core3d, Core3dSystems,
         core_3d::CORE_3D_DEPTH_FORMAT,
-        deferred::copy_lighting_id::copy_deferred_lighting_id,
-        prepass::{PreviousViewUniformOffset, PreviousViewUniforms, ViewPrepassTextures},
+        deferred::{
+            DEFERRED_LIGHTING_PASS_ID_FORMAT, DEFERRED_PREPASS_FORMAT,
+            copy_lighting_id::copy_deferred_lighting_id,
+        },
+        prepass::{
+            MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT, PreviousViewUniformOffset,
+            PreviousViewUniforms, ViewPrepassTextures,
+        },
     },
     diagnostic::FrameCount,
     pbr::{
@@ -58,6 +62,15 @@ use materials::{Choices, Looks, Made, MaterialSet, Status};
 pub use materials::{FadingMaterialPlugin, LodModelMaterials};
 pub use quality::{CameraQuality, LodQuality};
 
+/// Formats of Bevy's G-buffer in the order its materials write them: normals, motion
+/// vectors, surface properties and lighting pass.
+const TARGETS: [w::TextureFormat; 4] = [
+    NORMAL_PREPASS_FORMAT,
+    MOTION_VECTOR_PREPASS_FORMAT,
+    DEFERRED_PREPASS_FORMAT,
+    DEFERRED_LIGHTING_PASS_ID_FORMAT,
+];
+
 /// What Bevy's cameras draw to. In the last field, the first word disables glow. The second
 /// packs reflectance, metallic strength, occlusion and coat.
 fn formats() -> Formats {
@@ -71,18 +84,15 @@ fn formats() -> Formats {
 /// Shaders that fill Bevy's G-buffer and shadow maps. Meshlets without a material get a plain
 /// matte surface. Pass how to change the colours of voxels and far meshes, if an app does.
 fn programs(recolor: Option<Recolor>) -> Programs {
-    let [mut model, mut far] = [voxlets_shaders::MODEL, voxlets_shaders::FAR].map(Cow::from);
+    let [mut model, mut far] = [shaders::MODEL, shaders::FAR].map(Cow::from);
     if let Some(own) = &recolor {
-        let sources = [
-            voxlets_shaders::RECOLORED_MODEL,
-            voxlets_shaders::RECOLORED_FAR,
-        ];
+        let sources = [shaders::RECOLORED_MODEL, shaders::RECOLORED_FAR];
         [model, far] = sources.map(|source| format!("{source}\n{}", own.source).into());
     }
     let resources = recolor.map(|own| own.resources);
     Programs {
         meshlets: Program {
-            source: voxlets_shaders::MESHLETS.into(),
+            source: shaders::MESHLETS.into(),
             camera: ["camera_corner", "camera", "camera_holes"],
             shadow: Some(ShadowProgram {
                 vertex: "shadow_only",
@@ -118,9 +128,9 @@ fn programs(recolor: Option<Recolor>) -> Programs {
 /// Triangles use a [`StandardMaterial`] for each surface of the model. Add
 /// [`LodModelMaterials`] to use your own materials instead.
 ///
-/// Every camera set up for [`Voxlet`](crate::Voxlet) can see the model regardless of
-/// `RenderLayers`. Set detail with [`LodQuality`] or override it per camera with
-/// [`CameraQuality`].
+/// Every camera without MSAA and with depth, normal, motion vector and deferred prepasses can see
+/// the model, regardless of `RenderLayers`. Set detail with [`LodQuality`] or override it per
+/// camera with [`CameraQuality`].
 #[derive(Component, Clone, Debug)]
 #[require(Transform, Visibility)]
 pub struct LodModel {
@@ -189,8 +199,7 @@ pub struct LodFarMember(pub Entity);
 /// each frame (about 0.3 ms at 1920×1080 on an Apple M1 Max). Gaps between leaves
 /// make it less effective in forests, where disabling it can be faster.
 ///
-/// Bevy's opaque meshes in the prepass and other [`LodModel`]s can hide meshlets. A plain
-/// [`Voxlet`](crate::Voxlet) can't.
+/// Bevy's opaque meshes in the prepass and other [`LodModel`]s can hide meshlets.
 #[derive(Component, ExtractComponent, Clone, Copy, Debug, Default)]
 #[extract_app(RenderApp)]
 pub struct SkipHiddenMeshlets;
@@ -270,7 +279,7 @@ pub struct LodModelStats {
     pub voxel_bytes: u64,
     /// Voxels being loaded from files, and totals since startup.
     pub streaming: LodStreamStats,
-    /// Shadow views that reused cached layers this frame. Set [`VoxletSettings::shadow_cache`]
+    /// Shadow views that reused cached layers this frame. Set [`LodDrawSettings::shadow_cache`]
     /// to [`ShadowCache::Off`] to disable reuse.
     pub cached_shadow_views: usize,
     /// Bytes used by cached model shadows across cameras.
@@ -357,7 +366,7 @@ struct Scene {
     last: HashMap<(Entity, Id), (Mat4, Option<MaterialSet>)>,
     settings: LodModelSettings,
     quality: LodQuality,
-    voxlets: VoxletSettings,
+    drawing: LodDrawSettings,
 }
 
 /// Preparation and upload status for one model asset.
@@ -433,7 +442,6 @@ fn install_render(app: &mut SubApp) {
             draw_models
                 .after(Core3dSystems::Prepass)
                 .after(per_view_shadow_pass::<LATE_SHADOW_PASS>)
-                .before(crate::render::DrawVoxels)
                 .before(copy_deferred_lighting_id),
         );
 }
@@ -461,7 +469,7 @@ type Sources<'w> = (
 type Settings<'w> = (
     Res<'w, LodModelSettings>,
     Res<'w, LodQuality>,
-    Res<'w, VoxletSettings>,
+    Res<'w, LodDrawSettings>,
 );
 
 #[expect(
@@ -478,7 +486,7 @@ fn extract(
     (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
 ) {
     let (assets, made, materials) = &*sources;
-    let (settings, quality, voxlets) = &*settings;
+    let (settings, quality, drawing) = &*settings;
     let scene = &mut *scene;
     let last = std::mem::take(&mut scene.last);
     let mut numbers = HashMap::new();
@@ -486,7 +494,7 @@ fn extract(
     scene.sets.clear();
     scene.settings = **settings;
     scene.quality = **quality;
-    scene.voxlets = **voxlets;
+    scene.drawing = **drawing;
     scene.groups.clear();
     scene.groups.extend(groups.iter().map(|(id, g)| (id, *g)));
 
@@ -739,7 +747,7 @@ fn describe(
     viewport: UVec4,
     jitter: Option<&TemporalJitter>,
     shadow: bool,
-    settings: VoxletSettings,
+    sampling: LodSampling,
     frame: u32,
 ) -> FrameView {
     let mut clip_from_view = view.clip_from_view;
@@ -760,17 +768,19 @@ fn describe(
             viewport,
             shadow,
         },
-        detail: settings.lod_scale(shadow),
-        pattern: match sample_mode(settings, shadow, jitter.is_some(), frame) {
-            (_, true) => Pattern::Object,
-            (number, false) => Pattern::Frame(number),
+        detail: 1.,
+        pattern: match sampling.resolve(jitter.is_some()) {
+            _ if shadow => Pattern::Object,
+            LodSampling::Temporal => Pattern::Frame(frame),
+            LodSampling::Screen => Pattern::Frame(0),
+            LodSampling::Instance | LodSampling::Auto => Pattern::Object,
         },
     }
 }
 
 /// Where a camera and its shadow maps are drawn.
 struct Screen<'a> {
-    /// G-buffer images in the order of [`TARGETS`](crate::render::TARGETS).
+    /// G-buffer images in the order of [`TARGETS`].
     colors: [&'a ColorAttachment; 4],
     depth: &'a ViewDepthStencilTexture,
     /// The copy of the depth that later passes read.
@@ -922,7 +932,8 @@ fn draw_models(
     let quality = quality.checked();
     let viewport = view.main_pass_viewport(resolution);
     let describe = |view: &ExtractedView, viewport, jitter, shadow| {
-        describe(view, viewport, jitter, shadow, scene.voxlets, number.0)
+        let sampling = scene.drawing.sampling;
+        describe(view, viewport, jitter, shadow, sampling, number.0)
     };
     let mut all = vec![describe(view, viewport, jitter, false)];
     let shadow_maps = lights.iter();
@@ -935,7 +946,7 @@ fn draw_models(
         sharpness: bias.map_or(0., |bias| bias.0),
         skip_hidden: skip,
         paint,
-        store_shadows: scene.voxlets.shadow_cache != ShadowCache::Off,
+        store_shadows: scene.drawing.shadow_cache != ShadowCache::Off,
         list_bytes: scene.settings.list_bytes,
     };
     let targets = Targets {
@@ -981,7 +992,7 @@ fn draw_models(
         lights: &light_offsets,
         materials: Some([bevy_camera, bevy_light]),
     };
-    let clip = scene.voxlets.opaque_depth_clipping;
+    let clip = scene.drawing.opaque_depth_clipping;
     let encoder = ctx.command_encoder();
     let renderer = &mut models.renderer;
     renderer.record(

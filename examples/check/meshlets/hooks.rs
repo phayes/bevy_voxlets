@@ -48,12 +48,12 @@ fn wind(check: &mut Check, source: &str) -> Handle<Shader> {
 }
 
 fn set_cache(check: &mut Check, cache: ShadowCache) {
-    let mut settings = check.app.world_mut().resource_mut::<VoxletSettings>();
+    let mut settings = check.app.world_mut().resource_mut::<LodDrawSettings>();
     settings.shadow_cache = cache;
 }
 
 pub(super) fn moves(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = *check.app.world().resource::<VoxletSettings>();
+    let settings = *check.app.world().resource::<LodDrawSettings>();
     let step = TimeUpdateStrategy::ManualDuration(Duration::from_millis(40));
     check.app.insert_resource(step);
     like_moving_the_entity(check, baker)?;

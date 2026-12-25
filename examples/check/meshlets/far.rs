@@ -143,12 +143,12 @@ fn poses() -> [Transform; 3] {
 }
 
 pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = *check.app.world().resource::<VoxletSettings>();
+    let settings = *check.app.world().resource::<LodDrawSettings>();
     let set = |check: &mut Check, sampling| {
-        let mut own = check.app.world_mut().resource_mut::<VoxletSettings>();
-        (own.sampling, own.temporal_sampling) = (sampling, true);
+        let mut own = check.app.world_mut().resource_mut::<LodDrawSettings>();
+        own.sampling = sampling;
     };
-    set(check, VoxletSampling::Instance);
+    set(check, LodSampling::Instance);
     fades(check, baker)?;
     changes(check, baker)?;
     kept(check, baker)?;
@@ -161,7 +161,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     simpler(check, baker)?;
     crowd(check, baker)?;
     shown(check, baker)?;
-    set(check, VoxletSampling::Temporal);
+    set(check, LodSampling::Temporal);
     temporal(check, baker)?;
     check.app.insert_resource(settings);
     Ok(())
