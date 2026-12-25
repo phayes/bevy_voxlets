@@ -224,8 +224,9 @@ let gpu = plan.bake_gpu(&gpu_baker)?;
    colour and the spread of its surface directions.
 3. **Drop empty voxels** and store the rest in blocks of 4 × 4 × 4.
 
-A bake that needs a larger buffer than the GPU allows is an error. Use larger voxels, split the
-model or bake on the CPU. See [GPU baker performance](baker-performance.md).
+A bake that needs a larger buffer than the GPU allows is an error. Use larger voxels, bake on the CPU
+or split the model. For a combined model, set `split` and `merge: false`, or the whole part is baked
+at once as well. See [GPU baker performance](baker-performance.md).
 
 The CPU and GPU bakers are separate implementations, and their results
 [agree closely](baker-performance.md#agreement-with-the-cpu) but not exactly.

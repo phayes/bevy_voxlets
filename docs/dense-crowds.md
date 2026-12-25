@@ -102,6 +102,37 @@ the versions taking turns.
 The RTX 3050 hasn't been timed in the landscapes yet. In the prototype, several passes saved more
 there than on the M1 Max.
 
+## Divided trees
+
+`split` divides a tree into parts, so that near parts can stay triangles while the rest turn into
+voxels. Two things keep that cheap from afar:
+
+- **All voxels share draw calls,** whichever model, part or voxel size they belong to.
+- **A divided tree also has one merged set of voxels.** It replaces the pieces once all of them have
+  turned into voxels. [`merge`](models.md#2-write-the-settings) turns this off.
+
+These are times on the M1 Max for the example's 5 m trees, seen from inside the landscape with a
+camera that stands still. "Before" is commit `f085b4d`, without either change:
+
+| Trees | GPU before | GPU now | CPU before | CPU now |
+| --- | ---: | ---: | ---: | ---: |
+| 100,000, not divided | 44.5 | 44.3 | 2.29 | 2.30 |
+| 100,000, in 3 parts (`split: 256`) | 56.5 | 44.7 | 2.33 | 2.37 |
+| 20,000, not divided | | 23.9 | | 1.60 |
+| 20,000, in 64 parts (`split: 8`) | 177.3 | 41.0 | 4.86 | 3.81 |
+
+- **The 64 parts take 24 draw calls** instead of 2,536.
+- **Trees that aren't divided take as long as before,** within about 1%. That also goes for the dense
+  crowds above and for Ridge.
+- **Part of the gap between 23.9 and 41.0 ms comes from slices.** Without division, the estimate for
+  this scene is just below the limit of 4 layers, and with it just above. With one pass, the divided
+  trees take 33.7 ms.
+- **Dividing trees this small saves few triangles,** 1.54 million instead of 1.59. It should save more
+  with larger trees.
+
+All are medians of three or four runs, with the versions taking turns. The time with one pass is from
+two runs.
+
 ## Cheaper rays
 
 The goal is 10 ms for the deepest crowd on the RTX 3050. More passes alone won't get there.

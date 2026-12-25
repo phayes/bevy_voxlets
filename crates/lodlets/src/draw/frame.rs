@@ -695,7 +695,10 @@ impl Renderer {
                     let place = table.homes.of(object.slot).expect("has a model");
                     uploads.voxels.knows(places, place.since)
                 },
-                pieces: own.pieces(&eyes[0], &fields[object.look], voxel_size(object)),
+                pieces: {
+                    let (loaded, seen) = (&fields[object.look], object.seen.by(0));
+                    own.pieces(&eyes[0], loaded, voxel_size(object), seen)
+                },
             });
         let more = crowds.iter().map(|own| voxels::Object {
             row: 0,
@@ -712,7 +715,8 @@ impl Renderer {
             seen: own.seen,
             known: own.known,
             pieces: whole(own.tile).map_or(voxels::Pieces::Skip, |(tile, object, look)| {
-                tile.pieces(&eyes[0], &fields[look], voxel_size(object))
+                let (loaded, seen) = (&fields[look], own.seen.by(0));
+                tile.pieces(&eyes[0], loaded, voxel_size(object), seen)
             }),
         });
         let placed: Vec<_> = placed.chain(more).collect();

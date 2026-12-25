@@ -241,6 +241,7 @@ pub struct VoxelSource<'a> {
     pub grouped: bool,
     /// How many of the parts right after this one are left out while this one is drawn. Use this
     /// for voxels that show several parts at once, which are faster to draw than separate ones.
+    /// Those parts can't merge others.
     pub merges: usize,
 }
 
@@ -356,6 +357,12 @@ impl ModelVoxels {
         ensure!(
             ends.all(|last| last < own.len()),
             "a part merges more parts than there are"
+        );
+        let merged = own.iter().enumerate().filter(|(_, part)| part.merges > 0);
+        let mut pieces = merged.flat_map(|(p, part)| &own[p + 1..=p + part.merges]);
+        ensure!(
+            pieces.all(|part| part.merges == 0),
+            "a part merges parts that merge others"
         );
 
         // Include every level, because any of them can be drawn later.
@@ -578,6 +585,26 @@ impl Object<'_> {
     /// How many objects this stands for.
     fn count(&self) -> usize {
         self.crowd.map_or(1, |many| many.crowd.count as usize)
+    }
+
+    /// The parts that it could draw, given their shares and the object's far mesh tag or [`NONE`].
+    /// Only the camera can omit voxels replaced by a far mesh. Shadow maps still need the
+    /// individual parts. This must not leave out any that `fill` in `levels.wesl` draws.
+    fn drawn(&self, shares: &[u32], far: u32, camera: bool) -> impl Iterator<Item = &Part> {
+        let parts = &self.voxels.parts;
+        let divided = self.pieces == Pieces::Draw && far == NONE;
+        let mut next = 0;
+        parts.iter().enumerate().filter_map(move |(p, part)| {
+            if p < next || shares[p] == 0 || part.levels.is_empty() {
+                return None;
+            }
+            if divided && self.voxels.lags(p) {
+                return None;
+            }
+            next = p + 1 + part.merges;
+            let gone = camera && far >> 16 == 0 && part.flags & FAR != 0;
+            (!gone).then_some(part)
+        })
     }
 
     fn clump(&self) -> Clump {
@@ -969,29 +996,8 @@ impl Lists {
         (shares, far): (&Shares, &[u32]),
         seen: impl Fn(usize, usize) -> bool,
     ) -> Result<Self> {
-        // Count the parts that each object could draw. Only view zero (the camera) can omit voxels
-        // replaced by a far mesh. Shadow maps still need the individual parts. This must not find
-        // fewer than `fill` in `levels.wesl`.
-        let count = |o: usize, camera: bool| {
-            let (voxels, shares) = (objects[o].voxels, shares.of(o));
-            let parts = &voxels.parts;
-            let divided = objects[o].pieces == Pieces::Draw && far[o] == NONE;
-            let (mut found, mut p) = (0, 0);
-            while p < parts.len() {
-                let part = &parts[p];
-                p += 1;
-                if shares[p - 1] == 0 || part.levels.is_empty() {
-                    continue;
-                }
-                if divided && voxels.lags(p - 1) {
-                    continue;
-                }
-                p += part.merges;
-                let gone = camera && far[o] >> 16 == 0 && part.flags & FAR != 0;
-                found += usize::from(!gone);
-            }
-            found
-        };
+        // Count the parts that each object could draw. View zero is the camera.
+        let count = |o: usize, camera| objects[o].drawn(shares.of(o), far[o], camera).count();
         let counts = (0..objects.len()).map(|o| [count(o, true), count(o, false)]);
         let counts: Vec<_> = counts.collect();
 

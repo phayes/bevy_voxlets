@@ -238,14 +238,21 @@ impl Object<'_> {
     }
 
     /// What to do with the parts that merged ones show. Pass the voxels that are loaded now and the
-    /// `voxel_size` in [`voxels::Object`].
-    pub fn pieces(&self, camera: &Eye, loaded: &ModelVoxels, voxel_size: f32) -> Pieces {
+    /// `voxel_size` in [`voxels::Object`]. `seen` is whether the camera might see the object. If
+    /// not, nothing asks for finer voxels, so there is no point in waiting for them.
+    pub fn pieces(
+        &self,
+        camera: &Eye,
+        loaded: &ModelVoxels,
+        voxel_size: f32,
+        seen: bool,
+    ) -> Pieces {
         let (clip_from_world, viewport, _) = camera.place();
         let clip = clip_from_world * self.world;
         let image = Vec2::new(viewport.z, viewport.w);
         let depth = |at: Vec3| (clip * at.extend(1.)).w;
         let scale = |at| camera.bias() * pixel_scale(clip, image, depth(at));
-        if self.handoff.waits(loaded, voxel_size, scale) {
+        if seen && self.handoff.waits(loaded, voxel_size, scale) {
             Pieces::Draw
         } else if self.handoff.divides(self.world, self.mode, camera) {
             Pieces::Load
@@ -315,10 +322,16 @@ impl Tile<'_> {
 
     /// Like [`Object::pieces`], for all of the objects at once. They only wait for voxels that
     /// even the farthest of them needs.
-    pub fn pieces(&self, camera: &Eye, loaded: &ModelVoxels, voxel_size: f32) -> Pieces {
+    pub fn pieces(
+        &self,
+        camera: &Eye,
+        loaded: &ModelVoxels,
+        voxel_size: f32,
+        seen: bool,
+    ) -> Pieces {
         let [least, _] = self.scales(camera);
         let least = camera.bias() * least;
-        if self.handoff.waits(loaded, voxel_size, |_| least) {
+        if seen && self.handoff.waits(loaded, voxel_size, |_| least) {
             Pieces::Draw
         } else if self.divides(camera) {
             Pieces::Load
