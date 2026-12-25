@@ -1,5 +1,5 @@
 //! Identical camera, trail and lighting for comparing the ridge scenes.
-use super::{HEIGHT, WIDTH, terrain};
+use super::terrain;
 use bevy::{
     anti_alias::taa::TemporalAntiAliasing,
     camera::{Hdr, RenderTarget},
@@ -21,7 +21,8 @@ pub fn view(u: f32) -> Transform {
         .looking_at(eye + Vec3::new(target_x - x, 10. * pitch, -10.), Vec3::Y)
 }
 
-pub fn camera(w: &mut World, headless: bool) -> Entity {
+/// Adds the lights and a camera that draws into an image of this size in pixels.
+pub fn camera(w: &mut World, size: UVec2) -> (Entity, Handle<Image>) {
     w.insert_resource(ClearColor(Color::srgb(0.66, 0.806, 0.92)));
     w.insert_resource(GlobalAmbientLight {
         brightness: 1460.,
@@ -29,6 +30,9 @@ pub fn camera(w: &mut World, headless: bool) -> Entity {
         ..default()
     });
     w.insert_resource(DirectionalLightShadowMap { size: 1024 });
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let picture = Image::new_target_texture(size.x, size.y, format, None);
+    let picture = w.resource_mut::<Assets<Image>>().add(picture);
     let camera = w
         .spawn((
             Camera3d::default(),
@@ -55,19 +59,15 @@ pub fn camera(w: &mut World, headless: bool) -> Entity {
             },
             view(0.),
         ))
+        .insert((
+            RenderTarget::Image(picture.clone().into()),
+            // Finish before the camera of the window shows the picture.
+            Camera {
+                order: -1,
+                ..default()
+            },
+        ))
         .id();
-    if headless {
-        let target = w
-            .resource_mut::<Assets<Image>>()
-            .add(Image::new_target_texture(
-                WIDTH,
-                HEIGHT,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-                None,
-            ));
-        w.entity_mut(camera)
-            .insert(RenderTarget::Image(target.into()));
-    }
     w.spawn((
         DirectionalLight {
             shadow_maps_enabled: true,
@@ -85,5 +85,5 @@ pub fn camera(w: &mut World, headless: bool) -> Entity {
         }
         .build(),
     ));
-    camera
+    (camera, picture)
 }

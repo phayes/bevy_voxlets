@@ -497,7 +497,8 @@ fn capture(mut app: App, args: &Args, dir: &Path) -> Result<()> {
             times[times.len() / 2],
             stats(&app)
         );
-        timer.capture(&mut app, device, &dir.join(format!("{distance}.png")))?;
+        let path = dir.join(format!("{distance}.png"));
+        timer.capture(&mut app, device, UVec2::new(WIDTH, HEIGHT), &path)?;
     }
     Ok(())
 }

@@ -25,6 +25,7 @@ use anyhow::{Result, bail, ensure};
 use bevy::{
     anti_alias::taa::TemporalAntiAliasing,
     app::PluginsState,
+    camera::ScalingMode,
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit},
     pbr::DefaultOpaqueRendererMethod,
     platform::collections::HashMap,
@@ -35,7 +36,7 @@ use bevy::{
         renderer::{RenderDevice, RenderQueue},
     },
     time::Real,
-    window::{ExitCondition, WindowResolution},
+    window::{ExitCondition, WindowMode, WindowResolution},
     winit::WinitPlugin,
 };
 use bevy_lodlets::{
@@ -49,9 +50,6 @@ use std::{
     time::{Duration, Instant},
 };
 use survey::Survey;
-
-const WIDTH: u32 = 1600;
-const HEIGHT: u32 = 900;
 
 /// How far trees lean to each side, in metres per metre of height.
 const LEAN: f32 = 0.012;
@@ -72,6 +70,13 @@ struct Args {
     /// Pass several, separated by commas, to capture them one after the other.
     #[arg(long, value_delimiter = ',', default_value = "0.61")]
     view: Vec<View>,
+    /// Pixels to draw, such as 1920x1080. The window can have any size, because the picture is
+    /// scaled to fit.
+    #[arg(long, default_value = "1600x900", value_parser = size)]
+    size: UVec2,
+    /// Fill the screen.
+    #[arg(long)]
+    fullscreen: bool,
     /// Pixels per metre in the middle of the far view.
     #[arg(long, default_value_t = 0.6)]
     ppm: f32,
@@ -99,6 +104,17 @@ struct Args {
     /// Save a PNG image of each view in this folder and print GPU times, without a window.
     #[arg(long)]
     capture: Option<PathBuf>,
+}
+
+/// Reads a width and a height, such as 1920x1080.
+fn size(text: &str) -> Result<UVec2, String> {
+    let numbers = text.split_once('x').map(|(x, y)| (x.parse(), y.parse()));
+    match numbers {
+        Some((Ok(x), Ok(y))) if (1..=8192).contains(&x) && (1..=8192).contains(&y) => {
+            Ok(UVec2::new(x, y))
+        }
+        _ => Err("use a width and a height up to 8192, such as 1920x1080".into()),
+    }
 }
 
 /// A place to look from.
@@ -157,6 +173,8 @@ fn pines() -> Transform {
 #[derive(Resource)]
 struct Walk {
     camera: Entity,
+    /// Size of the picture in pixels.
+    size: UVec2,
     /// The way there takes from 0 to 1, and the way back from 1 to 2.
     phase: f32,
     paused: bool,
@@ -186,10 +204,9 @@ impl Walk {
         }
     }
 
-    /// Pass the height of the picture in pixels.
-    fn pose(&self, height: f32) -> Transform {
+    fn pose(&self) -> Transform {
         match (self.survey, self.flight) {
-            (Some(survey), _) => survey.pose(height),
+            (Some(survey), _) => survey.pose(self.size.y as f32),
             (None, Some(flight)) => flight,
             (None, None) => trail::view(self.position()),
         }
@@ -201,7 +218,16 @@ fn main() -> Result<()> {
     let preset = Survey::new(args.ppm, args.elevation, args.azimuth)?;
     let headless = args.capture.is_some() || args.bake_only;
 
-    let mut app = app(headless, args.memory << 20);
+    let window = (!headless).then(|| Window {
+        title: "LODlets   ·   Ridge".into(),
+        resolution: WindowResolution::new(args.size.x, args.size.y).with_scale_factor_override(1.),
+        mode: match args.fullscreen {
+            true => WindowMode::BorderlessFullscreen(MonitorSelection::Current),
+            false => WindowMode::Windowed,
+        },
+        ..default()
+    });
+    let mut app = app(window, args.memory << 20);
     let start = Instant::now();
     let mut library = models::Library::new(app.world(), &args.root)?;
     let models = Models {
@@ -216,7 +242,7 @@ fn main() -> Result<()> {
     }
 
     let world = app.world_mut();
-    let camera = trail::camera(world, headless);
+    let (camera, picture) = trail::camera(world, args.size);
     sky::add(world, camera);
     let trees = match args.wooded {
         true => woods::layout(),
@@ -225,6 +251,7 @@ fn main() -> Result<()> {
     plant(world, models, &trees);
     let mut walk = Walk {
         camera,
+        size: args.size,
         phase: 0.,
         paused: args.paused,
         voxels: args.voxels,
@@ -243,36 +270,54 @@ fn main() -> Result<()> {
     if let Some(folder) = &args.capture {
         return capture(app, &args.view, folder);
     }
+    show(app.world_mut(), picture, args.size);
     let exit = app.add_systems(Update, (switch, travel).chain()).run();
     ensure!(exit.is_success(), "the example stopped because of an error");
     Ok(())
 }
 
-/// Starts Bevy far enough to use the GPU. `memory` is for voxels, in bytes.
-fn app(headless: bool, memory: u64) -> App {
-    let mut plugins = DefaultPlugins.set(RenderPlugin {
-        synchronous_pipeline_compilation: headless,
-        ..default()
-    });
-    if headless {
-        plugins = plugins
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            })
-            .disable::<WinitPlugin>()
-            .disable::<PipelinedRenderingPlugin>();
-    } else {
-        let resolution = WindowResolution::new(WIDTH, HEIGHT).with_scale_factor_override(1.);
-        plugins = plugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "LODlets   ·   Ridge".into(),
-                resolution,
-                ..default()
-            }),
+/// Fits the picture into the window. Leaves black bars if their shapes differ.
+fn show(world: &mut World, picture: Handle<Image>, size: UVec2) {
+    let size = size.as_vec2();
+    world.spawn(Sprite::from_image(picture));
+    world.spawn((
+        Camera2d,
+        Camera {
+            clear_color: Color::BLACK.into(),
+            ..default()
+        },
+        Msaa::Off,
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::AutoMin {
+                min_width: size.x,
+                min_height: size.y,
+            },
+            ..OrthographicProjection::default_2d()
+        }),
+    ));
+}
+
+/// Starts Bevy far enough to use the GPU. Pass no window to draw only into images. `memory` is
+/// for voxels, in bytes.
+fn app(window: Option<Window>, memory: u64) -> App {
+    let headless = window.is_none();
+    let mut plugins = DefaultPlugins
+        .set(RenderPlugin {
+            synchronous_pipeline_compilation: headless,
+            ..default()
+        })
+        .set(WindowPlugin {
+            primary_window: window,
+            exit_condition: match headless {
+                true => ExitCondition::DontExit,
+                false => ExitCondition::OnAllClosed,
+            },
             ..default()
         });
+    if headless {
+        plugins = plugins
+            .disable::<WinitPlugin>()
+            .disable::<PipelinedRenderingPlugin>();
     }
 
     let mut app = App::new();
@@ -354,13 +399,11 @@ fn plant(world: &mut World, models: Models, trees: &[stand::Placement]) {
 /// Moves the camera, and applies the visitor's choices to the scene.
 fn follow(
     walk: Res<Walk>,
-    camera: Single<(&Camera, &mut Transform, &mut Projection, &mut DistanceFog)>,
+    camera: Single<(&mut Transform, &mut Projection, &mut DistanceFog)>,
     mut models: Query<(&mut LodModel, Option<&mut LodMovement>)>,
 ) {
-    let (camera, mut pose, mut projection, mut fog) = camera.into_inner();
-    let size = camera.physical_viewport_size();
-    let height = size.map_or(HEIGHT, |size| size.y.max(1)) as f32;
-    pose.set_if_neq(walk.pose(height));
+    let (mut pose, mut projection, mut fog) = camera.into_inner();
+    pose.set_if_neq(walk.pose());
 
     // The far view is more than a kilometre away, where the fog of the walk hides everything.
     let distant = walk.survey.is_some();
@@ -477,7 +520,7 @@ fn travel(
         walk.paused = true;
     } else if drag != Vec2::ZERO || way != Vec3::ZERO {
         let speed = if keys.pressed(ShiftLeft) { 18. } else { 4. };
-        let from = walk.pose(HEIGHT as f32);
+        let from = walk.pose();
         walk.flight = Some(fly(from, speed * seconds * way, drag));
     } else if !walk.paused && walk.flight.is_none() {
         walk.phase = (walk.phase + seconds / 23.) % 2.;
@@ -514,7 +557,7 @@ fn capture(mut app: App, views: &[View], folder: &Path) -> Result<()> {
     for &view in views {
         let mut walk = app.world_mut().resource_mut::<Walk>();
         walk.go(view);
-        let camera = walk.camera;
+        let (camera, size) = (walk.camera, walk.size);
         let mut camera = app.world_mut().entity_mut(camera);
         camera.insert(TemporalAntiAliasing::default());
 
@@ -547,7 +590,7 @@ fn capture(mut app: App, views: &[View], folder: &Path) -> Result<()> {
             times[times.len() / 2],
         );
         let path = folder.join(format!("{}.png", view.name()));
-        timer.capture(&mut app, device, &path)?;
+        timer.capture(&mut app, device, size, &path)?;
     }
     Ok(())
 }
@@ -559,6 +602,7 @@ mod tests {
     fn walk() -> Walk {
         Walk {
             camera: Entity::PLACEHOLDER,
+            size: UVec2::new(1600, 900),
             phase: 0.5,
             paused: true,
             voxels: false,
@@ -579,6 +623,21 @@ mod tests {
     }
 
     #[test]
+    fn sizes_need_a_width_and_a_height() {
+        assert_eq!(size("1920x1080"), Ok(UVec2::new(1920, 1080)));
+        for wrong in [
+            "1920",
+            "0x1080",
+            "1920x",
+            "9000x1080",
+            "-1x5",
+            "1920x1080x2",
+        ] {
+            assert!(size(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
     fn every_view_can_be_reached_and_left_with_the_keyboard() {
         use KeyCode::*;
         let mut world = World::new();
@@ -592,7 +651,7 @@ mod tests {
         world.init_resource::<LodQuality>();
         let camera = world.spawn_empty().id();
         world.insert_resource(Walk { camera, ..walk() });
-        let pose = |world: &World| world.resource::<Walk>().pose(900.);
+        let pose = |world: &World| world.resource::<Walk>().pose();
 
         press(&mut world, &[KeyO, KeyV]);
         assert_eq!(pose(&world), overlook());

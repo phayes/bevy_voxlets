@@ -1,6 +1,5 @@
 //! Timestamp boundaries are ordered by the shared storage and view textures.
 //! The optional full-size readback runs on an extra, untimed frame.
-use super::{HEIGHT, WIDTH};
 use anyhow::{Result, ensure};
 use bevy::{
     core_pipeline::{Core3d, Core3dSystems as S},
@@ -158,10 +157,11 @@ impl Timer {
         ensure!(ts[3] >= ts[0] && ts[0] > 0, "invalid timestamps {ts:?}");
         Ok((ts[3] - ts[0]) as f64 * period as f64 * 1e-6)
     }
-    pub fn capture(&self, app: &mut App, d: &w::Device, path: &Path) -> Result<()> {
-        let size = (WIDTH * HEIGHT * 4) as u64;
-        let output = buffer(d, size, U::STORAGE | U::COPY_SRC);
-        let staging = buffer(d, size, U::COPY_DST | U::MAP_READ);
+    /// Draws one more frame and saves it as a PNG image. Pass the size of the camera's picture.
+    pub fn capture(&self, app: &mut App, d: &w::Device, size: UVec2, path: &Path) -> Result<()> {
+        let bytes = 4 * u64::from(size.x) * u64::from(size.y);
+        let output = buffer(d, bytes, U::STORAGE | U::COPY_SRC);
+        let staging = buffer(d, bytes, U::COPY_DST | U::MAP_READ);
         let mut timer = self.clone();
         timer.capture = Some((pipeline(d, "snapshot"), output, staging.clone()));
         app.sub_app_mut(RenderApp).insert_resource(timer);
@@ -170,8 +170,8 @@ impl Timer {
         app.sub_app_mut(RenderApp).insert_resource(self.clone());
         let mut png = png::Encoder::new(
             std::io::BufWriter::new(std::fs::File::create(path)?),
-            WIDTH,
-            HEIGHT,
+            size.x,
+            size.y,
         );
         png.set_color(png::ColorType::Rgba);
         png.set_depth(png::BitDepth::Eight);
@@ -212,7 +212,8 @@ fn dispatch(
     pass.set_pipeline(p);
     pass.set_bind_group(0, &group, &[]);
     if stamp.is_none() {
-        pass.dispatch_workgroups(WIDTH.div_ceil(8), HEIGHT.div_ceil(8), 1);
+        let size = target.main_texture().size();
+        pass.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
     } else {
         pass.dispatch_workgroups(1, 1, 1);
     }

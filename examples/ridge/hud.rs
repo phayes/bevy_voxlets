@@ -77,9 +77,11 @@ fn update(
         format!("Trail, {:.0}%", 100. * walk.position())
     };
     let text = format!(
-        "{place}\n\
+        "{place}, {} × {} pixels\n\
          {} meshlets, {} parts as voxels, {} far meshes\n\
          Voxels: {:.0} of {:.0} MiB, {} loading, {} parts coarser than wanted",
+        walk.size.x,
+        walk.size.y,
         stats.camera_meshlets,
         stats.camera_voxels,
         stats.far_draws,

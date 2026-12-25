@@ -389,7 +389,8 @@ fn main() -> Result<()> {
         measure::report(results)?;
     }
     if let Some(path) = a.capture {
-        timer.capture(&mut app, device.wgpu_device(), &path)?;
+        let size = UVec2::new(WIDTH, HEIGHT);
+        timer.capture(&mut app, device.wgpu_device(), size, &path)?;
     }
     Ok(())
 }
