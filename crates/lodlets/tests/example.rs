@@ -1003,6 +1003,340 @@ fn triangles_and_voxels_read_the_numbers_of_their_tree() {
     }
 }
 
+/// Draws until this many far meshes are ready and have faded in.
+fn wait_for_far_meshes(app: &mut App, scene: &Scene, count: usize) {
+    let mut done = 0;
+    for _ in 0..6000 {
+        let (_, far) = app.draw(scene).unwrap();
+        assert_eq!(far.failed, 0);
+        done = if far.ready == count { done + 1 } else { 0 };
+        if done == 32 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the far meshes take too long");
+}
+
+/// Splits the image into squares, so that a missing tree can't hide behind the others. Returns the
+/// smallest part of the expected leaves in any square.
+fn least_leaves(own: &Shot, expected: &Shot) -> f64 {
+    let [own, expected] = [own, expected].map(|shot| {
+        let across = SIZE.x as usize / SQUARE;
+        let mut squares = vec![0; across * (SIZE.y as usize / SQUARE)];
+        for i in (0..shot.depth.len()).filter(|&i| shot.leaf(i)) {
+            let (x, y) = (i % SIZE.x as usize, i / SIZE.x as usize);
+            squares[y / SQUARE * across + x / SQUARE] += 1;
+        }
+        squares
+    });
+    // Skip squares with only the edge of a tree.
+    let pairs = own.iter().zip(&expected).filter(|(_, all)| **all > 50);
+    let parts = pairs.map(|(&own, &all)| f64::from(own) / f64::from(all));
+    let (count, least) = parts.fold((0, f64::INFINITY), |(n, least), own| {
+        (n + 1, least.min(own))
+    });
+    assert!(count > 0, "there are no leaves");
+    least
+}
+
+/// Rows of trees, 5 units apart, on the square of ground for one far mesh.
+fn grove(side: i32, corner: Vec3) -> Vec<Mat4> {
+    let place = |i: i32| 5. * Vec3::new((i % side) as f32, 0., (i / side) as f32) + 2.;
+    let trees = (0..side * side).map(|i| corner + place(i).with_y(0.));
+    trees.map(Mat4::from_translation).collect()
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn trees_can_move_away_from_their_far_mesh() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let trees = grove(6, Vec3::ZERO);
+    let still = Scene {
+        shadow_reach: 24.,
+        settings: settings(ViewQuality::LOW),
+        far: Some(0.3),
+        trees: &trees,
+        ..scene(camera(130.), HandoffMode::Auto, 1.)
+    };
+    // A small step, and one to other ground.
+    for (step, groups) in [(Vec3::new(0.7, 0., 0.4), 1), (Vec3::new(-20., 0., 0.), 2)] {
+        wait_for_far_meshes(&mut app, &still, 1);
+        assert_eq!(app.counts.far_draws, 1);
+        let mut moved = trees.clone();
+        moved[14] = Mat4::from_translation(step) * moved[14];
+
+        // This scene never had a far mesh.
+        let mut fresh = start(&device, &queue);
+        let alone = |trees| Scene {
+            far: None,
+            trees,
+            ..still
+        };
+        draw(&mut fresh, &alone(&trees));
+        for frame in 0..3 {
+            let trees = &moved;
+            app.draw(&Scene { trees, ..still }).unwrap();
+            assert_eq!(
+                app.counts.far_draws, 0,
+                "the mesh shows the tree in its old place"
+            );
+            let own = Shot::new(&device, &queue, &app.screen);
+            assert!(draw(&mut fresh, &alone(&moved)).voxels[0] >= 36);
+            let expected = Shot::new(&device, &queue, &fresh.screen);
+            let found = own.differences(&expected);
+            eprintln!("{step}, frame {frame}: {found:?} pixels differ");
+            assert!(found.iter().all(|&own| own < 30));
+        }
+
+        // The next mesh shows the tree in its new place.
+        let trees = &moved;
+        let scene = Scene { trees, ..still };
+        wait_for_far_meshes(&mut app, &scene, groups);
+        assert_eq!(draw(&mut app, &scene).voxels[0], 0);
+        assert_eq!(app.counts.far_draws, groups);
+        let own = Shot::new(&device, &queue, &app.screen);
+        let least = least_leaves(&own, &Shot::new(&device, &queue, &fresh.screen));
+        eprintln!("{step}: the new mesh has at least {least} of the leaves in every square");
+        assert!(least > 0.7);
+    }
+}
+
+/// Far meshes have only the leaves.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn trunks_stay_with_a_far_mesh() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let trees = grove(6, Vec3::ZERO);
+    let mut scene = Scene {
+        shadow_reach: 24.,
+        settings: settings(ViewQuality {
+            // Trunks never fade.
+            fade_out: 0.,
+            ..ViewQuality::LOW
+        }),
+        trees: &trees,
+        ..scene(camera(130.), HandoffMode::Auto, 1.)
+    };
+    // Looks straight ahead at the height of the bare trunks, which start below all branches.
+    // Leaves further up can hide different parts of a trunk.
+    let target = DVec3::new(14.5, 0.7, 14.5);
+    let eye = target + 130. * DVec3::new(0.3, 0., 0.95).normalize();
+    let place = look_at_mat4(eye, target, DVec3::Y);
+    scene.camera = Camera::new(place, scene.camera.clip_from_view, SIZE);
+    let world_from_clip = scene.camera.clip_from_world.as_dmat4().inverse();
+    let bare = |i: usize, depth: f32| {
+        let pixel = DVec2::new((i % SIZE.x as usize) as f64, (i / SIZE.x as usize) as f64);
+        let at = (pixel + 0.5) / SIZE.as_dvec2() * DVec2::new(2., -2.) + DVec2::new(-1., 1.);
+        depth > 0. && (world_from_clip.project_point3(at.extend(depth.into())).y) < 1.
+    };
+    let empty = Scene {
+        trees: &[],
+        ..scene
+    };
+    app.draw(&empty).unwrap();
+    let ground = Shot::new(&device, &queue, &app.screen);
+    let wood = |shot: &Shot| -> Vec<bool> {
+        let pixels = shot.color.iter().zip(&ground.color).enumerate();
+        let pixels = pixels.map(|(i, (a, b))| !shot.leaf(i) && a != b && bare(i, shot.depth[i]));
+        pixels.collect()
+    };
+    let count = |pixels: &[bool]| pixels.iter().filter(|&&own| own).count();
+
+    draw(&mut app, &scene);
+    draw(&mut app, &scene);
+    let alone = Shot::new(&device, &queue, &app.screen);
+    let expected = wood(&alone);
+    for crowds in [true, false] {
+        scene.far = Some(0.3);
+        scene.settings.crowds = crowds;
+        wait_for_far_meshes(&mut app, &scene, 1);
+        assert_eq!(
+            (app.counts.far_draws, app.counts.crowds),
+            (1, usize::from(crowds))
+        );
+        // The mesh has replaced all leaves.
+        assert_eq!(draw(&mut app, &scene).voxels[0], 0);
+        let own = Shot::new(&device, &queue, &app.screen);
+        let found = wood(&own);
+        let both = expected.iter().zip(&found).filter(|(a, b)| **a && **b);
+        let (all, found, both) = (count(&expected), count(&found), both.count());
+        let shadow = own.differences(&alone)[4];
+        eprintln!("{found} pixels of wood instead of {all}, {both} in both, {shadow} of shadow");
+        assert!(all > 100 && 50 * both > 49 * all && 50 * found < 51 * all);
+        assert!(alone.shadowed() > 1000 && shadow < 30);
+    }
+
+    // The test really does look at trunks, because they are gone when they can fade.
+    scene.settings.quality.fade_out = 100.;
+    app.draw(&scene).unwrap();
+    let faded = wood(&Shot::new(&device, &queue, &app.screen));
+    assert!(10 * count(&faded) < count(&expected));
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn trees_come_back_when_their_far_mesh_is_dropped() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let mut plain = start(&device, &queue);
+    let corners = [(-64., 0.), (-32., 0.), (0., 0.), (32., 0.)];
+    let trees = corners.map(|(x, z)| grove(4, Vec3::new(x, 0., z))).concat();
+    let mut scene = Scene {
+        shadow_reach: 24.,
+        settings: settings(ViewQuality::LOW),
+        far: Some(0.3),
+        trees: &trees,
+        ..scene(camera(130.), HandoffMode::Auto, 1.)
+    };
+    wait_for_far_meshes(&mut app, &scene, 4);
+    assert_eq!(app.counts.far_draws, 4);
+
+    let (mut frame, mut least) = (0, f64::INFINITY);
+    let mut check = |bytes: u64| {
+        app.far_bytes = bytes;
+        scene.camera = camera_at(130., 20. * (0.05 * f64::from(frame)).sin());
+        let (_, far) = app.draw(&scene).unwrap();
+        plain.draw(&Scene { far: None, ..scene }).unwrap();
+        let own = Shot::new(&device, &queue, &app.screen);
+        least = least.min(least_leaves(
+            &own,
+            &Shot::new(&device, &queue, &plain.screen),
+        ));
+        // Far meshes and voxels don't cover exactly the same pixels.
+        assert!(
+            least > 0.7,
+            "frame {frame}: only {least} of the leaves in a square"
+        );
+        frame += 1;
+        far.ready
+    };
+    for _ in 0..2 {
+        // Room for a single mesh.
+        for _ in 0..30 {
+            assert_eq!(check(1), 1);
+        }
+        // Room for all of them, until they have faded in again.
+        let mut done = 0;
+        for _ in 0..2000 {
+            done += usize::from(check(512 << 20) == 4);
+            if done == 32 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(done, 32, "the far meshes take too long");
+    }
+    eprintln!("at least {least} of the leaves in every square, in {frame} frames");
+}
+
+/// Trees belong to the tile that has their origin, but reach into the next one.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn trees_are_drawn_across_the_edge_of_their_tile() {
+    let (device, queue) = open();
+    let shape = SIZE.x as f32 / SIZE.y as f32;
+    let lens = perspective_infinite_reverse(0.8, shape, 0.1);
+    let half = f64::from(0.4f32.tan() * shape).atan();
+    for mode in [HandoffMode::Mesh, HandoffMode::Voxels] {
+        // The last one handles the trees one by one, each with its own bounds.
+        let shots = [(0., true), (16., true), (0., false)].map(|(shift, crowds)| {
+            let mut app = start(&device, &queue);
+            // The trees stand just inside of the edge at 32, or in the middle of a tile. They are
+            // so close together that only their leaves reach into view, and not even a sphere
+            // around their origins.
+            let at = |x: f64, z: f64| DVec3::new(x - shift, 2.6, z);
+            let trees: Vec<_> = (0..5)
+                .map(|i| at(31.9, -2. - 0.1 * f64::from(i)).with_y(0.).as_vec3())
+                .map(Mat4::from_translation)
+                .collect();
+            // The left edge of the image runs along the edge of the tile, a little further out.
+            let eye = at(32.3, 8.);
+            let ahead = DVec3::new((half + 0.001).sin(), 0., -(half + 0.001).cos());
+            let camera = Camera::new(look_at_mat4(eye, eye + ahead, DVec3::Y), lens, SIZE);
+            for tree in &trees {
+                let place = camera.clip_from_world * tree.w_axis;
+                assert!(place.x < -place.w, "the origin is in view");
+            }
+            let mut scene = Scene {
+                trees: &trees,
+                ..scene(camera, mode, 1.)
+            };
+            scene.settings.crowds = crowds;
+            draw(&mut app, &scene);
+            let expected = if crowds { (0, 1) } else { (5, 0) };
+            assert_eq!((app.counts.objects, app.counts.crowds), expected);
+            Shot::new(&device, &queue, &app.screen)
+        });
+        let found = shots[0].differences(&shots[2]);
+        eprintln!("{mode:?}: {found:?} pixels differ without crowds");
+        assert!(found.iter().all(|&own| own < 30));
+        let [edge, middle, _] = shots.each_ref().map(|shot| {
+            let leaves = (0..shot.depth.len()).filter(|&i| shot.leaf(i));
+            leaves.count()
+        });
+        eprintln!("{mode:?}: {edge} pixels of leaves at the edge, {middle} in the middle");
+        assert!(middle > 5000 && edge.abs_diff(middle) * 50 < middle);
+    }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn a_hundred_thousand_trees_are_all_drawn() {
+    const COUNT: u64 = 100_000;
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let place = |i: i32| Vec3::new((i % 317 - 158) as f32, 0., (i / 317 - 158) as f32);
+    let trees = (0..COUNT as i32).map(|i| Mat4::from_translation(4.5 * place(i)));
+    let trees: Vec<_> = trees.collect();
+    // From high above, everything is in view.
+    let eye = DVec3::new(0., 1750., 1.);
+    let lens = camera(1.).clip_from_view;
+    let camera = Camera::new(look_at_mat4(eye, DVec3::ZERO, DVec3::Y), lens, SIZE);
+    for tree in &trees {
+        let place = camera.clip_from_world * tree.w_axis;
+        assert!(place.x.abs() < place.w && place.y.abs() < place.w);
+    }
+    let mut shoot = |crowds: bool| {
+        let mut scene = Scene {
+            shadow_reach: 420.,
+            trees: &trees,
+            ..scene(camera, HandoffMode::Auto, 1.)
+        };
+        scene.settings.crowds = crowds;
+        // Later frames reuse the lists and the voxel sizes of the first.
+        for _ in 0..3 {
+            let voxels = match app.draw(&scene) {
+                Ok((totals, _)) => totals.expect("a report").voxels,
+                // Too many for the device is fine, as long as the app hears about it.
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    assert!(error.contains("but this device allows"), "{error}");
+                    eprintln!("skipped: {error}");
+                    return None;
+                }
+            };
+            eprintln!("{:?}, {voxels:?} voxels", app.counts);
+            assert_eq!(voxels[0], COUNT);
+        }
+        let shot = Shot::new(&device, &queue, &app.screen);
+        Some((app.counts, shot))
+    };
+    let (Some((counts, own)), Some((others, expected))) = (shoot(true), shoot(false)) else {
+        return;
+    };
+    assert!(counts.crowds > 1000 && counts.objects < 1000);
+    assert_eq!((others.crowds, others.objects), (0, COUNT as usize));
+    // The number alone could hide that one tile is drawn twice and another isn't. A missing tile
+    // changes about 60 pixels.
+    let found = own.differences(&expected);
+    let leaves = (0..own.depth.len()).filter(|&i| own.leaf(i)).count();
+    eprintln!("{found:?} pixels differ, and {leaves} show leaves");
+    assert!(leaves > 50_000 && found.iter().all(|&own| own < 10));
+}
+
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn far_meshes_look_like_the_trees() {

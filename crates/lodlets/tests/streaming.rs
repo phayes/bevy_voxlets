@@ -23,7 +23,7 @@ use glam::{
 };
 use lodlets::{
     ModelBaker, ModelFile, ViewQuality,
-    draw::{Camera, HandoffMode, Source, StreamStats, Totals, VoxelProgram},
+    draw::{Camera, FrameSettings, HandoffMode, Source, StreamStats, Totals, VoxelProgram},
 };
 use native::{open, read};
 use std::{
@@ -37,6 +37,8 @@ const SIZE: UVec2 = UVec2::new(1024, 576);
 const NEAR: f64 = 4.;
 const BETWEEN: f64 = 16.;
 const FAR: f64 = 24.;
+/// Frames after which voxels that nobody wants are certainly gone.
+const FORGOTTEN: usize = 150;
 
 /// Draws no voxels.
 const NOTHING: &str = "
@@ -65,6 +67,9 @@ struct Bed {
     app: App,
     distance: f64,
     mode: HandoffMode,
+    trees: Vec<Mat4>,
+    shadow_reach: f32,
+    store_shadows: bool,
 }
 
 impl Bed {
@@ -91,6 +96,9 @@ impl Bed {
             queue,
             distance: NEAR,
             mode: HandoffMode::Auto,
+            trees: vec![Mat4::IDENTITY],
+            shadow_reach: 5.5,
+            store_shadows: false,
         };
         (own, file)
     }
@@ -103,13 +111,16 @@ impl Bed {
         let scene = Scene {
             camera: Camera::new(look_at_mat4(eye, target, DVec3::Y), lens, SIZE),
             sun: Vec3::new(0.5, 0.7, 0.35).normalize(),
-            shadow_reach: 5.5,
-            trees: &[Mat4::IDENTITY],
+            shadow_reach: self.shadow_reach,
+            trees: &self.trees,
             sway: 0.,
             wind: 0.,
             time: 0.,
             mode: self.mode,
-            settings: settings(ViewQuality::HIGH),
+            settings: FrameSettings {
+                store_shadows: self.store_shadows,
+                ..settings(ViewQuality::HIGH)
+            },
             far: None,
         };
         self.app.draw(&scene).unwrap().0.expect("a report")
@@ -240,6 +251,49 @@ fn voxels_are_ready_before_they_are_needed() {
     }
 }
 
+/// Nothing draws the voxels of a stored shadow map. They must count as wanted anyway, or they are
+/// dropped, and then the shadows change and have to be drawn again.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn stored_shadows_keep_their_voxels() {
+    let (mut bed, file) = Bed::new(true);
+    // From here, only the shadows need finer voxels.
+    const WIDE: f32 = 2000.;
+    bed.distance = 300.;
+    bed.mode = HandoffMode::Voxels;
+    bed.shadow_reach = WIDE;
+    let camera_only = bed.settle().loaded;
+    bed.trees = (0..100)
+        .map(|i| {
+            let place = Vec3::new((i % 10) as f32 - 4.5, 0., (i / 10) as f32 - 4.5);
+            Mat4::from_translation(6. * place)
+        })
+        .collect();
+    (bed.shadow_reach, bed.store_shadows) = (40., true);
+    let stats = bed.settle();
+    assert!(stats.loaded > camera_only);
+    for _ in 0..3 {
+        bed.frame();
+    }
+    assert!(bed.app.stored && bed.app.counts.crowds > 0);
+
+    // Voxels that nobody wants stay for a while, so wait for longer than that.
+    let reads = file.reads();
+    for i in 0..FORGOTTEN {
+        bed.frame();
+        assert!(bed.app.stored, "the shadows are drawn again in frame {i}");
+        assert_eq!(bed.app.streamed, stats, "frame {i}");
+    }
+    assert_eq!(file.reads(), reads);
+
+    // Once the shadow map is coarse again, the same voxels do get dropped.
+    bed.shadow_reach = WIDE;
+    for _ in 0..FORGOTTEN {
+        bed.frame();
+    }
+    assert!(bed.app.streamed.dropped > stats.dropped);
+}
+
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn plain_voxels_can_be_drawn_alone() {
@@ -258,6 +312,9 @@ fn plain_voxels_can_be_drawn_alone() {
         queue,
         distance: NEAR,
         mode: HandoffMode::Auto,
+        trees: vec![Mat4::IDENTITY],
+        shadow_reach: 5.5,
+        store_shadows: false,
     };
     let stats = bed.settle();
     assert_eq!(stats.loaded, voxels.levels().len() as u64 - 1);
