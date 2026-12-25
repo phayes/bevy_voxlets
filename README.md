@@ -5,18 +5,13 @@
   <img src="assets/logo/wordmarks/leafy.png" width="293" alt="LODlets">
 </p>
 
-LODlets is a hybrid level of detail (LOD) system. As a model gets smaller on screen,
-lodlets draws it with less detail. That way you can see individual leaves up close
-and still see gaps in the canopy across a valley.
+LODlets is a hybrid level of detail (LOD) system that combines the best of both meshlets and voxlets.  
 
-- Up close, lodlets draws the full mesh (all the triangles in the model).
-- At middle distances, you can choose how lodlets draws each part of a model.
-  - Solid parts like a tree trunk use **meshlets**, small groups of triangles that
-    lodlets can simplify independently.
-  - Sparse parts like leaves use **voxlets**, a hierarchy of voxel mips at different
-    sizes. 
-- Far away, lodlets turns the voxlets of many models back into meshlets at
-  runtime, drawing a whole group as one **far mesh**.
+ - Close up, all geometry is rendered using full meshes 
+ - At middle distances, it splits:
+    - solid objects are rendered using meshlets
+    - sparse objects are rendered using voxlets (hierarchical voxels mips)
+ - At very far distances, voxlets are baked back into meshlets at runtime.
 
 LODlets has four levels of APIs:
 
