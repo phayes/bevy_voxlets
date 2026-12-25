@@ -530,7 +530,8 @@ fn leaves_keep_their_look_when_they_turn_into_voxels() {
     }
 }
 
-/// Cameras remember voxel sizes by slot. They must forget those of a tree that is gone.
+/// Trees in the same slot use the same memory for their voxel sizes. Cameras must forget those
+/// of a tree that is gone.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn trees_in_reused_slots_look_like_new_ones() {

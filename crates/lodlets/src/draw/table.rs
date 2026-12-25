@@ -4,7 +4,7 @@ use super::{
     ids::Key,
     scene::Scene,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::{collections::HashMap, ops::Range};
 use voxlets::places::{Place, Places, Stamp};
 use wgpu::{self as w, BufferUsages as U};
@@ -74,7 +74,7 @@ impl Homes {
         let next = object.zip(parts);
         let next = next.map(|(own, parts)| ((own.id, parts.model), parts.count));
         let own = &mut self.owners[slot as usize];
-        if own.as_ref().map(|(key, _)| *key) == next.map(|(key, _)| key) {
+        if own.as_ref().map(|(key, place)| (*key, place.parts())) == next {
             return false;
         }
         if let Some((_, place)) = own.take() {
@@ -121,7 +121,8 @@ impl Tables {
     /// for those that draw nothing. Rows in `extra` follow those of the objects. Pass the same
     /// for all cameras that draw the scene in one submission, because they share the rows.
     ///
-    /// Returns an error if the rows don't fit in one binding.
+    /// Returns an error if the rows don't fit in one binding, or if `looks` changes within a frame
+    /// of the scene.
     pub fn update(
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
@@ -130,6 +131,10 @@ impl Tables {
     ) -> Result<Rows<'_>> {
         let table = self.0.entry(scene.id()).or_default();
         table.used = true;
+        ensure!(
+            table.frame != Some(scene.frame()) || table.homes.looks == looks,
+            "cameras that draw the same frame of a scene need the same models"
+        );
         let stride = size_of::<Row>() as u64;
         let slots = scene.slots() as u32;
         let size = table.rows.size();
