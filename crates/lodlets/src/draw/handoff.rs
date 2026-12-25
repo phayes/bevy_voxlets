@@ -323,7 +323,7 @@ mod tests {
             spheres: [sphere; 2],
         })];
         let mut numbers = Numbers(5);
-        let (mut agreed, mut mixed, mut kinds) = (0, 0, [0; 2]);
+        let (mut agreed, mut larger, mut mixed, mut kinds) = (0, 0, 0, [0; 2]);
         // Huge, tiny, stretched and mirrored objects, and some without any size.
         for (size, uneven, flat) in [
             (1., 0., false),
@@ -333,7 +333,7 @@ mod tests {
             (1., 0.5, true),
         ] {
             let mut scene = Scene::default();
-            let (mut bounds, mut tiles) = (Bounds::default(), Tiles::new(32.));
+            let (mut bounds, mut tiles) = (Bounds::default(), Tiles::new(32., 3));
             let mut last = None;
             for step in 0..4 {
                 for id in 0..400 {
@@ -389,14 +389,14 @@ mod tests {
                     let view = FrameView::new(ViewId([0; 3]), camera);
                     let eye = Eye::new(&view, (1., 1. + (k % 3) as f32), [0; 2]);
                     for (_, tile) in tiles.iter() {
-                        let Some(stretches) = tile.stretches else {
+                        let Some(stretches) = tile.common.stretches else {
                             continue;
                         };
                         let mode = scene.get(tile.slots[0]).unwrap().object.mode;
                         let own = Tile {
                             handoff: &handoff,
                             mode,
-                            sphere: tile.sphere,
+                            sphere: tile.common.sphere,
                             stretch: [stretches.least, stretches.most],
                         };
                         let Some((shares, strength)) = own.alike(&eye) else {
@@ -404,6 +404,7 @@ mod tests {
                             continue;
                         };
                         agreed += 1;
+                        larger += u32::from(!tile.children.is_empty());
                         kinds[usize::from(shares[0] == ALL)] += 1;
                         for &slot in &tile.slots {
                             let object = &scene.get(slot).unwrap().object;
@@ -421,5 +422,6 @@ mod tests {
         }
         eprintln!("{agreed} tiles agreed ({kinds:?} as triangles and voxels), {mixed} didn't");
         assert!(kinds.iter().all(|&count| count > 1000) && mixed > 1000);
+        assert!(larger > 1000, "only {larger} of the larger tiles agreed");
     }
 }

@@ -314,6 +314,13 @@ impl Frustum {
             plane.truncate().dot(center) + plane.w >= -(sphere.w + slack)
         })
     }
+
+    /// Tests whether the entire sphere fits inside the view. Pass its world-space center in XYZ
+    /// and radius in W. Rounding can affect spheres touching a boundary.
+    pub fn holds(&self, sphere: Vec4) -> bool {
+        let mut planes = self.planes.iter();
+        planes.all(|plane| plane.truncate().dot(sphere.truncate()) + plane.w >= sphere.w)
+    }
 }
 
 /// Which views of a frame might see something. Can name a few too many.
@@ -325,8 +332,24 @@ impl Seen {
 
     /// Tests a sphere against every view, as in [`Frustum::sees`].
     pub fn new(views: &[Frustum], sphere: Vec4) -> Self {
-        let seen = (0..).zip(views).filter(|(_, view)| view.sees(sphere));
-        Self(seen.fold(0, |all, (view, _)| all | Self::bit(view)))
+        Self::which(views.len(), |view| views[view].sees(sphere))
+    }
+
+    /// Selects indices in `0..count` that pass `test`. Indices 63 and higher share one bit, so
+    /// selecting any of them selects them all.
+    pub fn which(count: usize, test: impl Fn(usize) -> bool) -> Self {
+        let passed = (0..count).filter(|&view| test(view));
+        Self(passed.fold(0, |all, view| all | Self::bit(view)))
+    }
+
+    /// Keeps only views selected by both sets.
+    pub fn and(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Removes all views selected by `other` from this set.
+    pub fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     /// Whether the view with this number might see it.
@@ -549,5 +572,31 @@ mod tests {
         let by: Vec<_> = (0..70).filter(|&view| seen.by(view)).collect();
         assert_eq!(by, [2, 63, 64, 65, 66, 67, 68, 69]);
         assert!(Seen::ALL.by(0) && Seen::ALL.by(69));
+
+        // Removing view 2 leaves only the bit shared by views 63 and above.
+        let second = Seen::which(70, |view| view == 2);
+        assert_eq!(seen.and(second), second);
+        assert_eq!(seen.without(second), Seen::which(70, |view| view == 65));
+        assert!(second.without(seen).is_empty());
+    }
+
+    #[test]
+    fn views_hold_only_what_is_entirely_inside() {
+        // The camera faces negative Z with a 45° half-angle on each side.
+        let lens = perspective_infinite_reverse(std::f32::consts::FRAC_PI_2, 1., 0.1);
+        let view = Camera::new(DMat4::IDENTITY, lens, UVec2::splat(100)).view(1.);
+        let view = Frustum::new(&view);
+        let edge = 10. / 2f32.sqrt();
+        for (center, radius, sees, holds) in [
+            (Vec3::new(0., 0., -10.), 0.99 * edge, true, true),
+            (Vec3::new(0., 0., -10.), 1.01 * edge, true, false),
+            (Vec3::new(10., 0., -10.), 1., true, false),
+            (Vec3::new(0., 13., -10.), 1., false, false),
+            (Vec3::ZERO, 1., true, false),
+            (Vec3::new(0., 0., 10.), 1., false, false),
+        ] {
+            let sphere = center.extend(radius);
+            assert_eq!((view.sees(sphere), view.holds(sphere)), (sees, holds));
+        }
     }
 }
