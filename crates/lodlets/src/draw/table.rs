@@ -19,8 +19,10 @@ const GAP: u32 = 16;
 #[derive(Default)]
 pub struct Tables(HashMap<u64, Table>);
 
-/// The width of a tile in world units.
+/// Side length of the smallest tile in world units.
 const TILE: f32 = 32.;
+/// Number of tile sizes. Doubling the width at each level gives a maximum of 4,096 world units.
+const SIZES: u8 = 8;
 
 struct Table {
     rows: Growing,
@@ -41,7 +43,7 @@ impl Default for Table {
             rows: Growing::default(),
             homes: Homes::default(),
             bounds: Bounds::default(),
-            tiles: Tiles::new(TILE),
+            tiles: Tiles::new(TILE, SIZES),
             members: Growing::default(),
             frame: None,
             used: false,
@@ -215,8 +217,9 @@ impl Tables {
             }
             write_members(0, &all);
         } else {
-            for tile in listed.iter().filter_map(|&number| table.tiles.get(number)) {
-                write_members(tile.first(), &tile.slots);
+            for run in listed.chunk_by(|a, b| a.0 + 1 == b.0) {
+                let slots: Vec<_> = run.iter().map(|own| own.1).collect();
+                write_members(run[0].0, &slots);
             }
         }
 

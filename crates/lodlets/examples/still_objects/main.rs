@@ -10,6 +10,14 @@
 //! camera that stands still, which can keep its stored shadows, and with one that moves. All four
 //! shadow maps follow the moving camera exactly, so none can be kept. That is the worst case.
 //! There are no far meshes. Add `--crowds off` to let the CPU handle every tree on its own.
+//!
+//! For an overhead view of 100,000 trees scattered across hills, run the example with 12
+//! separately loaded copies of the same model.
+//!
+//! ```sh
+//! cargo run --release -p lodlets --example still_objects -- \
+//!     --counts 100000 --models 12 --width 2900 --view above
+//! ```
 #[allow(dead_code)]
 #[path = "../lodlets_renderer/app.rs"]
 mod app;
@@ -43,6 +51,8 @@ const SIZE: UVec2 = UVec2::new(1920, 1080);
 const VIEW: u32 = 512;
 /// Half the width of the area that each shadow map covers, in world units.
 const CASCADES: [f32; 4] = [12., 40., 130., 420.];
+/// Half-width of each overhead shadow map as a fraction of the landscape width.
+const WIDE_CASCADES: [f32; 4] = [0.05, 0.12, 0.3, 0.7];
 const SHADOW: UVec2 = UVec2::splat(2048);
 /// Distance between neighbouring trees.
 const SPACING: f32 = 4.5;
@@ -56,10 +66,25 @@ const TIMESTAMPS: w::Features =
 struct Args {
     counts: Vec<u32>,
     frames: usize,
-    /// Look across the whole landscape from its edge, instead of standing in the middle.
-    overlook: bool,
+    /// Number of separate copies of the same tree model to load. Must be at least one.
+    models: usize,
+    /// Side length of the hilly square in world units. Use a positive, finite value to scatter
+    /// trees or omit `--width` to plant them in rows.
+    width: Option<f32>,
+    view: Place,
     /// See [`FrameSettings::crowds`].
     crowds: bool,
+}
+
+/// Camera positions available through `--view`.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// Start among the trees near the center.
+    Inside,
+    /// Look across the trees from the edge of the landscape.
+    Overlook,
+    /// Look down toward the center from high above the landscape.
+    Above,
 }
 
 impl Args {
@@ -67,7 +92,9 @@ impl Args {
         let mut own = Self {
             counts: vec![7_000, 25_000, 100_000, 250_000],
             frames: 40,
-            overlook: false,
+            models: 1,
+            width: None,
+            view: Place::Inside,
             crowds: true,
         };
         let mut args = std::env::args().skip(1);
@@ -81,11 +108,14 @@ impl Args {
                     own.counts = counts.collect::<Result<_, _>>()?;
                 }
                 "--frames" => own.frames = value.parse()?,
+                "--models" => own.models = value.parse()?,
+                "--width" => own.width = Some(value.parse()?),
                 "--view" => {
-                    own.overlook = match value.as_str() {
-                        "inside" => false,
-                        "overlook" => true,
-                        _ => bail!("--view must be inside or overlook"),
+                    own.view = match value.as_str() {
+                        "inside" => Place::Inside,
+                        "overlook" => Place::Overlook,
+                        "above" => Place::Above,
+                        _ => bail!("--view must be inside, overlook or above"),
                     }
                 }
                 "--crowds" => {
@@ -99,6 +129,12 @@ impl Args {
             }
         }
         ensure!(own.frames > 0, "--frames must be at least 1");
+        ensure!(own.models > 0, "--models must be at least 1");
+        let width = own.width.unwrap_or(1.);
+        ensure!(
+            width.is_finite() && width > 0.,
+            "--width must be more than zero"
+        );
         Ok(own)
     }
 }
@@ -242,8 +278,9 @@ fn run(
         words: [0; 2],
     };
     let loader = Loader::new(formats, shaders.programs, None);
-    let model = load(&loader, source, (device, queue))?;
-    let leaves = model.materials.iter().map(|&material| {
+    let models = (0..args.models).map(|_| load(&loader, source, (device, queue)));
+    let models = models.collect::<Result<Vec<_>>>()?;
+    let leaves = models[0].materials.iter().map(|&material| {
         let tag = &source.layout().scene.materials[material].tag;
         tag.as_deref() == Some("Leaf")
     });
@@ -270,9 +307,15 @@ fn run(
     let side = f64::from(count).sqrt().ceil() as u32;
     let mut scene = Scene::default();
     for id in 0..count {
-        scene.insert(object(id, place(id, side)));
+        let world = match args.width {
+            Some(width) => scatter(id, width),
+            None => place(id, side),
+        };
+        scene.insert(object(id, id as usize % args.models, world));
     }
-    let half = 0.5 * f64::from(side) * f64::from(SPACING);
+    let width = args.width.unwrap_or(side as f32 * SPACING);
+    let half = 0.5 * f64::from(width);
+    let ground = args.width.map_or(0., |_| f64::from(height(0., 0.)));
     let frame_settings = FrameSettings {
         store_shadows: true,
         crowds: args.crowds,
@@ -287,18 +330,28 @@ fn run(
     for number in 0..WARMUP + args.frames {
         // A slow walk, at about 3 units a second.
         let step = if moves { 0.05 * number as f64 } else { 0. };
-        let (eye, ahead) = match args.overlook {
-            false => (DVec3::new(step, 9., 0.), DVec3::new(0., -7., -22.)),
-            true => (DVec3::new(step, 40., half), DVec3::new(0., -30., -300.)),
+        let (eye, ahead) = match args.view {
+            Place::Inside => (DVec3::new(step, ground + 9., 0.), DVec3::new(0., -7., -22.)),
+            Place::Overlook => (DVec3::new(step, 40., half), DVec3::new(0., -30., -300.)),
+            Place::Above => {
+                let eye = DVec3::new(step, 2.2 * half, 1.4 * half);
+                (eye, DVec3::new(step, 0., 0.) - eye)
+            }
         };
         let view = look_at_mat4(eye, eye + ahead, DVec3::Y);
         let lens = perspective_infinite_reverse(0.8, SIZE.x as f32 / SIZE.y as f32, 0.1);
         let camera = Camera::new(view, lens, SIZE);
         let mut cameras = vec![camera];
-        cameras.extend(CASCADES.map(|reach| {
+        // Center shadows on the camera for ground views and on its target for the overhead view.
+        let (cascades, middle) = match args.view {
+            Place::Above => (WIDE_CASCADES.map(|part| part * width), eye + ahead),
+            _ => (CASCADES, eye),
+        };
+        let depth = 600f32.max(width);
+        cameras.extend(cascades.map(|reach| {
             let sun = DVec3::new(0.5, 0.7, 0.35).normalize();
-            let view = look_at_mat4(eye + 600. * sun, eye, DVec3::Y);
-            let lens = orthographic(-reach, reach, -reach, reach, 1200., 0.);
+            let view = look_at_mat4(middle + f64::from(depth) * sun, middle, DVec3::Y);
+            let lens = orthographic(-reach, reach, -reach, reach, 2. * depth, 0.);
             Camera::shadow(view, lens, SHADOW)
         }));
         for (i, camera) in (0..).zip(&cameras) {
@@ -329,18 +382,20 @@ fn run(
             true => Material::Shader(leaf.clone()),
             false => Material::Shader(pipelines.meshlets.matte.clone()),
         });
-        let look = Look {
-            model: model.clone(),
-            materials: materials.collect(),
-            version: 0,
-        };
+        let looks = models.iter().map(|model| {
+            Some(Look {
+                model: model.clone(),
+                materials: materials.clone().collect(),
+                version: 0,
+            })
+        });
         let depth = stage.screen.depth_copy.create_view(&Default::default());
         let mut frame = renderer.prepare(
             (device, queue),
             pipelines,
             &views,
             &frame_settings,
-            (vec![Some(look)], &scene),
+            (looks.collect(), &scene),
             Targets {
                 view: &view_rows,
                 previous: &previous,
@@ -424,7 +479,11 @@ fn run(
         handled = [frame.counts().objects, frame.counts().crowds];
     }
 
-    let place = if args.overlook { "overlook" } else { "inside" };
+    let place = match args.view {
+        Place::Inside => "inside",
+        Place::Overlook => "overlook",
+        Place::Above => "above",
+    };
     let motion = if moves { "moving" } else { "still" };
     println!("{count} trees, {place}, {motion} camera");
     cpu.print("CPU, ms");
@@ -452,10 +511,10 @@ fn load(
     }
 }
 
-fn object(id: u32, world: Mat4) -> Object {
+fn object(id: u32, look: usize, world: Mat4) -> Object {
     Object {
         id: ObjectId(id.into()),
-        look: Some(0),
+        look: Some(look),
         world,
         mode: HandoffMode::Auto,
         seed: lodlets::draw::seed(id.into()),
@@ -475,6 +534,26 @@ fn place(i: u32, side: u32) -> Mat4 {
     let (x, z) = ((i % side) as f32 - middle, (i / side) as f32 - middle);
     let shift = 0.8 * Vec3::new(turn.sin(), 0., turn.cos());
     Mat4::from_translation(SPACING * Vec3::new(x, 0., z) + shift) * Mat4::from_rotation_y(turn)
+}
+
+/// Places tree `i` on the hills with a repeatable random position, rotation and scale.
+fn scatter(i: u32, width: f32) -> Mat4 {
+    // Mix the tree index and sample number so consecutive trees look different.
+    let random = |k: u32| {
+        let mut x = (4 * i + k).wrapping_mul(0x9e37_79b9);
+        x = (x ^ (x >> 16)).wrapping_mul(0x85eb_ca6b);
+        x = (x ^ (x >> 13)).wrapping_mul(0xc2b2_ae35);
+        ((x ^ (x >> 16)) >> 8) as f32 / (1 << 24) as f32
+    };
+    let (x, z) = (width * (random(0) - 0.5), width * (random(1) - 0.5));
+    let place = Mat4::from_translation(Vec3::new(x, height(x, z), z));
+    let turn = Mat4::from_rotation_y(std::f32::consts::TAU * random(2));
+    place * turn * Mat4::from_scale(Vec3::splat(1.5 + 2. * random(3)))
+}
+
+/// Ground elevation in world units at the horizontal coordinates `x` and `z`.
+fn height(x: f32, z: f32) -> f32 {
+    60. * (x / 210.).sin() * (z / 170.).cos() + 15. * (x / 47. + z / 61.).sin()
 }
 
 async fn open() -> Result<(w::Device, w::Queue)> {

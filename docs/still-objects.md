@@ -3,7 +3,52 @@
 Measurements for [issue 25](https://github.com/phayes/lodlets/issues/25), which plans how to draw
 100,000 or more still objects without listing them in every frame.
 
-## Now: tiles
+## Now: tiles in several sizes
+
+**112,000 scattered trees of 12 models cost the library 4 to 8 ms of CPU time per frame, down from 27
+to 178 ms.** The GPU takes the same time or slightly less, and the image stays the same.
+
+With a single size of tile, sparse landscapes gained little. Most tiles of 32 units had fewer than
+four objects of the same model, so the CPU visited each object. Tiles now come in eight sizes, from
+32 to 4096 units, and the smaller ones lie within the larger ones. Each camera and shadow map uses:
+
+- larger tiles further away, with a radius of up to half the distance. For a shadow map of the sun,
+  the limit is a quarter of the map's width instead.
+- at most 4096 objects in a tile, or 64 if it's partly out of view.
+- only the smallest tiles for objects that belong to a far mesh.
+
+The trees stand at random places on hills. Four shadow maps reach 12, 40, 130 and 420 units, or 145 to
+2,030 units from above, where all trees are in view.
+
+| Trees | Width | Camera | CPU before | CPU now | GPU before | GPU now | One by one, before | Now |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 112,000 | 2,900 | Above, still | 133.2 | **5.9** | 60.2 | 54.2 | 102,077 | 693 |
+| | | Above, moving | 177.6 | **8.1** | 205.9 | 200.5 | 102,077 | 692 |
+| | | Middle, still | 26.7 | **4.4** | 31.1 | 30.1 | 28,011 | 1,272 |
+| | | Middle, moving | 31.9 | **7.1** | 126.2 | 124.9 | 28,004 | 1,270 |
+| 400,000 | 5,500 | Middle, still | 74.6 | **6.5** | 52.2 | 48.7 | 75,327 | 1,330 |
+| | | Middle, moving | 86.6 | **9.7** | 152.0 | 145.1 | 75,322 | 1,337 |
+
+The dense scene with one model, which already worked well, didn't get slower:
+
+| Trees | Camera | CPU before | CPU now | GPU before | GPU now |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 100,000 | Middle, still | 2.0 | 1.8 | 35.8 | 35.1 |
+| | Middle, moving | 3.4 | 3.1 | 104.8 | 104.5 |
+| | Edge, still | 1.8 | 1.1 | 47.8 | 48.2 |
+| | Edge, moving | 2.4 | 1.7 | 92.8 | 92.8 |
+
+All times are in milliseconds, measured on an M1 Max with Metal on 25 December 2026. "Before" is commit
+`9ba0d3c`. Each time is the median of four runs that took turns with the other version, after one pair
+that doesn't count. The 400,000 trees had two runs. GPU time is how long the app waited for the GPU.
+
+- **The lists on the GPU grow by up to 4%,** to 499 MB from above and 292 MB with 400,000 trees.
+- **A walking camera can redraw stored shadows more often than before.** Large tiles near the distance
+  where objects switch split into smaller ones, and a shadow map that has such a tile is drawn again.
+  This hasn't been measured. Turning the camera redraws nothing.
+- **RTX 3050 timings are still to do.**
+
+## Before that: tiles of one size
 
 **100,000 still trees cost the library 3.3 to 3.6 ms of CPU time per frame while the camera stands
 still, and 4.3 to 6.7 ms while it moves.** Before any change it was 224 to 292 ms. In Bevy, the whole
@@ -12,7 +57,7 @@ frame takes 8.1 ms instead of 279 ms.
 **The GPU pays a little for this.** Its whole frame takes up to 25% longer with crowds than without,
 see below.
 
-LODlets sorts objects into tiles of 32 × 32 × 32 units. If all objects of a tile are certain to be
+LODlets sorted objects into tiles of 32 × 32 × 32 units. If all objects of a tile are certain to be
 drawn in the same way, the CPU handles the tile as one "crowd", and the GPU lists its objects.
 Otherwise the CPU visits each of them. With 7,000 to 250,000 trees, it visits 588 to 631 from the
 middle and 76 to 114 from the edge.
@@ -228,5 +273,7 @@ started, but that includes baking the tree and compiling shaders.
 cargo run --release -p lodlets --example still_objects -- --frames 15
 cargo run --release -p lodlets --example still_objects -- --frames 15 --view overlook
 cargo run --release -p lodlets --example still_objects -- --frames 15 --crowds off
+cargo run --release -p lodlets --example still_objects -- --frames 15 --counts 112000 \
+  --models 12 --width 2900 --view above
 cargo run --release --example still -- --frames 15
 ```

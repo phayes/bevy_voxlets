@@ -1342,7 +1342,8 @@ fn a_hundred_thousand_trees_are_all_drawn() {
     let (Some((counts, own)), Some((others, expected))) = (shoot(true), shoot(false)) else {
         return;
     };
-    assert!(counts.crowds > 1000 && counts.objects < 1000);
+    // Grouping distant trees in larger tiles should bring the crowd count below 1,000.
+    assert!((100..1000).contains(&counts.crowds) && counts.objects < 1000);
     assert_eq!((others.crowds, others.objects), (0, COUNT as usize));
     // The number alone could hide that one tile is drawn twice and another isn't. A missing tile
     // changes about 60 pixels.
@@ -1455,4 +1456,84 @@ fn far_meshes_look_like_the_trees() {
     let (drawn, voxels) = draws(&scene);
     assert_eq!(drawn, 0);
     assert!(voxels > 0 && voxels < alone.voxels[0]);
+}
+
+/// Compares each frame with and without grouping. The trees are sparse enough that most groups
+/// need tiles larger than the smallest size.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn scattered_trees_look_the_same_in_a_crowd() {
+    const COUNT: usize = 3000;
+    let (device, queue) = open();
+    let mut apps = [true, false].map(|crowds| (crowds, start(&device, &queue)));
+    let mut state = 1u32;
+    let mut random = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 8) as f32 / (1 << 24) as f32
+    };
+    // Scatter trees across a square of hills 2.4 km on each side.
+    let mut trees: Vec<_> = (0..COUNT)
+        .map(|_| {
+            let (x, z) = (2400. * (random() - 0.5), 2400. * (random() - 0.5));
+            let y = 40. * (0.004 * x).sin() * (0.005 * z).cos();
+            let turn = Quat::from_rotation_y(6. * random());
+            let scale = Vec3::splat(0.8 + 0.6 * random());
+            Mat4::from_scale_rotation_translation(scale, turn, Vec3::new(x, y, z))
+        })
+        .collect();
+    let lens = camera(1.).clip_from_view;
+    let (mut worst, mut fewest) = ([0; 5], usize::MAX);
+    // Turn and climb from a low viewpoint to a view straight down over the whole forest.
+    for i in 0..36 {
+        let part = f64::from(i) / 35.;
+        let eye = DVec3::new(4., 45. * 90f64.powf(part), 9.);
+        let angle = 5. * part;
+        let ahead = DVec3::new(angle.sin(), 0., angle.cos());
+        let target = eye + ahead.lerp(-DVec3::Y, part) - 0.05 * DVec3::Y;
+        // Exercise tile updates by moving some trees across boundaries and removing others.
+        for tree in trees.iter_mut().skip(i as usize % 7).step_by(400) {
+            tree.w_axis.x += 11.;
+        }
+        trees.truncate(COUNT - 10 * i as usize);
+        let own = Scene {
+            shadow_reach: 420.,
+            trees: &trees,
+            sway: SWAY,
+            time: 0.05 * i as f32,
+            ..scene(
+                Camera::new(look_at_mat4(eye, target, DVec3::Z), lens, SIZE),
+                HandoffMode::Auto,
+                1.,
+            )
+        };
+        let shots = apps.each_mut().map(|(crowds, app)| {
+            let settings = FrameSettings {
+                crowds: *crowds,
+                ..own.settings
+            };
+            let totals = draw(app, &Scene { settings, ..own });
+            let shot = Shot::new(&device, &queue, &app.screen);
+            (shot, totals, app.counts)
+        });
+        let [(together, totals, counts), (alone, expected, others)] = &shots;
+        let found = together.differences(alone);
+        let leaves = (0..alone.depth.len()).filter(|&i| alone.leaf(i)).count();
+        eprintln!("{i}: {counts:?}, {found:?} of {leaves} pixels differ");
+        assert_eq!(totals.meshlets.drawn, expected.meshlets.drawn);
+        assert_eq!(others.crowds, 0);
+        assert!(leaves > 100 && counts.objects < others.objects);
+        for (worst, found) in worst.iter_mut().zip(found) {
+            *worst = found.max(*worst);
+        }
+        fewest = fewest.min(counts.objects + counts.crowds);
+        // Both rendering paths should include every remaining tree in the overhead view.
+        if i == 35 {
+            let all = trees.len() as u64;
+            assert_eq!([totals.voxels[0], expected.voxels[0]], [all; 2]);
+            assert_eq!(others.objects, trees.len());
+        }
+    }
+    eprintln!("{worst:?} pixels at worst, and at least {fewest} crowds and single trees");
+    // Allow a few pixels to differ because of rounding.
+    assert!(worst.iter().all(|&own| own < 30) && fewest < 150);
 }

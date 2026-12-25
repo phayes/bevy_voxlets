@@ -20,6 +20,7 @@ mod scene;
 mod shadow;
 mod table;
 mod tiles;
+mod walk;
 
 pub use frame::{Counts, Frame, FrameSettings, Look, Object, Renderer};
 pub use groups::{FarGroup, FarTotals, Groups, Member, Update};

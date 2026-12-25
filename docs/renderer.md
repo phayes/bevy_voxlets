@@ -252,12 +252,15 @@ impl Canvas for Screen {
 - **Prepare each camera once per submission.** Its next frame overwrites the same buffers.
 - **Group far meshes by place.** A group turns into one mesh only when all of it is far away.
   The example puts trees on the same 32 by 32 units of ground in one group. LODlets sorts objects
-  into tiles of that size too, from the origin. Where a tile has members of several groups, the CPU
-  handles its objects one by one.
+  into tiles too, and the smallest have that size, counted from the origin. Where one of these has
+  members of several groups, the CPU handles its objects one by one.
 - **Give objects the same settings where you can.** The GPU lists distant objects of a tile
   together, but only if they have the same look, `mode`, `shadows`, `error_scale`, `voxel_scale` and
   `reach`. If each object has its own scale there, the CPU handles all of them one by one. Different
   transforms, seeds and custom values don't matter.
+- **Objects can stand far apart.** Tiles get larger with distance, up to 4096 units wide, so the GPU
+  can also list sparse landscapes with many models. Only the smallest tiles work for objects that
+  belong to a far mesh.
 - **Use `Pattern::Frame`** if you have temporal anti-aliasing. Fading pixels then change in every
   frame and average out. Otherwise keep the default, which stays still.
 

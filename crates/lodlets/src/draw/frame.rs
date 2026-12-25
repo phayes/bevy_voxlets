@@ -18,6 +18,7 @@ use super::{
     tiles::Tile,
     view::{FrameView, Frustum, Lens, Seen},
     voxels::{self, Eye, Want},
+    walk::{self, Scale, Views},
 };
 use crate::ViewQuality;
 use anyhow::{Result, ensure};
@@ -138,9 +139,6 @@ struct Crowd<'a> {
     /// One of the objects. The others have the same settings.
     object: &'a Object,
 }
-
-/// Visit the objects of smaller tiles one by one, because that is just as quick.
-const FEWEST: usize = 4;
 
 /// How much a frame draws.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -379,9 +377,14 @@ impl Renderer {
         let last_eye = uploads.last_eye.replace(eyes[0]);
         clock.lap("prepare: poses");
 
-        // Look only at tiles that any of the views might see. Handle a tile as one if all of its
-        // objects are certain to be drawn in the same way, and otherwise visit each of them.
+        // Start with the largest tiles each view might see. If their objects can't be drawn
+        // together, try smaller tiles and finally individual objects.
         let frusta: Vec<_> = all.iter().map(Frustum::new).collect();
+        let scales = eyes.iter().map(|eye| {
+            let (clip_from_world, _, origin) = eye.place();
+            Scale::new(clip_from_world, origin)
+        });
+        let scales: Vec<_> = scales.collect();
         let look = |object: &Object| object.look.and_then(|look| rows[look]);
         // The built-in shader doesn't move anything.
         let reach = |look: usize, object: &Object| {
@@ -394,31 +397,34 @@ impl Renderer {
         let whole = |tile: &Tile| {
             let object = &scene.get(*tile.slots.first()?)?.object;
             let look = look(object)?;
-            let stretches = tile.stretches?;
+            let stretches = tile.common.stretches?;
             let own = handoff::Tile {
                 handoff: &models[look].handoff,
                 mode: object.mode,
-                sphere: tile.sphere,
+                sphere: tile.common.sphere,
                 stretch: [stretches.least, stretches.most],
             };
             Some((own, object, look))
         };
         let groups = &self.groups;
-        let alike = |number: u32, tile: &'_ Tile, seen: Seen| {
+        let alike = |number: u32, tile: &Tile| {
             // A far mesh replaces a whole crowd or none of it.
-            if !settings.crowds || tile.slots.len() < FEWEST || groups.splits(number) {
+            if !settings.crowds || groups.splits(number) {
                 return None;
             }
             let (own, object, look) = whole(tile)?;
             let (shares, now) = own.alike(&eyes[0])?;
-            let known = tile.since.map(|since| uploads.voxels.knows(places, since));
+            let common = &tile.common;
+            let known = common
+                .since
+                .map(|since| uploads.voxels.knows(places, since));
             let reach = reach(look, object);
             let mut movement = Movement::default();
             if reach > 0. {
-                if tile.moved {
+                if common.moved {
                     return None;
                 }
-                let strengths = tile.strengths?.map(|strength| strength.clamp(0., 1.));
+                let strengths = common.strengths?.map(|strength| strength.clamp(0., 1.));
                 let last = match &last_eye {
                     Some(eye) => own.alike(eye)?.1 * strengths[1],
                     None => now * strengths[0],
@@ -428,38 +434,41 @@ impl Renderer {
                     strengths: [now * strengths[0], last],
                 };
             }
-            (known[0] == known[1]).then_some((look, shares, movement, known[0], object, seen))
+            (known[0] == known[1]).then_some((look, shares, movement, known[0]))
         };
-        let (mut objects, mut crowds) = (vec![], vec![]);
-        for (number, tile) in table.tiles.iter() {
-            let seen = match tile.stretches {
-                Some(_) => Seen::new(&frusta, tile.sphere),
-                None => Seen::ALL,
-            };
-            if seen.is_empty() {
-                continue;
+        let views = Views {
+            frusta: &frusta,
+            scales: &scales,
+        };
+        let found = walk::find(table.tiles, views, alike);
+        let crowds = found.crowds.into_iter().map(|(number, seen, own)| {
+            let tile = table.tiles.get(number).expect("just found");
+            let stretches = tile.common.stretches.expect("checked above");
+            let object = scene.get(tile.slots[0]).expect("tiles have objects");
+            let (look, shares, movement, known) = own;
+            Crowd {
+                number,
+                tile,
+                look,
+                many: Many {
+                    crowd: tile.crowd(),
+                    stretch: [stretches.least, stretches.most],
+                    uneven: stretches.uneven,
+                },
+                shares,
+                movement,
+                seen,
+                known,
+                object: &object.object,
             }
-            if let Some((look, shares, movement, known, object, seen)) = alike(number, tile, seen) {
-                let stretches = tile.stretches.expect("checked above");
-                crowds.push(Crowd {
-                    number,
-                    tile,
-                    look,
-                    many: Many {
-                        crowd: tile.crowd(),
-                        stretch: [stretches.least, stretches.most],
-                        uneven: stretches.uneven,
-                    },
-                    shares,
-                    movement,
-                    seen,
-                    known,
-                    object,
-                });
-                continue;
-            }
+        });
+        let crowds: Vec<_> = crowds.collect();
+        let mut objects = vec![];
+        for (number, views) in found.others {
+            let tile = table.tiles.get(number).expect("just found");
             objects.extend(tile.slots.iter().filter_map(|&slot| {
-                let seen = table.bounds.seen(&frusta, slot);
+                // Skip views that already draw this object as part of a crowd.
+                let seen = table.bounds.seen(&frusta, slot).and(views);
                 let own = scene.get(slot).filter(|_| !seen.is_empty())?;
                 let look = look(&own.object)?;
                 Some(Shown {
@@ -568,7 +577,7 @@ impl Renderer {
             let model = &models[look];
             let certain = whole(tile).is_some_and(|(own, object, _)| {
                 let mut parts = model.far_parts(object.mode);
-                let hidden = Seen::new(&frusta, tile.sphere).is_empty();
+                let hidden = Seen::new(&frusta, tile.common.sphere).is_empty();
                 let shares = own.alike(&eyes[0]).filter(|_| hidden);
                 shares.is_some_and(|(shares, _)| parts.all(|part| shares[part.number] == ALL))
             });
@@ -581,7 +590,10 @@ impl Renderer {
         for mesh in &choice.meshes {
             shares.push([mesh.left_out]);
         }
-        shares.room = u64::from(places.end) + choice.meshes.len() as u64;
+        // Reserve space for both sets of shares. Different views may draw the same object
+        // individually and in a crowd.
+        let more: usize = crowds.iter().map(|own| own.shares.len()).sum();
+        shares.room = u64::from(places.end) + (more + choice.meshes.len()) as u64;
         clock.lap("prepare: far meshes");
 
         let placed = objects.iter().map(|object| voxels::Object {
@@ -641,7 +653,7 @@ impl Renderer {
         });
         let more = crowds.iter().map(|own| {
             let model = &meshes[own.look];
-            let sphere = own.tile.sphere;
+            let sphere = own.tile.common.sphere;
             Fader {
                 sections: &model.sections,
                 limits: &model.limits,
@@ -689,8 +701,8 @@ impl Renderer {
                 model: own.look,
                 sections: &model.sections,
                 limits: &model.limits,
-                center: own.tile.sphere.truncate(),
-                radius: own.tile.sphere.w,
+                center: own.tile.common.sphere.truncate(),
+                radius: own.tile.common.sphere.w,
                 world: DMat4::IDENTITY,
                 previous: DMat4::IDENTITY,
                 shadows: own.object.shadows,
@@ -725,7 +737,8 @@ impl Renderer {
                 (one(own), own.object, own.world, shape)
             });
             let many = crowds.iter().map(|own| {
-                let sphere = (own.tile.sphere.truncate(), own.tile.sphere.w);
+                let sphere = own.tile.common.sphere;
+                let sphere = (sphere.truncate(), sphere.w);
                 let who = shadow::Who::Tile {
                     scene: scene.id(),
                     version: own.tile.version,

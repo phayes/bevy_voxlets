@@ -1,4 +1,5 @@
-//! Finds the tiles whose objects all belong to the same far mesh, so that they stay together.
+//! A far mesh replaces a group of objects at a distance. Track which level 0 tiles it
+//! covers in full and which objects need individual handling.
 use super::{
     ids::{GroupId, Key, ObjectId},
     scene::Scene,
@@ -9,7 +10,7 @@ use std::collections::HashMap;
 /// The objects that a ready far mesh stands for.
 #[derive(Debug, Default, PartialEq)]
 pub struct Cover {
-    /// Numbers of the tiles that have only such objects, in increasing order.
+    /// Numbers of level 0 tiles covered entirely by this far mesh, in ascending order.
     pub tiles: Vec<u32>,
     /// All other objects, whether or not they still exist.
     pub others: Vec<Key>,
@@ -30,8 +31,8 @@ struct State {
 #[derive(Default)]
 pub struct Covers {
     state: State,
-    /// Whether all objects of a tile belong to the same far mesh. Has only tiles with at least
-    /// one object that belongs to any.
+    /// Tracks tiles containing at least one object in a ready far mesh. Only a level 0 tile
+    /// covered entirely by a single mesh gets `true`.
     tiles: HashMap<u32, bool>,
     groups: HashMap<GroupId, Cover>,
 }
@@ -95,6 +96,12 @@ impl Covers {
                 self.groups.entry(group).or_default().tiles.push(tile);
             }
             self.tiles.insert(tile, whole.is_some());
+            let mut around = tiles.parent_of(tile);
+            while let Some(number) = around
+                && self.tiles.insert(number, false).is_none()
+            {
+                around = tiles.parent_of(number);
+            }
         }
         for (group, key, tile) in members {
             let own = self.groups.entry(group).or_default();
@@ -112,7 +119,9 @@ impl Covers {
         self.groups.get(&group)
     }
 
-    /// Whether a far mesh stands for some objects of this tile but not all, or if several do.
+    /// Returns whether to check smaller tiles or individual objects. A parent tile must split if
+    /// any object belongs to a far mesh. A level 0 tile splits only for partial coverage or
+    /// multiple meshes.
     pub fn splits(&self, tile: u32) -> bool {
         self.tiles.get(&tile) == Some(&false)
     }
@@ -154,7 +163,7 @@ mod tests {
     #[test]
     fn only_tiles_with_all_objects_in_one_far_mesh_stay_together() {
         let (mut tiles, mut scene, mut covers) =
-            (Tiles::new(10.), Scene::default(), Covers::default());
+            (Tiles::new(10., 3), Scene::default(), Covers::default());
         for (id, x) in [(0, 1.), (1, 2.), (2, 11.), (3, 12.), (4, 21.), (5, 22.)] {
             scene.insert(object(id, x));
         }
@@ -176,6 +185,10 @@ mod tests {
                 let mut whole = vec![];
                 for &tile in &cover.tiles {
                     assert!(!covers.splits(tile));
+                    // Both ancestors must split so the renderer reaches the covered tile.
+                    let around = tiles.parent_of(tile).unwrap();
+                    assert!(covers.splits(around));
+                    assert!(covers.splits(tiles.parent_of(around).unwrap()));
                     let slots = &tiles.get(tile).unwrap().slots;
                     whole.extend(keys(scene, slots, 7).map(|key| key.0.0));
                 }
