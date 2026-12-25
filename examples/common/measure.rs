@@ -13,6 +13,7 @@ use bevy::{
     prelude::*,
     render::{RenderApp, renderer::RenderDevice},
 };
+use bevy_lodlets::StepTimes;
 use std::path::Path;
 use wgpu::{self as w, BufferUsages as U};
 
@@ -38,6 +39,36 @@ pub struct Timer {
     mark: w::ComputePipeline,
     shared: w::Buffer,
     capture: Option<(w::ComputePipeline, w::Buffer, w::Buffer)>,
+    /// Times single steps, where the device can.
+    steps: Option<Steps>,
+}
+#[derive(Clone)]
+struct Steps {
+    times: StepTimes,
+    resolve: w::Buffer,
+    read: w::Buffer,
+}
+const MOST_STEPS: u32 = 64;
+impl Steps {
+    fn new(d: &w::Device) -> Option<Self> {
+        let needed = w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        if !d.features().contains(needed) {
+            return None;
+        }
+        let bytes = 8 * u64::from(MOST_STEPS);
+        Some(Self {
+            times: StepTimes {
+                queries: d.create_query_set(&w::QuerySetDescriptor {
+                    label: Some("steps"),
+                    ty: w::QueryType::Timestamp,
+                    count: MOST_STEPS,
+                }),
+                steps: default(),
+            },
+            resolve: buffer(d, bytes, U::QUERY_RESOLVE | U::COPY_SRC),
+            read: buffer(d, bytes, U::COPY_DST | U::MAP_READ),
+        })
+    }
 }
 fn buffer(d: &w::Device, size: u64, usage: U) -> w::Buffer {
     d.create_buffer(&w::BufferDescriptor {
@@ -100,7 +131,12 @@ impl Timer {
             mark: pipeline(d, "boundary"),
             shared: buffer(d, 4, U::STORAGE),
             capture: None,
+            steps: Steps::new(d).filter(|_| timed),
         };
+        if let Some(steps) = &timer.steps {
+            let render = app.sub_app_mut(RenderApp);
+            render.insert_resource(steps.times.clone());
+        }
         app.sub_app_mut(RenderApp)
             .insert_resource(timer.clone())
             .add_systems(
@@ -125,6 +161,39 @@ impl Timer {
             .collect::<Vec<_>>();
         ensure!(ts[3] >= ts[0] && ts[0] > 0, "invalid timestamps {ts:?}");
         Ok((ts[3] - ts[0]) as f64 * period as f64 * 1e-6)
+    }
+    /// Call this before a frame if [`Self::steps`] wasn't called after the last one.
+    pub fn forget_steps(&self) {
+        if let Some(own) = &self.steps {
+            own.times.steps.lock().unwrap().clear();
+        }
+    }
+    /// How long each step of drawing the models took in the last frame, in milliseconds. Call this
+    /// after every frame. Empty if the device can't tell.
+    pub fn steps(&self, d: &w::Device, period: f32) -> Result<Vec<(&'static str, f64)>> {
+        let Some(own) = &self.steps else {
+            return Ok(vec![]);
+        };
+        let names = std::mem::take(&mut *own.times.steps.lock().unwrap());
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        let bytes = read(d, &own.read)?;
+        let stamps: Vec<u64> = bytemuck::pod_collect_to_vec(&bytes);
+        // Several shadow maps can have a step of the same name. Add those up.
+        let mut steps: Vec<(&'static str, f64)> = vec![];
+        for (pair, &name) in stamps.windows(2).zip(&names[1..]) {
+            // Every camera has a start of its own.
+            if name == "start" {
+                continue;
+            }
+            let time = pair[1].saturating_sub(pair[0]) as f64 * f64::from(period) * 1e-6;
+            match steps.iter_mut().find(|(other, _)| *other == name) {
+                Some((_, sum)) => *sum += time,
+                None => steps.push((name, time)),
+            }
+        }
+        Ok(steps)
     }
     /// Draws one more frame and saves it as a PNG image. Pass the size of the camera's picture.
     pub fn capture(&self, app: &mut App, d: &w::Device, size: UVec2, path: &Path) -> Result<()> {
@@ -224,6 +293,13 @@ fn finish(
         e.resolve_query_set(q, 0..4, &timer.resolve, 0);
         e.copy_buffer_to_buffer(&timer.resolve, 0, &timer.read, 0, 32);
     }
+    if let Some(own) = &timer.steps {
+        let count = own.times.steps.lock().unwrap().len() as u32;
+        if count > 0 {
+            e.resolve_query_set(&own.times.queries, 0..count, &own.resolve, 0);
+            e.copy_buffer_to_buffer(&own.resolve, 0, &own.read, 0, own.read.size());
+        }
+    }
     if let Some((p, b, cpu)) = &timer.capture {
         dispatch(d.wgpu_device(), e, t, p, b, None);
         e.copy_buffer_to_buffer(b, 0, cpu, 0, b.size());
@@ -239,4 +315,14 @@ pub fn report(what: &str, [a, b]: [Vec<f64>; 2]) -> Result<()> {
         println!("{label} {:.3} / {:.3}", p(50), p(95));
     }
     Ok(())
+}
+/// Prints the median of each step. Pass what [`Timer::steps`] returned for several frames.
+pub fn report_steps(frames: &[Vec<(&'static str, f64)>]) {
+    let Some(first) = frames.first() else { return };
+    for &(name, _) in first {
+        let own = frames.iter().flatten().filter(|(other, _)| *other == name);
+        let mut times: Vec<_> = own.map(|&(_, time)| time).collect();
+        times.sort_by(f64::total_cmp);
+        println!("    {name}: {:.3}", times[times.len() / 2]);
+    }
 }

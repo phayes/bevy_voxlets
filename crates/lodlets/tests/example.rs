@@ -712,8 +712,13 @@ fn cameras_do_not_disturb_each_other() {
                 Shot::new(&device, &queue, &app.screen)
             });
             assert!(shots[0].shadowed() > 1000);
-            assert!(shots[1] == shots[0], "prepared before, frame {i}");
-            assert!(shots[2] == shots[0], "prepared after, frame {i}");
+            for (shot, order) in shots[1..].iter().zip(["before", "after"]) {
+                let found = shot.differences(&shots[0]);
+                assert!(
+                    *shot == shots[0],
+                    "prepared {order}, frame {i}: {found:?} pixels differ"
+                );
+            }
         }
     }
 }

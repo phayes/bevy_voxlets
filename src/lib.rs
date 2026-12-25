@@ -42,13 +42,13 @@ pub use lodlets::{
     draw::{FarGroup, StreamStats as LodStreamStats, Streaming as LodStreaming},
 };
 pub use lodlets_core::rules::HandoffMode;
-#[doc(hidden)]
-pub use meshlets::MatteMeshlets;
 pub use meshlets::{
     CameraQuality, FadingMaterialPlugin, LodColorPlugin, LodColorValues, LodFarGroup, LodFarMember,
     LodModel, LodModelAsset, LodModelMaterials, LodModelSettings, LodModelStats, LodMovement,
     LodQuality, ShowRepresentations, SkipHiddenMeshlets,
 };
+#[doc(hidden)]
+pub use meshlets::{MatteMeshlets, StepTimes};
 pub use settings::{LodDrawSettings, LodSampling, ShadowCache};
 pub use voxlets::{
     Fit, Grid, Level, StoredVoxels, Voxels,
