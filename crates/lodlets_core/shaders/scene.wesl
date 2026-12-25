@@ -13,8 +13,9 @@ public struct Instance {
     // `custom` holds two unsigned integers supplied by the app for this object.
     model:mat4x4f, inv:mat4x4f, old:mat3x4f, shift:u32, nearest:f32, custom:vec2u,
     rect:vec4f, lower:vec3f, edge:f32, dims:vec3u, flags:u32,
-    // The app supplies one pair of `words` shared by all objects in the view.
-    seed:u32, phase:u32, words:vec2u,
+    // `field` is where the voxels start in their buffer, in words. The app supplies one pair of
+    // `words` shared by all objects in the view.
+    seed:u32, field:u32, words:vec2u,
 }
 // Set in an instance's flags to show its voxels in `VOXEL_PAINT`.
 public const PAINTED_VOXELS:u32=2u;

@@ -112,6 +112,23 @@ impl App {
     /// Draws one bush at each place. Returns how many it drew, because it leaves out those
     /// that the camera can't see.
     pub fn draw(&mut self, camera: Camera, places: &[Mat4], settings: &Settings) -> Result<u64> {
+        let commands = self.record(camera, places, settings)?;
+        self.queue.submit([commands]);
+
+        // Waiting for every frame is slow. An app would use what earlier frames report.
+        self.device.poll(w::PollType::wait_indefinitely())?;
+        let reports = self.renderer.collect(&mut self.wants);
+        let [bushes, _] = *reports.last().context("no report")?;
+        Ok(bushes)
+    }
+
+    /// Records the commands that draw a bush at each place. Submit them before the next call.
+    pub fn record(
+        &mut self,
+        camera: Camera,
+        places: &[Mat4],
+        settings: &Settings,
+    ) -> Result<w::CommandBuffer> {
         let (device, queue) = (&self.device, &self.queue);
         let last = self.last.replace(camera).unwrap_or(camera);
         let (view, previous) = (ViewUniform::new(&camera), PreviousUniform::new(&last));
@@ -161,13 +178,7 @@ impl App {
             (bindings, true),
             &self.screen,
         );
-        queue.submit([encoder.finish()]);
-
-        // Waiting for every frame is slow. An app would use what earlier frames report.
-        device.poll(w::PollType::wait_indefinitely())?;
-        let reports = self.renderer.collect(&mut self.wants);
-        let [bushes, _] = *reports.last().context("no report")?;
-        Ok(bushes)
+        Ok(encoder.finish())
     }
 }
 

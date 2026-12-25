@@ -326,7 +326,7 @@ impl Streamer {
         let order = state.aim(&merged, room, (binding_limit(device), settings));
         state.cancel();
 
-        state.publish(device, pipelines, settings.upload_bytes);
+        state.publish(pipelines, settings.upload_bytes);
         while let Some((age, ..)) = state.oldest()
             && (age > KEEP || state.bytes() > room)
         {
@@ -551,7 +551,7 @@ impl State {
     }
 
     /// Hands loaded voxels to the GPU in the order in which they arrived.
-    fn publish(&mut self, device: &w::Device, pipelines: &Pipelines, most: u64) {
+    fn publish(&mut self, pipelines: &Pipelines, most: u64) {
         let ready = self.parts().filter_map(|(model, p, part)| {
             let (_, arrived) = part.job.as_ref()?.ready.as_ref()?;
             Some((*arrived, model, p))
@@ -579,7 +579,7 @@ impl State {
             sent += bytes;
             buffer.unmap();
             let packed = part.stored.levels()[job.level].packed();
-            let field = Field::new(device, pipelines, (&buffer, packed), memory);
+            let field = Field::new(pipelines, (&buffer, packed), memory);
             part.loaded = replace(&voxels, p, job.level, Some(field));
             self.stats.loaded += 1;
             self.stats.loaded_bytes += bytes;
@@ -704,7 +704,7 @@ async fn load(device: &w::Device, level: &StoredLevel) -> Result<w::Buffer, Erro
     let buffer = device.create_buffer(&w::BufferDescriptor {
         label: Some("Voxlets model voxels"),
         size: level.entry.field_bytes.into(),
-        usage: w::BufferUsages::STORAGE,
+        usage: w::BufferUsages::COPY_SRC,
         mapped_at_creation: true,
     });
     let mut view = buffer

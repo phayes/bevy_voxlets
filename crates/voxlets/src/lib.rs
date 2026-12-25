@@ -26,6 +26,8 @@ mod frames;
 mod jumps;
 #[cfg(feature = "gpu")]
 pub mod places;
+#[cfg(feature = "gpu")]
+mod pool;
 pub mod ranges;
 #[cfg(feature = "gpu")]
 pub mod renderer;

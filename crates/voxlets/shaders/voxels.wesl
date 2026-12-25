@@ -207,8 +207,12 @@ fn pixel_key(p:vec2f,seed:u32)->u32 {
 public fn key(pixel:vec2f,shift:u32,seed:u32)->u32 {
     return (pixel_key(pixel,0u)-shift)^pixel_key(vec2f(0.),seed);
 }
-public fn sample_key(item:Instance,p:vec2f,light:bool)->u32 {
-    return key(p,item.shift,item.seed)^select(item.phase*0x9e3779b9u,0x81798ba7u,light);
+public fn sample_key(item:Instance,p:vec2f,phase:u32)->u32 {
+    return key(p,item.shift,item.seed)^(phase*0x9e3779b9u);
+}
+// The key for shadow maps, which never changes over time.
+public fn shadow_key(item:Instance,p:vec2f)->u32 {
+    return key(p,item.shift,item.seed)^0x81798ba7u;
 }
 // Bits 16–31 of an instance's flags divide pixels between triangles and voxels. Bit 0 selects
 // the coverage fit, and bit 1 is reserved for PAINTED_VOXELS.

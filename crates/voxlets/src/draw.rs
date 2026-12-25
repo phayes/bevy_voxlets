@@ -3,6 +3,7 @@ use crate::{
     Fit, Grid, StoredVoxels,
     bake::GpuVoxels,
     places::Stamp,
+    pool::{Pool, Slot},
     slices,
     slices::{Clump, Cuts},
 };
@@ -49,9 +50,9 @@ struct LevelRow {
     dims: UVec3,
     empty: u32,
     low: Vec3,
-    pad: u32,
+    field: u32,
     high: Vec3,
-    pad2: u32,
+    list: u32,
 }
 
 /// Level range and switch settings. Layout must match `Part` in `levels.wesl`.
@@ -166,7 +167,7 @@ struct Sight {
     first_count: u32,
     first_part: u32,
     parts: u32,
-    levels: u32,
+    lists: u32,
     first_share: u32,
     known: u32,
     voxel_size: f32,
@@ -188,26 +189,21 @@ struct Spread {
 
 /// Voxels of one size on the GPU.
 pub(crate) struct Field {
-    group: w::BindGroup,
+    slot: Slot,
     packed: bool,
     _memory: Reserved,
 }
 
 impl Field {
-    /// Pass whether the buffer holds a compact format, and the reservation for its memory.
+    /// Copies the buffer before the next frame. Pass whether it holds a compact format, and the
+    /// reservation for its memory. The buffer needs `COPY_SRC` usage.
     pub fn new(
-        device: &w::Device,
         pipelines: &Pipelines,
         (buffer, packed): (&w::Buffer, bool),
         memory: Reserved,
     ) -> Arc<Self> {
-        let group = device.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("Voxlets model voxels"),
-            layout: &pipelines.field,
-            entries: &[whole(&(0, buffer))],
-        });
         Arc::new(Self {
-            group,
+            slot: pipelines.pool.add(buffer),
             packed,
             _memory: memory,
         })
@@ -279,8 +275,6 @@ pub struct ModelVoxels {
     version: u64,
     parts: Arc<[Part]>,
     fields: Vec<Fields>,
-    /// Maximum number of levels across all parts.
-    levels: usize,
     /// Centre of the model-space sphere enclosing the occupied voxels of all levels.
     pub center: Vec3,
     pub radius: f32,
@@ -301,7 +295,8 @@ fn level_row(grid: Grid, bounds: Option<(Vec3, Vec3)>) -> LevelRow {
 }
 
 impl ModelVoxels {
-    /// Prepares a model's voxels for drawing.
+    /// Prepares a model's voxels for drawing with these pipelines. Other [`Pipelines`] can't draw
+    /// them.
     ///
     /// Leaves out voxels too fine for the device's largest binding. Returns an error if the
     /// coarsest ones are too large as well, or not in memory.
@@ -350,7 +345,6 @@ impl ModelVoxels {
         Ok(Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             version: 0,
-            levels: own.iter().map(|p| p.levels.len()).max().unwrap_or(0),
             parts: own.into(),
             fields,
             center: 0.5 * (low + high),
@@ -377,12 +371,7 @@ impl ModelVoxels {
             fits &= level.buffer.size() <= most || rows[k].empty != 0;
             if fits && rows[k].empty == 0 {
                 let memory = memory.reserve(level.buffer.size());
-                fields[k] = Some(Field::new(
-                    device,
-                    pipelines,
-                    (&level.buffer, false),
-                    memory,
-                ));
+                fields[k] = Some(Field::new(pipelines, (&level.buffer, false), memory));
             }
         }
         ensure!(
@@ -443,7 +432,7 @@ impl ModelVoxels {
         buffer.get_mapped_range_mut(..)?.copy_from_slice(bytes);
         buffer.unmap();
         let packed = level.packed();
-        fields[k] = Some(Field::new(device, pipelines, (&buffer, packed), memory));
+        fields[k] = Some(Field::new(pipelines, (&buffer, packed), memory));
         let joins = k + 1 == rows.len() && !packed;
         let coarsest = joins.then(|| Coarsest {
             grid: level.entry.grid,
@@ -642,7 +631,8 @@ pub struct Pipelines {
     spread: w::ComputePipeline,
     tables: w::BindGroupLayout,
     spreads: w::BindGroupLayout,
-    field: w::BindGroupLayout,
+    /// The voxels of all models that were made with these pipelines.
+    pool: Arc<Pool>,
     /// For ordinary voxels and for those in a compact format.
     draw: [OnceLock<Draws>; 2],
     views: [w::BindGroupLayout; 2],
@@ -684,7 +674,7 @@ impl Pipelines {
             buffer_entry(0, BOTH, uniform, Some(VIEW)),
             buffer_entry(2, BOTH, READ, None),
             buffer_entry(18, VERTEX, READ, None),
-            buffer_entry(19, VERTEX, uniform, Some(16)),
+            buffer_entry(19, BOTH, uniform, Some(16)),
         ];
         let depth = w::BindGroupLayoutEntry {
             binding: 4,
@@ -719,7 +709,7 @@ impl Pipelines {
             draw: Default::default(),
             tables,
             spreads,
-            field,
+            pool: Pool::new(device, field),
             views,
             shader,
             program,
@@ -743,7 +733,7 @@ impl Pipelines {
         let targets = self.formats.targets();
         let own = program.resources.as_ref().map(|own| &own.layout);
         let draw = |entry: &str, view: &w::BindGroupLayout, targets: &[_]| {
-            let groups = [Some(view), Some(&self.field), None, own];
+            let groups = [Some(view), Some(self.pool.layout()), None, own];
             let used = if own.is_some() { 4 } else { 2 };
             let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: LABEL,
@@ -874,20 +864,25 @@ impl History {
     }
 }
 
-/// One draw call for a part at a single voxel level in one view.
+/// One draw call for one of a slice's lists in one view.
 struct Draw {
-    model: usize,
     view: usize,
     /// Nearer slices have lower numbers and are drawn earlier.
     slice: usize,
     /// The pass that draws the slice if rays stop at the depth of earlier ones.
     pass: usize,
-    part: usize,
-    level: usize,
-    /// Indirect draw command index in `counts`.
+    /// Index into [`Frame::kinds`].
+    list: usize,
+    /// Index of the indirect draw command in `counts` and of the uniform row in `starts`.
     row: usize,
-    /// Uniform row index in `starts`.
-    start: usize,
+}
+
+/// Voxels that one draw call can draw together.
+struct Kind {
+    /// Which of the [`Pool`]'s buffers they are in.
+    block: usize,
+    packed: bool,
+    field: w::BindGroup,
 }
 
 /// Candidate objects, draw calls and list capacities for each view.
@@ -902,8 +897,8 @@ struct Lists {
     /// Range of those rows for each view, counted in the same way.
     spread_ranges: Vec<Range<usize>>,
     draws: Vec<Draw>,
-    /// First list entry for each draw call.
-    starts: Vec<u32>,
+    /// First list entry and phase for each draw call.
+    starts: Vec<[u32; 2]>,
     items: u64,
     entries: u64,
     counts: usize,
@@ -912,13 +907,14 @@ struct Lists {
 impl Lists {
     /// Supply a far mesh tag or [`NONE`] per object. `seen(view, object)` must include
     /// every object whose voxels could be visible in that view. `cuts` specifies the depths that
-    /// divide each view into slices. `passes` limits the number of passes used to draw the camera's
-    /// slices from near to far.
+    /// divide each view into slices, and `phases` moves each view's pattern of samples. `passes`
+    /// limits the number of passes used to draw the camera's slices from near to far. Each slice
+    /// gets `kinds` lists.
     ///
     /// Returns an error if a list is too long for the device.
     fn new(
         device: &w::Device,
-        (cuts, passes): (&[Cuts], usize),
+        (cuts, phases, passes, kinds): (&[Cuts], &[u32], usize, usize),
         objects: &[Object],
         (shares, far): (&Shares, &[u32]),
         seen: impl Fn(usize, usize) -> bool,
@@ -931,81 +927,67 @@ impl Lists {
             shares.of(o)[p] != 0 && !part.levels.is_empty() && !gone
         };
         let any = |view, o: usize| (0..objects[o].voxels.parts.len()).any(|p| used(view, o, p));
-        let mut order: Vec<_> = (0..objects.len()).collect();
-        order.sort_by_key(|&o| objects[o].model);
 
         let mut lists = Self::default();
         let mut spread = 0;
         for (view, cuts) in cuts.iter().enumerate() {
             let slices = slices::count(cuts);
-            let first_draw = lists.draws.len();
             let (start, start_spread) = (lists.sights.len(), spread);
-            let own = order.iter().copied();
-            let own: Vec<_> = own.filter(|&o| seen(view, o) && any(view, o)).collect();
-            for own in own.chunk_by(|&a, &b| objects[a].model == objects[b].model) {
-                let voxels = objects[own[0]].voxels;
-                let room = own.iter().map(|&o| objects[o].count()).sum::<usize>();
-                let count = voxels.parts.len();
-                for &object in own {
-                    let sight = Sight {
-                        object: object as u32,
-                        first_item: lists.items as u32,
-                        first_list: lists.entries as u32,
-                        room: room as u32,
-                        first_count: lists.counts as u32,
-                        ..Default::default()
-                    };
-                    lists.items += (count * objects[object].count()) as u64;
-                    let Some(Many { crowd, .. }) = objects[object].crowd else {
-                        lists.sights.push(sight);
-                        continue;
-                    };
-                    lists
-                        .spreads
-                        .extend(crowd.split().map(|(before, own)| Spread {
-                            sight: Sight {
-                                first_item: sight.first_item + before * count as u32,
-                                ..sight
-                            },
-                            first_member: own.first,
-                            count: own.count,
-                            first_sight: spread as u32 + before,
-                            rows: 0,
-                        }));
-                    spread += crowd.count as usize;
-                }
-                for (p, fields) in voxels.fields.iter().enumerate() {
-                    if !own.iter().any(|&o| used(view, o, p)) {
-                        continue;
-                    }
-                    let loaded = fields.iter().enumerate();
-                    for (level, _) in loaded.filter(|(_, field)| field.is_some()) {
-                        for slice in 0..slices {
-                            let list = (slice * count + p) * voxels.levels + level;
-                            lists.draws.push(Draw {
-                                model: objects[own[0]].model,
-                                view,
-                                slice,
-                                // Rays only stop in the camera's view.
-                                pass: if view == 0 {
-                                    slices::pass(slice, slices, passes)
-                                } else {
-                                    0
-                                },
-                                part: p,
-                                level,
-                                row: lists.counts + list,
-                                start: lists.starts.len(),
-                            });
-                            let start = lists.entries + (list * room) as u64;
-                            lists.starts.push(start as u32);
-                        }
-                    }
-                }
-                lists.counts += slices * count * voxels.levels;
-                lists.entries += (slices * count * voxels.levels * room) as u64;
+            let own = (0..objects.len()).filter(|&o| seen(view, o) && any(view, o));
+            let own: Vec<_> = own.collect();
+
+            // Any list could end up with every part of every object.
+            let boxes = |o: usize| objects[o].voxels.parts.len() * objects[o].count();
+            let room = own.iter().map(|&o| boxes(o)).sum::<usize>();
+            for &object in &own {
+                let sight = Sight {
+                    object: object as u32,
+                    first_item: lists.items as u32,
+                    first_list: lists.entries as u32,
+                    room: room as u32,
+                    first_count: lists.counts as u32,
+                    lists: kinds as u32,
+                    ..Default::default()
+                };
+                lists.items += boxes(object) as u64;
+                let Some(Many { crowd, .. }) = objects[object].crowd else {
+                    lists.sights.push(sight);
+                    continue;
+                };
+                let count = objects[object].voxels.parts.len() as u32;
+                lists
+                    .spreads
+                    .extend(crowd.split().map(|(before, own)| Spread {
+                        sight: Sight {
+                            first_item: sight.first_item + before * count,
+                            ..sight
+                        },
+                        first_member: own.first,
+                        count: own.count,
+                        first_sight: spread as u32 + before,
+                        rows: 0,
+                    }));
+                spread += crowd.count as usize;
             }
-            lists.draws[first_draw..].sort_by_key(|draw| draw.slice);
+
+            let slices_used = if own.is_empty() { 0 } else { slices };
+            for (slice, list) in (0..slices_used).flat_map(|s| (0..kinds).map(move |k| (s, k))) {
+                lists.draws.push(Draw {
+                    view,
+                    slice,
+                    // Rays only stop in the camera's view.
+                    pass: if view == 0 {
+                        slices::pass(slice, slices, passes)
+                    } else {
+                        0
+                    },
+                    list,
+                    row: lists.counts,
+                });
+                lists.starts.push([lists.entries as u32, phases[view]]);
+                lists.counts += 1;
+                lists.entries += room as u64;
+            }
             lists.ranges.push(start..lists.sights.len());
             lists.spread_ranges.push(start_spread..spread);
 
@@ -1026,7 +1008,8 @@ impl Lists {
 
 /// Voxel selections and draw commands for one camera and its shadow maps.
 pub struct Frame {
-    models: Vec<Arc<ModelVoxels>>,
+    models: Arc<[Arc<ModelVoxels>]>,
+    kinds: Vec<Kind>,
     draws: Vec<Draw>,
     /// Number of reserved command rows in `counts`, including unused entries.
     rows: usize,
@@ -1064,8 +1047,10 @@ impl Frame {
     /// no further effect. Multiple passes require `clip`. Use 1 to draw from near to far in one
     /// pass. Use 0 to draw each view, including shadow maps, in one pass in no particular order.
     ///
-    /// Returns an error if buffers exceed device limits. Missing camera data or invalid
-    /// indices can panic.
+    /// Submits the voxels of new models to the GPU at once.
+    ///
+    /// Returns an error if buffers exceed device limits, or if a model was made with other
+    /// `pipelines`. Missing camera data or invalid indices can panic.
     pub fn new(
         (device, queue): (&w::Device, &w::Queue),
         pipelines: &Pipelines,
@@ -1127,21 +1112,11 @@ impl Frame {
                 *cuts = slices::cuts(view, own.map(|(object, _)| object.clump()));
             }
         }
-        let list = |cuts: &[Cuts]| {
-            let seen = |v: usize, o: usize| seen[v][o];
-            Lists::new(device, (cuts, passes), objects, (&shares, far), seen)
-        };
-        let mut lists = list(&cuts);
-        let long = |lists: &Lists| 4 * lists.entries > SLICED_BYTES;
-        if cuts.iter().any(|cuts| slices::count(cuts) > 1) && lists.as_ref().map_or(true, long) {
-            // Every slice has lists that are long enough for all objects.
-            cuts.fill(Cuts::default());
-            lists = list(&cuts);
-        }
-        let mut lists = lists?;
 
         // Store each model's parts and levels once for all its placements.
+        let fields = pipelines.pool.flush(device, queue)?;
         let (mut parts, mut levels, mut first_part) = (vec![], vec![], vec![]);
+        let mut kinds: Vec<Kind> = vec![];
         for model in &models {
             first_part.push(parts.len() as u32);
             for (p, part) in model.parts.iter().enumerate() {
@@ -1152,9 +1127,41 @@ impl Frame {
                     switch_size: part.switch,
                     loaded: model.loaded_level(p) as u32,
                 });
-                levels.extend_from_slice(&part.levels);
+                for (level, field) in part.levels.iter().zip(&model.fields[p]) {
+                    let mut level = *level;
+                    if let Some(Field { slot, packed, .. }) = field.as_deref() {
+                        let (block, packed) = (slot.block(&pipelines.pool)?, *packed);
+                        let same = |own: &Kind| (own.block, own.packed) == (block, packed);
+                        level.field = slot.word();
+                        level.list = kinds.iter().position(same).unwrap_or_else(|| {
+                            let field = fields[block].clone();
+                            kinds.push(Kind {
+                                block,
+                                packed,
+                                field: field.expect("the voxels are in it"),
+                            });
+                            kinds.len() - 1
+                        }) as u32;
+                    }
+                    levels.push(level);
+                }
             }
         }
+
+        let phases: Vec<_> = eyes.iter().map(|eye| eye.phase).collect();
+        let list = |cuts: &[Cuts]| {
+            let seen = |v: usize, o: usize| seen[v][o];
+            let draws = (cuts, &phases[..], passes, kinds.len());
+            Lists::new(device, draws, objects, (&shares, far), seen)
+        };
+        let mut lists = list(&cuts);
+        let long = |lists: &Lists| 4 * lists.entries > SLICED_BYTES;
+        if cuts.iter().any(|cuts| slices::count(cuts) > 1) && lists.as_ref().map_or(true, long) {
+            // Every slice has lists that are long enough for all objects.
+            cuts.fill(Cuts::default());
+            lists = list(&cuts);
+        }
+        let mut lists = lists?;
 
         // The levels that the views want follow the draw commands.
         let wants = 4 * lists.counts;
@@ -1183,7 +1190,6 @@ impl Frame {
                 object: object.row,
                 first_part: first_part[object.model],
                 parts: object.voxels.parts.len() as u32,
-                levels: object.voxels.levels as u32,
                 first_share: base + shares.first[o],
                 known: (object.known && old.stamp.is_some()).into(),
                 voxel_size: object.voxel_size,
@@ -1227,7 +1233,7 @@ impl Frame {
         }
         let starts = lists.starts.iter().map(|&start| {
             let mut row = [0u32; STRIDE as usize / 4];
-            row[0] = start;
+            row[..2].copy_from_slice(&start);
             row
         });
         let starts: Vec<_> = starts.collect();
@@ -1319,7 +1325,8 @@ impl Frame {
                 stamp: Some(places),
                 views: ids.to_vec(),
             },
-            models,
+            models: models.into(),
+            kinds,
             state,
             counts,
             shares,
@@ -1432,22 +1439,22 @@ impl Frame {
         if let Some(own) = &pipelines.program.resources {
             pass.set_bind_group(3, &own.group, &[]);
         }
-        let mut last = None;
+        // Other voxels must not take the place of these before the GPU has drawn them.
+        let models = self.models.clone();
+        pass.on_submitted_work_done(move || drop(models));
+
         let draws = self.draws.iter().filter(|draw| draw.view == view);
         for draw in draws.filter(|draw| !clip || draw.pass == number) {
-            let field = self.models[draw.model].fields[draw.part][draw.level].as_ref();
-            let field = field.expect("only loaded levels are listed");
-            if last.replace(field.packed) != Some(field.packed) {
-                let draws = pipelines.draw[usize::from(field.packed)].get();
-                pass.set_pipeline(&draws.expect("compiled with the model")[kind]);
-            }
-            let start = (draw.start as u64 * STRIDE) as u32;
+            let own = &self.kinds[draw.list];
+            let draws = pipelines.draw[usize::from(own.packed)].get();
+            pass.set_pipeline(&draws.expect("compiled with the model")[kind]);
+            let start = (draw.row as u64 * STRIDE) as u32;
             if camera {
                 pass.set_bind_group(0, &self.views[0], &[offsets[0], offsets[1], start]);
             } else {
                 pass.set_bind_group(0, &self.views[1], &[offsets[0], start]);
             }
-            pass.set_bind_group(1, &field.group, &[]);
+            pass.set_bind_group(1, &own.field, &[]);
             pass.draw_indirect(&self.counts, COUNTS * draw.row as u64);
         }
     }

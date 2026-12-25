@@ -1,5 +1,6 @@
 // Choose a voxel size for every part and list the voxels to draw. Run `fill` for a camera and
-// each of its shadow maps, after setting how many samples of each part the voxels draw.
+// each of its shadow maps, after setting how many samples of each part the voxels draw. Voxels of
+// all models, parts and sizes share a list if one draw call can draw them.
 import lodlets_core::scene::{Instance, Row, far_seed, part_seed};
 
 const NONE: u32 = 0xffffffffu;
@@ -17,7 +18,11 @@ public struct Level {
     empty: u32,
     // Bounds of occupied voxels only.
     low: vec3f,
+    // Where the voxels start in their buffer, in words, and which of a slice's lists they go to.
+    // Neither has a meaning if the voxels aren't loaded.
+    field: u32,
     high: vec3f,
+    list: u32,
 }
 
 public struct Part {
@@ -72,15 +77,14 @@ public struct Sight {
     // Row of `objects`.
     object: u32,
     first_item: u32,
-    // First list offset for this view and model. Each combination of part and level
-    // has a list with space for `room` indices into `items`.
+    // First list offset for this view. Each slice has `lists` lists, which all have space for
+    // `room` indices into `items`.
     first_list: u32,
     room: u32,
     first_count: u32,
     first_part: u32,
     parts: u32,
-    // Maximum level count across parts, used as the draw list stride.
-    levels: u32,
+    lists: u32,
     // Offset of the first part's share in `state`.
     first_share: u32,
     // Zero if the choices at the object's place belong to an earlier object.
@@ -214,12 +218,12 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
             object.world, object.inverse, mat3x4f(previous[0], previous[1], previous[2]),
             select(0u, anchor(m, finest.lower), eye.anchored != 0u), bounds.nearest, object.custom,
             bounds.rect, level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL) | eye.paint,
-            seed, eye.phase, eye.words,
+            seed, level.field, eye.words,
         );
         let depth = vec4f(clamp(bounds.nearest, 0., 1.));
         let behind = vec4u(depth < eye.cuts[0]) + vec4u(depth < eye.cuts[1]);
         let slice = dot(behind, vec4u(1u));
-        let list = (slice * sight.parts + p) * sight.levels + drawn;
+        let list = slice * sight.lists + level.list;
         let n = atomicAdd(&counts[4u * (sight.first_count + list) + 1u], 1u);
         lists[sight.first_list + list * sight.room + n] = item;
     }

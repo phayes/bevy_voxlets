@@ -180,6 +180,59 @@ fn jumps_over_empty_blocks_change_nothing() {
     assert!(holes * 10 > covered);
 }
 
+/// All voxels share a buffer, so new ones could take the place of dropped ones too early.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn new_voxels_leave_recorded_frames_alone() {
+    let (device, queue) = open();
+    let mut app = App::new(&device, &queue, SIZE).unwrap();
+    let baker = GpuBaker::new(&device, &queue).unwrap();
+    // Both bushes take the same space. The other models don't matter, so drop them.
+    app.models.clear();
+    let [green, red] = [Vec3::new(0.16, 0.42, 0.08), Vec3::new(0.6, 0.05, 0.05)].map(|color| {
+        let (vertices, faces) = bush();
+        let source = Source::single(vertices, faces, Material::opaque(color));
+        let scene = baker.upload(&source.prepare().unwrap()).unwrap();
+        let job = baker.start(&scene, &[0.04], Default::default()).unwrap();
+        job.finish().unwrap()
+    });
+    let model = |app: &App, voxels: &GpuVoxels| {
+        let part = VoxelSource {
+            voxels: Some(Voxels::Loaded(voxels)),
+            switch: 1.,
+            grouped: false,
+        };
+        vec![
+            ModelVoxels::new(&device, &app.pipelines, [part])
+                .unwrap()
+                .into(),
+        ]
+    };
+    let (camera, places) = (camera(4.).0, [Mat4::IDENTITY]);
+    let settings = Settings::default();
+
+    app.models = model(&app, &green);
+    app.draw(camera, &places, &settings).unwrap();
+    let expected = read(&device, &queue, &app.screen.color);
+
+    // Record another frame, then drop the model and draw a new one before submitting it.
+    let commands = app.record(camera, &places, &settings).unwrap();
+    app.models.clear();
+    let _old = std::mem::take(&mut app.renderer);
+    app.models = model(&app, &red);
+    app.draw(camera, &places, &settings).unwrap();
+    let other = read(&device, &queue, &app.screen.color);
+    assert!(other != expected);
+    queue.submit([commands]);
+    assert!(read(&device, &queue, &app.screen.color) == expected);
+
+    // Its space is free again after that, so another model fits without moving anything.
+    app.models = model(&app, &green);
+    let _old = std::mem::take(&mut app.renderer);
+    app.draw(camera, &places, &settings).unwrap();
+    assert!(read(&device, &queue, &app.screen.color) == expected);
+}
+
 /// Checks that drawing bushes from near to far in up to 8 passes produces the same image as
 /// drawing them in no particular order, apart from tiny rounding errors.
 #[test]
