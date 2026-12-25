@@ -191,9 +191,6 @@ public struct Placed {
     mesh_meshlets: u32,
 }
 
-// `custom` carries two unsigned integers per object from the app to its shaders.
-public struct Object { world: mat4x4f, previous: mat4x4f, custom: vec2u }
-
 // What the shaders of a material with its own pipelines read about one placement. The layout
 // must match `Mesh` in Bevy's `mesh_types.wesl`.
 public struct Row {

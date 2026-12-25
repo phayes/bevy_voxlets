@@ -1,17 +1,20 @@
 //! Draws meshlets for one camera and its shadow maps.
 use crate::{
-    draw::{self, ENTRIES, Lists, Material, Pipelines, Pose, Totals, Uploads, Views},
+    draw::{self, ENTRIES, Lists, Material, Pipelines, Totals, Uploads, Views},
     meshes::Meshes,
     plan::{self, Fades, Movement, Plan},
 };
 use anyhow::Result;
 use glam::{DMat4, Mat4};
 use lodlets_core::view::Seen;
-use lodlets_core::{gpu::Growing, readback::Readback};
 pub use lodlets_core::{
     gpu::{Bindings, Canvas, Formats, Resources, Targets},
     ids::ViewId,
     view::{Camera, FrameView, Pattern, PreviousUniform, ViewUniform},
+};
+use lodlets_core::{
+    gpu::{Growing, Row},
+    readback::Readback,
 };
 use std::sync::Arc;
 use wgpu as w;
@@ -88,7 +91,7 @@ pub struct Renderer {
     lists: Lists,
     /// All zero, because meshlets give no pixels to anything else.
     shares: Growing,
-    poses: Growing,
+    rows: Growing,
     reports: Vec<(Readback, Vec<bool>)>,
 }
 
@@ -185,14 +188,13 @@ impl Renderer {
             .list_bytes
             .min(lodlets_core::gpu::binding_limit(device));
         let plan = Plan::new(order, &placed, ENTRIES.map(|bytes| (most / bytes).max(1)));
-        let poses = objects
-            .iter()
-            .map(|object| Pose::new(object.world, object.previous, object.custom));
-        let rows: Vec<_> = poses.collect();
-        let rows: &[u8] = bytemuck::cast_slice(&rows);
+        let own = objects.iter();
+        let own = own.map(|o| Row::new(o.world, o.previous, o.custom, o.seed));
+        let own: Vec<_> = own.collect();
+        let own: &[u8] = bytemuck::cast_slice(&own);
         let usage = w::BufferUsages::COPY_DST;
-        let poses = self.poses.fit(device, rows.len() as u64, usage)?;
-        queue.write_buffer(&poses, 0, rows);
+        let rows = self.rows.fit(device, own.len() as u64, usage)?;
+        queue.write_buffer(&rows, 0, own);
         let phase = camera.pattern.phase();
         let meshlets = draw::Frame::new(
             (device, queue),
@@ -200,7 +202,7 @@ impl Renderer {
             (&mut self.uploads, &mut self.lists),
             &plan,
             (&meshes, &materials),
-            &poses,
+            &rows,
             (&zeros, settings.sharpness, phase, settings.paint),
         )?;
         Ok(Frame {

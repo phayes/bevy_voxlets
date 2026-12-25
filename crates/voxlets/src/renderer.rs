@@ -10,7 +10,12 @@ pub use lodlets_core::{
     ids::{ObjectId, ViewId},
     view::{Camera, FrameView, Pattern, PreviousUniform, ViewUniform},
 };
-use lodlets_core::{readback::Readback, rules::ALL, view::Seen};
+use lodlets_core::{
+    gpu::{Growing, Row},
+    readback::Readback,
+    rules::ALL,
+    view::Seen,
+};
 use std::sync::Arc;
 use wgpu as w;
 
@@ -60,6 +65,7 @@ pub struct Object {
 #[derive(Default)]
 pub struct Renderer {
     uploads: Uploads,
+    rows: Growing,
     reports: Vec<(Readback, Tally, ViewId)>,
 }
 
@@ -105,16 +111,21 @@ impl Renderer {
         for object in objects {
             shares.push((0..models[object.model].parts()).map(|_| ALL));
         }
-        let placed = objects.iter().map(|object| draw::Object {
+        let own = objects.iter();
+        let own = own.map(|o| Row::new(o.world, o.previous, o.custom, o.seed));
+        let own: Vec<_> = own.collect();
+        let own: &[u8] = bytemuck::cast_slice(&own);
+        let usage = w::BufferUsages::COPY_DST;
+        let rows = self.rows.fit(device, own.len() as u64, usage)?;
+        queue.write_buffer(&rows, 0, own);
+        let placed = (0..).zip(objects).map(|(row, object)| draw::Object {
+            row,
             model: object.model,
             voxels: &models[object.model],
             world: object.world,
-            previous: object.previous,
-            seed: object.seed,
             voxel_size: settings.voxel_size.max(0.),
             shadows: object.shadows,
             seen: Seen::ALL,
-            custom: object.custom,
             key: (object.id, 0),
         });
         let voxels = draw::Frame::new(
@@ -123,6 +134,7 @@ impl Renderer {
             &mut self.uploads,
             (&all, &eyes, &ids),
             (
+                &rows,
                 &placed.collect::<Vec<_>>(),
                 shares,
                 &vec![NONE; objects.len()],

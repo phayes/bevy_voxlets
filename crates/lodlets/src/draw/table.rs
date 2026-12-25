@@ -1,5 +1,8 @@
 //! Keeps a row on the GPU for every object of a scene, and uploads only those that change.
-use super::{draw::Pose, gpu::Growing, scene::Scene};
+use super::{
+    gpu::{Growing, Row},
+    scene::{Entry, Scene},
+};
 use anyhow::Result;
 use std::{collections::HashMap, ops::Range};
 use wgpu::{self as w, BufferUsages as U};
@@ -40,11 +43,11 @@ impl Tables {
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
         scene: &Scene,
-        extra: &[Pose],
+        extra: &[Row],
     ) -> Result<Rows> {
         let table = self.0.entry(scene.id()).or_default();
         table.used = true;
-        let stride = size_of::<Pose>() as u64;
+        let stride = size_of::<Row>() as u64;
         let slots = scene.slots() as u32;
         let size = table.rows.size();
         let bytes = stride * (u64::from(slots) + extra.len() as u64);
@@ -61,7 +64,7 @@ impl Tables {
         table.frame = Some(now);
 
         let mut uploaded = 0;
-        let mut write = |first: u32, rows: &[Pose]| {
+        let mut write = |first: u32, rows: &[Row]| {
             if !rows.is_empty() {
                 let bytes: &[u8] = bytemuck::cast_slice(rows);
                 queue.write_buffer(&buffer, stride * u64::from(first), bytes);
@@ -70,11 +73,7 @@ impl Tables {
         };
         for run in changes {
             // Nothing reads the rows of empty slots.
-            let row = |slot| {
-                scene.get(slot).map_or(bytemuck::Zeroable::zeroed(), |own| {
-                    Pose::new(own.object.world, own.previous, own.object.custom)
-                })
-            };
+            let row = |slot| scene.get(slot).map_or(bytemuck::Zeroable::zeroed(), row);
             let first = run.start;
             write(first, &run.map(row).collect::<Vec<_>>());
         }
@@ -93,6 +92,11 @@ impl Tables {
     }
 }
 
+fn row(own: &Entry) -> Row {
+    let object = &own.object;
+    Row::new(object.world, own.previous, object.custom, object.seed)
+}
+
 /// Joins numbers that are close together. Pass them in increasing order.
 fn runs(numbers: &[u32]) -> Vec<Range<u32>> {
     let runs = numbers.chunk_by(|a, b| b - a <= GAP + 1);
@@ -109,7 +113,7 @@ mod tests {
         rules::HandoffMode,
     };
 
-    const STRIDE: u64 = size_of::<Pose>() as u64;
+    const STRIDE: u64 = size_of::<Row>() as u64;
 
     fn at(x: f32) -> Mat4 {
         Mat4::from_translation(Vec3::new(x, 1., 2.))
@@ -121,7 +125,7 @@ mod tests {
             look: None,
             world: at(id as f32),
             mode: HandoffMode::Auto,
-            seed: 0,
+            seed: 9 * id as u32,
             shadows: true,
             error_scale: 1.,
             voxel_scale: 1.,
@@ -144,7 +148,7 @@ mod tests {
 
         // Draws a scene with one far mesh, checks every row and returns the bytes copied.
         let draw = |tables: &mut Tables, scene: &Scene| {
-            let extra = [Pose::new(at(-5.), at(-5.), [0; 2])];
+            let extra = [Row::new(at(-5.), at(-5.), [0; 2], 3)];
             let rows = tables.update((&device, &queue), scene, &extra).unwrap();
             assert_eq!(rows.first_extra as usize, scene.slots());
             let mut encoder = device.create_command_encoder(&Default::default());
@@ -153,12 +157,12 @@ mod tests {
             wait_for(&device, &submission).unwrap();
             let found: Vec<u32> = read.wait().unwrap();
             let words = STRIDE as usize / 4;
-            let row = |i: usize| &found[i * words..(i + 1) * words];
+            let at = |i: usize| &found[i * words..(i + 1) * words];
             for (slot, own) in scene.iter() {
-                let pose = Pose::new(own.object.world, own.previous, own.object.custom);
-                assert_eq!(row(slot as usize), bytemuck::cast_slice::<_, u32>(&[pose]));
+                let expected = [row(own)];
+                assert_eq!(at(slot as usize), bytemuck::cast_slice::<_, u32>(&expected));
             }
-            let last = row(scene.slots());
+            let last = at(scene.slots());
             assert_eq!(last, bytemuck::cast_slice::<_, u32>(&extra));
             rows.uploaded / STRIDE - 1
         };

@@ -9,7 +9,7 @@ use lodlets_core::{
         buffer_entry, check, range, whole,
     },
     ids::{Key, ViewId},
-    rules::pixel_scale,
+    rules::{UNDECIDED, pixel_scale},
     view::{FrameView, Lens, Pattern, Seen, View},
 };
 use std::{
@@ -58,25 +58,6 @@ struct PartRow {
 }
 /// Bit 1 of [`PartRow::flags`] marks parts eligible for far meshes. Bit 0 stores the fit mode.
 const FAR: u32 = 2;
-
-/// One placed model. Layout must match `Object` in `levels.wesl`.
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-#[repr(C)]
-struct ObjectRow {
-    world: Mat4,
-    inverse: Mat4,
-    previous: [Vec4; 3],
-    seed: u32,
-    first_part: u32,
-    parts: u32,
-    levels: u32,
-    first_share: u32,
-    old_share: u32,
-    voxel_size: f32,
-    far: u32,
-    custom: [u32; 2],
-    pad: [u32; 2],
-}
 
 /// Camera or shadow map parameters. Layout must match `Eye` in `levels.wesl` with trailing
 /// padding to fill one uniform row. [`Frame::new`] sets the offsets and `count`.
@@ -159,14 +140,22 @@ impl Eye {
 }
 
 /// One object in one view. Layout must match `Sight` in `levels.wesl`.
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 struct Sight {
+    /// Index in the list of objects at first, and then the object's row.
     object: u32,
     first_item: u32,
     first_list: u32,
     room: u32,
     first_count: u32,
+    first_part: u32,
+    parts: u32,
+    levels: u32,
+    first_share: u32,
+    old_share: u32,
+    voxel_size: f32,
+    far: u32,
 }
 
 /// Voxels of one size on the GPU.
@@ -487,20 +476,18 @@ impl ModelVoxels {
 
 /// A model placed in the world.
 pub struct Object<'a> {
+    /// Where shaders find the object's [`Row`](lodlets_core::gpu::Row).
+    pub row: u32,
     /// Index into the frame's model list.
     pub model: usize,
     pub voxels: &'a ModelVoxels,
     pub world: Mat4,
-    pub previous: Mat4,
-    pub seed: u32,
     /// Target upper limit on voxel width in pixels. Voxels get larger than this if there are none
     /// that are small enough, or while those are loading.
     pub voxel_size: f32,
     pub shadows: bool,
     /// The views that might see it. Others skip it.
     pub seen: Seen,
-    /// Two unsigned integers passed to shaders for this object.
-    pub custom: [u32; 2],
     /// Stable across frames while the object and its model stay the same.
     pub key: Key,
 }
@@ -763,7 +750,6 @@ fn compute(
 #[derive(Default)]
 pub struct Uploads {
     eyes: Growing,
-    objects: Growing,
     parts: Growing,
     levels: Growing,
     sights: Growing,
@@ -858,6 +844,7 @@ impl Lists {
                         first_list: lists.entries as u32,
                         room: room as u32,
                         first_count: lists.counts as u32,
+                        ..Default::default()
                     });
                     lists.items += count as u64;
                 }
@@ -906,7 +893,8 @@ pub struct Frame {
     draws: Vec<Draw>,
     /// Number of reserved command rows in `counts`, including unused entries.
     rows: usize,
-    objects: u32,
+    /// Number of objects with a share that a shader must calculate.
+    undecided: u32,
     /// Number of candidate objects per view.
     sights: Vec<u32>,
     state: w::Buffer,
@@ -927,6 +915,7 @@ pub struct Frame {
 impl Frame {
     /// Upload data for listing voxels. Pass `views`, `eyes` and stable `ids` in matching
     /// order, camera first. The camera decides the voxel share for its shadow maps too.
+    /// `rows` must have a [`Row`](lodlets_core::gpu::Row) at each [`Object::row`].
     /// Supply a far mesh tag or [`NONE`] for each object. `shares` can have extra entries
     /// after the last object. They reach the GPU, but no voxels are drawn for them.
     ///
@@ -937,7 +926,7 @@ impl Frame {
         pipelines: &Pipelines,
         uploads: &mut Uploads,
         (views, eyes, ids): (&[View], &[Eye], &[ViewId]),
-        (objects, shares, far): (&[Object], Shares, &[u32]),
+        (rows, objects, shares, far): (&w::Buffer, &[Object], Shares, &[u32]),
         models: Vec<Arc<ModelVoxels>>,
         targets: Targets,
     ) -> Result<Self> {
@@ -975,7 +964,7 @@ impl Frame {
             let voxels = object.voxels;
             lenses[v].sees_inside(view_from_object, voxels.center, voxels.radius)
         };
-        let lists = Lists::new(device, eyes.len(), objects, (&shares, far), seen)?;
+        let mut lists = Lists::new(device, eyes.len(), objects, (&shares, far), seen)?;
 
         // Store each model's parts and levels once for all its placements.
         let (mut parts, mut levels, mut first_part) = (vec![], vec![], vec![]);
@@ -998,26 +987,34 @@ impl Frame {
         let mut commands = vec![[6u32, 0, 0, 0]; lists.counts].into_flattened();
         commands.resize(wants + parts.len(), 0);
         check(device, 4 * commands.len() as u64)?;
-        let rows = objects.iter().zip(far).zip(&shares.first);
-        let rows = rows.map(|((object, &far), &row)| ObjectRow {
-            world: object.world,
-            inverse: object.world.inverse(),
-            previous: [0, 1, 2].map(|i| object.previous.row(i)),
-            seed: object.seed,
-            first_part: first_part[object.model],
-            parts: object.voxels.parts.len() as u32,
-            levels: object.voxels.levels as u32,
-            first_share: base + row,
-            old_share: old.rows.get(&object.key).map_or(NONE, |r| old_base + r),
-            voxel_size: object.voxel_size,
-            far,
-            custom: object.custom,
-            pad: [0; 2],
-        });
-        let rows: Vec<_> = rows.collect();
+        // Shares are calculated once for all views, so these objects follow those of the views.
+        let first_undecided = lists.sights.len() as u32;
+        let undecided = (0..objects.len()).filter(|&o| shares.of(o).contains(&UNDECIDED));
+        lists.sights.extend(undecided.map(|object| Sight {
+            object: object as u32,
+            ..Default::default()
+        }));
+        let undecided = lists.sights.len() as u32 - first_undecided;
+        for sight in &mut lists.sights {
+            let o = sight.object as usize;
+            let object = &objects[o];
+            let old_share = old.rows.get(&object.key);
+            *sight = Sight {
+                object: object.row,
+                first_part: first_part[object.model],
+                parts: object.voxels.parts.len() as u32,
+                levels: object.voxels.levels as u32,
+                first_share: base + shares.first[o],
+                old_share: old_share.map_or(NONE, |r| old_base + r),
+                voxel_size: object.voxel_size,
+                far: far[o],
+                ..*sight
+            };
+        }
         // Reserve row zero for calculating shares, followed by one `fill` row per view.
         let mut eye_rows = vec![Eye {
-            count: objects.len() as u32,
+            first: first_undecided,
+            count: undecided,
             ..eyes[0]
         }];
         eye_rows.extend(
@@ -1058,7 +1055,6 @@ impl Frame {
         let indirect = U::INDIRECT | U::COPY_SRC;
         let eyes = upload(&mut uploads.eyes, cast(&eye_rows), U::UNIFORM)?;
         let starts = upload(&mut uploads.starts, cast(&starts), U::UNIFORM)?;
-        let object_rows = upload(&mut uploads.objects, cast(&rows), none)?;
         let parts = upload(&mut uploads.parts, cast(&parts), none)?;
         let levels = upload(&mut uploads.levels, cast(&levels), none)?;
         let sights = upload(&mut uploads.sights, cast(&lists.sights), none)?;
@@ -1079,7 +1075,7 @@ impl Frame {
         };
         let mut tables = vec![part_of(0, &eyes, STRIDE)];
         let buffers = [
-            (1, &object_rows),
+            (1, rows),
             (2, &parts),
             (3, &levels),
             (4, &sights),
@@ -1109,7 +1105,7 @@ impl Frame {
                 bind(&pipelines.views[0], &camera),
                 bind(&pipelines.views[1], &shadow),
             ],
-            objects: objects.len() as u32,
+            undecided,
             sights: lists.ranges.iter().map(|r| r.len() as u32).collect(),
             draws: lists.draws,
             rows: lists.counts,
@@ -1192,7 +1188,7 @@ impl Frame {
             }
         };
         if let Some(share) = share {
-            run(share, 0, self.objects);
+            run(share, 0, self.undecided);
         }
         for (view, &count) in self.sights.iter().enumerate() {
             run(&pipelines.fill, 1 + view, count);

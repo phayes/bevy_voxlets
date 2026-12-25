@@ -1,6 +1,8 @@
 //! What an app and the renderers pass to each other, and small helpers for buffers.
 use crate::view::{PreviousUniform, ViewUniform};
 use anyhow::{Result, ensure};
+use bytemuck::{Pod, Zeroable};
+use glam::Mat4;
 use pollster::block_on;
 use std::num::NonZeroU64;
 use wgpu::{self as w, BufferUsages as U};
@@ -86,6 +88,33 @@ pub trait Canvas {
     /// Called after each step of a frame with the step's name. Write a timestamp here to see how
     /// long the GPU takes for each one.
     fn mark(&self, _encoder: &mut w::CommandEncoder, _done: &'static str) {}
+}
+
+/// What all cameras and shadow maps read about an object. Matches `Row` in `scene.wesl`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Row {
+    world: Mat4,
+    inverse: Mat4,
+    previous: Mat4,
+    custom: [u32; 2],
+    seed: u32,
+    pad: u32,
+}
+
+impl Row {
+    /// Pass where the object is and where it was in the last frame, the two numbers that the app
+    /// chose for its shaders, and a number that varies the pattern of missing pixels.
+    pub fn new(world: Mat4, previous: Mat4, custom: [u32; 2], seed: u32) -> Self {
+        Self {
+            world,
+            inverse: world.inverse(),
+            previous,
+            custom,
+            seed,
+            pad: 0,
+        }
+    }
 }
 
 /// Describes a buffer binding. Pass the bound size as `offset` for one with a dynamic offset.

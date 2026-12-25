@@ -1,8 +1,8 @@
 //! Groups nearby models so their distant voxels can share one far mesh.
 use super::{
     atlas::{Atlas, Mesh, Stored, TRIANGLES},
-    draw::{Kind, Pose},
-    gpu::{self, GpuError, guarded},
+    draw::Kind,
+    gpu::{self, GpuError, Row, guarded},
     handoff::WIDTH,
     ids::{GroupId, Key},
     meshes::Meshes,
@@ -204,7 +204,7 @@ fn share(size: f32, halfway: f32) -> u32 {
 
 /// A mesh that is ready to draw.
 struct Ready {
-    /// Its number in [`Groups::poses`], which is new in every frame.
+    /// Its number in [`Groups::rows`], which is new in every frame.
     row: u32,
     mesh: Stored,
     /// The single section used to draw this mesh.
@@ -435,13 +435,14 @@ impl Groups {
 
     /// What shaders read about each far mesh, for all cameras. Stays the same until the next
     /// call to [`Self::update`].
-    pub(super) fn poses(&self) -> Vec<Pose> {
+    pub(super) fn rows(&self) -> Vec<Row> {
         let ready = self.groups.values().filter_map(|g| g.ready.as_ref());
         let mut ready: Vec<_> = ready.collect();
         ready.sort_unstable_by_key(|ready| ready.row);
-        // A far mesh combines several objects, so it has no single pair of custom values.
-        let pose = |world| Pose::new(world, world, [0; 2]);
-        let ready = ready.iter().map(|ready| pose(ready.world()));
+        // A far mesh combines several objects, so it has no single pair of custom values. Its
+        // seed depends on the camera, so shaders get that from elsewhere.
+        let row = |world| Row::new(world, world, [0; 2], 0);
+        let ready = ready.iter().map(|ready| row(ready.world()));
         ready.collect()
     }
 
@@ -958,7 +959,7 @@ pub struct Drawn {
 }
 
 impl Drawn {
-    /// Prepare this mesh for meshlet selection. Pass where the rows of [`Groups::poses`] start,
+    /// Prepare this mesh for meshlet selection. Pass where [`Groups::rows`] start,
     /// the index of [`Choice::shared`] in this frame, a slice containing [`Self::left_out`] and
     /// its starting index in the GPU share buffer.
     pub fn object<'a>(

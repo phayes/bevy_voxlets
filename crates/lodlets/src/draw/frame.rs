@@ -263,8 +263,8 @@ impl Renderer {
     /// far meshes. Objects whose look is `None` aren't drawn. Use that for looks that aren't
     /// ready.
     ///
-    /// The device must be able to bind 144 bytes for every slot of the scene, even for objects
-    /// out of view. With wgpu's default limits, that is enough for about 900,000.
+    /// The device must be able to bind 208 bytes for every slot of the scene, even for objects
+    /// out of view. With wgpu's default limits, that is enough for about 640,000.
     ///
     /// Returns an error if a list is too long for the device. Panics without a camera, or if
     /// an object's look is outside the list. Returns an error too if the scene has changes since
@@ -344,8 +344,8 @@ impl Renderer {
                 })
             });
         let objects: Vec<_> = shown.collect();
-        let far_poses = self.groups.poses();
-        let table = self.tables.update((device, queue), scene, &far_poses)?;
+        let far = self.groups.rows();
+        let table = self.tables.update((device, queue), scene, &far)?;
         let key = |own: &Shown| -> Key { (own.id, models[own.look].id) };
         let (camera, viewport) = (ids[0], viewports[0]);
         let most = settings.list_bytes.min(binding_limit(device));
@@ -429,15 +429,13 @@ impl Renderer {
         clock.lap("prepare: far meshes");
 
         let placed = objects.iter().map(|object| voxels::Object {
+            row: object.slot,
             model: object.look,
             voxels: &fields[object.look],
             world: object.world,
-            previous: object.previous,
-            seed: object.seed,
             voxel_size: voxel_size(object),
             shadows: object.shadows,
             seen: object.seen,
-            custom: object.custom,
             key: key(object),
         });
         let own_views =
@@ -448,7 +446,12 @@ impl Renderer {
             &pipelines.voxels,
             &mut uploads.voxels,
             (&all, &eyes, &ids),
-            (&placed.collect::<Vec<_>>(), shares, &choice.tags),
+            (
+                &table.buffer,
+                &placed.collect::<Vec<_>>(),
+                shares,
+                &choice.tags,
+            ),
             fields.clone(),
             targets,
         )?;

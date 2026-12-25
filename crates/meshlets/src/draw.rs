@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, UVec4};
+use glam::UVec4;
 use lodlets_core::gpu::{
     Bindings, Formats, Growing, PREVIOUS, READ, Resources, VIEW, WRITE, binding_limit,
     buffer_entry, check, range, whole,
@@ -545,28 +545,6 @@ pub struct Views<'a> {
     pub bindings: Bindings<'a>,
 }
 
-/// Per-object shader data matching `Object` in `drawing.wesl`.
-#[derive(Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
-pub struct Pose {
-    world: Mat4,
-    previous: Mat4,
-    custom: [u32; 2],
-    pad: [u32; 2],
-}
-
-impl Pose {
-    /// Pass the current and previous world transforms and two app-defined values for shaders.
-    pub fn new(world: Mat4, previous: Mat4, custom: [u32; 2]) -> Self {
-        Self {
-            world,
-            previous,
-            custom,
-            pad: [0; 2],
-        }
-    }
-}
-
 /// One camera's buffers, kept from frame to frame.
 #[derive(Default)]
 pub struct Uploads {
@@ -712,8 +690,8 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Uploads a plan. Keep `models` in the order the plan indexes them. `poses` must have a
-    /// [`Pose`] at each object's [`row`](crate::plan::Object::row).
+    /// Uploads a plan. Keep `models` in the order the plan indexes them. `objects` must have a
+    /// [`Row`](lodlets_core::gpu::Row) at each [`Object::row`](crate::plan::Object::row).
     /// Supply the share of pixels that each part gives up in `shares`. The camera adds
     /// `sharpness` to the texture mip level and uses `phase` to vary the sample pattern. Set
     /// `paint` to draw in debug colours.
@@ -729,7 +707,7 @@ impl Frame {
         (uploads, lists): (&mut Uploads, &mut Lists),
         plan: &Plan,
         (models, materials): (&[Arc<Meshes>], &[Vec<Material>]),
-        poses: &w::Buffer,
+        objects: &w::Buffer,
         (shares, sharpness, phase, paint): (&w::Buffer, f32, u32, bool),
     ) -> Result<Option<Self>> {
         if plan.batches.is_empty() {
@@ -938,7 +916,7 @@ impl Frame {
             bindings: bind(
                 &batches,
                 &pipelines.frame,
-                &[(1, &placed), (2, &visible), (3, poses)],
+                &[(1, &placed), (2, &visible), (3, objects)],
                 None,
             ),
             table: device.create_bind_group(&w::BindGroupDescriptor {

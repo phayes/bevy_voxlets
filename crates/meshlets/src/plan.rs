@@ -136,7 +136,7 @@ impl Movement {
 /// A model placed in the world.
 #[derive(Clone, Debug)]
 pub struct Object<'a> {
-    /// Where shaders find the object's [`Pose`](crate::draw::Pose).
+    /// Where shaders find the object's [`Row`](lodlets_core::gpu::Row).
     pub row: u32,
     /// Model index for this frame.
     pub model: usize,
@@ -312,7 +312,7 @@ pub struct Pair {
     view_from_object: Mat4,
     last_clip_from_object: Mat4,
     threshold: f32,
-    /// Where the object's [`Pose`](crate::draw::Pose) is.
+    /// Where the object's [`Row`](lodlets_core::gpu::Row) is.
     pub row: u32,
     seed: u32,
     first_share: u32,

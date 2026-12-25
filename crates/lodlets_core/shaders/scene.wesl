@@ -1,3 +1,13 @@
+// What all views read about an object.
+public struct Row {
+    // Transforms from object space to world space and back.
+    world:mat4x4f, inverse:mat4x4f,
+    // `world` in the last frame.
+    previous:mat4x4f,
+    // `custom` holds two unsigned integers supplied by the app for this object. `seed` varies the
+    // pattern of missing pixels.
+    custom:vec2u, seed:u32, pad:u32,
+}
 // One box of voxels in one view.
 public struct Instance {
     // `custom` holds two unsigned integers supplied by the app for this object.

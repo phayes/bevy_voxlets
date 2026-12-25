@@ -1,6 +1,6 @@
 // Choose a voxel size for every part and list the voxels to draw. Run `fill` for a camera and
 // each of its shadow maps, after setting how many samples of each part the voxels draw.
-import lodlets_core::scene::{Instance, far_seed, part_seed};
+import lodlets_core::scene::{Instance, Row, far_seed, part_seed};
 
 const NONE: u32 = 0xffffffffu;
 public const THREADS: u32 = 64u;
@@ -33,28 +33,6 @@ public struct Part {
     loaded: u32,
 }
 
-public struct Object {
-    world: mat4x4f,
-    inverse: mat4x4f,
-    // Three rows of the previous frame's transform.
-    previous: mat3x4f,
-    seed: u32,
-    first_part: u32,
-    parts: u32,
-    // Maximum level count across parts, used as the draw list stride.
-    levels: u32,
-    // Offsets of the object's first part this frame and last frame.
-    first_share: u32,
-    old_share: u32,
-    // The largest voxel to draw, in pixels.
-    voxel_size: f32,
-    // Tag for `volume_pixel` identifying camera samples left to voxels during the change
-    // to a far mesh. NONE when no far mesh participates.
-    far: u32,
-    // Two unsigned integers supplied by the app for this object.
-    custom: vec2u,
-}
-
 const DIRECTIONAL: u32 = 1u;
 const FAR: u32 = 2u;
 
@@ -74,8 +52,7 @@ public struct Eye {
     // Offsets into `state` for this view's current and previous choices, or NONE if absent.
     choices: u32,
     old_choices: u32,
-    // The rows to work through, in `sights` for `fill` and in `objects` for shaders that
-    // calculate shares.
+    // The rows of `sights` to work through.
     first: u32,
     count: u32,
     // PAINTED_VOXELS or zero.
@@ -86,8 +63,10 @@ public struct Eye {
     wants: u32,
 }
 
-// An object in a view.
-struct Sight {
+// An object in a view, or one with shares to calculate. The latter leave the next four numbers at
+// zero.
+public struct Sight {
+    // Row of `objects`.
     object: u32,
     first_item: u32,
     // First list offset for this view and model. Each combination of part and level
@@ -95,13 +74,25 @@ struct Sight {
     first_list: u32,
     room: u32,
     first_count: u32,
+    first_part: u32,
+    parts: u32,
+    // Maximum level count across parts, used as the draw list stride.
+    levels: u32,
+    // Offsets of the object's first part this frame and last frame.
+    first_share: u32,
+    old_share: u32,
+    // The largest voxel to draw, in pixels.
+    voxel_size: f32,
+    // Tag for `volume_pixel` identifying camera samples left to voxels during the change
+    // to a far mesh. NONE when no far mesh participates.
+    far: u32,
 }
 
 @group(0) @binding(0) public var<uniform> eye: Eye;
-@group(0) @binding(1) public var<storage, read> objects: array<Object>;
+@group(0) @binding(1) public var<storage, read> objects: array<Row>;
 @group(0) @binding(2) public var<storage, read> parts: array<Part>;
 @group(0) @binding(3) public var<storage, read> levels: array<Level>;
-@group(0) @binding(4) var<storage, read> sights: array<Sight>;
+@group(0) @binding(4) public var<storage, read> sights: array<Sight>;
 // Store each part's voxel share (0 to ALL) first, then each view's level choices.
 // Store the level index plus one so zero can mean no choice.
 @group(0) @binding(5) public var<storage, read_write> state: array<u32>;
@@ -167,25 +158,26 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
     let sight = sights[eye.first + i];
     let object = objects[sight.object];
     let m = eye.clip_from_world * object.world;
-    for (var p = thread; p < object.parts; p += THREADS) {
-        let part = parts[object.first_part + p];
-        var own = state[object.first_share + p];
+    let previous = transpose(object.previous);
+    for (var p = thread; p < sight.parts; p += THREADS) {
+        let part = parts[sight.first_part + p];
+        var own = state[sight.first_share + p];
         if own == 0u || part.levels == 0u { continue; }
 
         // A far mesh may take over only after the part has switched fully to voxels.
         // Shadow maps keep using the individual parts.
         var seed = part_seed(object.seed, p);
-        if eye.shadow == 0u && object.far != NONE && (part.flags & FAR) != 0u {
-            own = object.far >> 16u;
+        if eye.shadow == 0u && sight.far != NONE && (part.flags & FAR) != 0u {
+            own = sight.far >> 16u;
             if own == 0u { continue; }
-            seed = far_seed(seed, object.far);
+            seed = far_seed(seed, sight.far);
         }
 
         // Pick the coarsest level within the pixel limit. A 10% margin around the previous
         // choice prevents repeated switches near a threshold.
         var last = 0u;
-        if eye.old_choices != NONE && object.old_share != NONE {
-            last = state[eye.old_choices + object.old_share + p];
+        if eye.old_choices != NONE && sight.old_share != NONE {
+            last = state[eye.old_choices + sight.old_share + p];
         }
         let finest = levels[part.first_level];
         let middle = finest.lower + 0.5 * finest.edge * vec3f(finest.dims);
@@ -193,10 +185,10 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         var k = part.levels - 1u;
         while k > 0u {
             let margin = select(select(0.9, 1.1, k < last), 1., last == 0u);
-            if levels[part.first_level + k].edge * scale <= object.voxel_size * margin { break; }
+            if levels[part.first_level + k].edge * scale <= sight.voxel_size * margin { break; }
             k -= 1u;
         }
-        state[eye.choices + object.first_share + p] = k + 1u;
+        state[eye.choices + sight.first_share + p] = k + 1u;
 
         // Draw the nearest coarser voxels until the wanted ones are loaded.
         var drawn = max(k, part.loaded);
@@ -207,15 +199,15 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         if level.empty != 0u { continue; }
         let bounds = project(m, level.low, level.high);
         if !bounds.seen { continue; }
-        atomicMax(&counts[eye.wants + object.first_part + p], part.levels - k);
+        atomicMax(&counts[eye.wants + sight.first_part + p], part.levels - k);
         let item = sight.first_item + p;
         items[item] = Instance(
-            object.world, object.inverse, object.previous,
+            object.world, object.inverse, mat3x4f(previous[0], previous[1], previous[2]),
             select(0u, anchor(m, finest.lower), eye.anchored != 0u), bounds.nearest, object.custom,
             bounds.rect, level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL) | eye.paint,
             seed, eye.phase, eye.words,
         );
-        let list = p * object.levels + drawn;
+        let list = p * sight.levels + drawn;
         let n = atomicAdd(&counts[4u * (sight.first_count + list) + 1u], 1u);
         lists[sight.first_list + list * sight.room + n] = item;
     }
