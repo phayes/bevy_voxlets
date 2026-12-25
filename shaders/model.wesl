@@ -19,7 +19,7 @@ fn corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) index: 
 fn camera(in: Box) -> DepthOutput { return output(in, camera_hit(in, 0.)); }
 
 // Stops rays at surfaces that are already drawn.
-@fragment
+@fragment @early_depth_test(less_equal)
 fn clipped(in: Box) -> DepthOutput { return output(in, camera_hit(in, drawn_depth(in))); }
 
 fn output(in: Box, hit: VoxelHit) -> DepthOutput {
@@ -36,5 +36,5 @@ fn output(in: Box, hit: VoxelHit) -> DepthOutput {
     return DepthOutput(hit.depth, words, 1u, vec4f(n * 0.5 + 0.5, 1.), hit.motion);
 }
 
-@fragment
+@fragment @early_depth_test(less_equal)
 fn shadow(in: Box) -> @builtin(frag_depth) f32 { return shadow_hit(in); }

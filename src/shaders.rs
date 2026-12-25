@@ -50,11 +50,18 @@ fn shaders_validate() {
         &(RECOLORED_FAR.to_owned() + RECOLOR),
         COMPOSITE,
     ] {
-        let shader = naga::front::wgsl::parse_str(source)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), default())
-            .validate(&shader)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+        let validate = |source: &str, able| {
+            let shader = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), able)
+                .validate(&shader)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+            shader
+        };
+        // Devices without early depth tests get the shader without them.
+        validate(&source.replace(voxlets::draw::EARLY, ""), default());
+        let able = default() | naga::valid::Capabilities::EARLY_DEPTH_TEST;
+        let shader = validate(source, able);
         // Each voxel box must fit the 256 bytes reserved for its instance.
         for (_, ty) in shader.types.iter() {
             if let (Some(name), naga::TypeInner::Struct { span, .. }) = (&ty.name, &ty.inner)

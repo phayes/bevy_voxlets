@@ -47,6 +47,9 @@ pub struct FrameSettings {
     /// Let the GPU list distant objects, which saves a lot of CPU time in large scenes. The image
     /// stays the same, apart from tiny rounding errors.
     pub crowds: bool,
+    /// Draw voxels from near to far where many models overlap, which saves GPU time. The image
+    /// stays the same.
+    pub slices: bool,
     /// Target bytes for each list of meshlets. Larger scenes are drawn in several rounds.
     pub list_bytes: u64,
 }
@@ -157,6 +160,8 @@ pub struct Counts {
     /// Objects that the CPU handled one by one, and groups of objects that it left to the GPU.
     pub objects: usize,
     pub crowds: usize,
+    /// Passes that draw the camera's voxels.
+    pub passes: usize,
 }
 
 /// Times the steps of [`Renderer::prepare`].
@@ -600,7 +605,11 @@ impl Renderer {
         });
         let more = crowds.iter().map(|own| voxels::Object {
             row: 0,
-            crowd: Some(own.many.crowd),
+            crowd: Some(voxels::Many {
+                crowd: own.many.crowd,
+                sphere: own.tile.sphere,
+                stretch: own.many.stretch[1],
+            }),
             model: own.look,
             voxels: &fields[own.look],
             world: Mat4::IDENTITY,
@@ -613,6 +622,7 @@ impl Renderer {
         let own_views =
             draw::bind_views(device, &pipelines.meshlets, targets.view, targets.previous);
         let depth = targets.depth.clone();
+        uploads.voxels.unsliced = !settings.slices;
         let mut voxels = voxels::Frame::new(
             (device, queue),
             &pipelines.voxels,
@@ -800,6 +810,7 @@ impl Renderer {
             uploaded: table.uploaded + table.listed + voxels.uploaded() + uploaded,
             objects: objects.len(),
             crowds: crowds.len(),
+            passes: voxels.passes(0),
             ..Default::default()
         };
         let calls = meshlets.iter().flat_map(draw::Frame::draw_calls);
@@ -893,11 +904,13 @@ impl Renderer {
                 Some(light) => [bindings.lights[light], 0],
                 None => bindings.offsets,
             };
-            let mut pass = begin(target, encoder, view, false);
-            voxels.draw(&pipelines.voxels, &mut pass, view, offsets, clip);
-            drop(pass);
-            if view == 0 {
-                canvas.copy_depth(encoder);
+            for number in 0..voxels.passes(view) {
+                let mut pass = begin(target, encoder, view, false);
+                voxels.draw(&pipelines.voxels, &mut pass, (view, number), offsets, clip);
+                drop(pass);
+                if view == 0 {
+                    canvas.copy_depth(encoder);
+                }
             }
             let names = ["draw camera voxels", "draw shadow voxels"];
             canvas.mark(encoder, names[usize::from(view > 0)]);

@@ -197,8 +197,13 @@ impl Renderer {
                 Some(light) => [bindings.lights[light], 0],
                 None => bindings.offsets,
             };
-            let mut pass = canvas.begin(encoder, view);
-            voxels.draw(pipelines, &mut pass, view, offsets, clip);
+            for number in 0..voxels.passes(view) {
+                if clip && number > 0 {
+                    canvas.copy_depth(encoder);
+                }
+                let mut pass = canvas.begin(encoder, view);
+                voxels.draw(pipelines, &mut pass, (view, number), offsets, clip);
+            }
         }
 
         // A buffer can't be empty.

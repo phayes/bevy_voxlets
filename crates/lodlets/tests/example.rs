@@ -671,6 +671,56 @@ fn trees_look_the_same_in_a_crowd() {
     assert!(worst.iter().all(|&own| own < 30) && wrong == 0);
 }
 
+/// Draws the same frames twice, once with voxels from near to far and once in any order.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn trees_look_the_same_in_slices() {
+    let (device, queue) = open();
+    let mut apps = [true, false].map(|slices| (slices, start(&device, &queue)));
+    // Close enough together for many to overlap.
+    let mut trees = forest(40);
+    for tree in &mut trees {
+        tree.w_axis.x *= 0.2;
+        tree.w_axis.z *= 0.2;
+    }
+    let (mut most, mut split, mut worst) = (0, 0, [0; 5]);
+    for i in 0..40 {
+        trees[100].w_axis.x += 0.3;
+        let camera = camera_at(60. * 1.05f64.powi(i), 0.3 * f64::from(i));
+        let own = Scene {
+            shadow_reach: 60.,
+            trees: &trees,
+            ..scene(camera, HandoffMode::Auto, 1.)
+        };
+        // With and without the trees that the GPU lists.
+        for crowds in [true, false] {
+            let shots = apps.each_mut().map(|(slices, app)| {
+                let settings = FrameSettings {
+                    crowds,
+                    slices: *slices,
+                    ..own.settings
+                };
+                let totals = draw(app, &Scene { settings, ..own });
+                let shot = Shot::new(&device, &queue, &app.screen);
+                (shot, totals.voxels, app.counts.passes)
+            });
+            let [(sliced, drawn, passes), (whole, expected, one)] = &shots;
+            assert_eq!((drawn, *one), (expected, 1));
+            assert!(drawn[0] > 0);
+            let found = sliced.differences(whole);
+            eprintln!("{i}: {passes} passes, {found:?} pixels differ");
+            (most, split) = (most.max(*passes), split + usize::from(*passes > 1));
+            for (worst, found) in worst.iter_mut().zip(found) {
+                *worst = found.max(*worst);
+            }
+        }
+    }
+    eprintln!("{split} of 80 frames have up to {most} passes, {worst:?} pixels at worst");
+    assert!(most == 4 && split < 80);
+    // Rounding may move single pixels, but never a whole box of voxels.
+    assert!(worst.iter().all(|&own| own < 30));
+}
+
 /// Rows of trees around the origin.
 fn forest(side: i32) -> Vec<Mat4> {
     let place = |i: i32| {

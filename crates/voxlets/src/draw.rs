@@ -1,8 +1,14 @@
 //! Choose a voxel size for each part of a model and draw its share of the samples.
-use crate::{Fit, Grid, StoredVoxels, bake::GpuVoxels, places::Stamp};
+use crate::{
+    Fit, Grid, StoredVoxels,
+    bake::GpuVoxels,
+    places::Stamp,
+    slices,
+    slices::{Clump, Cuts},
+};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, UVec3, Vec2, Vec3, Vec4};
+use glam::{Mat3A, Mat4, UVec3, Vec2, Vec3, Vec4};
 use lodlets_core::{
     gpu::{
         Crowd, Formats, Growing, PREVIOUS, READ, Resources, Targets, VIEW, WRITE, binding_limit,
@@ -10,7 +16,7 @@ use lodlets_core::{
     },
     ids::ViewId,
     rules::{UNDECIDED, pixel_scale},
-    view::{FrameView, Lens, Pattern, Seen, View},
+    view::{FrameView, Lens, Pattern, Seen, View, stretch},
 };
 use std::{
     borrow::Cow,
@@ -80,9 +86,14 @@ pub struct Eye {
     paint: u32,
     voxel_switch: f32,
     wants: u32,
-    pad: [u32; 27],
+    pad: [u32; 3],
+    cuts: Cuts,
+    pad2: [u32; 16],
 }
 const _: () = assert!(size_of::<Eye>() as u64 == STRIDE);
+/// Shaders can have this at entry points that draw voxels, whose boxes are as near as their nearest
+/// voxel could be. It's removed if the device can't do it.
+pub const EARLY: &str = "@early_depth_test(less_equal)";
 /// Highlight flag. Must match `PAINTED_VOXELS` in `scene.wesl`.
 const PAINTED_VOXELS: u32 = 2;
 
@@ -489,13 +500,23 @@ impl ModelVoxels {
     }
 }
 
+/// Where a crowd is.
+#[derive(Clone, Copy, Debug)]
+pub struct Many {
+    pub crowd: Crowd,
+    /// A sphere around all of its objects, in the world.
+    pub sphere: Vec4,
+    /// How many times larger than its model the largest object is.
+    pub stretch: f32,
+}
+
 /// A model placed in the world, or a crowd of them.
 pub struct Object<'a> {
     /// Where shaders find the object's [`Row`](lodlets_core::gpu::Row). Unused for a crowd.
     pub row: u32,
     /// Set this for a crowd. All of it must be seen by the same views and have the same shares,
     /// and `world` has no meaning.
-    pub crowd: Option<Crowd>,
+    pub crowd: Option<Many>,
     /// Index into the frame's model list.
     pub model: usize,
     pub voxels: &'a ModelVoxels,
@@ -514,7 +535,25 @@ pub struct Object<'a> {
 impl Object<'_> {
     /// How many objects this stands for.
     fn count(&self) -> usize {
-        self.crowd.map_or(1, |crowd| crowd.count as usize)
+        self.crowd.map_or(1, |many| many.crowd.count as usize)
+    }
+
+    fn clump(&self) -> Clump {
+        let radius = self.voxels.radius;
+        match self.crowd {
+            Some(many) => Clump {
+                center: many.sphere.truncate(),
+                reach: many.sphere.w,
+                size: many.stretch * radius,
+                count: many.crowd.count,
+            },
+            None => Clump {
+                center: self.world.transform_point3(self.voxels.center),
+                reach: 0.,
+                size: stretch(Mat3A::from_mat4(self.world)) * radius,
+                count: 1,
+            },
+        }
     }
 }
 
@@ -660,6 +699,13 @@ impl Pipelines {
             group(&common),
         ];
         let field = group(&[buffer_entry(0, FRAGMENT, READ, None)]);
+        if !device
+            .features()
+            .contains(w::Features::SHADER_EARLY_DEPTH_TEST)
+        {
+            // Boxes behind other things then cost more, but look the same.
+            program.source = program.source.replace(EARLY, "").into();
+        }
         let shader = device.create_shader_module(w::ShaderModuleDescriptor {
             label: LABEL,
             source: w::ShaderSource::Wgsl(std::mem::take(&mut program.source)),
@@ -792,6 +838,9 @@ pub struct Uploads {
     lists: Growing,
     starts: Growing,
     history: History,
+    /// Draw every view in one pass and in no particular order. The image stays the same, but
+    /// dense crowds take longer.
+    pub unsliced: bool,
 }
 
 impl Uploads {
@@ -829,12 +878,20 @@ impl History {
 struct Draw {
     model: usize,
     view: usize,
+    /// Nearer slices have lower numbers and are drawn earlier.
+    slice: usize,
     part: usize,
     level: usize,
     /// Indirect draw command index in `counts`.
     row: usize,
     /// Uniform row index in `starts`.
     start: usize,
+}
+
+impl Draw {
+    fn pass(&self) -> usize {
+        slices::pass(self.slice, self.view > 0)
+    }
 }
 
 /// Candidate objects, draw calls and list capacities for each view.
@@ -858,12 +915,13 @@ struct Lists {
 
 impl Lists {
     /// Supply a far mesh tag or [`NONE`] per object. `seen(view, object)` must include
-    /// every object whose voxels could be visible in that view.
+    /// every object whose voxels could be visible in that view. `cuts` has where to split each
+    /// view into slices.
     ///
     /// Returns an error if a list is too long for the device.
     fn new(
         device: &w::Device,
-        views: usize,
+        cuts: &[Cuts],
         objects: &[Object],
         (shares, far): (&Shares, &[u32]),
         seen: impl Fn(usize, usize) -> bool,
@@ -881,7 +939,9 @@ impl Lists {
 
         let mut lists = Self::default();
         let mut spread = 0;
-        for view in 0..views {
+        for (view, cuts) in cuts.iter().enumerate() {
+            let slices = slices::count(cuts);
+            let first_draw = lists.draws.len();
             let (start, start_spread) = (lists.sights.len(), spread);
             let own = order.iter().copied();
             let own: Vec<_> = own.filter(|&o| seen(view, o) && any(view, o)).collect();
@@ -899,7 +959,7 @@ impl Lists {
                         ..Default::default()
                     };
                     lists.items += (count * objects[object].count()) as u64;
-                    let Some(crowd) = objects[object].crowd else {
+                    let Some(Many { crowd, .. }) = objects[object].crowd else {
                         lists.sights.push(sight);
                         continue;
                     };
@@ -923,22 +983,26 @@ impl Lists {
                     }
                     let loaded = fields.iter().enumerate();
                     for (level, _) in loaded.filter(|(_, field)| field.is_some()) {
-                        let list = p * voxels.levels + level;
-                        lists.draws.push(Draw {
-                            model: objects[own[0]].model,
-                            view,
-                            part: p,
-                            level,
-                            row: lists.counts + list,
-                            start: lists.starts.len(),
-                        });
-                        let start = lists.entries + (list * room) as u64;
-                        lists.starts.push(start as u32);
+                        for slice in 0..slices {
+                            let list = (slice * count + p) * voxels.levels + level;
+                            lists.draws.push(Draw {
+                                model: objects[own[0]].model,
+                                view,
+                                slice,
+                                part: p,
+                                level,
+                                row: lists.counts + list,
+                                start: lists.starts.len(),
+                            });
+                            let start = lists.entries + (list * room) as u64;
+                            lists.starts.push(start as u32);
+                        }
                     }
                 }
-                lists.counts += count * voxels.levels;
-                lists.entries += (count * voxels.levels * room) as u64;
+                lists.counts += slices * count * voxels.levels;
+                lists.entries += (slices * count * voxels.levels * room) as u64;
             }
+            lists.draws[first_draw..].sort_by_key(|draw| draw.slice);
             lists.ranges.push(start..lists.sights.len());
             lists.spread_ranges.push(start_spread..spread);
 
@@ -1042,7 +1106,21 @@ impl Frame {
             let voxels = object.voxels;
             lenses[v].sees_inside(view_from_object, voxels.center, voxels.radius)
         };
-        let mut lists = Lists::new(device, eyes.len(), objects, (&shares, far), seen)?;
+        let voxels = (0..objects.len()).filter(|&o| shares.of(o).iter().any(|&own| own != 0));
+        let voxels: Vec<_> = voxels.collect();
+        let cuts = |(v, view)| {
+            let own = voxels.iter().filter(|&&o| !uploads.unsliced && seen(v, o));
+            slices::cuts(view, own.map(|&o| objects[o].clump()))
+        };
+        let mut cuts: Vec<_> = views[..eyes.len()].iter().enumerate().map(cuts).collect();
+        let list = |cuts: &[Cuts]| Lists::new(device, cuts, objects, (&shares, far), seen);
+        let mut lists = list(&cuts);
+        if lists.is_err() {
+            // Slices need longer lists.
+            cuts.fill(Cuts::default());
+            lists = list(&cuts);
+        }
+        let mut lists = lists?;
 
         // Store each model's parts and levels once for all its placements.
         let (mut parts, mut levels, mut first_part) = (vec![], vec![], vec![]);
@@ -1117,6 +1195,7 @@ impl Frame {
                         first: own.start as u32,
                         count: own.len() as u32,
                         wants: wants as u32,
+                        cuts: cuts[v as usize],
                         ..*eye
                     }
                 }),
@@ -1260,6 +1339,14 @@ impl Frame {
         self.draws.retain(|draw| views(draw.view));
     }
 
+    /// How many passes to draw this view in. It's more than one where many objects overlap in the
+    /// camera's view. Later passes have what is farther away. Copy the depth after each one, so
+    /// that rays in the next can stop there.
+    pub fn passes(&self, view: usize) -> usize {
+        let own = self.draws.iter().filter(|draw| draw.view == view);
+        own.map(Draw::pass).max().map_or(1, |last| last + 1)
+    }
+
     /// Number of retained draw calls for this view.
     pub fn draws(&self, view: usize) -> usize {
         self.draws.iter().filter(|d| d.view == view).count()
@@ -1304,9 +1391,9 @@ impl Frame {
         uploads.history = std::mem::take(&mut self.history);
     }
 
-    /// Draw voxels for one view. Pass the byte offsets of its [`ViewUniform`] and of the
-    /// camera's [`PreviousUniform`]. Only the camera uses the second one and `clip`, which
-    /// stops rays at surfaces already in the depth buffer.
+    /// Draw one of a view's [`passes`](Self::passes). Pass the byte offsets of the view's
+    /// [`ViewUniform`] and of the camera's [`PreviousUniform`]. Only the camera uses the second
+    /// one and `clip`, which stops rays at surfaces already in the depth buffer.
     ///
     /// [`ViewUniform`]: lodlets_core::view::ViewUniform
     /// [`PreviousUniform`]: lodlets_core::view::PreviousUniform
@@ -1314,7 +1401,7 @@ impl Frame {
         &self,
         pipelines: &Pipelines,
         pass: &mut w::RenderPass,
-        view: usize,
+        (view, number): (usize, usize),
         offsets: [u32; 2],
         clip: bool,
     ) {
@@ -1328,7 +1415,8 @@ impl Frame {
             pass.set_bind_group(3, &own.group, &[]);
         }
         let mut last = None;
-        for draw in self.draws.iter().filter(|d| d.view == view) {
+        let draws = self.draws.iter();
+        for draw in draws.filter(|d| (d.view, d.pass()) == (view, number)) {
             let field = self.models[draw.model].fields[draw.part][draw.level].as_ref();
             let field = field.expect("only loaded levels are listed");
             if last.replace(field.packed) != Some(field.packed) {

@@ -31,6 +31,8 @@ pub mod ranges;
 pub mod renderer;
 #[cfg(any(feature = "gpu", test))]
 mod shaders;
+#[cfg(feature = "gpu")]
+mod slices;
 mod stored;
 #[cfg(feature = "gpu")]
 pub mod streamer;
