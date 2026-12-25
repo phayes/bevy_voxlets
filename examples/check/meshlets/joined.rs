@@ -111,7 +111,6 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     };
     set(check, VoxletSampling::Instance);
     fades(check, baker)?;
-    same_as_voxlets(check, baker)?;
     resolution(check, baker)?;
     single(check, baker)?;
     cameras(check, baker)?;
@@ -197,105 +196,11 @@ pub(super) fn fade(
     Ok(())
 }
 
-/// Compare a combined model's voxels with a standalone `Voxlet` across changes of level.
-fn same_as_voxlets(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let subject = trunk(&mut check.app.world_mut().resource_mut::<Assets<Image>>())?;
-    let model = subject.bake_with(baker, &settings("both"))?;
-    let file = baker.read(&model, [7; 16])?;
-    let field = file.voxels()[0].as_ref().and_then(|own| own.voxels());
-    let field = VoxletAsset::from(field.unwrap());
-    let field = check
-        .app
-        .world_mut()
-        .resource_mut::<Assets<VoxletAsset>>()
-        .add(field);
-    let asset = check.add(model);
-
-    let mut state = 9;
-    let mut vector = |low: f32, high: f32| {
-        Vec3::from_array(std::array::from_fn(|_| {
-            low + (high - low) * random(&mut state)
-        }))
-    };
-    let mut poses = vec![Transform::IDENTITY];
-    poses.extend((0..8).map(|_| Transform {
-        translation: vector(-0.6, 0.6),
-        rotation: Quat::from_scaled_axis(vector(-3., 3.)),
-        scale: vector(0.3, 0.9),
-    }));
-
-    // Keep objects alive on both passes so level selection retains its history.
-    let steps = (0..14).chain((0..14).rev());
-    let path: Vec<_> = steps.map(|s| 0.9 * 1.16f32.powi(s)).collect();
-    let mut levels = 0;
-    for shot in &shots()[..3] {
-        let mut sequence = |older: bool| -> Result<Vec<Pixels>> {
-            let world = check.app.world_mut();
-            let entities: Vec<_> = poses
-                .iter()
-                .zip(0u32..)
-                .map(|(&pose, i)| {
-                    let mut own = world.spawn(pose);
-                    let seed = Some(SEED.wrapping_mul(i + 1));
-                    if older {
-                        let mut voxlet = Voxlet::new(field.clone());
-                        voxlet.seed = seed;
-                        own.insert(voxlet);
-                    } else {
-                        let mut model = LodModel::new(asset.clone());
-                        (model.seed, model.mode) = (seed, HandoffMode::Voxels);
-                        own.insert(model);
-                    }
-                    own.id()
-                })
-                .collect();
-            check.look(&away(shot.clone(), path[0]));
-            check.wait()?;
-            for _ in 0..4 {
-                check.app.update();
-            }
-            let mut images = vec![];
-            for &distance in &path {
-                check.look(&away(shot.clone(), distance));
-                check.app.update();
-                images.push(check.read()?);
-            }
-            for entity in entities {
-                check.app.world_mut().despawn(entity);
-            }
-            check.app.update();
-            Ok(images)
-        };
-        let [older, newer] = [sequence(true)?, sequence(false)?];
-        for (i, (a, b)) in older.iter().zip(&newer).enumerate() {
-            let apart = a.iter().zip(b).filter(|(a, b)| a != b).count();
-            let covered = b.iter().filter(|p| p[0] != 0).count();
-            let example = a.iter().zip(b).find(|(a, b)| a != b);
-            ensure!(
-                covered > 100 && apart <= covered / 500,
-                "{}, step {i}: {apart} of {covered} pixels differ from a Voxlet, {example:x?}",
-                shot.name
-            );
-        }
-        // Near a threshold, keeping the previous level can change the image on the return trip.
-        let pairs = newer.iter().zip(newer.iter().rev());
-        levels += pairs.filter(|(a, b)| a != b).count();
-    }
-    ensure!(levels > 0, "no level depended on the last frame");
-    println!("Model voxels match ordinary voxlets, including their changes of level.");
-    Ok(())
-}
-
 /// An upscaler's internal resolution should give the same detail as a viewport of that size.
 fn resolution(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     const SMALL: UVec2 = UVec2::new(88, 88);
     let subject = rock(12, false);
     let model = subject.bake_with(baker, &settings("both"))?;
-    let file = baker.read(&model, [7; 16])?;
-    let field = file.voxels()[0].as_ref().and_then(|own| own.voxels());
-    let field = VoxletAsset::from(field.unwrap());
-    let world = check.app.world_mut();
-    let field = world.resource_mut::<Assets<VoxletAsset>>().add(field);
     let asset = check.add(model);
     let shot = away(shots().remove(2), 1.6);
     check.look(&shot);
@@ -307,18 +212,8 @@ fn resolution(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         for mode in modes {
             images.push(film(check, &asset, &pose, mode)?);
         }
-        for traversal in [VoxletTraversal::PerInstance, VoxletTraversal::TileLists] {
-            let mut own = check.app.world_mut().resource_mut::<VoxletSettings>();
-            own.traversal = traversal;
-            images.push(check.film(|world, parent| {
-                let mut voxlet = Voxlet::new(field.clone());
-                voxlet.seed = Some(SEED);
-                world.spawn((voxlet, ChildOf(parent)));
-            })?);
-        }
         Ok(images)
     };
-    let traversal = check.app.world().resource::<VoxletSettings>().traversal;
     let viewport = |check: &mut Check, viewport| {
         let mut camera = check
             .app
@@ -352,11 +247,6 @@ fn resolution(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         .world_mut()
         .entity_mut(camera)
         .remove::<bevy::camera::MainPassResolutionOverride>();
-    check
-        .app
-        .world_mut()
-        .resource_mut::<VoxletSettings>()
-        .traversal = traversal;
     for (i, ((a, b), full)) in actual?.iter().zip(&expected).zip(&full).enumerate() {
         let covered = b.iter().filter(|p| p[0] != 0).count();
         ensure!(covered > 1000 && a != full, "image {i}: nothing to compare");

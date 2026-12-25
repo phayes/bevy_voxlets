@@ -158,17 +158,27 @@ mod tests {
 
     /// Pass a second set of files to use them as the results of Bevy's asset processor.
     fn app(id: u8, processed: Option<u8>) -> App {
-        let reader = |id| {
-            let root = Dir::default();
-            for (path, bytes) in files(id) {
-                root.insert_asset(Path::new(path), bytes);
-            }
+        app_with(&folder(id), processed.map(folder).as_ref())
+    }
+
+    /// Holds [`files`] in memory.
+    fn folder(id: u8) -> Dir {
+        let root = Dir::default();
+        for (path, bytes) in files(id) {
+            root.insert_asset(Path::new(path), bytes);
+        }
+        root
+    }
+
+    fn app_with(root: &Dir, processed: Option<&Dir>) -> App {
+        let reader = |root: &Dir| {
+            let root = root.clone();
             move || Box::new(MemoryAssetReader { root: root.clone() }) as _
         };
-        let mut source = AssetSourceBuilder::new(reader(id));
+        let mut source = AssetSourceBuilder::new(reader(root));
         let mut mode = AssetMode::Unprocessed;
-        if let Some(id) = processed {
-            source = source.with_processed_reader(reader(id));
+        if let Some(root) = processed {
+            source = source.with_processed_reader(reader(root));
             mode = AssetMode::Processed;
         }
         let mut app = App::new();
@@ -227,6 +237,38 @@ mod tests {
             assert_eq!(unread(file(&asset), 1), [true, false], "{path}");
         }
         assert!(load(&mut app, "cut.lodlets").is_none());
+    }
+
+    #[test]
+    fn a_damaged_file_keeps_the_last_model_until_it_is_repaired() {
+        let root = folder(1);
+        let mut app = app_with(&root, None);
+        let server = app.world().resource::<AssetServer>().clone();
+        let handle: Handle<LodModelAsset> = server.load("a.lodlets");
+        let id = |app: &App| {
+            let assets = app.world().resource::<Assets<LodModelAsset>>();
+            let voxels = &file(assets.get(&handle)?).voxels()[0];
+            Some(voxels.as_ref().unwrap().source_hash()[0])
+        };
+        let mut wait = |done: &dyn Fn(&App) -> bool| {
+            let end = Instant::now() + Duration::from_secs(15);
+            while !done(&app) {
+                assert!(Instant::now() < end, "timed out");
+                std::thread::sleep(Duration::from_millis(1));
+                app.update();
+            }
+            id(&app)
+        };
+        let [(path, repaired), _, (_, cut)] = files(2);
+
+        assert_eq!(wait(&|app| id(app).is_some()), Some(1));
+        root.insert_asset(Path::new(path), cut);
+        server.reload(path);
+        let failed = |_: &App| server.load_state(&handle).is_failed();
+        assert_eq!(wait(&failed), Some(1));
+        root.insert_asset(Path::new(path), repaired);
+        server.reload(path);
+        assert_eq!(wait(&|app| id(app) == Some(2)), Some(2));
     }
 
     /// Bytes that can only be read from start to end, like a download.

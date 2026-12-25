@@ -28,6 +28,7 @@ mod looks;
 mod quality;
 mod small;
 mod streamed;
+mod voxels;
 
 type Pixels = Vec<[u32; 16]>;
 
@@ -660,8 +661,9 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     };
 
     type Part = fn(&mut Check, &ModelBaker) -> Result<()>;
-    let parts: [(&str, Part); 12] = [
+    let parts: [(&str, Part); 13] = [
         ("surfaces", surfaces),
+        ("voxels", voxels::verify),
         ("looks", looks::verify),
         ("custom", custom::verify),
         ("joined", joined::verify),
