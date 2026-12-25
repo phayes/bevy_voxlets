@@ -13,7 +13,7 @@ use super::{
     scene::Scene,
     shadow::{self, Layer, Shadows},
     streamer::Wants,
-    table::Tables,
+    table::{Parts, Tables},
     view::{FrameView, Frustum, Lens, Seen},
     voxels::{self, Eye, Want},
 };
@@ -260,8 +260,11 @@ impl Renderer {
     ///
     /// Call [`Scene::advance`] and [`Groups::update`] once per frame before preparing any camera,
     /// and not again before you submit, because all cameras share the same rows for objects and
-    /// far meshes. Objects whose look is `None` aren't drawn. Use that for looks that aren't
-    /// ready.
+    /// far meshes. For the same reason, pass the same models in `looks` for all cameras. Objects
+    /// whose look is `None` aren't drawn. Use that for looks that aren't ready.
+    ///
+    /// For each camera and shadow map, the device needs 8 bytes per part of every object in the
+    /// scene, all in one binding, to remember voxel sizes.
     ///
     /// The device must be able to bind 208 bytes for every slot of the scene, even for objects
     /// out of view. With wgpu's default limits, that is enough for about 640,000.
@@ -319,8 +322,7 @@ impl Renderer {
                 (model.meshes.center, model.meshes.radius),
                 (model.coarse.center, model.coarse.radius),
             ];
-            let parts = model.coarse.parts() as u32;
-            Some(Shape { spheres, parts })
+            Some(Shape { spheres })
         });
         self.bounds.update(scene, shapes.collect());
         let frusta: Vec<_> = all.iter().map(Frustum::new).collect();
@@ -345,7 +347,16 @@ impl Renderer {
             });
         let objects: Vec<_> = shown.collect();
         let far = self.groups.rows();
-        let table = self.tables.update((device, queue), scene, &far)?;
+        let parts = rows.iter().map(|&row| {
+            let model = &models[row?];
+            Some(Parts {
+                model: model.id,
+                count: model.coarse.parts() as u32,
+            })
+        });
+        let parts: Vec<_> = parts.collect();
+        let table = self.tables.update((device, queue), (scene, &parts), &far)?;
+        let places = table.homes.stamp();
         let key = |own: &Shown| -> Key { (own.id, models[own.look].id) };
         let (camera, viewport) = (ids[0], viewports[0]);
         let most = settings.list_bytes.min(binding_limit(device));
@@ -425,7 +436,7 @@ impl Renderer {
         for mesh in &choice.meshes {
             shares.push([mesh.left_out]);
         }
-        shares.room = self.bounds.parts() + choice.meshes.len() as u64;
+        shares.room = u64::from(places.end) + choice.meshes.len() as u64;
         clock.lap("prepare: far meshes");
 
         let placed = objects.iter().map(|object| voxels::Object {
@@ -436,7 +447,7 @@ impl Renderer {
             voxel_size: voxel_size(object),
             shadows: object.shadows,
             seen: object.seen,
-            key: key(object),
+            since: table.homes.of(object.slot).expect("has a model").since,
         });
         let own_views =
             draw::bind_views(device, &pipelines.meshlets, targets.view, targets.previous);
@@ -446,13 +457,13 @@ impl Renderer {
             &pipelines.voxels,
             &mut uploads.voxels,
             (&all, &eyes, &ids),
+            (&table.buffer, places),
             (
-                &table.buffer,
+                fields.clone(),
                 &placed.collect::<Vec<_>>(),
                 shares,
                 &choice.tags,
             ),
-            fields.clone(),
             targets,
         )?;
         clock.lap("prepare: voxels");

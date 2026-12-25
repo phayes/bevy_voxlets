@@ -11,8 +11,6 @@ use glam::{Mat3A, Vec3, Vec4};
 pub struct Shape {
     /// The spheres around the model's triangles and around its voxels, in its own space.
     pub spheres: [(Vec3, f32); 2],
-    /// The number of parts.
-    pub parts: u32,
 }
 
 /// The sphere of a slot that draws nothing. No view sees it.
@@ -23,9 +21,6 @@ const NOTHING: Vec4 = Vec4::new(0., 0., 0., f32::NEG_INFINITY);
 pub struct Bounds {
     /// By slot, with the radius in W.
     spheres: Vec<Vec4>,
-    /// The number of parts of the object in each slot, and their sum.
-    parts: Vec<u32>,
-    all_parts: u64,
     /// The scene and its frame that the spheres belong to.
     of: Option<(u64, u64)>,
     /// The shape of each look.
@@ -44,34 +39,19 @@ impl Bounds {
         let measure = |slot: u32| {
             let object = &scene.get(slot)?.object;
             let shape = looks[object.look?].as_ref()?;
-            Some((around(object, shape), shape.parts))
+            Some(around(object, shape))
         };
         let next = self.of.is_some_and(|(id, frame)| (id, frame + 1) == now);
-        let update = known && next;
-        if !update {
-            self.parts.clear();
-            self.all_parts = 0;
-        }
         self.spheres.resize(scene.slots(), NOTHING);
-        self.parts.resize(scene.slots(), 0);
         let mut set = |slot: u32| {
-            let (sphere, parts) = measure(slot).unwrap_or((NOTHING, 0));
-            let i = slot as usize;
-            self.all_parts += u64::from(parts);
-            self.all_parts -= u64::from(std::mem::replace(&mut self.parts[i], parts));
-            self.spheres[i] = sphere;
+            self.spheres[slot as usize] = measure(slot).unwrap_or(NOTHING);
         };
-        if update {
+        if known && next {
             scene.changed().iter().copied().for_each(&mut set);
         } else {
             (0..scene.slots() as u32).for_each(&mut set);
         }
         (self.of, self.looks) = (Some(now), looks);
-    }
-
-    /// The number of parts of all objects that draw something.
-    pub fn parts(&self) -> u64 {
-        self.all_parts
     }
 
     /// Finds the slots of objects that any of these views might see, in increasing order.
@@ -114,7 +94,6 @@ mod tests {
 
     const SHAPE: Shape = Shape {
         spheres: [(Vec3::Y, 1.), (Vec3::new(0., 2., 0.), 1.5)],
-        parts: 3,
     };
 
     fn object(id: u64, look: Option<usize>, world: Mat4) -> Object {
@@ -176,7 +155,6 @@ mod tests {
         scene.advance();
         let mut bounds = Bounds::default();
         bounds.update(&scene, vec![Some(SHAPE)]);
-        assert_eq!(bounds.parts(), 9);
         let (here, there) = (view(DVec3::ZERO), view(DVec3::new(90., 0., 0.)));
         assert!(bounds.seen(&[]).is_empty());
         let seen = bounds.seen(&[here, there]);
@@ -196,11 +174,6 @@ mod tests {
         let mut found = |scene: &mut Scene, looks| {
             scene.advance();
             bounds.update(scene, looks);
-            let ready = bounds.looks[0].is_some();
-            assert_eq!(
-                bounds.parts(),
-                if ready { 3 * scene.len() as u64 } else { 0 }
-            );
             let seen = bounds.seen(&[view(DVec3::ZERO)]);
             seen.iter().map(|(slot, _)| *slot).collect::<Vec<_>>()
         };
@@ -228,6 +201,5 @@ mod tests {
         let mut other = Scene::default();
         other.insert(object(0, Some(0), near));
         assert_eq!(found(&mut other, looks()), [0]);
-        assert_eq!(bounds.parts(), 3);
     }
 }

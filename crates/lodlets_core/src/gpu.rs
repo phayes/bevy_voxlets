@@ -99,8 +99,9 @@ pub struct Row {
     previous: Mat4,
     custom: [u32; 2],
     seed: u32,
-    pad: u32,
+    place: u32,
 }
+const _: () = assert!(size_of::<Row>() == 208);
 
 impl Row {
     /// Pass where the object is and where it was in the last frame, the two numbers that the app
@@ -112,8 +113,13 @@ impl Row {
             previous,
             custom,
             seed,
-            pad: 0,
+            place: 0,
         }
+    }
+
+    /// Sets where cameras remember the object's voxel sizes. Only objects with voxels need this.
+    pub fn with_place(self, place: u32) -> Self {
+        Self { place, ..self }
     }
 }
 

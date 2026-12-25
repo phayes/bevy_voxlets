@@ -15,7 +15,7 @@ use glam::{
 };
 use lodlets::{
     Vertex, ViewQuality,
-    draw::{Camera, HandoffMode, Program, Totals, VoxelProgram},
+    draw::{Camera, HandoffMode, Object, ObjectId, Program, Totals, VoxelProgram},
 };
 use screen::{COLORS, Screen, depth};
 use wesl::{Compiler, resolver::StandardResolver};
@@ -88,6 +88,7 @@ fn read<T: bytemuck::Pod>(device: &w::Device, queue: &w::Queue, texture: &w::Tex
 }
 
 /// What one frame drew.
+#[derive(PartialEq)]
 struct Shot {
     color: Vec<[u8; 4]>,
     normal: Vec<[u8; 4]>,
@@ -527,6 +528,55 @@ fn leaves_keep_their_look_when_they_turn_into_voxels() {
         assert!((area - 1.).abs() < 0.08 && color < 8. && normal < 15.);
         assert!((shadow - 1.).abs() < 0.08);
     }
+}
+
+/// Cameras remember voxel sizes by slot. They must forget those of a tree that is gone.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn trees_in_reused_slots_look_like_new_ones() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let mode = HandoffMode::Voxels;
+    let (mut kept, mut steps) = (0, 0);
+    // Try many distances, because the last voxel size matters only close to where it changes.
+    for i in 0..24 {
+        let distance = 16. * 1.04f64.powi(i);
+        let (near, own) = (camera(0.6 * distance), camera(distance));
+        let empty = Scene {
+            trees: &[],
+            ..scene(near, mode, 1.)
+        };
+        // The first tree in a scene without any.
+        app.draw(&empty).unwrap();
+        app.draw(&empty).unwrap();
+        tree_at(&mut app, own, mode, 1.);
+        let slot = app.objects.slot(ObjectId(0));
+        let expected = Shot::new(&device, &queue, &app.screen);
+
+        // The same tree, but another one had its slot in the last frame.
+        let tree = app.objects.get(slot.unwrap()).unwrap().object;
+        app.draw(&empty).unwrap();
+        app.objects.insert(Object {
+            id: ObjectId(7),
+            ..tree
+        });
+        app.draw(&empty).unwrap();
+        assert_eq!(app.objects.slot(ObjectId(7)), slot);
+        app.objects.remove(ObjectId(7));
+        tree_at(&mut app, own, mode, 1.);
+        assert_eq!(app.objects.slot(ObjectId(0)), slot);
+        let found = Shot::new(&device, &queue, &app.screen);
+        assert!(found == expected, "differs at a distance of {distance}");
+
+        // A tree that stays must keep its voxel size for a little longer.
+        tree_at(&mut app, near, mode, 1.);
+        tree_at(&mut app, own, mode, 1.);
+        let stayed = Shot::new(&device, &queue, &app.screen);
+        kept += usize::from(stayed.color != expected.color);
+        steps += 1;
+    }
+    eprintln!("{kept} of {steps} trees kept their voxel size");
+    assert!(kept > 0 && kept < steps);
 }
 
 #[test]

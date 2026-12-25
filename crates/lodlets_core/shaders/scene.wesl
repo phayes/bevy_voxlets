@@ -5,8 +5,8 @@ public struct Row {
     // `world` in the last frame.
     previous:mat4x4f,
     // `custom` holds two unsigned integers supplied by the app for this object. `seed` varies the
-    // pattern of missing pixels.
-    custom:vec2u, seed:u32, pad:u32,
+    // pattern of missing pixels. `place` is where views remember the voxel size of the first part.
+    custom:vec2u, seed:u32, place:u32,
 }
 // One box of voxels in one view.
 public struct Instance {

@@ -1,6 +1,7 @@
 //! Draws voxels for one camera and its shadow maps.
 use crate::{
     draw::{self, Eye, ModelVoxels, NONE, Pipelines, Shares, Tally, Uploads},
+    places::{Place, Places},
     streamer::Wants,
 };
 use anyhow::Result;
@@ -12,11 +13,12 @@ pub use lodlets_core::{
 };
 use lodlets_core::{
     gpu::{Growing, Row},
+    ids::Key,
     readback::Readback,
     rules::ALL,
     view::Seen,
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use wgpu as w;
 
 /// How to draw a camera's voxels.
@@ -66,6 +68,9 @@ pub struct Object {
 pub struct Renderer {
     uploads: Uploads,
     rows: Growing,
+    places: Places,
+    /// The places of the last frame's objects.
+    owners: HashMap<Key, Place>,
     reports: Vec<(Readback, Tally, ViewId)>,
 }
 
@@ -111,8 +116,12 @@ impl Renderer {
         for object in objects {
             shares.push((0..models[object.model].parts()).map(|_| ALL));
         }
-        let own = objects.iter();
-        let own = own.map(|o| Row::new(o.world, o.previous, o.custom, o.seed));
+        self.settle(models, objects);
+        let place = |o: &Object| &self.owners[&(o.id, models[o.model].id())];
+        let own = objects.iter().map(|o| {
+            let row = Row::new(o.world, o.previous, o.custom, o.seed);
+            row.with_place(place(o).first)
+        });
         let own: Vec<_> = own.collect();
         let own: &[u8] = bytemuck::cast_slice(&own);
         let usage = w::BufferUsages::COPY_DST;
@@ -126,20 +135,20 @@ impl Renderer {
             voxel_size: settings.voxel_size.max(0.),
             shadows: object.shadows,
             seen: Seen::ALL,
-            key: (object.id, 0),
+            since: place(object).since,
         });
         let voxels = draw::Frame::new(
             (device, queue),
             pipelines,
             &mut self.uploads,
             (&all, &eyes, &ids),
+            (&rows, self.places.stamp()),
             (
-                &rows,
+                models.to_vec(),
                 &placed.collect::<Vec<_>>(),
                 shares,
                 &vec![NONE; objects.len()],
             ),
-            models.to_vec(),
             targets,
         )?;
         Ok(Frame {
@@ -147,6 +156,23 @@ impl Renderer {
             camera: ids[0],
             views: views.len(),
         })
+    }
+
+    /// Gives each object a place, which it keeps while it's drawn with the same model in every
+    /// frame. Objects with the same ID and model share one.
+    fn settle(&mut self, models: &[Arc<ModelVoxels>], objects: &[Object]) {
+        self.places.advance();
+        let mut old = std::mem::take(&mut self.owners);
+        for object in objects {
+            let model = &models[object.model];
+            let key = (object.id, model.id());
+            let own = self.owners.entry(key);
+            own.or_insert_with(|| {
+                let kept = old.remove(&key);
+                kept.unwrap_or_else(|| self.places.take(model.parts() as u32))
+            });
+        }
+        old.into_values().for_each(|place| self.places.give(place));
     }
 
     /// Records the frame's draws. Pass the pipelines given to [`Self::prepare`].

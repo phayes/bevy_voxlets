@@ -78,9 +78,10 @@ public struct Sight {
     parts: u32,
     // Maximum level count across parts, used as the draw list stride.
     levels: u32,
-    // Offsets of the object's first part this frame and last frame.
+    // Offset of the first part's share in `state`.
     first_share: u32,
-    old_share: u32,
+    // Zero if the choices at the object's place belong to an earlier object.
+    known: u32,
     // The largest voxel to draw, in pixels.
     voxel_size: f32,
     // Tag for `volume_pixel` identifying camera samples left to voxels during the change
@@ -93,7 +94,8 @@ public struct Sight {
 @group(0) @binding(2) public var<storage, read> parts: array<Part>;
 @group(0) @binding(3) public var<storage, read> levels: array<Level>;
 @group(0) @binding(4) public var<storage, read> sights: array<Sight>;
-// Store each part's voxel share (0 to ALL) first, then each view's level choices.
+// Has each view's level choices at the places of all objects, then the voxel share (0 to ALL) of
+// each part that a view might see. Another half has those of the previous frame.
 // Store the level index plus one so zero can mean no choice.
 @group(0) @binding(5) public var<storage, read_write> state: array<u32>;
 @group(0) @binding(6) var<storage, read_write> items: array<Instance>;
@@ -176,8 +178,8 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         // Pick the coarsest level within the pixel limit. A 10% margin around the previous
         // choice prevents repeated switches near a threshold.
         var last = 0u;
-        if eye.old_choices != NONE && sight.old_share != NONE {
-            last = state[eye.old_choices + sight.old_share + p];
+        if eye.old_choices != NONE && sight.known != 0u {
+            last = state[eye.old_choices + object.place + p];
         }
         let finest = levels[part.first_level];
         let middle = finest.lower + 0.5 * finest.edge * vec3f(finest.dims);
@@ -188,7 +190,7 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
             if levels[part.first_level + k].edge * scale <= sight.voxel_size * margin { break; }
             k -= 1u;
         }
-        state[eye.choices + sight.first_share + p] = k + 1u;
+        state[eye.choices + object.place + p] = k + 1u;
 
         // Draw the nearest coarser voxels until the wanted ones are loaded.
         var drawn = max(k, part.loaded);

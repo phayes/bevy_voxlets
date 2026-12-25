@@ -1,10 +1,12 @@
 //! Keeps a row on the GPU for every object of a scene, and uploads only those that change.
 use super::{
     gpu::{Growing, Row},
-    scene::{Entry, Scene},
+    ids::Key,
+    scene::Scene,
 };
 use anyhow::Result;
 use std::{collections::HashMap, ops::Range};
+use voxlets::places::{Place, Places, Stamp};
 use wgpu::{self as w, BufferUsages as U};
 
 /// Upload rows that stay the same if there are at most this many between two that change. One
@@ -18,14 +20,94 @@ pub struct Tables(HashMap<u64, Table>);
 #[derive(Default)]
 struct Table {
     rows: Growing,
+    homes: Homes,
     /// The frame of the scene that the rows belong to.
     frame: Option<u64>,
     /// Whether a camera has drawn the scene since the last call to [`Tables::trim`].
     used: bool,
 }
 
+/// The number of a look's model and how many parts it has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Parts {
+    pub model: u64,
+    pub count: u32,
+}
+
+/// Where cameras remember the voxel sizes of each object.
+#[derive(Default)]
+pub struct Homes {
+    places: Places,
+    /// By slot. Objects that draw nothing have none.
+    owners: Vec<Option<(Key, Place)>>,
+    looks: Vec<Option<Parts>>,
+}
+
+impl Homes {
+    /// Follows a scene and returns the slots with another place than before, in increasing
+    /// order. `last` is the frame of the scene in the previous call.
+    fn update(&mut self, scene: &Scene, last: Option<u64>, looks: &[Option<Parts>]) -> Vec<u32> {
+        self.places.advance();
+        self.owners.resize_with(scene.slots(), || None);
+        let now = scene.frame();
+        let known = self.looks == looks;
+        if !known {
+            self.looks = looks.to_vec();
+        }
+        match last.filter(|_| known) {
+            Some(last) if last == now => vec![],
+            Some(last) if last + 1 == now => {
+                let slots = scene.changed().iter().copied();
+                slots.filter(|&slot| self.settle(scene, slot)).collect()
+            }
+            _ => {
+                let slots = 0..scene.slots() as u32;
+                slots.filter(|&slot| self.settle(scene, slot)).collect()
+            }
+        }
+    }
+
+    /// Gives the object in a slot a place of its own. Returns false if it already had one.
+    fn settle(&mut self, scene: &Scene, slot: u32) -> bool {
+        let object = scene.get(slot).map(|own| own.object);
+        let parts = object.and_then(|own| self.looks[own.look?]);
+        let next = object.zip(parts);
+        let next = next.map(|(own, parts)| ((own.id, parts.model), parts.count));
+        let own = &mut self.owners[slot as usize];
+        if own.as_ref().map(|(key, _)| *key) == next.map(|(key, _)| key) {
+            return false;
+        }
+        if let Some((_, place)) = own.take() {
+            self.places.give(place);
+        }
+        *own = next.map(|(key, parts)| (key, self.places.take(parts)));
+        true
+    }
+
+    /// The place of the object in a slot, or `None` if it draws nothing.
+    pub fn of(&self, slot: u32) -> Option<&Place> {
+        let own = self.owners.get(slot as usize)?.as_ref();
+        own.map(|(_, place)| place)
+    }
+
+    pub fn stamp(&self) -> Stamp {
+        self.places.stamp()
+    }
+
+    fn row(&self, scene: &Scene, slot: u32) -> Row {
+        // Nothing reads the rows of empty slots.
+        let Some(own) = scene.get(slot) else {
+            return bytemuck::Zeroable::zeroed();
+        };
+        let object = &own.object;
+        let row = Row::new(object.world, own.previous, object.custom, object.seed);
+        row.with_place(self.of(slot).map_or(0, |place| place.first))
+    }
+}
+
 /// A scene's rows, ready for drawing.
-pub struct Rows {
+pub struct Rows<'a> {
+    pub homes: &'a Homes,
     /// Has the row of each object at the number of its slot.
     pub buffer: w::Buffer,
     /// Where the additional rows start.
@@ -35,16 +117,17 @@ pub struct Rows {
 }
 
 impl Tables {
-    /// Brings a scene's rows up to date. Rows in `extra` follow those of the objects. Pass the
-    /// same ones for all cameras that draw the scene in one submission, because they share them.
+    /// Brings a scene's rows up to date. `looks` describes the model of each look, or is `None`
+    /// for those that draw nothing. Rows in `extra` follow those of the objects. Pass the same
+    /// for all cameras that draw the scene in one submission, because they share the rows.
     ///
     /// Returns an error if the rows don't fit in one binding.
     pub fn update(
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
-        scene: &Scene,
+        (scene, looks): (&Scene, &[Option<Parts>]),
         extra: &[Row],
-    ) -> Result<Rows> {
+    ) -> Result<Rows<'_>> {
         let table = self.0.entry(scene.id()).or_default();
         table.used = true;
         let stride = size_of::<Row>() as u64;
@@ -54,14 +137,20 @@ impl Tables {
         let buffer = table.rows.fit(device, bytes, U::COPY_DST | U::COPY_SRC)?;
 
         let now = scene.frame();
+        let mut moved = table.homes.update(scene, table.frame, looks);
         let kept = table.frame.filter(|_| buffer.size() == size);
         let changes = match kept {
-            Some(frame) if frame == now => vec![],
-            Some(frame) if frame + 1 == now => runs(scene.changed()),
+            Some(frame) if frame == now => runs(&moved),
+            Some(frame) if frame + 1 == now => {
+                moved.extend(scene.changed());
+                moved.sort_unstable();
+                runs(&moved)
+            }
             // A new buffer is empty, and only the changes of the current frame are known.
             _ => std::iter::once(0..slots).collect(),
         };
         table.frame = Some(now);
+        let homes = &table.homes;
 
         let mut uploaded = 0;
         let mut write = |first: u32, rows: &[Row]| {
@@ -72,13 +161,13 @@ impl Tables {
             }
         };
         for run in changes {
-            // Nothing reads the rows of empty slots.
-            let row = |slot| scene.get(slot).map_or(bytemuck::Zeroable::zeroed(), row);
             let first = run.start;
-            write(first, &run.map(row).collect::<Vec<_>>());
+            let rows = run.map(|slot| homes.row(scene, slot));
+            write(first, &rows.collect::<Vec<_>>());
         }
         write(slots, extra);
         Ok(Rows {
+            homes,
             buffer,
             first_extra: slots,
             uploaded,
@@ -90,11 +179,6 @@ impl Tables {
         let used = |table: &mut Table| std::mem::take(&mut table.used);
         self.0.retain(|_, table| used(table));
     }
-}
-
-fn row(own: &Entry) -> Row {
-    let object = &own.object;
-    Row::new(object.world, own.previous, object.custom, object.seed)
 }
 
 /// Joins numbers that are close together. Pass them in increasing order.
@@ -149,7 +233,9 @@ mod tests {
         // Draws a scene with one far mesh, checks every row and returns the bytes copied.
         let draw = |tables: &mut Tables, scene: &Scene| {
             let extra = [Row::new(at(-5.), at(-5.), [0; 2], 3)];
-            let rows = tables.update((&device, &queue), scene, &extra).unwrap();
+            let scene_and_looks = (scene, &[][..]);
+            let rows = tables.update((&device, &queue), scene_and_looks, &extra);
+            let rows = rows.unwrap();
             assert_eq!(rows.first_extra as usize, scene.slots());
             let mut encoder = device.create_command_encoder(&Default::default());
             let read = Readback::record(&device, &mut encoder, &rows.buffer);
@@ -159,7 +245,9 @@ mod tests {
             let words = STRIDE as usize / 4;
             let at = |i: usize| &found[i * words..(i + 1) * words];
             for (slot, own) in scene.iter() {
-                let expected = [row(own)];
+                let object = &own.object;
+                let row = Row::new(object.world, own.previous, object.custom, object.seed);
+                let expected = [row];
                 assert_eq!(at(slot as usize), bytemuck::cast_slice::<_, u32>(&expected));
             }
             let last = at(scene.slots());
@@ -215,6 +303,53 @@ mod tests {
         assert_eq!(tables.0.len(), 1);
         assert_eq!(draw(&mut tables, &other), 0);
         assert_eq!(draw(&mut tables, &scene), 401);
+    }
+
+    #[test]
+    fn objects_keep_their_places_until_they_change_models() {
+        let shown = |id, look| Object {
+            look: Some(look),
+            ..object(id)
+        };
+        let parts = |model, count| Some(Parts { model, count });
+        let mut looks = vec![parts(5, 2), parts(6, 2), parts(7, 3), None];
+        let mut scene = Scene::default();
+        let mut homes = Homes::default();
+        let mut last = None;
+        let mut update = |scene: &mut Scene, looks: &[_]| {
+            scene.advance();
+            let moved = homes.update(scene, last.replace(scene.frame()), looks);
+            let places = (0..scene.slots() as u32).map(|slot| {
+                let place = homes.of(slot)?;
+                Some((place.first, place.since))
+            });
+            (moved, places.collect::<Vec<_>>())
+        };
+        for (id, look) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
+            scene.insert(shown(id, look));
+        }
+        let first = [Some((0, 1)), Some((2, 1)), Some((4, 1)), None];
+        assert_eq!(update(&mut scene, &looks), (vec![0, 1, 2], first.to_vec()));
+        scene.edit(ObjectId(1), |own| own.world = at(80.));
+        assert_eq!(update(&mut scene, &looks), (vec![], first.to_vec()));
+
+        // Another object in the same slot and place, and the same object with another model.
+        scene.remove(ObjectId(0));
+        scene.insert(shown(9, 0));
+        scene.edit(ObjectId(2), |own| own.look = Some(1));
+        let next = [Some((0, 3)), Some((2, 1)), Some((4, 3)), None];
+        assert_eq!(update(&mut scene, &looks), (vec![0, 2], next.to_vec()));
+
+        // A model that is replaced, one that becomes ready and a frame that wasn't drawn.
+        scene.remove(ObjectId(1));
+        scene.advance();
+        looks[0] = parts(8, 2);
+        looks[3] = parts(9, 3);
+        let (moved, places) = update(&mut scene, &looks);
+        assert_eq!(moved, [0, 1, 3]);
+        assert_eq!(places[1], None);
+        assert_eq!(places[2..], [Some((4, 3)), Some((6, 4))]);
+        assert_eq!(places[0], Some((0, 4)));
     }
 
     #[test]

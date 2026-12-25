@@ -1,5 +1,5 @@
 //! Choose a voxel size for each part of a model and draw its share of the samples.
-use crate::{Fit, Grid, StoredVoxels, bake::GpuVoxels};
+use crate::{Fit, Grid, StoredVoxels, bake::GpuVoxels, places::Stamp};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, UVec3, Vec2, Vec3, Vec4};
@@ -8,13 +8,12 @@ use lodlets_core::{
         Formats, Growing, PREVIOUS, READ, Resources, Targets, VIEW, WRITE, binding_limit,
         buffer_entry, check, range, whole,
     },
-    ids::{Key, ViewId},
+    ids::ViewId,
     rules::{UNDECIDED, pixel_scale},
     view::{FrameView, Lens, Pattern, Seen, View},
 };
 use std::{
     borrow::Cow,
-    collections::HashMap,
     ops::Range,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
@@ -153,10 +152,11 @@ struct Sight {
     parts: u32,
     levels: u32,
     first_share: u32,
-    old_share: u32,
+    known: u32,
     voxel_size: f32,
     far: u32,
 }
+const _: () = assert!(size_of::<Sight>() == 48);
 
 /// Voxels of one size on the GPU.
 pub(crate) struct Field {
@@ -488,8 +488,8 @@ pub struct Object<'a> {
     pub shadows: bool,
     /// The views that might see it. Others skip it.
     pub seen: Seen,
-    /// Stable across frames while the object and its model stay the same.
-    pub key: Key,
+    /// The [`Place::since`](crate::places::Place::since) of the place in the object's row.
+    pub since: u64,
 }
 
 /// The voxels' share of every part for a camera, from 0 to [`ALL`](lodlets_core::rules::ALL). Use
@@ -768,16 +768,22 @@ impl Uploads {
     }
 }
 
-/// Locate the previous frame's level choices in `state` by view and object.
+/// Tells which level choices of the previous frame are in `state`.
 #[derive(Default)]
 struct History {
     /// Alternate halves of `state` so this frame can read the previous choices.
     second_half: bool,
-    /// Offset of each object's first part within a view's rows.
-    rows: HashMap<Key, u32>,
-    /// Number of part rows per view.
-    parts: u32,
+    /// The places that the choices are at, or `None` if there are no choices.
+    stamp: Option<Stamp>,
     views: Vec<ViewId>,
+}
+
+impl History {
+    /// Whether an object already had its place in the previous frame.
+    fn knows(&self, places: Stamp, since: u64) -> bool {
+        let old = self.stamp.filter(|old| old.id == places.id);
+        old.is_some_and(|old| since <= old.now)
+    }
 }
 
 /// One draw call for a part at a single voxel level in one view.
@@ -915,7 +921,8 @@ pub struct Frame {
 impl Frame {
     /// Upload data for listing voxels. Pass `views`, `eyes` and stable `ids` in matching
     /// order, camera first. The camera decides the voxel share for its shadow maps too.
-    /// `rows` must have a [`Row`](lodlets_core::gpu::Row) at each [`Object::row`].
+    /// `rows` must have a [`Row`](lodlets_core::gpu::Row) at each [`Object::row`], with a place
+    /// from the [`Places`](crate::places::Places) that `places` belongs to.
     /// Supply a far mesh tag or [`NONE`] for each object. `shares` can have extra entries
     /// after the last object. They reach the GPU, but no voxels are drawn for them.
     ///
@@ -926,17 +933,17 @@ impl Frame {
         pipelines: &Pipelines,
         uploads: &mut Uploads,
         (views, eyes, ids): (&[View], &[Eye], &[ViewId]),
-        (rows, objects, shares, far): (&w::Buffer, &[Object], Shares, &[u32]),
-        models: Vec<Arc<ModelVoxels>>,
+        (rows, places): (&w::Buffer, Stamp),
+        (models, objects, shares, far): (Vec<Arc<ModelVoxels>>, &[Object], Shares, &[u32]),
         targets: Targets,
     ) -> Result<Self> {
         // Check the state buffer size before allocating per-view lists.
-        let parts = shares.values.len() as u64;
-        let bytes = |parts: u64| parts.max(1).saturating_mul(8 * (1 + eyes.len() as u64));
-        let most = check(device, bytes(parts))?;
-        let wide = bytes(parts.max(shares.room));
-        let bytes = if wide <= most { wide } else { bytes(parts) };
-        let count = parts as u32;
+        let count = shares.values.len() as u64;
+        let choices = u64::from(places.end) * eyes.len() as u64;
+        let bytes = |shares: u64| 8 * (choices + shares).max(1);
+        let most = check(device, bytes(count))?;
+        let wide = bytes(count.max(shares.room));
+        let bytes = if wide <= most { wide } else { bytes(count) };
 
         // Growing the buffer loses the previous frame's choices. Discard their offsets too.
         let size = uploads.state.size();
@@ -948,8 +955,9 @@ impl Frame {
         let old = &uploads.history;
         let half = (state.size() / 8) as u32;
         let place = |second| if second { half } else { 0 };
-        let base = place(!old.second_half);
-        let old_base = place(old.second_half);
+        let first_choice = place(!old.second_half);
+        let old_choice = place(old.second_half);
+        let base = first_choice + choices as u32;
         let values = bytemuck::cast_slice(&shares.values);
         queue.write_buffer(&state, 4 * u64::from(base), values);
 
@@ -998,14 +1006,13 @@ impl Frame {
         for sight in &mut lists.sights {
             let o = sight.object as usize;
             let object = &objects[o];
-            let old_share = old.rows.get(&object.key);
             *sight = Sight {
                 object: object.row,
                 first_part: first_part[object.model],
                 parts: object.voxels.parts.len() as u32,
                 levels: object.voxels.levels as u32,
                 first_share: base + shares.first[o],
-                old_share: old_share.map_or(NONE, |r| old_base + r),
+                known: old.knows(places, object.since).into(),
                 voxel_size: object.voxel_size,
                 far: far[o],
                 ..*sight
@@ -1023,9 +1030,11 @@ impl Frame {
                 .zip(0..)
                 .map(|((eye, own), v)| {
                     let place = old.views.iter().position(|id| *id == ids[v as usize]);
-                    let old_choices = place.map_or(NONE, |v| old.parts * (1 + v as u32));
+                    let old_choices = old.stamp.zip(place);
+                    let old_choices =
+                        old_choices.map_or(NONE, |(own, v)| old_choice + own.end * v as u32);
                     Eye {
-                        choices: count * (1 + v),
+                        choices: first_choice + places.end * v,
                         old_choices,
                         first: own.start as u32,
                         count: own.len() as u32,
@@ -1098,7 +1107,7 @@ impl Frame {
             resource: w::BindingResource::TextureView(targets.depth),
         });
 
-        let choices = u64::from(base) + u64::from(count);
+        let first_choice = 4 * u64::from(first_choice);
         Ok(Self {
             tables: bind(&pipelines.tables, &tables),
             views: [
@@ -1109,15 +1118,10 @@ impl Frame {
             sights: lists.ranges.iter().map(|r| r.len() as u32).collect(),
             draws: lists.draws,
             rows: lists.counts,
-            clear: 4 * choices..4 * (choices + u64::from(count) * views.len() as u64),
+            clear: first_choice..first_choice + 4 * choices,
             history: History {
                 second_half: !old.second_half,
-                rows: objects
-                    .iter()
-                    .map(|o| o.key)
-                    .zip(shares.first.clone())
-                    .collect(),
-                parts: count,
+                stamp: Some(places),
                 views: ids.to_vec(),
             },
             models,

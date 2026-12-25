@@ -24,6 +24,8 @@ mod entry;
 #[cfg(feature = "zstd")]
 mod frames;
 mod jumps;
+#[cfg(feature = "gpu")]
+pub mod places;
 pub mod ranges;
 #[cfg(feature = "gpu")]
 pub mod renderer;

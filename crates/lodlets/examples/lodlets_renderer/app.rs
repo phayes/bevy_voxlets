@@ -67,7 +67,7 @@ pub struct App {
     pub loader: Loader,
     pub renderer: Renderer,
     /// The trees, kept from frame to frame.
-    objects: lodlets::draw::Scene,
+    pub objects: lodlets::draw::Scene,
     /// Limits for loading voxels, and what was going on before the last frame.
     pub streaming: Streaming,
     pub streamed: StreamStats,
