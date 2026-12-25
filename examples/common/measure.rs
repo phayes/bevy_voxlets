@@ -229,10 +229,10 @@ fn finish(
         e.copy_buffer_to_buffer(b, 0, cpu, 0, b.size());
     }
 }
-pub fn report([a, b]: [Vec<f64>; 2]) -> Result<()> {
+pub fn report(what: &str, [a, b]: [Vec<f64>; 2]) -> Result<()> {
     ensure!(a.len() == b.len() && !a.is_empty());
     let delta: Vec<_> = b.iter().zip(&a).map(|(y, x)| y - x).collect();
-    println!("{} paired frames, GPU median / p95 in ms", a.len());
+    println!("{} paired frames, {what} median / p95 in ms", a.len());
     for (label, mut data) in [("empty", a), ("foliage", b), ("delta", delta)] {
         data.sort_by(f64::total_cmp);
         let p = |q: usize| data[(data.len() * q).div_ceil(100) - 1];
