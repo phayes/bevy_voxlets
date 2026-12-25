@@ -136,6 +136,8 @@ impl Movement {
 /// A model placed in the world.
 #[derive(Clone, Debug)]
 pub struct Object<'a> {
+    /// Where shaders find the object's [`Pose`](crate::draw::Pose).
+    pub row: u32,
     /// Model index for this frame.
     pub model: usize,
     pub sections: &'a [Section],
@@ -310,8 +312,8 @@ pub struct Pair {
     view_from_object: Mat4,
     last_clip_from_object: Mat4,
     threshold: f32,
-    /// Index in the object slice passed to [`Plan::new`].
-    pub object: u32,
+    /// Where the object's [`Pose`](crate::draw::Pose) is.
+    pub row: u32,
     seed: u32,
     first_share: u32,
     gauge: Gauge,
@@ -415,7 +417,7 @@ impl Plan {
 
             // Collect visible chunks by model, mesh and whether they can fade.
             let mut meshes = BTreeMap::<_, Vec<Need>>::new();
-            for (o, object) in objects.iter().enumerate() {
+            for object in objects {
                 if !object.seen.by(v) || view.shadow && !object.shadows {
                     continue;
                 }
@@ -443,7 +445,7 @@ impl Plan {
                         view_from_object: view_from_object.as_mat4(),
                         last_clip_from_object: last,
                         threshold,
-                        object: o as u32,
+                        row: object.row,
                         seed: object.seed,
                         first_share: object.first_share,
                         gauge: object.gauge,
@@ -716,6 +718,7 @@ mod tests {
 
     fn object<'a>(sections: &'a [Section], limits: &'a [Arc<MeshletLimits>]) -> Object<'a> {
         Object {
+            row: 0,
             model: 0,
             sections,
             limits,
@@ -774,7 +777,10 @@ mod tests {
             seen: Seen::new(&frusta, center),
             ..object(&sections, &limits)
         };
-        let all = object(&sections, &limits);
+        let all = Object {
+            row: 1,
+            ..object(&sections, &limits)
+        };
         // The camera comes last, but keeps its number.
         let views = [(1, &behind, false), (2, &behind, false), (0, &ahead, false)];
         let plan = Plan::new(views, &[one, all], [1000; 3]);
@@ -784,7 +790,7 @@ mod tests {
             .flat_map(|batch| {
                 let items = batch.items.start as usize..batch.items.end as usize;
                 let pairs = plan.items[items].iter().map(|item| item.pair as usize);
-                pairs.map(|pair| (batch.view, plan.pairs[pair].object))
+                pairs.map(|pair| (batch.view, plan.pairs[pair].row))
             })
             .collect();
         found.sort_unstable();
@@ -983,7 +989,8 @@ mod tests {
     fn moving_objects_are_drawn_last_and_can_be_drawn_alone() {
         let limits = [Arc::default()];
         let sections = [section(0, &row(1, -5.))];
-        let object = |reach, strength| Object {
+        let object = |row, reach, strength| Object {
+            row,
             movement: Movement {
                 reach,
                 strengths: [strength, 1.],
@@ -992,17 +999,17 @@ mod tests {
         };
         // Only the first and the last object move.
         let objects = [
-            object(1., 1.),
-            object(0., 1.),
-            object(1., 0.),
-            object(1., 0.5),
+            object(0, 1., 1.),
+            object(1, 0., 1.),
+            object(2, 1., 0.),
+            object(3, 1., 0.5),
         ];
         let views = [view(true), view(true)];
         let views = [(0, &views[0], false), (1, &views[1], true)];
         let plan = Plan::new(views, &objects, [1000; 3]);
         let batches = plan.batches.iter().map(|b| {
             let items = &plan.items[b.items.start as usize..b.items.end as usize];
-            let objects = items.iter().map(|i| plan.pairs[i.pair as usize].object);
+            let objects = items.iter().map(|i| plan.pairs[i.pair as usize].row);
             (b.view, b.moves, objects.collect::<Vec<_>>())
         });
         let expected = [

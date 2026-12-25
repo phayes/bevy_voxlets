@@ -88,6 +88,7 @@ pub struct Renderer {
     lists: Lists,
     /// All zero, because meshlets give no pixels to anything else.
     shares: Growing,
+    poses: Growing,
     reports: Vec<(Readback, Vec<bool>)>,
 }
 
@@ -153,6 +154,7 @@ impl Renderer {
             let own = &meshes[object.look];
             let (gauge, fades) = fades.of(i);
             plan::Object {
+                row: i as u32,
                 model: object.look,
                 sections: &own.sections,
                 limits: &own.limits,
@@ -186,6 +188,11 @@ impl Renderer {
         let poses = objects
             .iter()
             .map(|object| Pose::new(object.world, object.previous, object.custom));
+        let rows: Vec<_> = poses.collect();
+        let rows: &[u8] = bytemuck::cast_slice(&rows);
+        let usage = w::BufferUsages::COPY_DST;
+        let poses = self.poses.fit(device, rows.len() as u64, usage)?;
+        queue.write_buffer(&poses, 0, rows);
         let phase = camera.pattern.phase();
         let meshlets = draw::Frame::new(
             (device, queue),
@@ -193,7 +200,7 @@ impl Renderer {
             (&mut self.uploads, &mut self.lists),
             &plan,
             (&meshes, &materials),
-            &poses.collect::<Vec<_>>(),
+            &poses,
             (&zeros, settings.sharpness, phase, settings.paint),
         )?;
         Ok(Frame {

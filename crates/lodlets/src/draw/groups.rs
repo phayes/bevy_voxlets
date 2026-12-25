@@ -1,7 +1,7 @@
 //! Groups nearby models so their distant voxels can share one far mesh.
 use super::{
     atlas::{Atlas, Mesh, Stored, TRIANGLES},
-    draw::Kind,
+    draw::{Kind, Pose},
     gpu::{self, GpuError, guarded},
     handoff::WIDTH,
     ids::{GroupId, Key},
@@ -204,6 +204,8 @@ fn share(size: f32, halfway: f32) -> u32 {
 
 /// A mesh that is ready to draw.
 struct Ready {
+    /// Its number in [`Groups::poses`], which is new in every frame.
+    row: u32,
     mesh: Stored,
     /// The single section used to draw this mesh.
     section: Section,
@@ -213,6 +215,12 @@ struct Ready {
     place: Place,
     /// Maximum share this frame, increasing gradually as the mesh appears.
     eased: u32,
+}
+
+impl Ready {
+    fn world(&self) -> Mat4 {
+        Mat4::from_translation(self.origin)
+    }
 }
 
 #[derive(Default)]
@@ -418,7 +426,23 @@ impl Groups {
         for group in self.groups.values_mut() {
             (group.wanted, group.seen) = (0., false);
         }
+        let ready = self.groups.values_mut().filter_map(|g| g.ready.as_mut());
+        for (row, ready) in (0..).zip(ready) {
+            ready.row = row;
+        }
         totals
+    }
+
+    /// What shaders read about each far mesh, for all cameras. Stays the same until the next
+    /// call to [`Self::update`].
+    pub(super) fn poses(&self) -> Vec<Pose> {
+        let ready = self.groups.values().filter_map(|g| g.ready.as_ref());
+        let mut ready: Vec<_> = ready.collect();
+        ready.sort_unstable_by_key(|ready| ready.row);
+        // A far mesh combines several objects, so it has no single pair of custom values.
+        let pose = |world| Pose::new(world, world, [0; 2]);
+        let ready = ready.iter().map(|ready| pose(ready.world()));
+        ready.collect()
     }
 
     /// Update recipes and discard meshes that still show removed or changed members.
@@ -599,6 +623,7 @@ impl Groups {
                     };
                     (group.pause, group.again, group.crowded) = (0, false, None);
                     group.ready = Some(Ready {
+                        row: 0,
                         section,
                         mesh,
                         origin: build.origin,
@@ -876,7 +901,7 @@ impl Groups {
                 continue;
             }
             // Fade only the mesh's own samples, preserving those assigned to members.
-            let world = Mat4::from_translation(ready.origin);
+            let world = ready.world();
             let mut left_out = tag >> 16;
             let error = (settings.error_scale * quality.triangle_error).max(0.);
             if error > 0. {
@@ -890,6 +915,7 @@ impl Groups {
                 continue;
             }
             choice.meshes.push(Drawn {
+                row: ready.row,
                 limits: ready.mesh.limits.clone(),
                 section: ready.section.clone(),
                 first_group: ready.mesh.first_group,
@@ -918,11 +944,12 @@ pub struct Choice {
 
 /// A far mesh for a camera to draw.
 pub struct Drawn {
+    row: u32,
     limits: Arc<MeshletLimits>,
     section: Section,
     first_group: u32,
     first_vertex: u32,
-    pub world: Mat4,
+    world: Mat4,
     /// Maximum simplification error in screen pixels.
     error: f32,
     /// Fraction of samples skipped for individual models or fading, scaled from zero to `ALL`.
@@ -931,15 +958,18 @@ pub struct Drawn {
 }
 
 impl Drawn {
-    /// Prepare this mesh for meshlet selection. Pass the index of [`Choice::shared`] in this frame,
-    /// a slice containing [`Self::left_out`] and its starting index in the GPU share buffer.
+    /// Prepare this mesh for meshlet selection. Pass where the rows of [`Groups::poses`] start,
+    /// the index of [`Choice::shared`] in this frame, a slice containing [`Self::left_out`] and
+    /// its starting index in the GPU share buffer.
     pub fn object<'a>(
         &'a self,
+        first_row: u32,
         model: usize,
         (shares, first_share): (&'a [u32], u32),
     ) -> Object<'a> {
         let chunk = &self.section.chunks[0];
         Object {
+            row: first_row + self.row,
             model,
             sections: from_ref(&self.section),
             limits: from_ref(&self.limits),

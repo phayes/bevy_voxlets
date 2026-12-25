@@ -90,6 +90,7 @@ struct Pair {
     last_clip_from_object: mat4x4f,
     // The largest error to accept, in pixels.
     threshold: f32,
+    // Row of `objects`.
     object: u32,
     seed: u32,
     // First row of this object's pixel shares.

@@ -574,7 +574,6 @@ pub struct Uploads {
     runs: Growing,
     pairs: Growing,
     items: Growing,
-    poses: Growing,
     counts: Growing,
     calls: Growing,
     steps: Growing,
@@ -713,7 +712,8 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Uploads a plan. Keep `models` and `poses` in the order the plan indexes them.
+    /// Uploads a plan. Keep `models` in the order the plan indexes them. `poses` must have a
+    /// [`Pose`] at each object's [`row`](crate::plan::Object::row).
     /// Supply the share of pixels that each part gives up in `shares`. The camera adds
     /// `sharpness` to the texture mip level and uses `phase` to vary the sample pattern. Set
     /// `paint` to draw in debug colours.
@@ -729,7 +729,7 @@ impl Frame {
         (uploads, lists): (&mut Uploads, &mut Lists),
         plan: &Plan,
         (models, materials): (&[Arc<Meshes>], &[Vec<Material>]),
-        poses: &[Pose],
+        poses: &w::Buffer,
         (shares, sharpness, phase, paint): (&w::Buffer, f32, u32, bool),
     ) -> Result<Option<Self>> {
         if plan.batches.is_empty() {
@@ -839,7 +839,6 @@ impl Frame {
         let pairs = upload(&mut uploads.pairs, bytemuck::cast_slice(pairs), U::empty())?;
         let items: &[Item] = &plan.items;
         let items = upload(&mut uploads.items, bytemuck::cast_slice(items), U::empty())?;
-        let poses = upload(&mut uploads.poses, bytemuck::cast_slice(poses), U::empty())?;
         let usage = U::COPY_DST | U::COPY_SRC;
         let counts = uploads.counts.fit(device, COUNTS * count, usage)?;
         let calls = uploads.calls.fit(device, CALLS * count, U::INDIRECT)?;
@@ -939,7 +938,7 @@ impl Frame {
             bindings: bind(
                 &batches,
                 &pipelines.frame,
-                &[(1, &placed), (2, &visible), (3, &poses)],
+                &[(1, &placed), (2, &visible), (3, poses)],
                 None,
             ),
             table: device.create_bind_group(&w::BindGroupDescriptor {

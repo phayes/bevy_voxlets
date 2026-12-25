@@ -1,7 +1,7 @@
 //! Draws every model for one camera and its shadow maps.
 use super::{
     bounds::{Bounds, Shape},
-    draw::{self, ENTRIES, Lists, Material, Pose},
+    draw::{self, ENTRIES, Lists, Material},
     gpu::{Bindings, Canvas, Targets, binding_limit},
     groups::Groups,
     handoff,
@@ -13,6 +13,7 @@ use super::{
     scene::Scene,
     shadow::{self, Layer, Shadows},
     streamer::Wants,
+    table::Tables,
     view::{FrameView, Frustum, Lens, Seen},
     voxels::{self, Eye, Want},
 };
@@ -96,6 +97,8 @@ pub struct Object {
 
 /// An object that a camera or one of its shadow maps might see.
 struct Shown<'a> {
+    /// Its slot in the scene and row in the scene's table.
+    slot: u32,
     /// Index of its look among those that are ready.
     look: usize,
     /// Replaces [`Object::reach`].
@@ -165,6 +168,7 @@ struct Uploads {
 #[derive(Default)]
 pub struct Renderer {
     bounds: Bounds,
+    tables: Tables,
     /// Far meshes. Update them once per frame before drawing.
     pub groups: Groups,
     /// The voxels that cameras want, for [`Loader::update`](super::Loader::update).
@@ -216,6 +220,7 @@ impl Renderer {
         totals
             .iter()
             .for_each(|own| self.lists.learn(&own.meshlets));
+        self.tables.trim();
         self.uploads.retain(|&view, _| exists(view));
         // A report can arrive after its camera has stopped drawing.
         let uploads = &self.uploads;
@@ -325,6 +330,7 @@ impl Renderer {
                 // The built-in shader doesn't move anything.
                 let still = materials[look].is_empty();
                 Some(Shown {
+                    slot,
                     look,
                     reach: if still { 0. } else { own.object.reach },
                     previous: own.previous,
@@ -333,10 +339,8 @@ impl Renderer {
                 })
             });
         let objects: Vec<_> = shown.collect();
-        let mut poses: Vec<_> = objects
-            .iter()
-            .map(|own| Pose::new(own.world, own.previous, own.custom))
-            .collect();
+        let far_poses = self.groups.poses();
+        let table = self.tables.update((device, queue), scene, &far_poses)?;
         let key = |own: &Shown| -> Key { (own.id, models[own.look].id) };
         let (camera, viewport) = (ids[0], viewports[0]);
         let most = settings.list_bytes.min(binding_limit(device));
@@ -467,6 +471,7 @@ impl Renderer {
             let (gauge, fades) = fades.of(i);
             let model = &meshes[object.look];
             MeshObject {
+                row: object.slot,
                 model: object.look,
                 sections: &model.sections,
                 limits: &model.limits,
@@ -528,11 +533,8 @@ impl Renderer {
         let drawn = |view: usize| !layers[view].as_ref().is_some_and(|l| l.ready);
 
         // Draw far meshes only for the camera. Their members still cast the shadows.
-        let first_far = objects.len();
-        for (i, mesh) in (first_far..).zip(&choice.meshes) {
-            placed.push(mesh.object(far_model, voxels.shares(i)));
-            // A far mesh combines several objects, so it has no single pair of custom values.
-            poses.push(Pose::new(mesh.world, mesh.world, [0; 2]));
+        for (i, mesh) in (objects.len()..).zip(&choice.meshes) {
+            placed.push(mesh.object(table.first_extra, far_model, voxels.shares(i)));
         }
 
         let most = ENTRIES.map(|bytes| (most / bytes).max(1));
@@ -549,18 +551,19 @@ impl Renderer {
             (&mut uploads.meshlets, &mut self.lists),
             &plan,
             (&meshes, &materials),
-            &poses,
+            &table.buffer,
             (voxels.state(), settings.sharpness, phase, settings.paint),
         )?;
         clock.lap("prepare: upload meshlets");
         voxels.draw_only(drawn);
 
-        let far = plan.pairs.iter().map(|pair| pair.object as usize);
+        let far = plan.pairs.iter().map(|pair| pair.row);
+        let uploaded = meshlets.as_ref().map_or(0, draw::Frame::uploaded);
         let mut counts = Counts {
             draws: (0..all.len()).map(|v| voxels.draws(v)).sum(),
-            far_draws: far.filter(|&o| o >= first_far).count(),
+            far_draws: far.filter(|&row| row >= table.first_extra).count(),
             rounds: plan.rounds.len(),
-            uploaded: voxels.uploaded() + meshlets.as_ref().map_or(0, draw::Frame::uploaded),
+            uploaded: table.uploaded + voxels.uploaded() + uploaded,
             ..Default::default()
         };
         let calls = meshlets.iter().flat_map(draw::Frame::draw_calls);

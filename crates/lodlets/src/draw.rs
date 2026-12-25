@@ -17,6 +17,7 @@ mod model;
 mod report;
 mod scene;
 mod shadow;
+mod table;
 
 pub use frame::{Counts, Frame, FrameSettings, Look, Object, Renderer};
 pub use groups::{FarGroup, FarTotals, Groups, Member, Update};
