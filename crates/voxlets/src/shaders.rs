@@ -20,3 +20,5 @@ pub const BAKE_RAYS: &str = include_str!(concat!(env!("OUT_DIR"), "/bake_rays.wg
 /// Chooses a voxel size for every part. Run `fill` for a camera and each of its shadow maps
 /// to list the voxels to draw.
 pub const LEVELS: &str = include_str!(concat!(env!("OUT_DIR"), "/levels.wgsl"));
+/// Lists the objects of each crowd for [`LEVELS`].
+pub const SPREAD: &str = include_str!(concat!(env!("OUT_DIR"), "/spread.wgsl"));

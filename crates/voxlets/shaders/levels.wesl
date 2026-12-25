@@ -190,7 +190,6 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
             if levels[part.first_level + k].edge * scale <= sight.voxel_size * margin { break; }
             k -= 1u;
         }
-        state[eye.choices + object.place + p] = k + 1u;
 
         // Draw the nearest coarser voxels until the wanted ones are loaded.
         var drawn = max(k, part.loaded);
@@ -198,9 +197,11 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
             drawn += 1u;
         }
         let level = levels[part.first_level + drawn];
-        if level.empty != 0u { continue; }
         let bounds = project(m, level.low, level.high);
-        if !bounds.seen { continue; }
+        if level.empty == 0u && !bounds.seen { continue; }
+        // Remember nothing about parts out of view, because the CPU leaves out some of them.
+        state[eye.choices + object.place + p] = k + 1u;
+        if level.empty != 0u { continue; }
         atomicMax(&counts[eye.wants + sight.first_part + p], part.levels - k);
         let item = sight.first_item + p;
         items[item] = Instance(

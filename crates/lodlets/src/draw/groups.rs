@@ -828,6 +828,12 @@ impl Groups {
         }
     }
 
+    /// The members of all far meshes that are ready.
+    pub(super) fn shown(&self) -> impl Iterator<Item = Key> {
+        let ready = self.groups.values().filter_map(|g| g.ready.as_ref());
+        ready.flat_map(|ready| ready.recipe.members.iter().map(|member| member.key))
+    }
+
     /// Choose far meshes for one camera. Pass objects in the same order as `shares`,
     /// with each object's key, drawing mode and model. For all other members, `away` must tell
     /// whether the parts in far meshes are drawn entirely as voxels.
@@ -970,6 +976,7 @@ impl Drawn {
     ) -> Object<'a> {
         let chunk = &self.section.chunks[0];
         Object {
+            many: None,
             row: first_row + self.row,
             model,
             sections: from_ref(&self.section),

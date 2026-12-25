@@ -9,8 +9,8 @@ use glam::{
 use lodlets::{
     ModelLayout, ViewQuality,
     draw::{
-        Bindings, Camera, DrawModel, FarGroup, FarTotals, Formats, FrameSettings, FrameView,
-        GroupId, HandoffMode, Kind, Loader, Look, Material, Member, Object, ObjectId,
+        Bindings, Camera, Counts, DrawModel, FarGroup, FarTotals, Formats, FrameSettings,
+        FrameView, GroupId, HandoffMode, Kind, Loader, Look, Material, Member, Object, ObjectId,
         PreviousUniform, Program, Programs, Renderer, Resources, Shader, ShadowProgram, Source,
         StreamStats, Streaming, Targets, Totals, Update, ViewId, ViewUniform, VoxelProgram,
     },
@@ -71,6 +71,8 @@ pub struct App {
     /// Limits for loading voxels, and what was going on before the last frame.
     pub streaming: Streaming,
     pub streamed: StreamStats,
+    /// What the last frame drew.
+    pub counts: Counts,
     model: Arc<DrawModel>,
     /// The leaf shader, and for each of the model's meshes whether it's a leaf.
     leaf: Arc<Shader>,
@@ -162,6 +164,7 @@ impl App {
             objects: Default::default(),
             streaming: Streaming::default(),
             streamed: StreamStats::default(),
+            counts: Counts::default(),
             model,
             views: uniform(2 * u64::from(VIEW)),
             previous: uniform(size_of::<PreviousUniform>() as u64),
@@ -281,6 +284,8 @@ impl App {
                 depth: &depth_view,
             },
         )?;
+
+        self.counts = frame.counts();
 
         // Draw the app's own things first. Copy their depth, so that voxel rays stop there.
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -504,6 +509,7 @@ pub fn settings(quality: ViewQuality) -> FrameSettings {
         skip_hidden: true,
         paint: false,
         store_shadows: false,
+        crowds: true,
         list_bytes: 64 << 20,
     }
 }

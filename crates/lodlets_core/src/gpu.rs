@@ -123,6 +123,33 @@ impl Row {
     }
 }
 
+/// Objects that all draw the same, so the CPU handles them as one. A list on the GPU has the
+/// number of each one's [`Row`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Crowd {
+    /// Where they start in the list.
+    pub first: u32,
+    pub count: u32,
+}
+
+/// The most objects of a [`Crowd`] that one shader workgroup handles.
+pub const SPREAD: u32 = 64;
+
+impl Crowd {
+    /// Splits the crowd into pieces for one workgroup each. Returns how many objects come before
+    /// each piece too.
+    pub fn split(self) -> impl Iterator<Item = (u32, Self)> {
+        let starts = (0..self.count).step_by(SPREAD as usize);
+        starts.map(move |start| {
+            let own = Self {
+                first: self.first + start,
+                count: SPREAD.min(self.count - start),
+            };
+            (start, own)
+        })
+    }
+}
+
 /// Describes a buffer binding. Pass the bound size as `offset` for one with a dynamic offset.
 pub fn buffer_entry(
     binding: u32,

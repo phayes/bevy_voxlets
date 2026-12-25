@@ -10,12 +10,12 @@ mod tree;
 
 use app::{App, SWAY, Scene, programs, settings, shadow_camera};
 use glam::{
-    DVec2, DVec3, Mat4, UVec2, Vec3, Vec3Swizzles, Vec4Swizzles,
+    DVec2, DVec3, Mat4, Quat, UVec2, Vec2, Vec3, Vec3Swizzles, Vec4Swizzles,
     camera::rh::proj::directx::perspective_infinite_reverse, dcamera::rh::view::look_at_mat4,
 };
 use lodlets::{
     Vertex, ViewQuality,
-    draw::{Camera, HandoffMode, Object, ObjectId, Program, Totals, VoxelProgram},
+    draw::{Camera, FrameSettings, HandoffMode, Object, ObjectId, Program, Totals, VoxelProgram},
 };
 use screen::{COLORS, Screen, depth};
 use wesl::{Compiler, resolver::StandardResolver};
@@ -578,6 +578,114 @@ fn trees_in_reused_slots_look_like_new_ones() {
     }
     eprintln!("{kept} of {steps} trees kept their voxel size");
     assert!(kept > 0 && kept < steps);
+}
+
+/// Draws the same frames twice, once with distant trees listed by the GPU and once with every
+/// tree on its own.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn trees_look_the_same_in_a_crowd() {
+    let (device, queue) = open();
+    let mut apps = [true, false].map(|crowds| (crowds, start(&device, &queue)));
+    let mut trees: Vec<_> = (0..400)
+        .map(|i| {
+            let (x, z) = ((i % 20) as f32 - 10., (i / 20) as f32 - 10.);
+            let turn = Quat::from_rotation_y(2.4 * i as f32);
+            // Some are stretched, and some are mirrored.
+            let wide = if i % 7 == 0 { -0.8 } else { 1. };
+            let scale = Vec3::new(wide, 0.8 + 0.02 * (i % 20) as f32, 1.);
+            let place = Vec3::new(7. * x, 0., 7. * z);
+            Mat4::from_scale_rotation_translation(scale, turn, place)
+        })
+        .collect();
+    let (mut crowds, mut objects, mut worst) = (0, 0, [0; 5]);
+    let mut wrong = 0;
+    // The camera backs away until everything is voxels, and moves to the side.
+    for i in 0..48 {
+        // One tree moves for a few frames and another disappears.
+        if (20..24).contains(&i) {
+            trees[45].w_axis.x += 0.5;
+        }
+        if i == 30 {
+            trees.pop();
+        }
+        let own = Scene {
+            shadow_reach: 60.,
+            trees: &trees,
+            sway: SWAY,
+            wind: if i < 36 { 1. } else { 0.5 },
+            time: 0.05 * i as f32,
+            ..scene(
+                camera_at(10. * 1.08f64.powi(i), 0.3 * f64::from(i)),
+                HandoffMode::Auto,
+                1.,
+            )
+        };
+        let shots = apps.each_mut().map(|(crowds, app)| {
+            let settings = FrameSettings {
+                crowds: *crowds,
+                ..own.settings
+            };
+            let totals = draw(app, &Scene { settings, ..own });
+            (
+                Shot::new(&device, &queue, &app.screen),
+                totals.meshlets.drawn,
+                app.counts,
+            )
+        });
+        let [(together, drawn, counts), (alone, expected, others)] = &shots;
+        crowds += counts.crowds;
+        objects += counts.objects;
+        assert_eq!(others.crowds, 0);
+        let differ = |a: &[u8; 4], b: &[u8; 4]| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 4);
+        let count = |own: &mut dyn Iterator<Item = bool>| own.filter(|&own| own).count();
+        let apart = |a: &f32, b: &f32| (a - b).abs() > 1e-3 * a.max(*b);
+        let found = [
+            count(
+                &mut together
+                    .color
+                    .iter()
+                    .zip(&alone.color)
+                    .map(|(a, b)| differ(a, b)),
+            ),
+            count(
+                &mut together
+                    .normal
+                    .iter()
+                    .zip(&alone.normal)
+                    .map(|(a, b)| differ(a, b)),
+            ),
+            count(
+                &mut together.motion.iter().zip(&alone.motion).map(|(a, b)| {
+                    let [a, b] = [a, b].map(|own| own.map(|n| half::f16::from_bits(n).to_f32()));
+                    (Vec2::from(a) - Vec2::from(b)).length() > 0.05 / SIZE.x as f32
+                }),
+            ),
+            count(
+                &mut together
+                    .depth
+                    .iter()
+                    .zip(&alone.depth)
+                    .map(|(a, b)| apart(a, b)),
+            ),
+            count(
+                &mut together
+                    .shadow
+                    .iter()
+                    .zip(&alone.shadow)
+                    .map(|(a, b)| apart(a, b)),
+            ),
+        ];
+        eprintln!("{i}: {counts:?}, {drawn:?} instead of {expected:?}, {found:?} pixels differ");
+        wrong += usize::from(drawn != expected);
+        for (worst, found) in worst.iter_mut().zip(found) {
+            *worst = found.max(*worst);
+        }
+    }
+    eprintln!("{crowds} crowds, {objects} objects, {worst:?} pixels at worst, {wrong} counts");
+    assert!(crowds > 100 && objects > 1000);
+    // Rounding may move single pixels, but never a whole tree or a meshlet.
+    assert!(worst.iter().all(|&own| own < 30) && wrong == 0);
 }
 
 #[test]

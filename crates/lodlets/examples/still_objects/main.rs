@@ -257,6 +257,7 @@ fn run(
     let half = 0.5 * f64::from(side) * f64::from(SPACING);
     let frame_settings = FrameSettings {
         store_shadows: true,
+        crowds: true,
         ..settings(ViewQuality::HIGH)
     };
 

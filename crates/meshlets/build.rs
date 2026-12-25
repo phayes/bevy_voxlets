@@ -27,7 +27,7 @@ fn main() {
         resolver.add_package(package);
     }
     let compiler = Compiler::new(Default::default()).with_resolver(resolver);
-    for name in ["mark", "pick", "pyramid"] {
+    for name in ["mark", "pick", "pyramid", "spread"] {
         let module = format!("package::{name}").parse().unwrap();
         let wgsl = compiler
             .compile_module(&module)

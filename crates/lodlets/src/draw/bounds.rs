@@ -21,44 +21,57 @@ const NOTHING: Vec4 = Vec4::new(0., 0., 0., f32::NEG_INFINITY);
 pub struct Bounds {
     /// By slot, with the radius in W.
     spheres: Vec<Vec4>,
-    /// The scene and its frame that the spheres belong to.
-    of: Option<(u64, u64)>,
     /// The shape of each look.
     looks: Vec<Option<Shape>>,
 }
 
 impl Bounds {
-    /// Follows a scene. Pass the shape of each look, or `None` for those that draw nothing. This
-    /// is quick if little has changed since the last call.
-    pub fn update(&mut self, scene: &Scene, looks: Vec<Option<Shape>>) {
-        let now = (scene.id(), scene.frame());
+    /// Follows a scene. Pass the shape of each look, or `None` for those that draw nothing. `last`
+    /// is the frame of the scene in the previous call. This is quick if little has changed since.
+    ///
+    /// Returns the slots with other spheres than before, in increasing order.
+    pub fn update(
+        &mut self,
+        scene: &Scene,
+        last: Option<u64>,
+        looks: &[Option<Shape>],
+    ) -> Vec<u32> {
         let known = looks == self.looks;
-        if known && self.of == Some(now) {
-            return;
+        let last = last.filter(|_| known);
+        if last == Some(scene.frame()) {
+            return vec![];
         }
         let measure = |slot: u32| {
             let object = &scene.get(slot)?.object;
             let shape = looks[object.look?].as_ref()?;
             Some(around(object, shape))
         };
-        let next = self.of.is_some_and(|(id, frame)| (id, frame + 1) == now);
         self.spheres.resize(scene.slots(), NOTHING);
-        let mut set = |slot: u32| {
-            self.spheres[slot as usize] = measure(slot).unwrap_or(NOTHING);
+        let mut set = |slot: &u32| {
+            let new = measure(*slot).unwrap_or(NOTHING);
+            std::mem::replace(&mut self.spheres[*slot as usize], new) != new
         };
-        if known && next {
-            scene.changed().iter().copied().for_each(&mut set);
+        let changed = if last.is_some_and(|last| last + 1 == scene.frame()) {
+            let slots = scene.changed().iter().copied();
+            slots.filter(&mut set).collect()
         } else {
-            (0..scene.slots() as u32).for_each(&mut set);
+            (0..scene.slots() as u32).filter(&mut set).collect()
+        };
+        if !known {
+            self.looks = looks.to_vec();
         }
-        (self.of, self.looks) = (Some(now), looks);
+        changed
     }
 
-    /// Finds the slots of objects that any of these views might see, in increasing order.
-    pub fn seen(&self, views: &[Frustum]) -> Vec<(u32, Seen)> {
-        let spheres = (0..).zip(&self.spheres);
-        let seen = spheres.map(|(slot, &sphere)| (slot, Seen::new(views, sphere)));
-        seen.filter(|(_, seen)| !seen.is_empty()).collect()
+    /// The sphere around an object, or `None` if it draws nothing.
+    pub fn of(&self, slot: u32) -> Option<Vec4> {
+        let sphere = self.spheres.get(slot as usize);
+        sphere.copied().filter(|&sphere| sphere != NOTHING)
+    }
+
+    /// Which of these views might see the object in a slot.
+    pub fn seen(&self, views: &[Frustum], slot: u32) -> Seen {
+        Seen::new(views, self.of(slot).unwrap_or(NOTHING))
     }
 }
 
@@ -119,6 +132,13 @@ mod tests {
         Frustum::new(&Camera::new(view, lens, UVec2::splat(100)).view(1.))
     }
 
+    /// The slots that any of these views might see.
+    fn seen(bounds: &Bounds, views: &[Frustum]) -> Vec<(u32, Seen)> {
+        let slots = 0..bounds.spheres.len() as u32;
+        let seen = slots.map(|slot| (slot, bounds.seen(views, slot)));
+        seen.filter(|(_, seen)| !seen.is_empty()).collect()
+    }
+
     #[test]
     fn spheres_enclose_uneven_and_moving_objects() {
         let scale = Vec3::new(0.3, 2., 1.);
@@ -154,10 +174,10 @@ mod tests {
         scene.insert(object(3, None, Mat4::from_translation(places[0])));
         scene.advance();
         let mut bounds = Bounds::default();
-        bounds.update(&scene, vec![Some(SHAPE)]);
+        bounds.update(&scene, None, &[Some(SHAPE)]);
         let (here, there) = (view(DVec3::ZERO), view(DVec3::new(90., 0., 0.)));
-        assert!(bounds.seen(&[]).is_empty());
-        let seen = bounds.seen(&[here, there]);
+        assert!(seen(&bounds, &[]).is_empty());
+        let seen = seen(&bounds, &[here, there]);
         let seen = seen.iter().map(|(slot, own)| (*slot, own.by(0), own.by(1)));
         assert_eq!(
             seen.collect::<Vec<_>>(),
@@ -171,10 +191,20 @@ mod tests {
         let [near, far] = [near, far].map(Mat4::from_translation);
         let mut scene = Scene::default();
         let mut bounds = Bounds::default();
-        let mut found = |scene: &mut Scene, looks| {
+        let mut last = None;
+        let mut found = |scene: &mut Scene, looks: Vec<_>| {
             scene.advance();
-            bounds.update(scene, looks);
-            let seen = bounds.seen(&[view(DVec3::ZERO)]);
+            let old = bounds.spheres.clone();
+            let changed = bounds.update(scene, last.replace(scene.frame()), &looks);
+            let differs =
+                |slot: &u32| old.get(*slot as usize) != bounds.spheres.get(*slot as usize);
+            let slots = 0..scene.slots() as u32;
+            // New slots count as changed only if something is in them.
+            let expected = slots
+                .filter(differs)
+                .filter(|&slot| (slot as usize) < old.len() || bounds.of(slot).is_some());
+            assert_eq!(changed, expected.collect::<Vec<_>>());
+            let seen = seen(&bounds, &[view(DVec3::ZERO)]);
             seen.iter().map(|(slot, _)| *slot).collect::<Vec<_>>()
         };
         let looks = || vec![Some(SHAPE)];
@@ -197,9 +227,5 @@ mod tests {
         scene.edit(ObjectId(1), |own| own.world = far);
         scene.advance();
         assert_eq!(found(&mut scene, looks()), [0, 2]);
-
-        let mut other = Scene::default();
-        other.insert(object(0, Some(0), near));
-        assert_eq!(found(&mut other, looks()), [0]);
     }
 }

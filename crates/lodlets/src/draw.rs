@@ -18,6 +18,7 @@ mod report;
 mod scene;
 mod shadow;
 mod table;
+mod tiles;
 
 pub use frame::{Counts, Frame, FrameSettings, Look, Object, Renderer};
 pub use groups::{FarGroup, FarTotals, Groups, Member, Update};

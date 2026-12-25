@@ -1,6 +1,6 @@
 //! Select and draw meshlets for a camera and its shadow maps, then recheck hidden meshlets.
 use crate::{
-    MARK, PICK, hidden,
+    MARK, PICK, SPREAD, hidden,
     meshes::{Batch, MATERIAL, Meshes, NEW_DEPTH, PAINTED, SKIP_HIDDEN, TWO_SIDED, UNINDEXED},
     plan::{Item, Lengths, Pair, Plan},
 };
@@ -154,6 +154,9 @@ pub struct Pipelines {
     /// Set the sizes of the next step after each of the first three stages, then those of the
     /// fourth stage and of the draws after it.
     plan: [Stage; 5],
+    /// Write the pairs and the items of crowds.
+    spread: [w::ComputePipeline; 2],
+    spreads: w::BindGroupLayout,
     /// Draws meshes that have no material.
     pub matte: Arc<Shader>,
     frame: w::BindGroupLayout,
@@ -296,6 +299,30 @@ impl Pipelines {
         ];
         let plan = plan.map(|entry| stage(entry, &buffers, false, &[]));
 
+        let spreads = [READ, READ, READ, READ, READ, WRITE, WRITE];
+        let spreads = (0..).zip(spreads);
+        let spreads = spreads.map(|(k, ty)| buffer_entry(k, COMPUTE, ty, None));
+        let spreads = layout(&spreads.collect::<Vec<_>>());
+        let spread = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("LODlets crowds"),
+            source: w::ShaderSource::Wgsl(SPREAD.into()),
+        });
+        let together = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("LODlets crowds"),
+            bind_group_layouts: &[Some(&spreads)],
+            immediate_size: 0,
+        });
+        let spread = ["pairs_of", "items_of"].map(|entry| {
+            device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&together),
+                module: &spread,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+
         let mark = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("LODlets mark meshlets"),
             source: w::ShaderSource::Wgsl(MARK.into()),
@@ -353,6 +380,8 @@ impl Pipelines {
             mark,
             pick: stages,
             plan,
+            spread,
+            spreads,
             matte: Shader::new(device, matte).into(),
             frame: layout(&[
                 uniform(0, size_of::<Batch>() as u64),
@@ -552,6 +581,8 @@ pub struct Uploads {
     runs: Growing,
     pairs: Growing,
     items: Growing,
+    /// Jobs for the pairs and items of crowds, and the views that these need.
+    jobs: [Growing; 3],
     counts: Growing,
     calls: Growing,
     steps: Growing,
@@ -606,7 +637,10 @@ fn split(plan: &Plan, models: &[Arc<Meshes>], most_triangles: u32) -> (Vec<Run>,
     let rounds = plan.rounds.iter().zip(0..).map(|(round, number)| {
         let first_run = runs.len();
         let mut start = round.start;
-        for own in plan.batches[round.clone()].chunk_by(|a, b| tables(a) == tables(b)) {
+        // Items that shaders write are apart from the others.
+        let follows = |a: &crate::plan::Batch, b: &crate::plan::Batch| a.items.end == b.items.start;
+        let together = |a: &_, b: &_| tables(a) == tables(b) && follows(a, b);
+        for own in plan.batches[round.clone()].chunk_by(together) {
             // The items and list entries of neighbouring batches follow each other.
             let (first, last) = (&own[0], &own[own.len() - 1]);
             let most = |k: usize| (last.first[k] + last.most[k] - first.first[k]) as u32;
@@ -680,6 +714,8 @@ pub struct Frame {
     /// Frame bindings in the same order as [`Pipelines::pick`].
     pick: [w::BindGroup; 5],
     plan: w::BindGroup,
+    /// What writes the pairs and items of crowds, and the number of jobs for each.
+    spread: Option<(w::BindGroup, [u32; 2])>,
     bindings: w::BindGroup,
     /// The same for a [`PipelineMaterial`].
     table: w::BindGroup,
@@ -692,6 +728,8 @@ pub struct Frame {
 impl Frame {
     /// Uploads a plan. Keep `models` in the order the plan indexes them. `objects` must have a
     /// [`Row`](lodlets_core::gpu::Row) at each [`Object::row`](crate::plan::Object::row).
+    /// `members` is the list that a [`Crowd`](lodlets_core::gpu::Crowd) refers to, and can be
+    /// `None` if there are none.
     /// Supply the share of pixels that each part gives up in `shares`. The camera adds
     /// `sharpness` to the texture mip level and uses `phase` to vary the sample pattern. Set
     /// `paint` to draw in debug colours.
@@ -707,7 +745,7 @@ impl Frame {
         (uploads, lists): (&mut Uploads, &mut Lists),
         plan: &Plan,
         (models, materials): (&[Arc<Meshes>], &[Vec<Material>]),
-        objects: &w::Buffer,
+        (objects, members): (&w::Buffer, Option<&w::Buffer>),
         (shares, sharpness, phase, paint): (&w::Buffer, f32, u32, bool),
     ) -> Result<Option<Self>> {
         if plan.batches.is_empty() {
@@ -813,10 +851,41 @@ impl Frame {
         let batches = upload(&mut uploads.batches, batches, U::UNIFORM)?;
         let run_rows = bytemuck::cast_slice(&runs);
         let run_rows = upload(&mut uploads.runs, run_rows, U::UNIFORM)?;
+        // Shaders write what belongs to crowds, so only make room for that.
+        let size = size_of::<Pair>() as u64 * u64::from(plan.pair_count);
+        uploads.pairs.fit(device, size, U::COPY_DST)?;
+        let size = size_of::<Item>() as u64 * u64::from(plan.item_count);
+        uploads.items.fit(device, size, U::COPY_DST)?;
         let pairs: &[Pair] = &plan.pairs;
         let pairs = upload(&mut uploads.pairs, bytemuck::cast_slice(pairs), U::empty())?;
         let items: &[Item] = &plan.items;
         let items = upload(&mut uploads.items, bytemuck::cast_slice(items), U::empty())?;
+        let mut spread = None;
+        if !plan.item_jobs.is_empty() {
+            let [first, second, third] = &mut uploads.jobs;
+            let none = U::empty();
+            let pair_jobs = upload(first, bytemuck::cast_slice(&plan.pair_jobs), none)?;
+            let item_jobs = upload(second, bytemuck::cast_slice(&plan.item_jobs), none)?;
+            let seers = upload(third, bytemuck::cast_slice(&plan.seers), none)?;
+            let members = members.expect("crowds need a list of members");
+            let buffers = [
+                (0, &pair_jobs),
+                (1, &item_jobs),
+                (2, &seers),
+                (3, members),
+                (4, objects),
+                (5, &pairs),
+                (6, &items),
+            ];
+            let entries: Vec<_> = buffers.iter().map(whole).collect();
+            let group = device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("LODlets crowds"),
+                layout: &pipelines.spreads,
+                entries: &entries,
+            });
+            let jobs = [plan.pair_jobs.len(), plan.item_jobs.len()];
+            spread = Some((group, jobs.map(|n| n as u32)));
+        }
         let usage = U::COPY_DST | U::COPY_SRC;
         let counts = uploads.counts.fit(device, COUNTS * count, usage)?;
         let calls = uploads.calls.fit(device, CALLS * count, U::INDIRECT)?;
@@ -913,6 +982,7 @@ impl Frame {
                 ],
                 None,
             ),
+            spread,
             bindings: bind(
                 &batches,
                 &pipelines.frame,
@@ -969,6 +1039,17 @@ impl Frame {
     ) {
         encoder.clear_buffer(&self.counts, 0, None);
         encoder.clear_buffer(&self.asked, 0, None);
+        if let Some((group, jobs)) = &self.spread {
+            let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                label: Some("LODlets list crowds"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, group, &[]);
+            for (pipeline, &count) in pipelines.spread.iter().zip(jobs) {
+                pass.set_pipeline(pipeline);
+                pass.dispatch_workgroups(count.min(ROW), count.div_ceil(ROW), 1);
+            }
+        }
         for (r, round) in self.rounds.iter().enumerate() {
             self.choose(pipelines, encoder, round);
             let mut start = round.batches.start;

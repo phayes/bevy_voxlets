@@ -1,6 +1,6 @@
 //! Draws every model for one camera and its shadow maps.
 use super::{
-    bounds::{Bounds, Shape},
+    bounds::Shape,
     draw::{self, ENTRIES, Lists, Material},
     gpu::{Bindings, Canvas, Targets, binding_limit},
     groups::Groups,
@@ -8,21 +8,22 @@ use super::{
     hidden::Pyramid,
     ids::{Key, ObjectId, ViewId},
     model::{DrawModel, Pipelines},
-    plan::{Fades, Movement, Object as MeshObject, Plan},
+    plan::{Fader, Fades, Many, Movement, Object as MeshObject, Plan},
     report::{Report, Totals},
-    scene::Scene,
+    scene::{Entry, Scene},
     shadow::{self, Layer, Shadows},
     streamer::Wants,
     table::{Parts, Tables},
+    tiles::Tile,
     view::{FrameView, Frustum, Lens, Seen},
-    voxels::{self, Eye, Want},
+    voxels::{self, Eye, NONE, Want},
 };
 use crate::ViewQuality;
 use anyhow::{Result, ensure};
 use glam::{DMat4, Mat4};
 use lodlets_core::rules::HandoffMode;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Deref,
     sync::Arc,
     time::{Duration, Instant},
@@ -42,6 +43,9 @@ pub struct FrameSettings {
     pub paint: bool,
     /// Keep the shadows of models that stay still, instead of drawing them every frame.
     pub store_shadows: bool,
+    /// Let the GPU list distant objects, which saves a lot of CPU time in large scenes. The image
+    /// stays the same, apart from tiny rounding errors.
+    pub crowds: bool,
     /// Target bytes for each list of meshlets. Larger scenes are drawn in several rounds.
     pub list_bytes: u64,
 }
@@ -103,7 +107,7 @@ struct Shown<'a> {
     look: usize,
     /// Replaces [`Object::reach`].
     reach: f32,
-    previous: Mat4,
+    entry: &'a Entry,
     seen: Seen,
     object: &'a Object,
 }
@@ -115,6 +119,25 @@ impl Deref for Shown<'_> {
         self.object
     }
 }
+
+/// Objects of a tile that a camera and its shadow maps draw in the same way.
+struct Crowd<'a> {
+    tile: &'a Tile,
+    /// Index of their look among those that are ready.
+    look: usize,
+    many: Many,
+    /// The share of each part.
+    shares: Vec<u32>,
+    movement: Movement,
+    seen: Seen,
+    /// Whether the camera remembers the voxel sizes from the last frame.
+    known: bool,
+    /// One of the objects. The others have the same settings.
+    object: &'a Object,
+}
+
+/// Visit the objects of smaller tiles one by one, because that is just as quick.
+const FEWEST: usize = 4;
 
 /// How much a frame draws.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -128,6 +151,9 @@ pub struct Counts {
     pub rounds: usize,
     /// Bytes copied to the GPU to prepare the frame.
     pub uploaded: u64,
+    /// Objects that the CPU handled one by one, and groups of objects that it left to the GPU.
+    pub objects: usize,
+    pub crowds: usize,
 }
 
 /// Times the steps of [`Renderer::prepare`].
@@ -158,8 +184,8 @@ struct Uploads {
     meshlets: draw::Uploads,
     voxels: voxels::Uploads,
     shadows: Shadows,
-    /// How much of its movement each moving object made in the last frame.
-    strengths: HashMap<Key, f32>,
+    /// The camera in the last frame, which decides how much things moved then.
+    last_eye: Option<Eye>,
     /// Set when this camera has drawn models since the previous check.
     drawn: bool,
 }
@@ -167,7 +193,6 @@ struct Uploads {
 /// Everything that stays from frame to frame, for all cameras.
 #[derive(Default)]
 pub struct Renderer {
-    bounds: Bounds,
     tables: Tables,
     /// Far meshes. Update them once per frame before drawing.
     pub groups: Groups,
@@ -228,7 +253,7 @@ impl Renderer {
         for uploads in self.uploads.values_mut() {
             // Only cameras that draw models keep anything from the last frame.
             if !std::mem::take(&mut uploads.drawn) {
-                uploads.strengths.clear();
+                uploads.last_eye = None;
                 uploads.shadows = Default::default();
                 uploads.meshlets.last = Default::default();
             }
@@ -315,7 +340,6 @@ impl Renderer {
             eyes[0].paint();
         }
 
-        // From here on, look only at objects that any of the views might see.
         let shapes = rows.iter().map(|&row| {
             let model = &models[row?];
             let spheres = [
@@ -324,28 +348,7 @@ impl Renderer {
             ];
             Some(Shape { spheres })
         });
-        self.bounds.update(scene, shapes.collect());
-        let frusta: Vec<_> = all.iter().map(Frustum::new).collect();
-        let look = |object: &Object| object.look.and_then(|look| rows[look]);
-        let shown = self
-            .bounds
-            .seen(&frusta)
-            .into_iter()
-            .filter_map(|(slot, seen)| {
-                let own = scene.get(slot)?;
-                let look = look(&own.object)?;
-                // The built-in shader doesn't move anything.
-                let still = materials[look].is_empty();
-                Some(Shown {
-                    slot,
-                    look,
-                    reach: if still { 0. } else { own.object.reach },
-                    previous: own.previous,
-                    seen,
-                    object: &own.object,
-                })
-            });
-        let objects: Vec<_> = shown.collect();
+        let shapes: Vec<_> = shapes.collect();
         let far = self.groups.rows();
         let parts = rows.iter().map(|&row| {
             let model = &models[row?];
@@ -355,7 +358,8 @@ impl Renderer {
             })
         });
         let parts: Vec<_> = parts.collect();
-        let table = self.tables.update((device, queue), (scene, &parts), &far)?;
+        let own = (scene, &parts[..], &shapes[..]);
+        let table = self.tables.update((device, queue), own, &far)?;
         let places = table.homes.stamp();
         let key = |own: &Shown| -> Key { (own.id, models[own.look].id) };
         let (camera, viewport) = (ids[0], viewports[0]);
@@ -368,8 +372,98 @@ impl Renderer {
         let checked = settings.skip_hidden.then_some(viewport);
         last.fit(device, &pipelines.meshlets.hidden, checked);
         all[0].last = last.view;
-        let seen = (all[0].view_from_world, all[0].clip_from_view);
+        let camera_view = (all[0].view_from_world, all[0].clip_from_view);
+        let last_eye = uploads.last_eye.replace(eyes[0]);
         clock.lap("prepare: poses");
+
+        // Look only at tiles that any of the views might see. Handle a tile as one if all of its
+        // objects are certain to be drawn in the same way, and otherwise visit each of them.
+        let frusta: Vec<_> = all.iter().map(Frustum::new).collect();
+        let look = |object: &Object| object.look.and_then(|look| rows[look]);
+        // The built-in shader doesn't move anything.
+        let reach = |look: usize, object: &Object| {
+            let still = materials[look].is_empty();
+            if still { 0. } else { object.reach }
+        };
+        // Far meshes decide about each of their members.
+        let members = self.groups.shown();
+        let members = members.filter_map(|(id, _)| table.tiles.tile_of(scene.slot(id)?));
+        let grouped: HashSet<u32> = members.collect();
+        let alike = |number: u32, tile: &'_ Tile, seen: Seen| {
+            if !settings.crowds || tile.slots.len() < FEWEST || grouped.contains(&number) {
+                return None;
+            }
+            let object = &scene.get(tile.slots[0])?.object;
+            let look = look(object)?;
+            let stretches = tile.stretches?;
+            let own = handoff::Tile {
+                handoff: &models[look].handoff,
+                mode: object.mode,
+                sphere: tile.sphere,
+                stretch: [stretches.least, stretches.most],
+            };
+            let (shares, now) = own.alike(&eyes[0])?;
+            let known = tile.since.map(|since| uploads.voxels.knows(places, since));
+            let reach = reach(look, object);
+            let mut movement = Movement::default();
+            if reach > 0. {
+                if tile.moved {
+                    return None;
+                }
+                let strengths = tile.strengths?.map(|strength| strength.clamp(0., 1.));
+                let last = match &last_eye {
+                    Some(eye) => own.alike(eye)?.1 * strengths[1],
+                    None => now * strengths[0],
+                };
+                movement = Movement {
+                    reach,
+                    strengths: [now * strengths[0], last],
+                };
+            }
+            (known[0] == known[1]).then_some((look, shares, movement, known[0], object, seen))
+        };
+        let (mut objects, mut crowds) = (vec![], vec![]);
+        for (number, tile) in table.tiles.iter() {
+            let seen = match tile.stretches {
+                Some(_) => Seen::new(&frusta, tile.sphere),
+                None => Seen::ALL,
+            };
+            if seen.is_empty() {
+                continue;
+            }
+            if let Some((look, shares, movement, known, object, seen)) = alike(number, tile, seen) {
+                let stretches = tile.stretches.expect("checked above");
+                crowds.push(Crowd {
+                    tile,
+                    look,
+                    many: Many {
+                        crowd: tile.crowd(),
+                        stretch: [stretches.least, stretches.most],
+                        uneven: stretches.uneven,
+                    },
+                    shares,
+                    movement,
+                    seen,
+                    known,
+                    object,
+                });
+                continue;
+            }
+            objects.extend(tile.slots.iter().filter_map(|&slot| {
+                let seen = table.bounds.seen(&frusta, slot);
+                let own = scene.get(slot).filter(|_| !seen.is_empty())?;
+                let look = look(&own.object)?;
+                Some(Shown {
+                    slot,
+                    look,
+                    reach: reach(look, &own.object),
+                    entry: own,
+                    seen,
+                    object: &own.object,
+                })
+            }));
+        }
+        clock.lap("prepare: tiles");
 
         // Assign pixels first so parts drawn entirely as voxels can skip meshlet selection.
         let placed = objects.iter().map(|object| handoff::Object {
@@ -380,6 +474,10 @@ impl Renderer {
         });
         let placed: Vec<_> = placed.collect();
         let mut shares = handoff::shares(&placed, &eyes[0]);
+        // Crowds follow the objects in every list.
+        for crowd in &crowds {
+            shares.push(crowd.shares.iter().copied());
+        }
         clock.lap("prepare: shares");
 
         // Ask for voxels a little early for objects in view that will soon turn into them.
@@ -392,16 +490,21 @@ impl Renderer {
         let soon = soon.collect();
         clock.lap("prepare: wanted soon");
 
-        // Objects that had no strength in the last frame start with this one.
-        let last_strengths = std::mem::take(&mut uploads.strengths);
+        // New objects and cameras start with the current strength.
         let movements = objects.iter().zip(&placed).map(|(object, own)| {
             if object.reach <= 0. {
                 return Movement::default();
             }
             let now = object.strength.clamp(0., 1.) * own.strength(&eyes[0]);
-            let key = key(object);
-            let last = last_strengths.get(&key).copied().unwrap_or(now);
-            uploads.strengths.insert(key, now);
+            let last_eye = last_eye.filter(|_| object.entry.born != scene.frame());
+            let last = last_eye.map_or(now, |eye| {
+                let own = handoff::Object {
+                    world: object.entry.previous,
+                    mode: object.entry.last_mode,
+                    ..*own
+                };
+                object.entry.last_strength.clamp(0., 1.) * own.strength(&eye)
+            });
             Movement {
                 reach: object.reach,
                 strengths: [now, last],
@@ -432,7 +535,8 @@ impl Renderer {
             }
             .far(&eyes[0])
         };
-        let choice = self.groups.choose(seer, &members, &shares, away);
+        let mut choice = self.groups.choose(seer, &members, &shares, away);
+        choice.tags.resize(objects.len() + crowds.len(), NONE);
         for mesh in &choice.meshes {
             shares.push([mesh.left_out]);
         }
@@ -441,14 +545,30 @@ impl Renderer {
 
         let placed = objects.iter().map(|object| voxels::Object {
             row: object.slot,
+            crowd: None,
             model: object.look,
             voxels: &fields[object.look],
             world: object.world,
             voxel_size: voxel_size(object),
             shadows: object.shadows,
             seen: object.seen,
-            since: table.homes.of(object.slot).expect("has a model").since,
+            known: {
+                let place = table.homes.of(object.slot).expect("has a model");
+                uploads.voxels.knows(places, place.since)
+            },
         });
+        let more = crowds.iter().map(|own| voxels::Object {
+            row: 0,
+            crowd: Some(own.many.crowd),
+            model: own.look,
+            voxels: &fields[own.look],
+            world: Mat4::IDENTITY,
+            voxel_size: voxel_size(own.object),
+            shadows: own.object.shadows,
+            seen: own.seen,
+            known: own.known,
+        });
+        let placed: Vec<_> = placed.chain(more).collect();
         let own_views =
             draw::bind_views(device, &pipelines.meshlets, targets.view, targets.previous);
         let depth = targets.depth.clone();
@@ -457,13 +577,8 @@ impl Renderer {
             &pipelines.voxels,
             &mut uploads.voxels,
             (&all, &eyes, &ids),
-            (&table.buffer, places),
-            (
-                fields.clone(),
-                &placed.collect::<Vec<_>>(),
-                shares,
-                &choice.tags,
-            ),
+            (&table.buffer, Some(&table.members), places),
+            (fields.clone(), &placed, shares, &choice.tags),
             targets,
         )?;
         clock.lap("prepare: voxels");
@@ -475,15 +590,26 @@ impl Renderer {
         // Fade tiny triangle placements unless the model requests full detail.
         let faders = objects.iter().map(|object| {
             let model = &meshes[object.look];
-            let world = object.world.as_dmat4();
-            (
-                &model.sections[..],
-                &model.limits[..],
-                world,
-                error(object) > 0.,
-            )
+            Fader {
+                sections: &model.sections,
+                limits: &model.limits,
+                world: object.world.as_dmat4(),
+                fading: error(object) > 0.,
+                many: None,
+            }
         });
-        let fades = Fades::new(&all[0], quality.fade_out, faders);
+        let more = crowds.iter().map(|own| {
+            let model = &meshes[own.look];
+            let sphere = own.tile.sphere;
+            Fader {
+                sections: &model.sections,
+                limits: &model.limits,
+                world: DMat4::IDENTITY,
+                fading: error(own.object) > 0.,
+                many: Some((own.many, sphere.truncate(), sphere.w)),
+            }
+        });
+        let fades = Fades::new(&all[0], quality.fade_out, faders.chain(more));
 
         let placed = objects.iter().enumerate().map(|(i, object)| {
             let (shares, first_share) = voxels.shares(i);
@@ -491,13 +617,14 @@ impl Renderer {
             let model = &meshes[object.look];
             MeshObject {
                 row: object.slot,
+                many: None,
                 model: object.look,
                 sections: &model.sections,
                 limits: &model.limits,
                 center: model.center,
                 radius: model.radius,
                 world: object.world.as_dmat4(),
-                previous: object.previous.as_dmat4(),
+                previous: object.entry.previous.as_dmat4(),
                 shadows: object.shadows,
                 seen: object.seen,
                 error: error(object),
@@ -511,7 +638,34 @@ impl Renderer {
                 first_vertex: 0,
             }
         });
-        let mut placed: Vec<_> = placed.collect();
+        let more = (objects.len()..).zip(&crowds).map(|(i, own)| {
+            let (shares, first_share) = voxels.shares(i);
+            let (gauge, fades) = fades.of(i);
+            let model = &meshes[own.look];
+            MeshObject {
+                row: 0,
+                many: Some(own.many),
+                model: own.look,
+                sections: &model.sections,
+                limits: &model.limits,
+                center: own.tile.sphere.truncate(),
+                radius: own.tile.sphere.w,
+                world: DMat4::IDENTITY,
+                previous: DMat4::IDENTITY,
+                shadows: own.object.shadows,
+                seen: own.seen,
+                error: error(own.object),
+                shares,
+                first_share,
+                fades,
+                gauge,
+                movement: own.movement,
+                seed: 0,
+                first_group: 0,
+                first_vertex: 0,
+            }
+        });
+        let mut placed: Vec<_> = placed.chain(more).collect();
         clock.lap("prepare: fades");
 
         // Skip redraws for shadow views with a reusable layer.
@@ -519,24 +673,44 @@ impl Renderer {
             uploads.shadows = Default::default();
         }
         let layers = if settings.store_shadows {
-            let casters = objects.iter().zip(&placed);
-            let casters = casters.map(|(object, own)| shadow::Object {
-                model: &models[object.look],
+            let one = |own: &Shown| shadow::Who::One {
+                key: key(own),
+                born: own.entry.born,
+                seed: own.seed,
+            };
+            let ones = objects.iter();
+            let ones = ones.map(|own| {
+                let shape = own.object.look.and_then(|look| shapes[look]);
+                (one(own), own.object, own.world, shape)
+            });
+            let many = crowds.iter().map(|own| {
+                let sphere = (own.tile.sphere.truncate(), own.tile.sphere.w);
+                let who = shadow::Who::Tile {
+                    scene: scene.id(),
+                    version: own.tile.version,
+                };
+                let shape = Shape {
+                    spheres: [sphere; 2],
+                };
+                (who, own.object, Mat4::IDENTITY, Some(shape))
+            });
+            let casters = ones.chain(many).zip(&placed);
+            let casters = casters.map(|((who, object, world, shape), own)| shadow::Object {
+                spheres: shape.expect("has a model").spheres,
                 values: shadow::Values {
-                    key: key(object),
-                    world: object.world,
-                    seed: object.seed,
+                    who,
+                    world,
                     error: error(object),
                     voxel_size: voxel_size(object),
                     fade_out: quality.fade_out,
-                    look: versions[object.look],
-                    voxels: fields[object.look].version(),
+                    look: versions[own.model],
+                    voxels: fields[own.model].version(),
                     moves: own.movement.moves(),
                 },
                 shares: own.shares,
                 fades: own.fades,
                 shadows: object.shadows,
-                seen: object.seen,
+                seen: own.seen,
             });
             uploads.shadows.update(
                 (device, pipelines.meshlets.formats.depth),
@@ -552,7 +726,7 @@ impl Renderer {
         let drawn = |view: usize| !layers[view].as_ref().is_some_and(|l| l.ready);
 
         // Draw far meshes only for the camera. Their members still cast the shadows.
-        for (i, mesh) in (objects.len()..).zip(&choice.meshes) {
+        for (i, mesh) in (objects.len() + crowds.len()..).zip(&choice.meshes) {
             placed.push(mesh.object(table.first_extra, far_model, voxels.shares(i)));
         }
 
@@ -570,7 +744,7 @@ impl Renderer {
             (&mut uploads.meshlets, &mut self.lists),
             &plan,
             (&meshes, &materials),
-            &table.buffer,
+            (&table.buffer, Some(&table.members)),
             (voxels.state(), settings.sharpness, phase, settings.paint),
         )?;
         clock.lap("prepare: upload meshlets");
@@ -582,7 +756,9 @@ impl Renderer {
             draws: (0..all.len()).map(|v| voxels.draws(v)).sum(),
             far_draws: far.filter(|&row| row >= table.first_extra).count(),
             rounds: plan.rounds.len(),
-            uploaded: table.uploaded + voxels.uploaded() + uploaded,
+            uploaded: table.uploaded + table.listed + voxels.uploaded() + uploaded,
+            objects: objects.len(),
+            crowds: crowds.len(),
             ..Default::default()
         };
         let calls = meshlets.iter().flat_map(draw::Frame::draw_calls);
@@ -600,7 +776,7 @@ impl Renderer {
             layers,
             views: own_views,
             depth,
-            seen,
+            seen: camera_view,
             soon,
             counts,
             stages: clock.stages,
