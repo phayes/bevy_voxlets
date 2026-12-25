@@ -8,7 +8,7 @@ use super::{
     meshes::Meshes,
     model::{DrawModel, Pipelines},
     plan::{Fade, Gauge, Object, Section, chunks},
-    view::{Lens, View, stretch},
+    view::{Lens, Seen, View, stretch},
     voxels::{Eye, NONE, Shares},
 };
 use crate::{
@@ -948,6 +948,7 @@ impl Drawn {
             world: self.world.as_dmat4(),
             previous: self.world.as_dmat4(),
             shadows: false,
+            seen: Seen::ALL,
             error: self.error,
             shares,
             first_share,

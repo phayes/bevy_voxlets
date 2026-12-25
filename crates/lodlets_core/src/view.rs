@@ -283,6 +283,34 @@ impl Frustum {
     }
 }
 
+/// Which views of a frame might see something. Can name a few too many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen(u64);
+
+impl Seen {
+    pub const ALL: Self = Self(u64::MAX);
+
+    /// Tests a sphere against every view, as in [`Frustum::sees`].
+    pub fn new(views: &[Frustum], sphere: Vec4) -> Self {
+        let seen = (0..).zip(views).filter(|(_, view)| view.sees(sphere));
+        Self(seen.fold(0, |all, (view, _)| all | Self::bit(view)))
+    }
+
+    /// Whether the view with this number might see it.
+    pub fn by(self, view: usize) -> bool {
+        self.0 & Self::bit(view) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The last bit stands for all views that have none of their own.
+    fn bit(view: usize) -> u64 {
+        1 << view.min(63)
+    }
+}
+
 /// What a view can see, in its own space.
 pub struct Lens {
     /// Inward unit normals and offsets for the planes bounding the view.
@@ -365,5 +393,69 @@ impl Lens {
         let reach = Stretch::new(self, view_from_object).reach(center, radius);
         let center = view_from_object.transform_point3(DVec3::from(center));
         self.sees(center.as_vec3(), reach)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{
+        DQuat, camera::rh::proj::directx::perspective_infinite_reverse,
+        dcamera::rh::view::look_at_mat4,
+    };
+
+    /// Numbers from 0 to 1 that look random.
+    fn random(state: &mut u32) -> f32 {
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*state >> 8) as f32 / (1 << 24) as f32
+    }
+
+    #[test]
+    fn quick_tests_pass_all_that_exact_tests_do() {
+        let depth = Vec4::new(0., 0., 10. / 9.9, 1.);
+        let parallel = Mat4::from_cols(Vec4::X / 6., Vec4::Y / 9., Vec4::Z / 9.9, depth);
+        let perspective = perspective_infinite_reverse(1., 1.5, 0.1);
+        let mut state = 1;
+        for eye in [DVec3::ZERO, DVec3::new(20_000., -300., 7_000.)] {
+            let look = look_at_mat4(eye, eye + DVec3::new(1., -0.4, 0.3), DVec3::Y);
+            let scaled = DMat4::from_scale(DVec3::splat(2.)) * look;
+            let turned = DMat4::from_quat(DQuat::from_rotation_z(0.8)) * look;
+            for view_from_world in [look, scaled, turned] {
+                for lens in [parallel, perspective] {
+                    for kind in [Camera::new, Camera::shadow] {
+                        let camera = kind(view_from_world, lens, UVec2::splat(100));
+                        let view = camera.view(1.);
+                        let (exact, quick) = (Lens::new(&view), Frustum::new(&view));
+                        let (mut seen, mut extra) = (0, 0);
+                        for _ in 0..20_000 {
+                            let mut side = || 40. * random(&mut state) - 20.;
+                            let place = Vec3::new(side(), side(), side());
+                            let center = (eye + place.as_dvec3()).as_vec3();
+                            let radius = 2. * random(&mut state);
+                            let own = exact.sees_inside(view_from_world, center, radius);
+                            let all = quick.sees(center.extend(1.01 * radius));
+                            assert!(all || !own, "{center} with radius {radius}");
+                            seen += u32::from(own);
+                            extra += u32::from(all && !own);
+                        }
+                        assert!(seen > 20 && extra < 1000, "{seen} seen, {extra} extra");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn views_without_their_own_bit_share_the_last() {
+        let everything = || Frustum(vec![]);
+        let nothing = || Frustum(vec![Vec4::new(1., 0., 0., -10.)]);
+        let mut views: Vec<_> = (0..70).map(|_| nothing()).collect();
+        assert!(Seen::new(&views, Vec4::ZERO).is_empty());
+        views[2] = everything();
+        views[68] = everything();
+        let seen = Seen::new(&views, Vec4::ZERO);
+        let by: Vec<_> = (0..70).filter(|&view| seen.by(view)).collect();
+        assert_eq!(by, [2, 63, 64, 65, 66, 67, 68, 69]);
+        assert!(Seen::ALL.by(0) && Seen::ALL.by(69));
     }
 }

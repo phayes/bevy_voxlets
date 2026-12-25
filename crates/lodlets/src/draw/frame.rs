@@ -13,7 +13,7 @@ use super::{
     scene::Scene,
     shadow::{self, Layer, Shadows},
     streamer::Wants,
-    view::{FrameView, Frustum, Lens},
+    view::{FrameView, Frustum, Lens, Seen},
     voxels::{self, Eye, Want},
 };
 use crate::ViewQuality;
@@ -101,6 +101,7 @@ struct Shown<'a> {
     /// Replaces [`Object::reach`].
     reach: f32,
     previous: Mat4,
+    seen: Seen,
     object: &'a Object,
 }
 
@@ -314,18 +315,23 @@ impl Renderer {
         self.bounds.update(scene, shapes.collect());
         let frusta: Vec<_> = all.iter().map(Frustum::new).collect();
         let look = |object: &Object| object.look.and_then(|look| rows[look]);
-        let shown = self.bounds.seen(&frusta).into_iter().filter_map(|slot| {
-            let own = scene.get(slot)?;
-            let look = look(&own.object)?;
-            // The built-in shader doesn't move anything.
-            let still = materials[look].is_empty();
-            Some(Shown {
-                look,
-                reach: if still { 0. } else { own.object.reach },
-                previous: own.previous,
-                object: &own.object,
-            })
-        });
+        let shown = self
+            .bounds
+            .seen(&frusta)
+            .into_iter()
+            .filter_map(|(slot, seen)| {
+                let own = scene.get(slot)?;
+                let look = look(&own.object)?;
+                // The built-in shader doesn't move anything.
+                let still = materials[look].is_empty();
+                Some(Shown {
+                    look,
+                    reach: if still { 0. } else { own.object.reach },
+                    previous: own.previous,
+                    seen,
+                    object: &own.object,
+                })
+            });
         let objects: Vec<_> = shown.collect();
         let mut poses: Vec<_> = objects
             .iter()
@@ -421,6 +427,7 @@ impl Renderer {
             seed: object.seed,
             voxel_size: voxel_size(object),
             shadows: object.shadows,
+            seen: object.seen,
             custom: object.custom,
             key: key(object),
         });
@@ -468,6 +475,7 @@ impl Renderer {
                 world: object.world.as_dmat4(),
                 previous: object.previous.as_dmat4(),
                 shadows: object.shadows,
+                seen: object.seen,
                 error: error(object),
                 shares,
                 first_share,
@@ -504,6 +512,7 @@ impl Renderer {
                 shares: own.shares,
                 fades: own.fades,
                 shadows: object.shadows,
+                seen: object.seen,
             });
             uploads.shadows.update(
                 (device, pipelines.meshlets.formats.depth),

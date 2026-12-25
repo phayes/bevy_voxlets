@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::Result;
 use glam::{DMat4, Mat4};
+use lodlets_core::view::Seen;
 use lodlets_core::{gpu::Growing, readback::Readback};
 pub use lodlets_core::{
     gpu::{Bindings, Canvas, Formats, Resources, Targets},
@@ -160,6 +161,7 @@ impl Renderer {
                 world: object.world.as_dmat4(),
                 previous: object.previous.as_dmat4(),
                 shadows: object.shadows,
+                seen: Seen::ALL,
                 error: settings.error.max(0.),
                 shares: &shares,
                 first_share: 0,

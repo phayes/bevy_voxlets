@@ -10,7 +10,7 @@ use lodlets_core::{
     },
     ids::{Key, ViewId},
     rules::pixel_scale,
-    view::{FrameView, Lens, Pattern, View},
+    view::{FrameView, Lens, Pattern, Seen, View},
 };
 use std::{
     borrow::Cow,
@@ -497,6 +497,8 @@ pub struct Object<'a> {
     /// that are small enough, or while those are loading.
     pub voxel_size: f32,
     pub shadows: bool,
+    /// The views that might see it. Others skip it.
+    pub seen: Seen,
     /// Two unsigned integers passed to shaders for this object.
     pub custom: [u32; 2],
     /// Stable across frames while the object and its model stay the same.
@@ -845,7 +847,7 @@ impl Lists {
         for view in 0..views {
             let start = lists.sights.len();
             let own = order.iter().copied();
-            let own: Vec<_> = own.filter(|&o| any(view, o) && seen(view, o)).collect();
+            let own: Vec<_> = own.filter(|&o| seen(view, o) && any(view, o)).collect();
             for own in own.chunk_by(|&a, &b| objects[a].model == objects[b].model) {
                 let voxels = objects[own[0]].voxels;
                 let (room, count) = (own.len(), voxels.parts.len());
@@ -966,10 +968,12 @@ impl Frame {
         let lenses: Vec<_> = views.iter().map(Lens::new).collect();
         let seen = |v: usize, o: usize| {
             let object = &objects[o];
+            if !object.seen.by(v) || views[v].shadow && !object.shadows {
+                return false;
+            }
             let view_from_object = views[v].view_from_world * object.world.as_dmat4();
             let voxels = object.voxels;
-            (object.shadows || !views[v].shadow)
-                && lenses[v].sees_inside(view_from_object, voxels.center, voxels.radius)
+            lenses[v].sees_inside(view_from_object, voxels.center, voxels.radius)
         };
         let lists = Lists::new(device, eyes.len(), objects, (&shares, far), seen)?;
 

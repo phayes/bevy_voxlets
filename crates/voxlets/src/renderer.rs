@@ -10,7 +10,7 @@ pub use lodlets_core::{
     ids::{ObjectId, ViewId},
     view::{Camera, FrameView, Pattern, PreviousUniform, ViewUniform},
 };
-use lodlets_core::{readback::Readback, rules::ALL};
+use lodlets_core::{readback::Readback, rules::ALL, view::Seen};
 use std::sync::Arc;
 use wgpu as w;
 
@@ -113,6 +113,7 @@ impl Renderer {
             seed: object.seed,
             voxel_size: settings.voxel_size.max(0.),
             shadows: object.shadows,
+            seen: Seen::ALL,
             custom: object.custom,
             key: (object.id, 0),
         });

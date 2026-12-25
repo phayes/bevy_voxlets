@@ -3,7 +3,7 @@ use super::{
     ids::{Key, ViewId},
     model::DrawModel,
     plan::Fade,
-    view::{Lens, View},
+    view::{Lens, Seen, View},
     voxels::Eye,
 };
 use glam::{Mat4, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
@@ -23,6 +23,7 @@ pub struct Object<'a> {
     /// Fade state for each chunk of placements as seen by the camera.
     pub fades: &'a [Fade],
     pub shadows: bool,
+    pub seen: Seen,
 }
 
 /// Placement and detail settings that can change the object's shadow.
@@ -155,6 +156,9 @@ impl Shadows {
             if viewport.xy() != UVec2::ZERO || bytes(size) == 0 || bytes(size) > room {
                 continue;
             }
+            // Go by what this view sees. Which other objects are in the list depends on the
+            // camera, and turning it must not change the scene.
+            let objects = objects.iter().filter(|o| o.shadows && o.seen.by(i));
             let (scene, scissor) = Scene::new((&views[i], &eyes[i]), &eyes[0], objects, size);
             if scene.objects.is_empty() {
                 continue;
@@ -190,10 +194,10 @@ impl Shadows {
 
 impl Scene {
     /// Collects possible shadow casters and the pixel rectangle they can affect.
-    fn new(
+    fn new<'a>(
         (view, eye): (&View, &Eye),
         camera: &Eye,
-        objects: &[Object],
+        objects: impl Iterator<Item = &'a Object<'a>>,
         size: UVec2,
     ) -> (Self, [u32; 4]) {
         let mut scene = Self {
@@ -206,7 +210,7 @@ impl Scene {
         };
         let lens = Lens::new(view);
         let (mut low, mut high) = (Vec2::ONE, -Vec2::ONE);
-        for object in objects.iter().filter(|o| o.shadows) {
+        for object in objects {
             let model = object.model;
             let moves = object.values.moves;
             if moves && object.shares.iter().all(|&share| share == 0) {

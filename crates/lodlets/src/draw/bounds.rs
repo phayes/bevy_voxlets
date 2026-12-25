@@ -2,7 +2,7 @@
 use super::{
     frame::Object,
     scene::Scene,
-    view::{Frustum, stretch},
+    view::{Frustum, Seen, stretch},
 };
 use glam::{Mat3A, Vec3, Vec4};
 
@@ -75,21 +75,24 @@ impl Bounds {
     }
 
     /// Finds the slots of objects that any of these views might see, in increasing order.
-    pub fn seen(&self, views: &[Frustum]) -> Vec<u32> {
+    pub fn seen(&self, views: &[Frustum]) -> Vec<(u32, Seen)> {
         let spheres = (0..).zip(&self.spheres);
-        let seen = spheres.filter(|(_, sphere)| views.iter().any(|view| view.sees(**sphere)));
-        seen.map(|(slot, _)| slot).collect()
+        let seen = spheres.map(|(slot, &sphere)| (slot, Seen::new(views, sphere)));
+        seen.filter(|(_, seen)| !seen.is_empty()).collect()
     }
 }
 
 /// Encloses an object in world space, wherever a shader may move its vertices.
 fn around(object: &Object, shape: &Shape) -> Vec4 {
     let most = stretch(Mat3A::from_mat4(object.world));
-    let [a, b] = shape
-        .spheres
-        .map(|(center, radius)| (object.world.transform_point3(center), radius));
+    let away = object.world.w_axis.truncate().length();
+    let [a, b] = shape.spheres.map(|(center, radius)| {
+        // Large translations can nearly cancel, which leaves a rounding error.
+        let slack = 2e-6 * (most * (center.length() + radius) + away);
+        (object.world.transform_point3(center), most * radius + slack)
+    });
     let center = 0.5 * (a.0 + b.0);
-    let radius = [a, b].map(|(own, radius)| own.distance(center) + most * radius);
+    let radius = [a, b].map(|(own, radius)| own.distance(center) + radius);
     let reach = if object.reach.is_finite() {
         object.reach.max(0.)
     } else {
@@ -173,10 +176,15 @@ mod tests {
         scene.advance();
         let mut bounds = Bounds::default();
         bounds.update(&scene, vec![Some(SHAPE)]);
+        assert_eq!(bounds.parts(), 9);
         let (here, there) = (view(DVec3::ZERO), view(DVec3::new(90., 0., 0.)));
-        assert_eq!(bounds.seen(&[]), [0; 0]);
-        assert_eq!(bounds.seen(&[view(DVec3::ZERO)]), [0]);
-        assert_eq!(bounds.seen(&[here, there]), [0, 2]);
+        assert!(bounds.seen(&[]).is_empty());
+        let seen = bounds.seen(&[here, there]);
+        let seen = seen.iter().map(|(slot, own)| (*slot, own.by(0), own.by(1)));
+        assert_eq!(
+            seen.collect::<Vec<_>>(),
+            [(0, true, false), (2, false, true)]
+        );
     }
 
     #[test]
@@ -188,9 +196,13 @@ mod tests {
         let mut found = |scene: &mut Scene, looks| {
             scene.advance();
             bounds.update(scene, looks);
-            let drawn = scene.iter().filter(|(_, own)| own.object.look.is_some());
-            assert!([0, 3 * drawn.count() as u64].contains(&bounds.parts()));
-            bounds.seen(&[view(DVec3::ZERO)])
+            let ready = bounds.looks[0].is_some();
+            assert_eq!(
+                bounds.parts(),
+                if ready { 3 * scene.len() as u64 } else { 0 }
+            );
+            let seen = bounds.seen(&[view(DVec3::ZERO)]);
+            seen.iter().map(|(slot, _)| *slot).collect::<Vec<_>>()
         };
         let looks = || vec![Some(SHAPE)];
         scene.insert(object(0, Some(0), near));

@@ -4,7 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{DMat4, DVec3, Mat3A, Mat4, Vec2, Vec3, Vec4};
 use lodlets_core::{
     rules::ALL,
-    view::{Lens, Stretch, View, stretch, uneven},
+    view::{Lens, Seen, Stretch, View, stretch, uneven},
 };
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
@@ -148,6 +148,8 @@ pub struct Object<'a> {
     /// Object-to-world transform from the previous frame.
     pub previous: DMat4,
     pub shadows: bool,
+    /// The views that might see it, by their numbers in [`Plan::new`]. Others skip it.
+    pub seen: Seen,
     /// Maximum simplification error in pixels before applying the view's multiplier.
     pub error: f32,
     /// The share of pixels that each part gives up. A part with [`ALL`] draws no meshlets. Use
@@ -414,8 +416,11 @@ impl Plan {
             // Collect visible chunks by model, mesh and whether they can fade.
             let mut meshes = BTreeMap::<_, Vec<Need>>::new();
             for (o, object) in objects.iter().enumerate() {
+                if !object.seen.by(v) || view.shadow && !object.shadows {
+                    continue;
+                }
                 let moves = object.movement.moves();
-                if view.shadow && !object.shadows || only_moving && !moves {
+                if only_moving && !moves {
                     continue;
                 }
                 let view_from_object = view.view_from_world * object.world;
@@ -718,6 +723,7 @@ mod tests {
             world: DMat4::IDENTITY,
             previous: DMat4::IDENTITY,
             shadows: true,
+            seen: Seen::ALL,
             error: 1.,
             shares: &[0; 2],
             first_share: 0,
