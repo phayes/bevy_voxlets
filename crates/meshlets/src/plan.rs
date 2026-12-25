@@ -673,6 +673,7 @@ fn needs(
 mod tests {
     use super::*;
     use glam::{DMat3, DQuat, Quat};
+    use lodlets_core::view::Frustum;
 
     fn section(mesh: usize, placements: &[Mat4]) -> Section {
         let sphere = Vec4::new(0., 0., 0., 1.);
@@ -755,6 +756,39 @@ mod tests {
         assert_eq!(shares(&[0, ALL - 1]), (both.to_vec(), 2));
         assert_eq!(shares(&[ALL, u32::MAX]), (vec![both[1], both[3]], 2));
         assert_eq!(shares(&[ALL, ALL]), (vec![], 0));
+    }
+
+    #[test]
+    fn views_skip_objects_that_they_are_not_told_to_see() {
+        let limits = [Arc::default()];
+        let sections = [section(0, &row(1, -5.))];
+        let center = Vec4::new(0., 0., -5., 1.);
+        let (ahead, behind) = (view(false), view(true));
+        let away = View {
+            view_from_world: DMat4::from_translation(DVec3::splat(1e9)),
+            ..ahead
+        };
+        // Only the view with number 1 can see the sphere that these are made from.
+        let frusta = [&away, &behind, &away].map(Frustum::new);
+        let one = Object {
+            seen: Seen::new(&frusta, center),
+            ..object(&sections, &limits)
+        };
+        let all = object(&sections, &limits);
+        // The camera comes last, but keeps its number.
+        let views = [(1, &behind, false), (2, &behind, false), (0, &ahead, false)];
+        let plan = Plan::new(views, &[one, all], [1000; 3]);
+        let mut found: Vec<_> = plan
+            .batches
+            .iter()
+            .flat_map(|batch| {
+                let items = batch.items.start as usize..batch.items.end as usize;
+                let pairs = plan.items[items].iter().map(|item| item.pair as usize);
+                pairs.map(|pair| (batch.view, plan.pairs[pair].object))
+            })
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, [(0, 1), (1, 0), (1, 1), (2, 1)]);
     }
 
     #[test]

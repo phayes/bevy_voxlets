@@ -257,7 +257,11 @@ impl Stretch {
 
 /// The planes around what a view can see, in world space. For quick tests of many spheres that
 /// may pass a few too many.
-pub struct Frustum(Vec<Vec4>);
+pub struct Frustum {
+    planes: Vec<Vec4>,
+    /// How far the eye is from the origin.
+    away: f32,
+}
 
 impl Frustum {
     pub fn new(view: &View) -> Self {
@@ -267,17 +271,21 @@ impl Frustum {
             let plane = turn * normal.extend(offset).as_dvec4();
             (plane / plane.truncate().length()).as_vec4()
         });
-        Self(planes.collect())
+        let eye = view.view_from_world.inverse().w_axis.truncate();
+        Self {
+            planes: planes.collect(),
+            away: eye.length() as f32,
+        }
     }
 
     /// Pass a sphere with its radius in W. A false result rules out the entire sphere, and always
     /// does so for a radius of negative infinity.
     pub fn sees(&self, sphere: Vec4) -> bool {
         let center = sphere.truncate();
-        let size = center.abs().element_sum();
-        self.0.iter().all(|plane| {
-            // Allow for rounding in large worlds.
-            let slack = 1e-5 * (size + plane.w.abs());
+        // Allow for rounding in large worlds, at least as much as `Lens` and `Stretch` do.
+        let size = center.abs().element_sum() + self.away;
+        self.planes.iter().all(|plane| {
+            let slack = 1.2e-5 * (size + plane.w.abs());
             plane.truncate().dot(center) + plane.w >= -(sphere.w + slack)
         })
     }
@@ -446,9 +454,33 @@ mod tests {
     }
 
     #[test]
+    fn quick_tests_allow_for_rounding_far_from_the_eye() {
+        // The origin is far from the eye, on the edge of the image.
+        let (height, aspect) = (1f32, 1.5);
+        let half = (aspect * (0.5 * height).tan()).atan();
+        let lens = perspective_infinite_reverse(height, aspect, 0.1);
+        let eye = DVec3::new(0., 0., 20_000.);
+        let toward = DQuat::from_rotation_y(f64::from(half)) * -eye;
+        let view_from_world = look_at_mat4(eye, eye + toward, DVec3::Y);
+        let view = Camera::new(view_from_world, lens, UVec2::splat(100)).view(1.);
+        let (exact, quick) = (Lens::new(&view), Frustum::new(&view));
+        let (mut state, mut seen) = (1, 0);
+        for _ in 0..20_000 {
+            let mut side = || 4. * random(&mut state) - 2.;
+            let center = Vec3::new(side(), side(), side());
+            let radius = 0.1 * random(&mut state);
+            let own = exact.sees_inside(view_from_world, center, radius);
+            assert!(!own || quick.sees(center.extend(radius)), "{center}");
+            seen += u32::from(own);
+        }
+        assert!((1000..19_000).contains(&seen), "{seen} seen");
+    }
+
+    #[test]
     fn views_without_their_own_bit_share_the_last() {
-        let everything = || Frustum(vec![]);
-        let nothing = || Frustum(vec![Vec4::new(1., 0., 0., -10.)]);
+        let frustum = |planes| Frustum { planes, away: 0. };
+        let everything = || frustum(vec![]);
+        let nothing = || frustum(vec![Vec4::new(1., 0., 0., -10.)]);
         let mut views: Vec<_> = (0..70).map(|_| nothing()).collect();
         assert!(Seen::new(&views, Vec4::ZERO).is_empty());
         views[2] = everything();
