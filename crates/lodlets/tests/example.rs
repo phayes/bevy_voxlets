@@ -119,6 +119,21 @@ impl Shot {
         self.shadow.iter().filter(|&&d| d > 0.).count()
     }
 
+    /// Checks that two images are the same. When two triangles have exactly the same depth, the GPU
+    /// may show either one, so up to four pixels may show another triangle at the same depth. All
+    /// depths and shadows must match exactly.
+    fn assert_same(&self, other: &Self, what: &str) {
+        assert!(self.depth == other.depth, "{what}: the depth differs");
+        assert!(self.shadow == other.shadow, "{what}: the shadows differ");
+        let differs = |&i: &usize| {
+            self.color[i] != other.color[i]
+                || self.normal[i] != other.normal[i]
+                || self.motion[i] != other.motion[i]
+        };
+        let found = (0..self.depth.len()).filter(differs).count();
+        assert!(found <= 4, "{what}: {found} pixels differ");
+    }
+
     /// Counts the pixels with another colour, normal, motion vector, depth and shadow depth,
     /// apart from rounding.
     fn differences(&self, other: &Self) -> [usize; 5] {
@@ -712,8 +727,8 @@ fn cameras_do_not_disturb_each_other() {
                 Shot::new(&device, &queue, &app.screen)
             });
             assert!(shots[0].shadowed() > 1000);
-            assert!(shots[1] == shots[0], "prepared before, frame {i}");
-            assert!(shots[2] == shots[0], "prepared after, frame {i}");
+            shots[1].assert_same(&shots[0], &format!("prepared before, frame {i}"));
+            shots[2].assert_same(&shots[0], &format!("prepared after, frame {i}"));
         }
     }
 }
