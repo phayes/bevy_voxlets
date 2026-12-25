@@ -2,7 +2,8 @@
 // match `VertexOutput` in Bevy's `prepass/io.wesl`.
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
 import meshlets::drawing::Row;
-import meshlets::fetch::{facing, source, vec3_at, vertices};
+import meshlets::fetch::{Source, batch, facing, source, vec3_at, vertex_color, vertices};
+import nibe_gpu::encoding::texture_format::unpack_rgb9e5ufloat;
 @if(moving) import meshlets::movement::{into_mesh, offset_before, offset_now};
 
 @group(2) @binding(0) var<storage, read> table: array<Row>;
@@ -25,9 +26,38 @@ struct Corner {
 
 @vertex
 fn material_corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) corner: u32) -> Corner {
+    return camera(source(instance, corner));
+}
+
+// Bevy expects this extra colour field only when `VERTEX_COLORS` is enabled.
+struct ColoredCorner {
+    @builtin(position) @invariant clip: vec4f,
+    @location(0) uv: vec2f,
+    @location(2) normal: vec3f,
+    @location(3) tangent: vec4f,
+    @location(4) world: vec4f,
+    @location(5) before: vec4f,
+    @location(7) @interpolate(flat) row: u32,
+    @location(8) color: vec4f,
+}
+
+@vertex
+fn colored_corner(
+    @builtin(instance_index) instance: u32, @builtin(vertex_index) corner: u32,
+) -> ColoredCorner {
+    let from_ = source(instance, corner);
+    let own = camera(from_);
+    var color = vec3f(1.);
+    if from_.vertex != NO_VERTEX { color = vertex_color(from_.vertex); }
+    if batch.first_placement_color != 0u { color *= unpack_rgb9e5ufloat(table[from_.place].color); }
+    return ColoredCorner(
+        own.clip, own.uv, own.normal, own.tangent, own.world, own.before, own.row, vec4f(color, 1.),
+    );
+}
+
+fn camera(from_: Source) -> Corner {
     var out: Corner;
     out.clip = NO_POSITION;
-    let from_ = source(instance, corner);
     if from_.vertex == NO_VERTEX { return out; }
     let at = 12u * from_.vertex;
     let position = vec4f(vec3_at(at), 1.);

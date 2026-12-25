@@ -28,8 +28,11 @@ fn gust(root: Vec3, time: f32) -> Vec3 {
 
 /// One of the values selects what to do. Zero changes nothing.
 const RECOLOR: &str = "
-    fn recolor(color: vec3f, world: vec3f, normal: vec3f, values: array<vec4f, 4>) -> vec3f {
+    fn recolor(
+        color: vec3f, world: vec3f, normal: vec3f, custom: vec2u, values: array<vec4f, 4>,
+    ) -> vec3f {
         let own = values[3];
+        if own.w == 4. { return vec3f(vec2f(custom), 0.) / 100. + own.xyz; }
         if own.w == 1. { return color.zxy * own.xyz; }
         if own.w == 2. { return world + own.xyz; }
         if own.w == 3. { return 0.5 * normal + own.xyz; }
@@ -345,7 +348,14 @@ pub(super) fn colors(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     for (name, mode, group) in cases {
         let models = far::spawn(check, &asset, &[Transform::IDENTITY], &[73], group);
         let mut model = check.app.world_mut().get_mut::<LodModel>(models[0]);
-        model.as_mut().unwrap().mode = mode;
+        let model = model.as_mut().unwrap();
+        (model.mode, model.custom) = (mode, [60, 35]);
+        // Expect zeros for a far mesh because it combines several models.
+        let custom = if group.is_none() {
+            Vec3::new(0.6, 0.35, 0.)
+        } else {
+            Vec3::ZERO
+        };
         far::settle(check)?;
         let mut image = |values: Vec4| {
             let mut own = check.app.world_mut().resource_mut::<LodColorValues>();
@@ -362,6 +372,7 @@ pub(super) fn colors(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             Vec4::new(0.9, 1.3, 0.4, 1.),
             Vec4::new(0.45, 0.5, 0.55, 2.),
             Vec4::new(0.5, 0.45, 0.4, 3.),
+            Vec4::new(0.2, 0.25, 0.3, 4.),
         ] {
             let changed = image(values)?;
             let mut covered = 0;
@@ -392,6 +403,7 @@ pub(super) fn colors(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                 let expected = match values.w {
                     1. => color.zxy() * own,
                     2. => world + own,
+                    4. => custom + own,
                     _ => 0.5 * unpack(a[11]) + own,
                 };
                 let expected = expected.clamp(Vec3::ZERO, Vec3::ONE).powf(1. / 2.2);

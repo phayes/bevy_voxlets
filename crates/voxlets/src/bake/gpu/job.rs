@@ -23,7 +23,8 @@ struct Params {
     directional: u32,
     start: u32,
     batch: u32,
-    pad: [u32; 2],
+    colors: u32,
+    tinted: u32,
 }
 
 /// Limit each submission to avoid long pauses in drawing. The compute shader search gets a lower
@@ -432,7 +433,8 @@ impl GpuBake {
             directional: self.settings.fit as u32,
             start: range.start,
             batch: range.len() as u32,
-            pad: [0; 2],
+            colors: self.scene.0.colors,
+            tinted: self.scene.0.tinted.into(),
         }
     }
 

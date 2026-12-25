@@ -5,7 +5,9 @@ import voxlets::voxels::items;
 @if(recolor) import lodlets_core::scene::PAINTED_VOXELS;
 
 // With the feature `recolor`, append an app's `recolor` to the compiled shader:
-//     fn recolor(color: vec3f, world: vec3f, normal: vec3f, values: array<vec4f, 4>) -> vec3f
+//     fn recolor(
+//         color: vec3f, world: vec3f, normal: vec3f, custom: vec2u, values: array<vec4f, 4>,
+//     ) -> vec3f
 @if(recolor) @group(3) @binding(0) var<uniform> values: array<vec4f, 4>;
 
 @vertex
@@ -28,7 +30,7 @@ fn output(in: Box, hit: VoxelHit) -> DepthOutput {
     var color = hit.surface.color;
     @if(recolor)
     if (items[in.item].flags & PAINTED_VOXELS) == 0u {
-        color = max(recolor(color, hit.world, n, values), vec3f());
+        color = max(recolor(color, hit.world, n, items[in.item].custom, values), vec3f());
     }
     let words = gbuffer(color, n, items[in.item].words);
     return DepthOutput(hit.depth, words, 1u, vec4f(n * 0.5 + 0.5, 1.), hit.motion);

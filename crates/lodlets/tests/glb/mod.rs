@@ -50,6 +50,15 @@ impl Glb {
         }));
         self.accessors.len() - 1
     }
+    /// Adds `count` values encoded in `bytes`. Pass the glTF component type code in
+    /// `component` and the shape name, such as `VEC3`, in `kind`.
+    pub fn raw(&mut self, bytes: &[u8], count: usize, component: u32, kind: &str) -> usize {
+        let view = self.view(bytes);
+        self.accessors.push(json!({
+            "bufferView": view, "componentType": component, "count": count, "type": kind
+        }));
+        self.accessors.len() - 1
+    }
     /// Edits the JSON description of a data array. Panics if `id` is outside the accessor list.
     pub fn accessor(&mut self, id: usize) -> &mut Value {
         &mut self.accessors[id]

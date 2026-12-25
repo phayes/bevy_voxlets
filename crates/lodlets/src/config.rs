@@ -106,6 +106,7 @@ pub struct TagPolicy {
     pub compact: Option<bool>,
     pub normal_weight: Option<f32>,
     pub uv_weight: Option<f32>,
+    pub color_weight: Option<f32>,
     pub far: Option<bool>,
 }
 
@@ -156,6 +157,9 @@ pub struct Policy {
     pub normal_weight: f32,
     /// Weight for preserving texture coordinates. Must be nonnegative. Defaults to 1.
     pub uv_weight: f32,
+    /// Higher values give vertex colours more influence when reducing the triangle count.
+    /// Must be finite and non-negative. Defaults to 0.5. Ignored without vertex colours.
+    pub color_weight: f32,
     /// Whether this part's voxels join the group's far mesh. Defaults to true.
     pub far: bool,
 }
@@ -231,6 +235,7 @@ impl ModelConfig {
             compact: own.compact.or(base.compact).unwrap_or(false),
             normal_weight: own.normal_weight.or(base.normal_weight).unwrap_or(0.5),
             uv_weight: own.uv_weight.or(base.uv_weight).unwrap_or(1.),
+            color_weight: own.color_weight.or(base.color_weight).unwrap_or(0.5),
             far: own.far.or(base.far).unwrap_or(true),
         }
     }
@@ -292,6 +297,7 @@ impl Policy {
             compact: Some(self.compact),
             normal_weight: Some(self.normal_weight),
             uv_weight: Some(self.uv_weight),
+            color_weight: Some(self.color_weight),
             far: Some(self.far),
         }
         .validate(place)
@@ -315,6 +321,7 @@ impl TagPolicy {
             ("fade_out", self.fade_out),
             ("normal_weight", self.normal_weight),
             ("uv_weight", self.uv_weight),
+            ("color_weight", self.color_weight),
         ] {
             ensure!(
                 value.is_none_or(|x| x.is_finite() && x >= 0.),
@@ -338,6 +345,7 @@ tags:
   Wood: {}
   Foliage: { use: both, split: 256, switch: 1.5, uv_weight: 0, grow: 0.9 }
   Moss: { use: voxlets, fit: directional, solid: true, compact: true, far: false }
+  Petals: { color_weight: 4 }
 ";
 
     #[test]
@@ -358,6 +366,8 @@ tags:
         assert_eq!(wood.uses, Use::Meshlets);
         assert_eq!((wood.keep_area, wood.grow, wood.uv_weight), (0., 0.5, 2.));
         assert_eq!(wood, config.policy(None));
+        let petals = config.policy(Some("Petals"));
+        assert_eq!((petals.color_weight, wood.color_weight), (4., 0.5));
 
         let moss = config.policy(Some("Moss"));
         assert_eq!((moss.fit, moss.far), (Fit::Directional, false));
@@ -377,6 +387,7 @@ tags:
             ("tags: { Wood: { split: 0 } }", "tags.Wood.split"),
             ("tags: { Wood: { keep_area: 1.1 } }", "tags.Wood.keep_area"),
             ("tags: { Leaf: { grow: -0.1 } }", "tags.Leaf.grow"),
+            ("defaults: { color_weight: -1 }", "defaults.color_weight"),
             ("tags: { '': {} }", "empty name"),
             ("voxlets: { edges: [0.1, 0.3] }", "voxlets.edges"),
             ("voxlets: { edges: [0.2, 0.1] }", "voxlets.edges"),

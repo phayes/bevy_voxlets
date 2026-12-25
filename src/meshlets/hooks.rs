@@ -111,8 +111,11 @@ impl LodMovement {
 ///
 /// ```wgsl
 /// // `color` is the baked colour, without light. `world` is a position, and `normal` has a
-/// // length of one. `values` come from the resource `LodColorValues`.
-/// fn recolor(color: vec3f, world: vec3f, normal: vec3f, values: array<vec4f, 4>) -> vec3f {
+/// // length of one. Each model supplies `custom` through `LodModel::custom`. All models
+/// // share `values` from the `LodColorValues` resource.
+/// fn recolor(
+///     color: vec3f, world: vec3f, normal: vec3f, custom: vec2u, values: array<vec4f, 4>,
+/// ) -> vec3f {
 ///     let snow = values[0].x * smoothstep(0.4, 0.8, normal.y);
 ///     return mix(color, vec3f(0.9), snow);
 /// }
@@ -126,7 +129,9 @@ impl LodMovement {
 /// use bevy_lodlets::{LodColorPlugin, LodColorValues, LodletsPlugin};
 ///
 /// const SNOW: &str = "
-///     fn recolor(color: vec3f, world: vec3f, normal: vec3f, values: array<vec4f, 4>) -> vec3f {
+///     fn recolor(
+///         color: vec3f, world: vec3f, normal: vec3f, custom: vec2u, values: array<vec4f, 4>,
+///     ) -> vec3f {
 ///         return mix(color, vec3f(0.9), values[0].x * smoothstep(0.4, 0.8, normal.y));
 ///     }
 /// ";
@@ -142,8 +147,14 @@ impl LodMovement {
 ///     .run();
 /// ```
 ///
-/// Colours are linear, not sRGB. The function can't tell models or materials apart, because a
-/// far mesh joins many of them. To change only leaves, check whether the colour is green.
+/// Use linear RGB values. Convert sRGB colours to linear RGB before using them here.
+/// The function receives no material ID. For green leaves on a brown trunk, for example,
+/// you can use the green channel to select the leaves.
+///
+/// Use [`LodModel::custom`](crate::LodModel::custom) to highlight one model's voxels.
+/// Far meshes combine multiple models and always receive zeros for `custom`, so the highlight
+/// disappears at that distance. [Bake the tint](crate::models::Placement::color) for
+/// colour differences that should remain visible at every distance.
 ///
 /// Triangles need the same change in their own material. See
 /// [`LodModelMaterials`](crate::LodModelMaterials).
@@ -154,10 +165,9 @@ pub struct LodColorPlugin {
 }
 
 impl LodColorPlugin {
-    /// Pass WGSL that defines
-    /// `fn recolor(color: vec3f, world: vec3f, normal: vec3f, values: array<vec4f, 4>) -> vec3f`.
-    /// It can also define constants and other functions. Start their names with something of
-    /// your own, such as `snow_`, because the shaders already use many short names.
+    /// Supply WGSL that defines `recolor` with the [signature shown above](Self). You can
+    /// also define constants and helper functions. Give them a distinctive prefix such as
+    /// `snow_` to avoid name clashes with the built-in shaders.
     pub fn new(recolor: impl Into<Cow<'static, str>>) -> Self {
         Self {
             recolor: recolor.into(),

@@ -61,7 +61,11 @@ const FADING: Handle<Shader> = uuid_handle!("d81c7b96-2e4d-4f6a-b7c1-93e08a6f2b3
 ///   the choice to the app, insert `DefaultOpaqueRendererMethod::deferred()`.
 /// - Leave the vertex shader alone. To move triangles, use
 ///   [`LodMovement`](crate::LodMovement) instead. Fragment shaders can read the position, normal, tangent
-///   and first set of texture coordinates, but no second set and no vertex colours.
+///   and the first set of texture coordinates. A second set is unavailable.
+///   [`StandardMaterial`] applies vertex colours and placement tints automatically.
+///   If either is present, deferred shaders get `VERTEX_COLORS` and can read the combined
+///   multiplier from `VertexOutput.color`. Channels can exceed 1. Shadow shaders receive
+///   no colour.
 /// - For textures or a normal map on a surface that had none, list the material under
 ///   `keep_uvs` in the model's bake settings. This is only checked for a [`StandardMaterial`].
 ///   With any other material the model is drawn anyway, and the log only mentions that the

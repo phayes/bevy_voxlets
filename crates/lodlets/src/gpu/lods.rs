@@ -17,7 +17,17 @@ struct SplitParams {
     surface: u32,
     surfaces: u32,
     slots: u32,
-    pad: [u32; 2],
+    colors: u32,
+    pad: u32,
+}
+
+/// Original surface vertices and optional colours used to build the meshlets.
+#[derive(Clone, Copy)]
+pub(super) struct Originals<'a> {
+    /// Both the vertex buffer and any colour buffer require `COPY_SRC`.
+    pub vertices: &'a w::Buffer,
+    pub colors: Option<&'a w::Buffer>,
+    pub count: u32,
 }
 
 pub(super) struct Pipelines {
@@ -88,15 +98,17 @@ impl Shared {
         let mut batches = Batches::new(self);
         let lods = layout.lods.iter().map(|lod| {
             let ready = prepared[lod.surface].as_ref().unwrap();
-            let [n, t] = [lod.normal_weight, lod.uv_weight];
+            let own = &source.surfaces[lod.surface];
+            let [n, t, c] = [lod.normal_weight, lod.uv_weight, lod.color_weight];
+            let weights = [n, n, n, t, t, c, c, c];
             let input = MeshletLodInput {
                 mesh: MeshletInput {
                     positions: &ready.positions,
-                    indices: &source.surfaces[lod.surface].indices,
+                    indices: &own.indices,
                 },
                 attributes: Some(VertexAttributes {
                     values: &ready.attributes,
-                    weights: &[n, n, n, t, t],
+                    weights: &weights[..own.attributes()],
                 }),
                 locks: ready.locks.as_ref(),
             };
@@ -111,9 +123,12 @@ impl Shared {
             let built = built.with_context(|| label(source, lod.surface))?;
             validate(&built.hierarchy).with_context(|| label(source, lod.surface))?;
 
-            let own = &source.surfaces[lod.surface];
-            let step = batches.step()?;
-            self.with_grown(step, (&own.vertices, own.vertex_count), built)
+            let originals = Originals {
+                vertices: &own.vertices,
+                colors: own.colors.as_ref(),
+                count: own.vertex_count,
+            };
+            self.with_grown(batches.step()?, originals, built)
                 .with_context(|| label(source, lod.surface))
         });
         let lods = lods.collect::<Result<_>>()?;
@@ -121,28 +136,41 @@ impl Shared {
         Ok(lods)
     }
 
-    /// Pairs meshlets with the vertices that they were built from. Pass that buffer, which needs
-    /// `COPY_SRC`, and the number of vertices in it.
+    /// Associates the meshlets with their vertex data.
     ///
-    /// If leaves have grown, this records commands that add their vertices to a copy. Submit
-    /// `encoder` before using the result.
+    /// If leaves grew or the surface has vertex colours, this records commands to copy
+    /// the data into a single buffer. Submit `encoder` before using the result.
     pub(super) fn with_grown(
         &self,
         encoder: &mut w::CommandEncoder,
-        (originals, first): (&w::Buffer, u32),
+        originals: Originals,
         meshlets: MeshletLod,
     ) -> Result<GpuLod> {
+        let first = originals.count;
         let count = meshlets.grown_count;
         let total = first.checked_add(count).context("too many vertices")?;
-        let mut vertices = originals.clone();
+        let mut vertices = originals.vertices.clone();
+        let bytes = |n: u32| u64::from(n) * size_of::<Vertex>() as u64;
+        let color_bytes = |n: u32| u64::from(n) * size_of::<Vec3>() as u64;
+
+        // Colours follow the last vertex.
+        let mut first_color = None;
+        if count > 0 || originals.colors.is_some() {
+            let colors = originals.colors.map_or(0, |_| color_bytes(total));
+            vertices = self.output(bytes(total) + colors)?;
+            encoder.copy_buffer_to_buffer(originals.vertices, 0, &vertices, 0, bytes(first));
+        }
+        if let Some(colors) = originals.colors {
+            let start = bytes(total);
+            encoder.copy_buffer_to_buffer(colors, 0, &vertices, start, color_bytes(first));
+            first_color = Some(u32::try_from(start / 4).context("too many vertices")?);
+        }
         if count > 0 {
-            let bytes = |n: u32| u64::from(n) * size_of::<Vertex>() as u64;
-            vertices = self.output(bytes(total))?;
-            encoder.copy_buffer_to_buffer(originals, 0, &vertices, 0, bytes(first));
             let params = SplitParams {
                 width: self.width(count),
                 count,
                 first,
+                colors: first_color.unwrap_or(0),
                 ..Default::default()
             };
             let entries = [
@@ -154,24 +182,28 @@ impl Shared {
         Ok(GpuLod {
             vertices,
             vertex_count: total,
+            first_color,
             meshlets: Arc::new(meshlets),
         })
     }
 
-    /// Separates positions from normals and texture coordinates before simplification.
+    /// Separates positions from normals, texture coordinates and colours before simplification.
     fn split(&self, encoder: &mut w::CommandEncoder, surface: &GpuSurface) -> Result<Prepared> {
         let count = surface.vertex_count;
         let positions = self.output(u64::from(count) * 16)?;
-        let attributes = self.output(u64::from(count) * 20)?;
+        let attributes = self.output(u64::from(count) * 4 * surface.attributes() as u64)?;
         let params = SplitParams {
             width: self.width(count),
             count,
+            colors: u32::from(surface.colors.is_some()),
             ..Default::default()
         };
+        let colors = surface.colors.as_ref().unwrap_or(&self.empty);
         let entries = [
             (1, surface.vertices.as_entire_binding()),
             (2, positions.as_entire_binding()),
             (3, attributes.as_entire_binding()),
+            (11, colors.as_entire_binding()),
         ];
         self.dispatch(encoder, &self.lod.split, &params, count, &entries);
         Ok(Prepared {
@@ -252,6 +284,13 @@ impl Shared {
             self.dispatch(encoder, &self.lod.lock, params, params.count, &entries);
         }
         Ok(())
+    }
+}
+
+impl GpuSurface {
+    /// Number of values per vertex besides position, including three for RGB when present.
+    fn attributes(&self) -> usize {
+        if self.colors.is_some() { 8 } else { 5 }
     }
 }
 

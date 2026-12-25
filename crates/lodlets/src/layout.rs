@@ -3,6 +3,7 @@ use crate::{Part, Scene};
 use anyhow::{Result, bail, ensure};
 use glam::{Mat4, Vec3};
 use std::collections::BTreeSet;
+use voxlets::bake::valid_color;
 
 /// Settings for building all levels of detail from one surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -14,6 +15,9 @@ pub struct ModelLod {
     /// Higher values preserve texture coordinates more closely during simplification.
     /// Zero for materials that keep no texture coordinates.
     pub uv_weight: f32,
+    /// Higher values favour preserving colour differences as triangles are removed.
+    /// Zero for surfaces without vertex colours.
+    pub color_weight: f32,
     /// Share of the surface area that small separate pieces grow to keep, from 0 to 1. See
     /// [`Policy::grow`](crate::Policy::grow).
     pub grow: f32,
@@ -60,16 +64,17 @@ impl ModelLayout {
                 placements
                     .map(|&id| {
                         let surface = scene.placements[id].surface;
-                        let material = &scene.materials[scene.surfaces[surface].material];
-                        // Placements without texture coordinates can share meshlets
-                        // regardless of UV weight.
-                        let weight = part.policy.uv_weight;
+                        let own = &scene.surfaces[surface];
+                        let has_uvs = scene.materials[own.material].has_uvs();
+                        // Ignore weights for missing attributes so these copies can share meshlets.
+                        let weight = |has: bool, weight: f32| if has { weight } else { 0. };
                         let lod = place(
                             &mut lods,
                             ModelLod {
                                 surface,
                                 normal_weight: part.policy.normal_weight,
-                                uv_weight: if material.has_uvs() { weight } else { 0. },
+                                uv_weight: weight(has_uvs, part.policy.uv_weight),
+                                color_weight: weight(own.vertex_colors, part.policy.color_weight),
                                 grow: part.policy.grow,
                             },
                         );
@@ -221,6 +226,10 @@ fn check(scene: &Scene, parts: &[Part]) -> Result<()> {
                 && m.inverse().is_finite(),
             "placement {i} has no surface or an invalid transform"
         );
+        ensure!(
+            placement.color.is_none_or(valid_color),
+            "placement {i} has a colour that is negative, too large or not a number"
+        );
     }
 
     let mut owned = vec![false; scene.placements.len()];
@@ -260,12 +269,14 @@ mod tests {
             tag: None,
             mesh_tag: None,
             material,
+            vertex_colors: false,
             triangles: 1,
             bounds: (Vec3::ZERO, Vec3::new(1., 2., 3.)),
         };
         let place = |surface, node, x: f32| Placement {
             surface,
             transform: Mat4::from_translation(Vec3::X * x),
+            color: None,
             node,
             node_name: None,
             node_tag: None,
@@ -306,6 +317,7 @@ tags: { Wood: {}, Leaf: { use: both, split: 1, uv_weight: 2 }, Rock: { use: voxl
             surface,
             normal_weight: 0.5,
             uv_weight,
+            color_weight: 0.,
             grow: 0.,
         };
         let mut lods = layout.lods.clone();
@@ -372,10 +384,35 @@ tags: { Wood: {}, Leaf: { use: voxlets }, Rock: { use: voxlets } }",
     }
 
     #[test]
+    fn differently_colored_copies_share_their_meshlets() {
+        let mut scene = scene();
+        scene.surfaces[1].vertex_colors = true;
+        scene.placements[0].color = Some(Vec3::new(4., 0.5, 0.));
+        scene.placements[3].color = Some(Vec3::X);
+        let yaml = |leaf| format!("tags: {{ Wood: {{}}, Leaf: {{ {leaf} }}, Rock: {{}} }}");
+        let layout = |scene: &Scene, leaf| {
+            let config = ModelConfig::from_yaml(&yaml(leaf)).unwrap();
+            let plan = ModelPlan::new(scene, &config).unwrap();
+            ModelLayout::new(scene.clone(), plan.parts).unwrap()
+        };
+        let own = layout(&scene, "color_weight: 3");
+        assert_eq!((own.lods.len(), own.meshes.len()), (3, 3));
+        let weights = |surface| {
+            let mut lods = own.lods.iter();
+            lods.find(|l| l.surface == surface).unwrap().color_weight
+        };
+        // Only the leaves have vertex colours to preserve.
+        assert_eq!([0, 1, 2].map(weights), [0., 3., 0.]);
+    }
+
+    #[test]
     fn broken_layouts_are_errors() {
         let good = layout("tags: { Wood: {}, Leaf: {}, Rock: {} }");
         ModelLayout::new(good.scene.clone(), good.parts.clone()).unwrap();
-        let breaks: [fn(&mut ModelLayout); 20] = [
+        let breaks: [fn(&mut ModelLayout); 23] = [
+            |l| l.scene.placements[0].color = Some(Vec3::new(1., -0.1, 1.)),
+            |l| l.scene.placements[0].color = Some(Vec3::splat(f32::NAN)),
+            |l| l.parts[0].policy.color_weight = f32::INFINITY,
             |l| l.scene.materials[0].metallic = 1.5,
             |l| l.scene.materials[0].roughness = f32::NAN,
             |l| l.scene.materials[0].reflectance = -0.1,

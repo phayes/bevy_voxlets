@@ -74,6 +74,8 @@ struct ObjectRow {
     old_share: u32,
     voxel_size: f32,
     far: u32,
+    custom: [u32; 2],
+    pad: [u32; 2],
 }
 
 /// Camera or shadow map parameters. Layout must match `Eye` in `levels.wesl` with trailing
@@ -495,6 +497,8 @@ pub struct Object<'a> {
     /// that are small enough, or while those are loading.
     pub voxel_size: f32,
     pub shadows: bool,
+    /// Two unsigned integers passed to shaders for this object.
+    pub custom: [u32; 2],
     /// Stable across frames while the object and its model stay the same.
     pub key: Key,
 }
@@ -997,6 +1001,8 @@ impl Frame {
             old_share: old.rows.get(&object.key).map_or(NONE, |r| old_base + r),
             voxel_size: object.voxel_size,
             far,
+            custom: object.custom,
+            pad: [0; 2],
         });
         let rows: Vec<_> = rows.collect();
         // Reserve row zero for calculating shares, followed by one `fill` row per view.

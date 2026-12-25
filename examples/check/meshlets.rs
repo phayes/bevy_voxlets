@@ -28,6 +28,7 @@ mod looks;
 mod quality;
 mod small;
 mod streamed;
+mod tints;
 mod voxels;
 
 type Pixels = Vec<[u32; 16]>;
@@ -43,6 +44,8 @@ struct Subject {
     material: models::Material,
     images: Vec<models::Image>,
     placements: Vec<Mat4>,
+    /// Tints in placement order. Placements beyond this list keep their original colours.
+    tints: Vec<Vec3>,
     /// For flat shading, omit normals in the bake and supply face normals to Bevy.
     flat: bool,
 }
@@ -69,6 +72,7 @@ impl Subject {
             },
             images: vec![],
             placements: vec![Mat4::IDENTITY],
+            tints: vec![],
             flat: false,
         }
     }
@@ -87,12 +91,15 @@ impl Subject {
             tag: None,
             mesh_tag: None,
             material: 0,
+            vertex_colors: !mesh.colors.is_empty(),
             triangles: mesh.faces.len() as u32,
             bounds: points.fold(start, |(low, high), p| (low.min(p), high.max(p))),
         };
-        let placements = self.placements.iter().map(|&transform| Placement {
+        let placements = self.placements.iter().enumerate();
+        let placements = placements.map(|(i, &transform)| Placement {
             surface: 0,
             transform,
+            color: self.tints.get(i).copied(),
             node: 0,
             node_name: None,
             node_tag: None,
@@ -123,8 +130,9 @@ impl Subject {
     }
 
     /// Applies the transform to the vertices. Reverses the vertex order of mirrored
-    /// triangles so Bevy still shows the same side.
-    fn moved(&self, m: Mat4) -> Mesh {
+    /// triangles so Bevy still shows the same side. Applies `tint` to each vertex, using
+    /// white for missing vertex colours.
+    fn moved(&self, m: Mat4, tint: Option<Vec3>) -> Mesh {
         let source = bake::mesh(&self.mesh, 0).unwrap();
         let mirror = m.determinant().signum();
         let turn = Mat3::from_mat4(m).inverse().transpose();
@@ -144,6 +152,12 @@ impl Subject {
             let along = |t: Vec4| m.transform_vector3(t.truncate()).normalize();
             let tangents = v().map(|v| along(v.tangent).extend(v.tangent.w * mirror).to_array());
             mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents.collect::<Vec<_>>());
+        }
+        if tint.is_some() || !source.colors.is_empty() {
+            let own = |i: usize| source.colors.get(i).copied().unwrap_or(Vec3::ONE);
+            let tinted = |i| (tint.unwrap_or(Vec3::ONE) * own(i)).extend(1.).to_array();
+            let colors: Vec<_> = (0..source.vertices.len()).map(tinted).collect();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
         }
         mesh.insert_indices(Indices::U32(faces.into_flattened()));
         mesh
@@ -596,8 +610,9 @@ impl Check<'_> {
                 .resource_mut::<Assets<StandardMaterial>>()
                 .add(subject.base.clone());
             for pose in poses {
-                for &placement in &subject.placements {
-                    let mesh = subject.moved(pose.to_matrix() * placement);
+                for (i, &placement) in subject.placements.iter().enumerate() {
+                    let tint = subject.tints.get(i).copied();
+                    let mesh = subject.moved(pose.to_matrix() * placement, tint);
                     let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
                     let material = MeshMaterial3d(material.clone());
                     world.spawn((Mesh3d(mesh), material, NoFrustumCulling, ChildOf(parent)));
@@ -646,11 +661,12 @@ pub(super) fn verify(app: &mut App, camera: Entity, probe: &Probe) -> Result<()>
     };
 
     type Part = fn(&mut Check, &ModelBaker) -> Result<()>;
-    let parts: [(&str, Part); 13] = [
+    let parts: [(&str, Part); 14] = [
         ("surfaces", surfaces),
         ("voxels", voxels::verify),
         ("looks", looks::verify),
         ("custom", custom::verify),
+        ("tints", tints::verify),
         ("joined", joined::verify),
         ("streamed", streamed::verify),
         ("small", small::verify),

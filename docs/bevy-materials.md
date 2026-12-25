@@ -59,7 +59,7 @@ Step 2 made Bevy materials the only way that models draw their triangles. The ma
 
 - **Changing a material reaches everything,** including culling and stored shadows. The `looks` part of the checks compares both with freshly drawn images.
 - **A model keeps its old look** until a new material and its shaders are ready.
-- **Materials that can't work are refused by name,** including those with their own vertex shader, a second UV set or vertex colours. Materials can turn off their shadows.
+- **Materials that can't work are refused by name,** including those with their own vertex shader, a second UV set, or vertex colours on a model without any. Materials can turn off their shadows.
 - Point and spot lights aren't affected, because models only cast shadows from directional lights.
 - All cameras that can show models need the same pipeline, so adding a camera compiles nothing new.
 

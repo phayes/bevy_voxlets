@@ -3,11 +3,12 @@
 // vertices, start with `rest` instead.
 import pecania::meshlets::draw::{NO_POSITION, NO_VERTEX};
 import package::drawing::{COLOR_MAP, NORMAL_MAP, PAINTED, Placed, TWO_SIDED};
-import package::fetch::{Source, batch, facing, source, vec3_at, vertices};
+import package::fetch::{Source, batch, facing, source, vec3_at, vertex_color, vertices};
 import package::movement::{into_mesh, offset_before, offset_now};
 import package::mesh_view::{objects, previous, relinquished, view};
 import lodlets_core::surface::{MESHLET_PAINT, Surface, painted, screen};
 
+// One transform per placement, followed by optional tints, one per matrix column.
 @group(1) @binding(0) var<storage, read> placements: array<mat4x4f>;
 @group(1) @binding(5) var colors: texture_2d<f32>;
 @group(1) @binding(6) var normals: texture_2d<f32>;
@@ -25,6 +26,11 @@ public struct Corner {
     @location(4) tangent: vec4f,
     // Identifies the pixels that something else draws. See `given_away`.
     @location(5) @interpolate(flat) tag: u32,
+    // Linear RGB multiplier from the vertex and placement, with white for either missing
+    // colour. Channels may exceed 1. `surface` already applies this multiplier.
+    @location(6) color: vec3f,
+    // Two unsigned integers supplied by the app for this object.
+    @location(7) @interpolate(flat) custom: vec2u,
 }
 
 public fn corner(instance: u32, index: u32) -> Corner {
@@ -39,6 +45,8 @@ public struct Rest {
     // The same in the last frame.
     last_world: vec3f,
     last_root: vec3f,
+    // Two unsigned integers supplied by the app for this object.
+    custom: vec2u,
     own: Source,
 }
 
@@ -50,11 +58,12 @@ public struct Rest {
 // cracks. Set the object's `reach` too, because without it nothing moves.
 public fn rest(instance: u32, index: u32) -> Rest {
     let own = source(instance, index);
-    if own.vertex == NO_VERTEX { return Rest(vec3f(0.), vec3f(0.), vec3f(0.), vec3f(0.), own); }
+    if own.vertex == NO_VERTEX { return Rest(vec3f(0.), vec3f(0.), vec3f(0.), vec3f(0.), vec2u(0u), own); }
     let inside = placements[own.own.placement] * vec4f(vec3_at(12u * own.vertex), 1.);
     let object = objects[own.own.object];
     return Rest(
-        (object.world * inside).xyz, own.own.root, (object.previous * inside).xyz, own.own.last_root, own,
+        (object.world * inside).xyz, own.own.root, (object.previous * inside).xyz, own.own.last_root,
+        object.custom, own,
     );
 }
 
@@ -75,7 +84,7 @@ fn in_mesh(own: Placed, offset: vec3f) -> vec3f {
 // Pass one offset in mesh space, then the same one in world space, then the last frame's.
 fn corner_from(from_: Source, inner: vec3f, now: vec3f, last: vec3f) -> Corner {
     if from_.vertex == NO_VERTEX {
-        return Corner(NO_POSITION, vec3f(0.), vec3f(0.), vec2f(0.), vec3f(0.), vec4f(0.), 0u);
+        return Corner(NO_POSITION, vec3f(0.), vec3f(0.), vec2f(0.), vec3f(0.), vec4f(0.), 0u, vec3f(0.), vec2u(0u));
     }
     let at = 12u * from_.vertex;
     let position = vec4f(vec3_at(at), 1.);
@@ -97,8 +106,14 @@ fn corner_from(from_: Source, inner: vec3f, now: vec3f, last: vec3f) -> Corner {
     return Corner(
         from_.own.clip_from_mesh * vec4f(position.xyz + inner, 1.), (object.world * inside).xyz + now,
         (object.previous * inside).xyz + last, vec2f(vertices[at + 3u], vertices[at + 4u]), normal, vec4f(tangent, vertices[at + 11u] * mirror),
-        from_.own.tag,
+        from_.own.tag, vertex_color(from_.vertex) * placement_color(from_.own.placement),
+        object.custom,
     );
+}
+
+fn placement_color(placement: u32) -> vec3f {
+    if batch.first_placement_color == 0u { return vec3f(1.); }
+    return placements[batch.first_placement_color + placement / 4u][placement % 4u].xyz;
 }
 
 public struct ShadowCorner {
@@ -153,11 +168,13 @@ public fn casts_no_shadow(in: ShadowCorner) -> bool {
 // Whether a masked material leaves out a pixel with this opacity.
 public fn is_hole(alpha: f32) -> bool { return alpha < batch.cutoff; }
 
-// Reads the mesh's own material, using only its colour map and normal map. Samples textures,
-// so call it before you discard anything.
+// Reads the material's colour and normal maps. Multiplies the material, vertex and placement
+// colours before capping each RGB channel at 1. Call this before any `discard` so texture
+// sampling can use neighbouring pixels.
 public fn surface(in: Corner, front: bool) -> Surface {
     let own = textureSampleBias(colors, around, in.uv, batch.sharpness);
-    let color = select(batch.color, batch.color * own, (batch.flags & COLOR_MAP) != 0u);
+    var color = select(batch.color, batch.color * own, (batch.flags & COLOR_MAP) != 0u);
+    color = vec4f(min(color.xyz * in.color, vec3f(1.)), color.w);
     let mapped = textureSampleBias(normals, around, in.uv, batch.sharpness).xyz * 2. - 1.;
 
     // Match Bevy by applying the normal map before normalizing the interpolated vectors.

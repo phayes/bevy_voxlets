@@ -151,6 +151,13 @@ pub struct LodModel {
     /// Seed for voxel sampling and fades. Set it for repeatable patterns across runs.
     /// The default, `None`, derives a seed from the entity ID.
     pub seed: Option<u32>,
+    /// Two unsigned integers passed to [`LodColorPlugin`] for this model's voxels. For
+    /// example, use one as a highlight flag. You can change them every frame. Both default
+    /// to zero.
+    ///
+    /// Far meshes combine models and always receive zeros. Bevy triangle materials cannot
+    /// read these values. Use [`LodModelMaterials`] to give the model its own materials.
+    pub custom: [u32; 2],
 }
 
 impl LodModel {
@@ -162,6 +169,7 @@ impl LodModel {
             voxel_scale: 1.,
             mode: HandoffMode::Auto,
             seed: None,
+            custom: [0; 2],
         }
     }
 }
@@ -327,6 +335,7 @@ struct Placed {
     voxel_scale: f32,
     mode: HandoffMode,
     seed: u32,
+    custom: [u32; 2],
     /// The reach and strength of its [`LodMovement`], or zeros.
     movement: [f32; 2],
     /// Entity holding this model's optional far group.
@@ -545,6 +554,7 @@ fn extract(
             voxel_scale: item.voxel_scale,
             mode: item.mode,
             seed: item.seed.unwrap_or_else(|| draw::seed(entity.to_bits())),
+            custom: item.custom,
             movement: movement.map_or([0.; 2], |m| [m.reach, m.strength]),
             group: member.map(|m| m.0),
             set,
@@ -919,6 +929,7 @@ fn draw_models(
             voxel_scale: object.voxel_scale,
             reach,
             strength,
+            custom: object.custom,
         });
     }
     if objects.is_empty() {

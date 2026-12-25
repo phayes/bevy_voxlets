@@ -18,6 +18,7 @@ use lodlets::{
     draw::{Camera, HandoffMode, Program, Totals, VoxelProgram},
 };
 use screen::{COLORS, Screen, depth};
+use wesl::{Compiler, resolver::StandardResolver};
 use wgpu::{self as w, util::DeviceExt};
 
 const SIZE: UVec2 = UVec2::new(1024, 576);
@@ -244,6 +245,8 @@ fn plain(
         attribute(three, std::mem::offset_of!(Vertex, position), 0),
         attribute(two, std::mem::offset_of!(Vertex, uv), 1),
         attribute(three, std::mem::offset_of!(Vertex, normal), 2),
+        // The tree has no tangents, so reuse the tangent slot for the corner colour.
+        attribute(three, std::mem::offset_of!(Vertex, tangent), 3),
     ];
     let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: None,
@@ -327,10 +330,13 @@ fn plain(
             corners.extend(mesh.faces.as_flattened().iter().map(|&i| {
                 let own = mesh.vertices[i as usize];
                 let rest = place.transform_point3(own.position).as_dvec3();
+                let vertex = mesh.colors.get(i as usize).copied();
+                let color = vertex.unwrap_or(Vec3::ONE) * placement.color.unwrap_or(Vec3::ONE);
                 Vertex {
                     position: (rest + moves(rest)).as_vec3(),
                     // Placements only turn and move.
                     normal: place.transform_vector3(own.normal),
+                    tangent: color.extend(0.),
                     ..own
                 }
             }));
@@ -710,6 +716,60 @@ fn wind_dies_down_before_leaves_turn_into_voxels() {
     // Triangles and voxels each draw a part of the leaves here.
     assert_eq!(moved(16., HandoffMode::Auto), ([0, 0], [1, 1]));
     assert_eq!(moved(6., HandoffMode::Voxels), ([0, 0], [1, 1]));
+}
+
+/// Compiles one of the shaders in `tests/custom`.
+fn custom(module: &str) -> String {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/custom");
+    let mut resolver = StandardResolver::new(folder);
+    for package in lodlets::shader_packages() {
+        resolver.add_package(package);
+    }
+    let compiler = Compiler::new(Default::default()).with_resolver(resolver);
+    let module = format!("package::{module}").parse().unwrap();
+    compiler.compile_module(&module).unwrap().to_string()
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn triangles_and_voxels_read_the_numbers_of_their_tree() {
+    let (device, queue) = open();
+    let source = tree::bake((&device, &queue)).unwrap();
+    let mut shaders = programs(&device).unwrap();
+    let triangles = Program {
+        source: custom("triangles").into(),
+        camera: ["vertex", "camera", "camera"],
+        shadow: None,
+        always_fades: false,
+        resources: None,
+    };
+    shaders.leaf = triangles.clone();
+    shaders.programs.meshlets = triangles;
+    shaders.programs.voxels = VoxelProgram {
+        source: custom("voxels").into(),
+        vertex: "vertex",
+        camera: ["camera", "camera"],
+        shadow: "shadow",
+        resources: None,
+    };
+    let mut app = App::new((&device, &queue), shaders, &source, SIZE).unwrap();
+
+    // Each third of the image contains one tree. Its ID comes from the example's `custom` field.
+    let trees = [-8., 0., 8.].map(|x| Mat4::from_translation(Vec3::new(x, 0., 0.)));
+    for (mode, blue) in [(HandoffMode::Mesh, 0), (HandoffMode::Voxels, 255)] {
+        let mut scene = scene(camera(20.), mode, 1.);
+        scene.trees = &trees;
+        draw(&mut app, &scene);
+        let image: Vec<[u8; 4]> = read(&device, &queue, &app.screen.colors[1]);
+        let mut covered = [0; 3];
+        for (i, pixel) in image.iter().enumerate().filter(|(_, p)| p[3] == 255) {
+            let tree = i % SIZE.x as usize * 3 / SIZE.x as usize;
+            assert_eq!(pixel[..2], [tree as u8, 0], "{mode:?}");
+            covered[tree] += usize::from(pixel[2] == blue);
+        }
+        eprintln!("{mode:?}: {covered:?} pixels");
+        assert!(covered.iter().all(|&n| n > 1000));
+    }
 }
 
 #[test]

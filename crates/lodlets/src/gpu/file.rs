@@ -58,6 +58,8 @@ enum Kind {
     Image,
     /// Only for meshlets with [`ModelLod::grow`](crate::ModelLod::grow) above zero.
     Grown,
+    /// Only for surfaces with [`Surface::vertex_colors`].
+    Colors,
 }
 
 /// A vertex that was added to make a leaf larger.
@@ -65,7 +67,7 @@ enum Kind {
 #[repr(C)]
 pub(super) struct GrownVertex {
     pub position: [f32; 3],
-    /// The original vertex, which has the same normal, texture coordinates and tangent.
+    /// Index of the vertex that supplies the normal, texture coordinates, tangent and colour.
     pub vertex: u32,
 }
 
@@ -147,6 +149,7 @@ pub struct ModelFile {
     fingerprint: [u8; 16],
     layout: ModelLayout,
     vertices: BTreeMap<usize, Vec<Vertex>>,
+    colors: BTreeMap<usize, Vec<Vec3>>,
     lods: Vec<FileLod>,
     voxels: Vec<Option<StoredVoxels>>,
     images: Vec<Option<Image>>,
@@ -154,11 +157,12 @@ pub struct ModelFile {
 
 impl ModelFile {
     /// Rejects mismatched lists, invalid meshlet tables, missing or nonfinite vertices,
-    /// oversized images and voxels from a different bake.
+    /// invalid vertex colours, oversized images and voxels from a different bake.
     pub(super) fn new(
         fingerprint: [u8; 16],
         layout: ModelLayout,
         vertices: BTreeMap<usize, Vec<Vertex>>,
+        colors: BTreeMap<usize, Vec<Vec3>>,
         lods: Vec<FileLod>,
         voxels: Vec<Option<StoredVoxels>>,
         images: Vec<Option<Image>>,
@@ -177,6 +181,11 @@ impl ModelFile {
                 "some meshlets have no vertices"
             );
             let count = vertices.map_or(0, Vec::len);
+            let colored = layout.scene.surfaces[info.surface].vertex_colors;
+            ensure!(
+                colors.get(&info.surface).map(Vec::len) == colored.then_some(count),
+                "a surface has the wrong number of vertex colours"
+            );
             let valid = |own: &GrownVertex| {
                 (own.vertex as usize) < count && own.position.iter().all(|x| x.is_finite())
             };
@@ -192,6 +201,10 @@ impl ModelFile {
                 "a vertex has a value that isn't a finite number"
             );
         }
+        ensure!(
+            colors.values().flatten().all(|&color| valid_color(color)),
+            "a vertex colour is negative, too large or not a number"
+        );
         for (part, voxels) in layout.parts.iter().zip(&voxels) {
             let policy = &part.policy;
             ensure!(
@@ -219,6 +232,7 @@ impl ModelFile {
             fingerprint,
             layout,
             vertices,
+            colors,
             lods,
             voxels,
             images,
@@ -243,6 +257,7 @@ impl ModelFile {
         Self::new(
             voxels.source_hash(),
             layout,
+            BTreeMap::new(),
             BTreeMap::new(),
             vec![],
             vec![Some(voxels)],
@@ -275,6 +290,11 @@ impl ModelFile {
         &self.vertices
     }
 
+    /// Maps surface indices to colours in vertex order. Omits surfaces without vertex colours.
+    pub(super) fn colors(&self) -> &BTreeMap<usize, Vec<Vec3>> {
+        &self.colors
+    }
+
     pub(super) fn lods(&self) -> &[FileLod] {
         &self.lods
     }
@@ -288,7 +308,11 @@ impl ModelFile {
         let parts = (0..).zip(&layout.parts);
         let parts = parts.filter(|(_, part)| part.policy.uses.voxlets());
         sections.extend(parts.map(|(p, _)| (Kind::VoxelDescription, p)));
-        sections.extend(surfaces.into_iter().map(|s| (Kind::Vertices, s)));
+        for s in surfaces {
+            let colored = layout.scene.surfaces[s as usize].vertex_colors;
+            sections.push((Kind::Vertices, s));
+            sections.extend(colored.then_some((Kind::Colors, s)));
+        }
         for (i, lod) in (0..).zip(&layout.lods) {
             use Kind::*;
             let kinds = [Meshlets, Bounds, Groups, Nodes, EncodedTable, EncodedStream];
@@ -357,6 +381,7 @@ impl ModelFile {
                 voxels.describe().into()
             }
             Kind::Vertices => rows(&self.vertices[&i]),
+            Kind::Colors => rows(&self.colors[&i]),
             Kind::Meshlets => rows(&self.lods[i].hierarchy.meshlets),
             Kind::Bounds => rows(&self.lods[i].hierarchy.bounds),
             Kind::Groups => rows(&self.lods[i].hierarchy.groups),
@@ -427,6 +452,7 @@ impl ModelFile {
         let mut file = Self {
             fingerprint: table.fingerprint,
             vertices: BTreeMap::new(),
+            colors: BTreeMap::new(),
             lods: vec![],
             voxels: vec![None; layout.parts.len()],
             images: vec![None; layout.used_textures().len()],
@@ -449,6 +475,7 @@ impl ModelFile {
                 Kind::Description | Kind::Voxels => unreachable!("read separately"),
                 Kind::VoxelDescription => described.push((at, bytes)),
                 Kind::Vertices => drop(file.vertices.insert(at, rows(&bytes)?)),
+                Kind::Colors => drop(file.colors.insert(at, rows(&bytes)?)),
                 Kind::Meshlets => file.lods[at].hierarchy.meshlets = rows(&bytes)?,
                 Kind::Bounds => file.lods[at].hierarchy.bounds = rows(&bytes)?,
                 Kind::Groups => file.lods[at].hierarchy.groups = rows(&bytes)?,
@@ -485,6 +512,7 @@ impl ModelFile {
             file.fingerprint,
             file.layout,
             file.vertices,
+            file.colors,
             file.lods,
             file.voxels,
             file.images,

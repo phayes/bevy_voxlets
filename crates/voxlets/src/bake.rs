@@ -110,8 +110,21 @@ impl Material {
     }
 }
 
+/// Maximum value of each linear RGB channel in a vertex colour or placement tint.
+pub const MAX_COLOR: f32 = 65408.;
+
+/// Returns true if all three channels are in the inclusive range 0 to [`MAX_COLOR`].
+pub fn valid_color(color: Vec3) -> bool {
+    // The range checks also reject NaN.
+    color.cmpge(Vec3::ZERO).all() && color.cmple(Vec3::splat(MAX_COLOR)).all()
+}
+
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
+    /// Supply one linear RGB multiplier per vertex, or leave empty for no vertex colours.
+    /// Each channel must be between 0 and [`MAX_COLOR`]. Values
+    /// above 1 brighten the material. Only the final colour is capped at 1 per channel.
+    pub colors: Vec<Vec3>,
     pub faces: Vec<[u32; 3]>,
     pub material: usize,
 }
@@ -119,6 +132,10 @@ pub struct Mesh {
 pub struct Placement {
     pub mesh: usize,
     pub transform: Mat4,
+    /// Optional linear RGB tint for this copy. Each channel must be between 0 and [`MAX_COLOR`]
+    /// and may exceed 1 to brighten the surface. The baker multiplies the material, vertex
+    /// and placement colours before capping each channel at 1.
+    pub color: Option<Vec3>,
 }
 /// A set of meshes with indexed materials and object-space placements.
 /// Mesh and material names have no meaning to the baker. Use [`BakeTags`]
@@ -134,12 +151,14 @@ impl Source {
             materials: vec![material],
             meshes: vec![Mesh {
                 vertices,
+                colors: vec![],
                 faces,
                 material: 0,
             }],
             placements: vec![Placement {
                 mesh: 0,
                 transform: Mat4::IDENTITY,
+                color: None,
             }],
         }
     }

@@ -17,6 +17,7 @@ import package::drawing::{Batch, INDEXED, LEFT_OUT, Placed};
 @group(1) @binding(2) var<storage, read> lists: array<u32>;
 @group(1) @binding(3) var<storage, read> triangles: array<u32>;
 // Twelve floats per vertex in order. Position uses three, UV two, normal three and tangent four.
+// Optional colours follow the entire vertex list, with three floats per vertex in RGB order.
 @group(1) @binding(4) public var<storage, read> vertices: array<f32>;
 
 // Placement, its row in `placed`, vertex index and meshlet index for one triangle corner.
@@ -43,6 +44,13 @@ public fn source(instance: u32, index: u32) -> Source {
 }
 
 public fn vec3_at(i: u32) -> vec3f { return vec3f(vertices[i], vertices[i + 1u], vertices[i + 2u]); }
+
+// Returns the vertex's linear RGB multiplier, or white to leave the material unchanged.
+public fn vertex_color(vertex: u32) -> vec3f {
+    if batch.first_vertex_color == 0u { return vec3f(1.); }
+    return vec3_at(batch.first_vertex_color + 3u * vertex);
+}
+
 fn largest(v: vec3f) -> f32 { return max(abs(v.x), max(abs(v.y), abs(v.z))); }
 
 // Face normal in mesh coordinates. Only its direction matters.

@@ -9,7 +9,8 @@ pub use voxlets::bake::*;
 use wgpu::{TextureDimension, TextureFormat};
 
 /// Copy one triangle primitive before Bevy discards its main-world mesh data.
-/// The caller supplies the material index in `Source::materials`.
+/// Pass the material's index in `Source::materials`. The conversion keeps vertex RGB
+/// values and ignores vertex opacity.
 pub fn mesh(input: &BevyMesh, material: usize) -> Result<Mesh> {
     ensure!(
         input.primitive_topology() == PrimitiveTopology::TriangleList,
@@ -32,6 +33,11 @@ pub fn mesh(input: &BevyMesh, material: usize) -> Result<Mesh> {
         Some(Attr::Float32x4(v)) if v.len() == p.len() => Some(v),
         None => None,
         _ => bail!("invalid tangents"),
+    };
+    let colors = match input.try_attribute_option(BevyMesh::ATTRIBUTE_COLOR)? {
+        Some(Attr::Float32x4(v)) if v.len() == p.len() => &v[..],
+        None => &[],
+        _ => bail!("invalid vertex colours"),
     };
     let vertices = p
         .iter()
@@ -56,6 +62,10 @@ pub fn mesh(input: &BevyMesh, material: usize) -> Result<Mesh> {
     Ok(Mesh {
         material,
         vertices,
+        colors: colors
+            .iter()
+            .map(|&[r, g, b, _]| [r, g, b].into())
+            .collect(),
         faces: indices.as_chunks::<3>().0.to_vec(),
     })
 }

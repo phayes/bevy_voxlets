@@ -75,8 +75,9 @@ impl Builder {
         }
     }
 
-    /// Pass at least one placement and at least one triangle per shape. Returns an error
-    /// if the model exceeds the index or GPU buffer limits.
+    /// Supply at least one placement and at least one triangle per shape. Set `colors` to
+    /// the number of bytes to reserve after the triangles for vertex colours. Returns an
+    /// error if the model exceeds index or GPU buffer limits.
     ///
     /// Returns the triangle and node buffers plus the commands to fill them. Submit the
     /// parts in order. Each shape's root is at its first triangle index. The placement
@@ -87,6 +88,7 @@ impl Builder {
         shapes: &[Shape],
         placed: &Placed,
         [vertices, indices]: [&w::Buffer; 2],
+        colors: u64,
     ) -> Result<([w::Buffer; 2], Vec<scene::Part>)> {
         let device = &shared.device;
         let triangles = shapes.last().map_or(0, |s| s.faces.end);
@@ -152,7 +154,9 @@ impl Builder {
         let order = shared.empty("search trees", sort.index_binding_bytes(), U::STORAGE)?;
         let space = shared.empty("search trees", sort.workspace_bytes(), U::STORAGE)?;
         let steps = shared.filled("search trees", sort.parameters(), U::UNIFORM)?;
-        let faces = shared.empty("triangles", u64::from(triangles) * 16, U::STORAGE)?;
+        // The shader reads the packed RGB triples after the triangles in 16-byte rows.
+        let bytes = (u64::from(triangles) * 16 + colors).next_multiple_of(16);
+        let faces = shared.empty("triangles", bytes, U::STORAGE | U::COPY_DST)?;
 
         // Reuse the placement boxes that define the grid.
         let boxes: Vec<_> = placed

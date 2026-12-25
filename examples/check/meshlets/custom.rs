@@ -232,8 +232,9 @@ fn colours(check: &mut Check, baker: &ModelBaker) -> Result<()> {
                         let tint = if colorful { tint } else { Vec4::ONE };
                         let material = tinted(subject, tint, Forgets::Nothing);
                         let material = world.resource_mut::<Assets<Tinted>>().add(material);
-                        for &placement in &subject.placements {
-                            let mesh = subject.moved(pose.to_matrix() * placement);
+                        for (i, &placement) in subject.placements.iter().enumerate() {
+                            let own = subject.tints.get(i).copied();
+                            let mesh = subject.moved(pose.to_matrix() * placement, own);
                             let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
                             let material = MeshMaterial3d(material.clone());
                             world.spawn((

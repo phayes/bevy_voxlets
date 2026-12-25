@@ -161,6 +161,9 @@ pub struct Surface {
     pub mesh_tag: Option<String>,
     /// Position in [`Scene::materials`].
     pub material: usize,
+    /// Whether each vertex supplies an RGB multiplier for the material colour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vertex_colors: bool,
     pub triangles: u32,
     /// Minimum and maximum triangle coordinates before applying the placement transform.
     pub bounds: (Vec3, Vec3),
@@ -173,6 +176,15 @@ pub struct Placement {
     /// Position in [`Scene::surfaces`].
     pub surface: usize,
     pub transform: Mat4,
+    /// Optional linear RGB tint for this copy of the surface. Each channel multiplies
+    /// the corresponding material and vertex channels. Use 1 to leave a channel unchanged,
+    /// less than 1 to darken it or more than 1 to brighten it. Values must be in the range
+    /// 0 to [`MAX_COLOR`](voxlets::bake::MAX_COLOR). The final colour is capped at 1 per channel.
+    ///
+    /// Copies with different tints can share meshlets. Stored tints have a precision
+    /// of roughly 1/500 of the brightest channel, so very small values can round to zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Vec3>,
     /// Index of the node in the source scene.
     pub node: usize,
     pub node_name: Option<String>,

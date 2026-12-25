@@ -132,8 +132,9 @@ struct Materials {
     /// shader again, such as after a late import or an edit.
     compiled: HashMap<CachedRenderPipelineId, w::RenderPipeline>,
     /// Describe our vertices to Bevy, without texture coordinates, with them, and with
-    /// tangents too. No buffers with these layouts exist.
-    vertices: [MeshVertexBufferLayoutRef; 3],
+    /// tangents too. The first row omits colours and the second includes them. Bevy uses
+    /// these layouts to select shaders without allocating vertex buffers.
+    vertices: [[MeshVertexBufferLayoutRef; 3]; 2],
     /// Bevy's own deferred and shadow shaders for [`StandardMaterial`].
     standard: Option<[Handle<Shader>; 2]>,
 }
@@ -144,8 +145,10 @@ type Key = (ErasedMaterialPipelineKey, Geometry, bool);
 /// What a pipeline's vertices have and do.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Geometry {
-    /// Index into [`Materials::vertices`].
+    /// Selects the same vertex attributes in either row of [`Materials::vertices`].
     vertices: usize,
+    /// Whether the shader needs a colour from the vertex, its placement or both.
+    colored: bool,
     /// The vertex shader if the model moves.
     movement: Option<Handle<Shader>>,
 }
@@ -158,7 +161,7 @@ struct Entry {
 
 impl Default for Materials {
     fn default() -> Self {
-        let layout = |attributes: usize| {
+        let layout = |colored: bool, attributes: usize| {
             let mut mesh = Mesh::new(
                 PrimitiveTopology::TriangleList,
                 RenderAssetUsages::RENDER_WORLD,
@@ -171,6 +174,9 @@ impl Default for Materials {
             if attributes > 1 {
                 mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, Vec::<[f32; 4]>::new());
             }
+            if colored {
+                mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, Vec::<[f32; 4]>::new());
+            }
             mesh.get_mesh_vertex_buffer_layout(&mut MeshVertexBufferLayouts::default())
         };
         Self {
@@ -181,7 +187,7 @@ impl Default for Materials {
             versions: 0,
             pipelines: default(),
             compiled: default(),
-            vertices: [0, 1, 2].map(layout),
+            vertices: [false, true].map(|colored| [0, 1, 2].map(|n| layout(colored, n))),
             standard: None,
         }
     }
@@ -466,17 +472,19 @@ impl Materials {
              Call fade in its shaders and add a FadingMaterialPlugin"
         );
         let surface = &set.surfaces()[surface];
-        let geometry = Geometry {
+        let geometry = |colored| Geometry {
             vertices: usize::from(surface.has_uvs()) + usize::from(surface.has_tangents()),
+            colored,
             movement: set.movement.clone(),
         };
         let fades = [false, mesh.kind.fades() && able];
 
-        // Request both before waiting for either.
-        let camera = self.pass(world, id, own, (CAMERA, &geometry, fades))?;
+        // Request both pipelines before waiting. Only the camera pass needs colours.
+        let colored = geometry(mesh.colored());
+        let camera = self.pass(world, id, own, (CAMERA, &colored, fades))?;
         let casts = own.shadows_enabled;
         let shadow = if casts {
-            self.pass(world, id, own, (SHADOW, &geometry, fades))?
+            self.pass(world, id, own, (SHADOW, &geometry(false), fades))?
         } else {
             None
         };
@@ -588,7 +596,7 @@ impl Materials {
             pipeline: world.prepass.clone(),
             properties: own.clone(),
         };
-        let vertices = &self.vertices[geometry.vertices];
+        let vertices = &self.vertices[usize::from(geometry.colored)][geometry.vertices];
         let mut pipeline = specializer.specialize(key.clone(), vertices)?;
 
         // Bevy fills in for a missing deferred shader with plain magenta.
@@ -609,8 +617,18 @@ impl Materials {
         if *fades {
             self.fade(&mut pipeline, key.type_id, missing)?;
         }
-        let shader = geometry.movement.clone().unwrap_or(VERTEX);
-        adapt(world.pipelines, &mut pipeline, shader, camera)?;
+        let entry = match (camera, world.pipelines.unclipped) {
+            (true, _) if geometry.colored => "colored_corner",
+            (true, _) => "material_corner",
+            (false, true) => "material_shadow",
+            (false, false) => "material_shadow_clamped",
+        };
+        let vertex = VertexState {
+            shader: geometry.movement.clone().unwrap_or(VERTEX),
+            entry_point: Some(entry.into()),
+            ..default()
+        };
+        adapt(world.pipelines, &mut pipeline, vertex)?;
         Ok(pipeline)
     }
 
@@ -670,8 +688,7 @@ fn check(own: &MaterialProperties, joins: bool) -> Result<()> {
 fn adapt(
     own: &Pipelines,
     pipeline: &mut RenderPipelineDescriptor,
-    shader: Handle<Shader>,
-    camera: bool,
+    vertex: VertexState,
 ) -> Result<()> {
     // Bevy's own vertex shader reads one buffer and has no other special needs.
     ensure!(
@@ -684,16 +701,7 @@ fn adapt(
         "the material changes how its triangles are read"
     );
 
-    let entry = match (camera, own.unclipped) {
-        (true, _) => "material_corner",
-        (false, true) => "material_shadow",
-        (false, false) => "material_shadow_clamped",
-    };
-    pipeline.vertex = VertexState {
-        shader,
-        entry_point: Some(entry.into()),
-        ..default()
-    };
+    pipeline.vertex = vertex;
     let group =
         |entries: &[_]| BindGroupLayoutDescriptor::new("LODlets material meshlets", entries);
     pipeline.layout[1] = group(&own.shape_entries);

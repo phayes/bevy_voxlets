@@ -14,6 +14,7 @@ import package::drawing::{
     TWO_SIDED, UNINDEXED,
 };
 import lodlets_core::scene::{part_seed, placement_seed};
+import nibe_gpu::encoding::texture_format::pack_rgb9e5ufloat;
 import nibe_gpu::geom::plane::Plane;
 
 // Per-batch counts.
@@ -368,6 +369,12 @@ fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     if (batches[row].flags & MATERIAL) != 0u {
         table[at] =
             table_row(row, pair.world * placements[placement], pair.previous * placements[placement], tag);
+        let first_color = batches[row].first_placement_color;
+        if first_color != 0u {
+            // Each column of the matrix stores one placement tint.
+            let color = placements[first_color + placement / 4u][placement % 4u].xyz;
+            table[at].color = pack_rgb9e5ufloat(color);
+        }
     }
 }
 
@@ -385,7 +392,7 @@ fn table_row(row: u32, world: mat4x4f, previous: mat4x4f, tag: u32) -> Row {
     return Row(
         mat3x4f(now[0], now[1], now[2]), mat3x4f(before[0], before[1], before[2]),
         mat2x4f(vec4f(turn[0], turn[1].x), vec4f(turn[1].yz, turn[2].xy)), turn[2].z,
-        batches[row].mesh_flags, vec2u(0u), 0u, 0xffffffffu, 0xffff0000u | batches[row].material,
+        batches[row].mesh_flags, 0u, 0u, 0u, 0xffffffffu, 0xffff0000u | batches[row].material,
         tag | u32(batches[row].phase != 0u), 0xffffffffu, 0u,
     );
 }

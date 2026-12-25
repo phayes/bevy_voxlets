@@ -121,6 +121,7 @@ pub fn tree(device: &w::Device, queue: &w::Queue) -> Result<GeneratedModel> {
         meshes: vec![GeneratedMesh {
             name: Some("Tree".into()),
             vertices: vertices.into(),
+            colors: None,
             vertex_count: 3 * MOST,
             indices: None,
             triangles: TriangleCount::OnGpu {
@@ -133,6 +134,7 @@ pub fn tree(device: &w::Device, queue: &w::Queue) -> Result<GeneratedModel> {
         placements: vec![GeneratedPlacement {
             mesh: 0,
             transform: Mat4::IDENTITY,
+            color: None,
             name: None,
             tag: None,
         }],

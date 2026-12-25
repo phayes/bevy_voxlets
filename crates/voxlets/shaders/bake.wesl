@@ -6,6 +6,7 @@ import nibe_gpu::spatial::bvh::{BvhNode, bvh_view, bvh_overlap, bvh_overlap_step
 import nibe_gpu::geom::box::Box_3d_f32;
 @if(voxlet_ray) import nibe_gpu::geom::box::box_ray_interval_conservative_3d;
 import nibe_gpu::geom::triangle::triangle_ray_intersection;
+import nibe_gpu::encoding::texture_format::unpack_rgb9e5ufloat;
 import package::half::pack_nearest;
 import package::jitter::jitter;
 
@@ -15,8 +16,12 @@ struct Params {
     count: u32, samples: u32, seed: u32, directional: u32,
     // Starting index and count, both in cells or both in blocks for this dispatch.
     start: u32, batch: u32,
+    // First 16-byte row of vertex colours in `faces`, or zero if absent.
+    colors: u32,
+    // Whether any placement has a tint.
+    tinted: u32,
 }
-struct Instance { inv: mat4x4f, base: u32, count: u32, pad: u32, force_scalar: u32 }
+struct Instance { inv: mat4x4f, base: u32, count: u32, color: u32, force_scalar: u32 }
 struct Vertex { p: vec3f, u: f32, v_n: vec4f, t: vec4f }
 struct Surface { base: u32, width: u32, height: u32, flags: u32, cutoff: f32, a: u32, b: u32, c: u32 }
 struct Texel { rgba: vec4f, normal: vec3f, pad: f32 }
@@ -25,6 +30,8 @@ struct Cell { rgb: u32, ab: u32, ce: u32, fg: u32, k: u32, z: u32 }
 @group(0) @binding(1) var<storage,read> nodes: array<BvhNode>;
 @group(0) @binding(2) var<storage,read> instances: array<Instance>;
 @group(0) @binding(3) var<storage,read> vertices: array<Vertex>;
+// Each triangle stores three vertex indices and a surface index. Optional vertex colours
+// follow the triangles as tightly packed RGB triples of floats.
 @group(0) @binding(4) var<storage,read> faces: array<vec4u>;
 @group(0) @binding(5) var<storage,read> surfaces: array<Surface>;
 @group(0) @binding(6) var<storage,read> texels: array<Texel>;
@@ -175,6 +182,23 @@ fn prepare_cells(@builtin(global_invocation_id) tid:vec3u) {
     bins[base+1u]=count;
 }
 
+fn color_part(at:u32)->f32 {return bitcast<f32>(faces[cfg.colors+at/4u][at%4u]);}
+fn vertex_color(vertex:u32)->vec3f {
+    let at=3u*vertex;
+    return vec3f(color_part(at),color_part(at+1u),color_part(at+2u));
+}
+// Multiply the sampled colour by the interpolated vertex colour and placement tint.
+// Cap only the product so a bright tint can compensate for a dark texture.
+fn colored(own:vec3f,face:vec4u,weights:vec3f,item:Instance)->vec3f {
+    if cfg.colors==0u && cfg.tinted==0u {return own;}
+    var color=own;
+    if cfg.colors!=0u {
+        color*=mat3x3f(vertex_color(face.x),vertex_color(face.y),vertex_color(face.z))*weights;
+    }
+    if cfg.tinted!=0u {color*=unpack_rgb9e5ufloat(item.color);}
+    return min(color,vec3f(1.));
+}
+
 struct Closest { result:Hit, depth:f32, winner:vec2u }
 fn consider(best:ptr<function,Closest>,origin:vec3f,dir:vec3f,reversed:bool,length:f32,item:Instance,placement:u32,triangle:u32)->bool {
     let face=faces[triangle];
@@ -203,7 +227,7 @@ fn consider(best:ptr<function,Closest>,origin:vec3f,dir:vec3f,reversed:bool,leng
     }
     let inv=mat3x3f(item.inv[0].xyz,item.inv[1].xyz,item.inv[2].xyz);
     let g=normalize(geometric*inv);
-    (*best).result=Hit(sample.rgba.xyz,1./dot(abs(g),vec3f(1.)),normalize(n*inv),1u-item.force_scalar);
+    (*best).result=Hit(colored(sample.rgba.xyz,face,w,item),1./dot(abs(g),vec3f(1.)),normalize(n*inv),1u-item.force_scalar);
     (*best).winner=vec2u(placement,triangle);
     (*best).depth=hit.t;
     return true;

@@ -545,12 +545,26 @@ pub struct Views<'a> {
     pub bindings: Bindings<'a>,
 }
 
-/// Where an object is now and where it was in the last frame. Matches `drawing.wesl`.
+/// Per-object shader data matching `Object` in `drawing.wesl`.
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub struct Pose {
-    pub world: Mat4,
-    pub previous: Mat4,
+    world: Mat4,
+    previous: Mat4,
+    custom: [u32; 2],
+    pad: [u32; 2],
+}
+
+impl Pose {
+    /// Pass the current and previous world transforms and two app-defined values for shaders.
+    pub fn new(world: Mat4, previous: Mat4, custom: [u32; 2]) -> Self {
+        Self {
+            world,
+            previous,
+            custom,
+            pad: [0; 2],
+        }
+    }
 }
 
 /// One camera's buffers, kept from frame to frame.

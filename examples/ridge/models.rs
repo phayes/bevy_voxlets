@@ -111,6 +111,7 @@ impl Library {
         let mut hash = XxHash3_128::new();
         for mesh in &model.meshes {
             hash.write(bytemuck::cast_slice(&mesh.vertices));
+            hash.write(bytemuck::cast_slice(&mesh.colors));
             hash.write(bytemuck::cast_slice(&mesh.faces));
         }
         for image in &model.images {
@@ -267,6 +268,7 @@ fn add(model: &mut Model, tag: &str, material: usize, vertices: &[Vertex], faces
     let mut places = HashMap::new();
     let mut mesh = Mesh {
         vertices: vec![],
+        colors: vec![],
         faces: vec![],
         material,
     };
@@ -288,6 +290,7 @@ fn add(model: &mut Model, tag: &str, material: usize, vertices: &[Vertex], faces
     scene.placements.push(Placement {
         surface: scene.surfaces.len(),
         transform: Mat4::IDENTITY,
+        color: None,
         node: scene.placements.len(),
         node_name: None,
         node_tag: Some(tag.to_owned()),
@@ -297,6 +300,7 @@ fn add(model: &mut Model, tag: &str, material: usize, vertices: &[Vertex], faces
         tag: None,
         mesh_tag: None,
         material,
+        vertex_colors: false,
         triangles: mesh.faces.len() as u32,
         bounds: (low, high),
     });

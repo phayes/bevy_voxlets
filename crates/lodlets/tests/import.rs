@@ -422,12 +422,109 @@ fn vertex_colours_cannot_cut_holes() {
         })
     };
     let (solid, clear) = (5, 6);
-    for bytes in [paint("MASK", solid), paint("OPAQUE", clear)] {
-        let model = import(&bytes).unwrap();
-        assert!(model.warnings[0].contains("vertex colours"));
-    }
+    let model = import(&paint("MASK", solid)).unwrap();
+    assert_eq!(model.warnings, Vec::<String>::new());
+    assert_eq!(model.meshes[0].colors, [Vec3::splat(0.5); 4]);
+    let model = import(&paint("OPAQUE", clear)).unwrap();
+    assert_eq!(model.warnings.len(), 1);
+    assert!(model.warnings[0].contains("opacity of its vertex colours"));
     let error = failure(&paint("MASK", clear));
     assert!(error.contains("partly transparent"), "{error}");
+}
+
+#[test]
+fn vertex_colours_are_read_in_every_format() {
+    let paint = |values: &[f32], kind: &str, component: u32, set: &str| {
+        textured(|glb, s| {
+            // Round to whole numbers before encoding integer channels.
+            let bytes: Vec<u8> = match component {
+                5121 => values.iter().map(|&v| v as u8).collect(),
+                5123 => values
+                    .iter()
+                    .flat_map(|&v| (v as u16).to_le_bytes())
+                    .collect(),
+                _ => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            };
+            let colors = glb.raw(&bytes, 4, component, kind);
+            s["meshes"][0]["primitives"][0]["attributes"][set] = json!(colors);
+        })
+    };
+    let expected = [
+        Vec3::new(1., 0., 0.2),
+        Vec3::ZERO,
+        Vec3::ONE,
+        Vec3::new(0., 1., 0.),
+    ];
+    let packed = |most: f32, alpha: bool| -> Vec<f32> {
+        let all = expected.iter().flat_map(|c| {
+            let color = [c.x, c.y, c.z, 1.].map(|v| (most * v).round());
+            color.into_iter().take(if alpha { 4 } else { 3 })
+        });
+        all.collect()
+    };
+    let bright: Vec<f32> = expected.iter().flat_map(|c| (4. * *c).to_array()).collect();
+    for (values, kind, component, scale) in [
+        (packed(255., true), "VEC4", 5121, 1.),
+        (packed(65535., true), "VEC4", 5123, 1.),
+        (packed(65535., false), "VEC3", 5123, 1.),
+        (bright.clone(), "VEC3", 5126, 4.),
+    ] {
+        let model = import(&paint(&values, kind, component, "COLOR_0")).unwrap();
+        assert!(model.scene.surfaces[0].vertex_colors);
+        assert_eq!(model.meshes[0].colors.len(), 4);
+        for (own, expected) in model.meshes[0].colors.iter().zip(expected) {
+            assert!(own.distance(scale * expected) < 1e-6, "{kind} {component}");
+        }
+    }
+
+    // The importer omits all-white colours and ignores sets after `COLOR_0`.
+    let model = import(&paint(&[1.; 12], "VEC3", 5126, "COLOR_0")).unwrap();
+    assert!(model.meshes[0].colors.is_empty() && !model.scene.surfaces[0].vertex_colors);
+    assert_eq!(model.warnings, Vec::<String>::new());
+    let model = import(&paint(&bright, "VEC3", 5126, "COLOR_1")).unwrap();
+    assert!(model.meshes[0].colors.is_empty());
+    assert!(model.warnings[0].contains("first set of vertex colours"));
+
+    let mut bad = bright;
+    bad[4] = -0.1;
+    let error = failure(&paint(&bad, "VEC3", 5126, "COLOR_0"));
+    assert!(error.contains("vertex colour is negative"), "{error}");
+}
+
+#[test]
+fn objects_can_have_a_colour() {
+    let colored = |value: Value| {
+        square(|scene| {
+            scene["nodes"][0]["children"] = json!([1]);
+            scene["nodes"][0]["extras"] = json!({"bake_color": value});
+            let nodes = scene["nodes"].as_array_mut().unwrap();
+            nodes.push(json!({"name": "Child", "mesh": 0}));
+        })
+    };
+    let model = import(&colored(json!([4.2, 0.5, 0]))).unwrap();
+    let colors: Vec<_> = model.scene.placements.iter().map(|p| p.color).collect();
+    let own = Some(Vec3::new(4.2, 0.5, 0.));
+    assert_eq!(colors, [own, own, None, None]);
+    // Check that the voxel baker receives the same placement tints as the imported model.
+    let settings = config("voxlets: { edges: [0.5] }\ndefaults: { use: both }");
+    let plan = ModelPlan::new(&model.scene, &settings).unwrap();
+    let source = plan.parts[0].source(&model, &settings).unwrap();
+    let colors: Vec<_> = source.placements.iter().map(|p| p.color).collect();
+    assert_eq!(colors, [own, own, None, None]);
+
+    for bad in [
+        json!([1, 1]),
+        json!([1, 1, 1, 1]),
+        json!([1, -1, 1]),
+        json!([1, 1, 70000]),
+        json!("red"),
+    ] {
+        let error = failure(&colored(bad));
+        assert!(
+            error.contains("Stump") && error.contains("bake_color"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

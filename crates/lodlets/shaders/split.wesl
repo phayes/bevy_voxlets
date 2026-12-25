@@ -1,5 +1,5 @@
 // Keep shared edges together during simplification. Run `split` to separate positions
-// from normals and texture coordinates. Combine all positions into one list and run `join`.
+// from normals, texture coordinates and colours. Run `join` on the combined list of positions.
 // Run `claim` for every surface before running `lock` for any surface. After simplification,
 // `grow` adds the vertices of leaves that were made larger.
 struct Params {
@@ -15,14 +15,17 @@ struct Params {
     surfaces: u32,
     // Number of hash table slots.
     slots: u32,
+    // Zero disables colours. For `grow`, a nonzero value is the RGB offset in floats in `extended`.
+    colors: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 // Twelve floats per vertex in position, UV, normal and tangent order.
 @group(0) @binding(1) var<storage, read> vertices: array<f32>;
 @group(0) @binding(2) var<storage, read_write> positions: array<vec4f>;
-// Three normal components followed by two texture coordinates per vertex.
+// Each vertex has a normal (3 floats), texture coordinates (2) and optional RGB (3).
 @group(0) @binding(3) var<storage, read_write> attributes: array<f32>;
+@group(0) @binding(11) var<storage, read> colors: array<f32>;
 // Vertices at the same position share an index.
 @group(0) @binding(4) var<storage, read> places: array<u32>;
 // Store the last surface counted from the start and the first counted from the end.
@@ -38,8 +41,13 @@ fn split(@builtin(global_invocation_id) id: vec3u) {
     if i >= params.count { return; }
     let v = 12u * i;
     positions[i] = vec4f(vertices[v], vertices[v + 1u], vertices[v + 2u], 0.);
-    for (var k = 0u; k < 3u; k++) { attributes[5u * i + k] = vertices[v + 5u + k]; }
-    for (var k = 0u; k < 2u; k++) { attributes[5u * i + 3u + k] = vertices[v + 3u + k]; }
+    let colored = params.colors != 0u;
+    let own = select(5u, 8u, colored) * i;
+    for (var k = 0u; k < 3u; k++) { attributes[own + k] = vertices[v + 5u + k]; }
+    for (var k = 0u; k < 2u; k++) { attributes[own + 3u + k] = vertices[v + 3u + k]; }
+    if colored {
+        for (var k = 0u; k < 3u; k++) { attributes[own + 5u + k] = colors[3u * i + k]; }
+    }
 }
 
 // Start with all slots zeroed. Each distinct position stores a vertex index plus one,
@@ -121,7 +129,8 @@ struct Grown { position: vec3f, vertex: u32 }
 @group(0) @binding(9) var<storage, read> grown: array<Grown>;
 @group(0) @binding(10) var<storage, read_write> extended: array<f32>;
 
-// Add a vertex for each new position. `extended` must start with the `first` original ones.
+// Add a vertex for each new position. First copy the original vertices and any colours
+// into their sections of `extended`. Set `params.first` to the original vertex count.
 @compute @workgroup_size(64)
 fn grow(@builtin(global_invocation_id) id: vec3u) {
     let i = id.y * params.width + id.x;
@@ -130,4 +139,8 @@ fn grow(@builtin(global_invocation_id) id: vec3u) {
     let own = 12u * (params.first + i);
     for (var k = 0u; k < 3u; k++) { extended[own + k] = grown[i].position[k]; }
     for (var k = 3u; k < 12u; k++) { extended[own + k] = extended[original + k]; }
+    if params.colors == 0u { return; }
+    let original_color = params.colors + 3u * grown[i].vertex;
+    let own_color = params.colors + 3u * (params.first + i);
+    for (var k = 0u; k < 3u; k++) { extended[own_color + k] = extended[original_color + k]; }
 }

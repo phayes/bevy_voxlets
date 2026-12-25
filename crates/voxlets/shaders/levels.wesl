@@ -51,6 +51,8 @@ public struct Object {
     // Tag for `volume_pixel` identifying camera samples left to voxels during the change
     // to a far mesh. NONE when no far mesh participates.
     far: u32,
+    // Two unsigned integers supplied by the app for this object.
+    custom: vec2u,
 }
 
 const DIRECTIONAL: u32 = 1u;
@@ -209,8 +211,8 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         let item = sight.first_item + p;
         items[item] = Instance(
             object.world, object.inverse, object.previous,
-            select(0u, anchor(m, finest.lower), eye.anchored != 0u), bounds.nearest, bounds.rect,
-            level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL) | eye.paint,
+            select(0u, anchor(m, finest.lower), eye.anchored != 0u), bounds.nearest, object.custom,
+            bounds.rect, level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL) | eye.paint,
             seed, eye.phase, eye.words,
         );
         let list = p * object.levels + drawn;

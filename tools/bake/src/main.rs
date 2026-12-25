@@ -103,6 +103,7 @@ fn tree(path: &Path, wood: bool) -> Result<Source> {
                 .into_iter()
                 .map(|v| Vertex::at(v.as_vec3().to_array().into()))
                 .collect(),
+            colors: vec![],
             faces: m.faces,
             material: usize::from(m.layer == Layer::Wood),
         })
@@ -111,6 +112,7 @@ fn tree(path: &Path, wood: bool) -> Result<Source> {
         .into_iter()
         .map(|i| Placement {
             mesh: i.mesh,
+            color: None,
             transform: Mat4::from(glam::Affine3A::from_cols_array(
                 &i.local_to_world.as_affine3a().to_cols_array(),
             )),

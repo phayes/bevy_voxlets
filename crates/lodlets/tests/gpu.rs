@@ -87,6 +87,14 @@ fn read<T: Pod>(device: &w::Device, queue: &w::Queue, buffer: &w::Buffer) -> Vec
     copy.take().unwrap().unwrap()
 }
 
+/// Reads colours in vertex order. Returns an empty vector for an uncoloured surface.
+fn colors(device: &w::Device, queue: &w::Queue, surface: &GpuSurface) -> Vec<Vec3> {
+    let colors: Option<Vec<Vec3>> = surface.colors.as_ref().map(|b| read(device, queue, b));
+    let colors = colors.unwrap_or_default();
+    assert!([0, surface.vertex_count as usize].contains(&colors.len()));
+    colors
+}
+
 /// Expands indices in triangle order so meshes can share vertices differently.
 fn corners(device: &w::Device, queue: &w::Queue, surface: &GpuSurface) -> Vec<Vertex> {
     let vertices: Vec<Vertex> = read(device, queue, &surface.vertices);
@@ -137,6 +145,13 @@ fn materials() -> Vec<Material> {
     ]
 }
 
+/// Computes the test colour from the vertex position, including channels above 1.
+fn paint(position: Vec3) -> Vec3 {
+    (3. * position).map(f32::sin) + 1.
+}
+/// The colour of the second grown tree.
+const TINT: Vec3 = Vec3::new(0.5, 1.5, 0.25);
+
 /// Grows a tree on the GPU. Invalid numbers mark unused buffer space.
 fn grow(device: &w::Device, queue: &w::Queue) -> GeneratedModel {
     let vertices = buffer(device, &vec![0xff; MOST * 3 * size_of::<Vertex>()]);
@@ -182,6 +197,9 @@ fn grow(device: &w::Device, queue: &w::Queue) -> GeneratedModel {
     pass.dispatch_workgroups(1, 1, 1);
     drop(pass);
     queue.submit([encoder.finish()]).unwrap();
+    let all: Vec<Vertex> = read(device, queue, &vertices);
+    let colors: Vec<_> = all.iter().map(|v| paint(v.position)).collect();
+    let colors = buffer(device, bytemuck::cast_slice(&colors));
 
     let texture = |format, pixels: &[[u8; 4]]| {
         let texture = device.create_texture_with_data(
@@ -215,6 +233,7 @@ fn grow(device: &w::Device, queue: &w::Queue) -> GeneratedModel {
         meshes: vec![GeneratedMesh {
             name: Some("Tree".into()),
             vertices: vertices.into(),
+            colors: Some(colors.into()),
             vertex_count: 3 * MOST as u32,
             indices: None,
             triangles: TriangleCount::OnGpu {
@@ -227,10 +246,11 @@ fn grow(device: &w::Device, queue: &w::Queue) -> GeneratedModel {
             },
             material: TriangleMaterial::PerTriangle(ids.into()),
         }],
-        placements: [0., 5.]
-            .map(|x| GeneratedPlacement {
+        placements: [(0., None), (5., Some(TINT))]
+            .map(|(x, color)| GeneratedPlacement {
                 mesh: 0,
                 transform: Mat4::from_translation(Vec3::X * x),
+                color,
                 name: None,
                 tag: None,
             })
@@ -260,8 +280,10 @@ fn save(device: &w::Device, queue: &w::Queue, model: &GeneratedModel) -> (Vec<u8
             let position: Vec<_> = own.iter().map(|v| v.position.to_array()).collect();
             let normal: Vec<_> = own.iter().map(|v| v.normal.to_array()).collect();
             let uv: Vec<_> = own.iter().map(|v| v.uv.to_array()).collect();
+            let color: Vec<_> = own.iter().map(|v| paint(v.position).to_array()).collect();
             let mut attributes = json!({
-                "POSITION": glb.floats(&position), "NORMAL": glb.floats(&normal)
+                "POSITION": glb.floats(&position), "NORMAL": glb.floats(&normal),
+                "COLOR_0": glb.floats(&color)
             });
             if material == 1 {
                 attributes["TEXCOORD_0"] = json!(glb.floats(&uv));
@@ -275,7 +297,10 @@ fn save(device: &w::Device, queue: &w::Queue, model: &GeneratedModel) -> (Vec<u8
     let bytes = glb.finish(json!({
         "scene": 0,
         "scenes": [{"nodes": [0, 1]}],
-        "nodes": [{"mesh": 0}, {"mesh": 0, "translation": [5, 0, 0]}],
+        "nodes": [
+            {"mesh": 0},
+            {"mesh": 0, "translation": [5, 0, 0], "extras": {"bake_color": TINT.to_array()}}
+        ],
         "meshes": [{"name": "Tree", "primitives": parts}],
         "images": images,
         "samplers": [edge],
@@ -351,6 +376,14 @@ tags: { Wood: {}, Leaf: { use: both, split: 1 } }",
             .collect();
         assert!(close(&corners(&device, &queue, made), &expected));
         assert!(close(&corners(&device, &queue, sent), &expected));
+        for own in [made, sent] {
+            let vertices: Vec<Vertex> = read(&device, &queue, &own.vertices);
+            let colors = colors(&device, &queue, own);
+            assert_eq!(colors.len(), vertices.len());
+            for (vertex, color) in vertices.iter().zip(colors) {
+                assert_eq!(color, paint(vertex.position));
+            }
+        }
         let different: HashSet<_> = expected.iter().map(bits).collect();
         assert_eq!(made.vertex_count as usize, different.len());
         assert_eq!(sent.vertex_count, made.vertex_count);
@@ -374,6 +407,8 @@ fn square() -> Vec<Vertex> {
 
 struct Case {
     vertices: Vec<Vertex>,
+    /// Empty without vertex colours.
+    colors: Vec<Vec3>,
     indices: Vec<u32>,
     materials: Vec<u32>,
     count: u32,
@@ -385,6 +420,7 @@ impl Default for Case {
     fn default() -> Self {
         Self {
             vertices: square(),
+            colors: vec![],
             indices: vec![0, 1, 2, 0, 2, 3],
             materials: vec![0, 0],
             count: 2,
@@ -420,6 +456,8 @@ fn import(device: &w::Device, importer: &Importer, case: Case) -> anyhow::Result
             meshes: vec![GeneratedMesh {
                 name: Some("Kite".into()),
                 vertices: region(bytemuck::cast_slice(&case.vertices)),
+                colors: (!case.colors.is_empty())
+                    .then(|| region(bytemuck::cast_slice(&case.colors))),
                 vertex_count: case.vertices.len() as u32,
                 indices: Some(region(bytemuck::cast_slice(&case.indices))),
                 triangles: TriangleCount::OnGpu {
@@ -434,6 +472,7 @@ fn import(device: &w::Device, importer: &Importer, case: Case) -> anyhow::Result
             placements: vec![GeneratedPlacement {
                 mesh: 0,
                 transform: Mat4::IDENTITY,
+                color: None,
                 name: None,
                 tag: None,
             }],
@@ -451,7 +490,25 @@ fn bad_geometry_is_reported() {
         edit(&mut vertices[3]);
         vertices
     };
+    // Colours the last vertex, which only the second triangle uses.
+    let colored = |last: f32| Case {
+        colors: vec![Vec3::ONE, Vec3::ZERO, 5. * Vec3::X, Vec3::new(1., last, 1.)],
+        ..Default::default()
+    };
     let cases = [
+        (
+            colored(-0.5),
+            "vertex colour that is negative, too large or not a number (first at triangle 1)",
+        ),
+        (colored(f32::NAN), "not a number (first at triangle 1)"),
+        (colored(65409.), "too large"),
+        (
+            Case {
+                colors: vec![Vec3::ONE; 3],
+                ..Default::default()
+            },
+            "smaller than the mesh says",
+        ),
         (
             Case {
                 count: 3,
@@ -523,6 +580,12 @@ fn bad_geometry_is_reported() {
 
     // Ignore invalid values outside the range the importer reads.
     for case in [
+        colored(-0.),
+        colored(voxlets::bake::MAX_COLOR),
+        Case {
+            count: 1,
+            ..colored(f32::NAN)
+        },
         Case {
             vertices: broken(|v| v.position.y = f32::NAN),
             count: 1,
@@ -569,6 +632,29 @@ fn only_matching_vertices_are_shared() {
         };
         let source = import(&device, &importer, case).unwrap();
         assert_eq!(source.surfaces[0].vertex_count, expected, "case {i}");
+        assert!(source.surfaces[0].colors.is_none());
+    }
+
+    // The fourth vertex equals the first, and the fifth equals the third.
+    for (color, expected) in [(Vec3::ONE, 4), (Vec3::new(1., 1., 0.9), 5)] {
+        let mut own = vec![Vec3::ONE; 6];
+        own[3] = color;
+        own[5] = Vec3::Y;
+        let case = Case {
+            vertices: pair(|_| ()),
+            colors: own,
+            indices: vec![0, 1, 2, 3, 4, 5],
+            ..Default::default()
+        };
+        let source = import(&device, &importer, case).unwrap();
+        assert!(source.scene.surfaces[0].vertex_colors);
+        let found = colors(&device, &queue, &source.surfaces[0]);
+        assert_eq!(found.len(), expected, "{color}");
+        assert_eq!(found[expected - 1], Vec3::Y);
+        assert_eq!(
+            found[expected - 2],
+            if expected == 5 { color } else { Vec3::ONE }
+        );
     }
 
     // Group alternating materials while preserving triangle order within each group.
@@ -602,18 +688,21 @@ fn plain(vertices: Vec<Vertex>, faces: Vec<[u32; 3]>) -> Model {
         tag: None,
         mesh_tag: None,
         material: 0,
+        vertex_colors: false,
         triangles: 1,
         bounds: (Vec3::ZERO, Vec3::new(1., 1., 0.)),
     });
     model.scene.placements.push(Placement {
         surface: 0,
         transform: Mat4::IDENTITY,
+        color: None,
         node: 0,
         node_name: None,
         node_tag: None,
     });
     model.meshes.push(voxlets::bake::Mesh {
         vertices,
+        colors: vec![],
         faces,
         material: 0,
     });
@@ -702,6 +791,7 @@ fn meshes_too_large_for_the_device_are_errors() {
             meshes: vec![GeneratedMesh {
                 name: Some("Giant".into()),
                 vertices: vertices.clone().into(),
+                colors: None,
                 vertex_count,
                 indices: None,
                 triangles: TriangleCount::Known(triangles),
@@ -710,6 +800,7 @@ fn meshes_too_large_for_the_device_are_errors() {
             placements: vec![GeneratedPlacement {
                 mesh: 0,
                 transform: Mat4::IDENTITY,
+                color: None,
                 name: None,
                 tag: None,
             }],

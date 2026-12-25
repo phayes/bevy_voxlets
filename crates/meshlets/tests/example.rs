@@ -361,6 +361,50 @@ fn skipping_hidden_meshlets_keeps_the_image() {
     assert!(hidden > 500);
 }
 
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn shaders_read_the_numbers_of_each_object() {
+    let (device, queue) = open();
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+    let shader = compile(folder, "package::custom").unwrap();
+    let mut app = App::new((&device, &queue), shader, SIZE).unwrap();
+
+    // Each object occupies a fifth of the image. Red and green encode the low bit of each
+    // custom value. Blue encodes the high bit of the first value.
+    let cases = [
+        ([1, 0], [255, 0, 0]),
+        ([0, 1], [0, 255, 0]),
+        ([0x8000_0001, 0x7001_0000], [255, 0, 255]),
+        ([0x8000_0000, 1], [0, 255, 255]),
+        // Double the colour, cap each channel at 1, then halve it for display.
+        ([2, 0], [188, 160, 97]),
+    ];
+    let places = [-2., -1., 0., 1., 2.].map(|x| {
+        Mat4::from_translation(Vec3::new(2.4 * x, 0., 0.)) * Mat4::from_scale(Vec3::splat(0.6))
+    });
+    let mut objects = copies(&places);
+    for (object, (custom, _)) in objects.iter_mut().zip(cases) {
+        object.custom = custom;
+    }
+    app.draw(
+        camera(DVec3::new(0., 0., 8.)),
+        &objects,
+        &Settings::default(),
+    )
+    .unwrap();
+
+    let image = read(&device, &queue, &app);
+    let mut covered = [0; 5];
+    for (i, pixel) in image.iter().enumerate().filter(|(_, p)| **p != image[0]) {
+        let k = i % SIZE.x as usize * 5 / SIZE.x as usize;
+        let expected = cases[k].1;
+        let close = (0..3).all(|c| pixel[c].abs_diff(expected[c]) <= 1);
+        assert!(close, "object {k} is {pixel:?} instead of {expected:?}");
+        covered[k] += 1;
+    }
+    assert!(covered.iter().all(|&n| n > 1000), "{covered:?}");
+}
+
 /// How far `moved.wesl` moves an object with this origin.
 fn offset(root: Vec3) -> Vec3 {
     let towards_middle = |x: f32| if x > 0. { -2.5 } else { 2.5 };

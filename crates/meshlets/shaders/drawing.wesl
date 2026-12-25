@@ -75,8 +75,12 @@ public struct Batch {
     mesh_triangles: u32,
     // Where to list the meshlets that the index buffer leaves out, in the visible list.
     first_left_out: u32,
+    // Offset of the first vertex colour in floats from the start of `vertices`, or zero if absent.
+    first_vertex_color: u32,
+    // Matrix index of the first group of tints in `placements`, or zero if absent.
+    first_placement_color: u32,
     // Fills the space between two dynamic offsets.
-    pad2: vec4u,
+    pad2: vec2u,
 }
 
 // An object in a view.
@@ -186,7 +190,8 @@ public struct Placed {
     mesh_meshlets: u32,
 }
 
-public struct Object { world: mat4x4f, previous: mat4x4f }
+// `custom` carries two unsigned integers per object from the app to its shaders.
+public struct Object { world: mat4x4f, previous: mat4x4f, custom: vec2u }
 
 // What the shaders of a material with its own pipelines read about one placement. The layout
 // must match `Mesh` in Bevy's `mesh_types.wesl`.
@@ -198,7 +203,10 @@ public struct Row {
     turn: mat2x4f,
     turn_last: f32,
     flags: u32,
-    lightmap: vec2u,
+    // Optional placement tint packed as `rgb9e5ufloat`. This reuses a field Bevy reserves
+    // for lightmaps, which meshlets do not use.
+    color: u32,
+    lightmap: u32,
     first_vertex: u32,
     skin: u32,
     // The material's slot in the low half. The high half is for lightmaps.

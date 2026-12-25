@@ -11,6 +11,7 @@ fn quad(z: f32, mat: usize) -> Mesh {
                 tangent: Vec4::new(1., 0., 0., 1.),
             })
             .to_vec(),
+        colors: vec![],
         faces: vec![[0, 1, 2], [0, 2, 3]],
         material: mat,
     }
@@ -31,11 +32,13 @@ fn cards(behind: bool, filtered: bool) -> Source {
     let mut placements = vec![Placement {
         mesh: 0,
         transform: Mat4::IDENTITY,
+        color: None,
     }];
     if behind {
         placements.push(Placement {
             mesh: 1,
             transform: Mat4::IDENTITY,
+            color: None,
         });
     }
     Source {
@@ -199,6 +202,65 @@ fn masked_holes_pass_through_to_a_second_surface() {
     assert_ne!(accepted.record(UVec3::ZERO).unwrap()[0], 0xff00);
 }
 
+/// Bakes a card into one voxel and returns its colour, from 0 to 255 in each channel.
+fn card_color(colors: Vec<Vec3>, own: Vec3, tint: Option<Vec3>) -> [u8; 3] {
+    let card = quad(0.5, 0);
+    let mut source = Source::single(card.vertices, card.faces, Material::opaque(own));
+    source.meshes[0].colors = colors;
+    source.placements[0].color = tint;
+    let level = source.prepare().unwrap().cpu_level(grid(), settings());
+    let [r, g, b, _] = level.unwrap().record(UVec3::ZERO).unwrap()[0].to_le_bytes();
+    [r, g, b]
+}
+
+#[test]
+fn colors_multiply_and_only_the_product_is_limited() {
+    let own = Vec3::new(0.2, 0.4, 0.8);
+    assert_eq!(card_color(vec![], own, None), [51, 102, 204]);
+
+    // A bright multiplier can offset a dark one before the final colour is capped.
+    let bright = vec![Vec3::new(4., 2., 2.); 4];
+    let tint = Some(Vec3::new(0.25, 0.5, 1.));
+    assert_eq!(card_color(bright.clone(), own, tint), [51, 102, 255]);
+    assert_eq!(card_color(bright, own, None), [204, 204, 255]);
+    assert_eq!(card_color(vec![], own, tint), [13, 51, 204]);
+    assert_eq!(card_color(vec![], own, Some(Vec3::ZERO)), [0; 3]);
+
+    // Red rises from 0 to 2. Cap it at 1 before averaging across the card.
+    let across = [0., 2., 2., 0.].map(|r| Vec3::new(r, 1., 1.)).to_vec();
+    let [red, _, _] = card_color(across, Vec3::ONE, None);
+    assert!(red.abs_diff(191) <= 2, "{red}");
+}
+
+#[test]
+fn colors_change_the_fingerprint_and_bad_ones_are_refused() {
+    let hash = |colors: Vec<Vec3>, tint| {
+        let mut source = cards(false, false);
+        source.meshes[0].colors = colors;
+        source.placements[0].color = tint;
+        let baked = source.prepare()?.bake(&[1.], settings())?;
+        anyhow::Ok(baked.source_hash())
+    };
+    let different = [
+        hash(vec![], None).unwrap(),
+        hash(vec![Vec3::ONE; 4], None).unwrap(),
+        hash(vec![Vec3::X; 4], None).unwrap(),
+        hash(vec![], Some(Vec3::ZERO)).unwrap(),
+        hash(vec![], Some(Vec3::Y)).unwrap(),
+    ];
+    for (i, a) in different.iter().enumerate() {
+        assert!(!different[..i].contains(a), "{i}");
+    }
+
+    for bad in [-0.1, f32::NAN, f32::INFINITY, 65409.] {
+        let bad = Vec3::new(1., bad, 1.);
+        assert!(hash(vec![Vec3::ONE, bad, Vec3::ONE, Vec3::ONE], None).is_err());
+        assert!(hash(vec![], Some(bad)).is_err());
+    }
+    let error = hash(vec![Vec3::ONE; 3], None).unwrap_err().to_string();
+    assert!(error.contains("wrong number"), "{error}");
+}
+
 /// Maps a transparent, red, green and blue strip onto a card. The left edge starts at
 /// `start` and the card spans `tiles` texture widths.
 fn strip(wrap: Wrap, start: f32, tiles: f32) -> Source {
@@ -328,7 +390,11 @@ fn gpu_textures_repeat_mirror_and_clamp() {
 fn covered(transform: Mat4) -> Source {
     let mut red = Material::opaque(Vec3::X);
     red.double_sided = false;
-    let card = |mesh, transform| Placement { mesh, transform };
+    let card = |mesh, transform| Placement {
+        mesh,
+        transform,
+        color: None,
+    };
     Source {
         meshes: vec![quad(0., 0), quad(0.75, 1)],
         placements: vec![
@@ -532,8 +598,20 @@ fn matches_cpu(gpu: &GpuBaker) {
         transform: Mat4::from_translation(Vec3::new(0.7, 0., 0.15))
             * Mat4::from_rotation_y(0.46)
             * Mat4::from_scale(Vec3::new(-1.1, 1.3, 0.8)),
+        color: None,
     });
-    for src in [cards(false, false), cards(true, false), rotated] {
+    // Only one mesh has vertex colours and only one placement has a tint.
+    let mut colored = cards(true, true);
+    colored.meshes[0].colors = [[0.2, 0.9, 0.4], [3., 0.1, 1.], [0.; 3], [1., 0.5, 2.]]
+        .map(Vec3::from)
+        .to_vec();
+    colored.placements.push(Placement {
+        mesh: 1,
+        transform: Mat4::from_translation(Vec3::new(1.3, 0.2, -0.3)),
+        color: Some(Vec3::new(0.3, 0.7, 4.)),
+    });
+    let sources = [cards(false, false), cards(true, false), rotated, colored];
+    for src in sources {
         let p = src.prepare().unwrap();
         for (fit, solid) in [
             (Fit::Scalar, false),
@@ -771,6 +849,7 @@ fn dense_overflow_and_partial_blocks(gpu: &GpuBaker) {
         source.placements.push(Placement {
             mesh: 0,
             transform: Mat4::from_translation(Vec3::Z * (i as f32 * 0.007)),
+            color: None,
         });
     }
     let p = source.prepare().unwrap();
@@ -795,6 +874,7 @@ fn dense_overflow_and_partial_blocks(gpu: &GpuBaker) {
     source.placements.push(Placement {
         mesh: 0,
         transform: Mat4::from_translation(Vec3::new(1.2, 0.1, 0.6)),
+        color: None,
     });
     let p = source.prepare().unwrap();
     for fit in [Fit::Scalar, Fit::Directional] {
@@ -836,6 +916,7 @@ fn waves(side: u32, pieces: usize) -> Source {
     let mut meshes = vec![quad(0.75, 0)];
     meshes.extend(faces.chunks(faces.len() / pieces).map(|part| Mesh {
         vertices: vertices.clone(),
+        colors: vec![],
         faces: part.to_vec(),
         material: 0,
     }));
@@ -844,6 +925,7 @@ fn waves(side: u32, pieces: usize) -> Source {
             .map(|mesh| Placement {
                 mesh,
                 transform: Mat4::IDENTITY,
+                color: None,
             })
             .collect(),
         meshes,
@@ -913,6 +995,7 @@ fn gpu_builds_trees_of_every_size() {
         });
         Mesh {
             vertices: vertices.collect(),
+            colors: vec![],
             faces: (0..count).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
             material: 0,
         }
@@ -933,6 +1016,7 @@ fn gpu_builds_trees_of_every_size() {
                 0.31 * i as f32,
                 0.17 * (i % 5) as f32,
             )) * Mat4::from_rotation_z(0.2 * i as f32),
+            color: None,
         });
         let source = Source {
             placements: placements.collect(),
@@ -1278,6 +1362,7 @@ fn gpu_keeps_hits_on_nearly_flat_placements() {
                 transform: Mat4::from_translation(Vec3::new(9., 21., 7. + 0.1 * i as f32))
                     * turn
                     * flat,
+                color: None,
             }
         })
         .collect();

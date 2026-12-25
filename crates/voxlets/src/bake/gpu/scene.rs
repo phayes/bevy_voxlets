@@ -1,6 +1,6 @@
 //! Prepares triangles, textures and mesh placements for repeated bakes on the GPU.
 use super::*;
-use crate::bake::accel::{Bounds, Placed, Shape, Surface};
+use crate::bake::accel::{Bounds, Copied, Placed, Shape, Surface};
 use std::{
     collections::VecDeque,
     sync::{Mutex, TryLockError},
@@ -12,6 +12,11 @@ pub struct GpuMesh {
     /// Contiguous [`Vertex`] values with finite components. Requires `COPY_SRC` usage.
     pub vertices: w::Buffer,
     pub vertex_count: u32,
+    /// Optional linear RGB multipliers in vertex order. Supply three consecutive `f32`
+    /// values per vertex, each from 0 to [`MAX_COLOR`](crate::bake::MAX_COLOR). Values above
+    /// 1 brighten the material. Only the final colour is capped at 1 per channel.
+    /// The buffer requires `COPY_SRC` usage.
+    pub colors: Option<w::Buffer>,
     /// Three zero-based `u32` indices per triangle. Each must be less than `vertex_count`.
     /// Requires `COPY_SRC` usage.
     pub indices: w::Buffer,
@@ -71,6 +76,10 @@ pub(super) struct Scene {
     /// The first node in the tree of placements.
     pub root: u32,
     pub placements: u32,
+    /// Offset of vertex colours in the triangle buffer, in 16-byte rows. Zero if absent.
+    pub colors: u32,
+    /// Whether any placement has a tint.
+    pub tinted: bool,
     pub bounds: Bounds,
     /// Device that owns the scene buffers.
     pub device: w::Device,
@@ -163,6 +172,9 @@ impl GpuBaker {
             indices.extend(faces.iter().map(|f| [f[0], f[1], f[2]].map(|v| v - first)));
         }
         let indices = shared.filled("triangles", &indices, usage)?;
+        let colors = (!source.colors.is_empty())
+            .then(|| shared.filled("vertex colours", &source.colors, U::COPY_SRC))
+            .transpose()?;
 
         let finishes = source.surfaces.iter().map(|&surface| {
             let start = surface.base as usize;
@@ -178,6 +190,7 @@ impl GpuBaker {
             &source.placed,
             &finishes.collect::<Vec<_>>(),
             [vertices, indices, texels],
+            colors,
         )
     }
 
@@ -216,8 +229,13 @@ impl GpuBaker {
         for p in input.placements {
             ensure!(p.mesh < shapes.len(), "a placement has no mesh");
         }
-        let copies = input.placements.iter();
-        let placed = Placed::new(&shapes, copies.map(|p| (p.mesh as u32, p.transform, false)))?;
+        let copies = input.placements.iter().map(|p| Copied {
+            shape: p.mesh as u32,
+            transform: p.transform,
+            color: p.color,
+            force_scalar: false,
+        });
+        let placed = Placed::new(&shapes, &copies.collect::<Vec<_>>())?;
 
         // Copy each mesh into its assigned range.
         let mut usage = U::STORAGE | U::COPY_DST;
@@ -249,8 +267,30 @@ impl GpuBaker {
                 encoder.copy_buffer_to_buffer(from, 0, to, start, bytes);
             }
         }
+
+        // Fill gaps with white so a vertex index also selects the matching colour.
+        let mut colors = None;
+        if input.meshes.iter().any(|m| m.colors.is_some()) {
+            let all = shared.empty(
+                "vertex colours",
+                totals[0] * size_of::<Vec3>() as u64,
+                U::COPY_SRC | U::COPY_DST,
+            )?;
+            for (mesh, shape) in input.meshes.iter().zip(&shapes) {
+                let [start, bytes] = [shape.vertices.start, mesh.vertex_count]
+                    .map(|n| u64::from(n) * size_of::<Vec3>() as u64);
+                if let Some(own) = &mesh.colors {
+                    encoder.copy_buffer_to_buffer(own, 0, &all, start, bytes);
+                } else {
+                    let white = vec![Vec3::ONE; mesh.vertex_count as usize];
+                    let white = bytemuck::cast_slice(&white);
+                    shared.queue.write_buffer(&all, start, white);
+                }
+            }
+            colors = Some(all);
+        }
         let buffers = [vertices, indices, input.texels.clone()];
-        let scene = shared.scene(&shapes, &placed, &finishes, buffers)?;
+        let scene = shared.scene(&shapes, &placed, &finishes, buffers, colors)?;
         // Submit before returning so later writes can safely reuse the input buffers.
         shared.submit(encoder)?;
         Ok(scene)
@@ -292,14 +332,14 @@ fn check(mesh: &GpuMesh, materials: usize) -> Result<()> {
         low.is_finite() && high.is_finite() && low.cmple(high).all(),
         "its bounds are invalid"
     );
-    for (buffer, count, size) in [
-        (
-            &mesh.vertices,
-            mesh.vertex_count,
-            size_of::<Vertex>() as u64,
-        ),
+    let colors = mesh.colors.iter();
+    let colors = colors.map(|b| (b, mesh.vertex_count, size_of::<Vec3>() as u64));
+    let vertex = size_of::<Vertex>() as u64;
+    let buffers = [
+        (&mesh.vertices, mesh.vertex_count, vertex),
         (&mesh.indices, mesh.triangles, 12),
-    ] {
+    ];
+    for (buffer, count, size) in buffers.into_iter().chain(colors) {
         ensure!(
             buffer.usage().contains(U::COPY_SRC) && u64::from(count) * size <= buffer.size(),
             "one of its buffers is too small or is missing COPY_SRC usage"
@@ -310,13 +350,14 @@ fn check(mesh: &GpuMesh, materials: usize) -> Result<()> {
 
 impl Shared {
     /// Plans the first bake's tree builds. Pass vertices, mesh-local indices and texels
-    /// in that order.
+    /// in that order, followed by an optional buffer of colours in vertex order.
     fn scene(
         &self,
         shapes: &[Shape],
         placed: &Placed,
         finishes: &[Finish],
         [vertices, indices, texels]: [w::Buffer; 3],
+        colors: Option<w::Buffer>,
     ) -> Result<GpuScene> {
         ensure!(
             texels.usage().contains(U::STORAGE),
@@ -332,7 +373,17 @@ impl Shared {
         );
         let trees = self.trees.get_or_init(|| tree::Builder::new(&self.device));
         let buffers = [&vertices, &indices];
-        let ([faces, nodes], mut parts) = trees.plan(self, shapes, placed, buffers)?;
+        let size = colors.as_ref().map_or(0, w::Buffer::size);
+        let ([faces, nodes], mut parts) = trees.plan(self, shapes, placed, buffers, size)?;
+        let root = shapes.last().map_or(0, |s| s.faces.end);
+        let first_color = if colors.is_some() { root } else { 0 };
+        if let Some(colors) = colors {
+            let faces = faces.clone();
+            let start = u64::from(first_color) * 16;
+            parts.push(Box::new(move |_, encoder| {
+                encoder.copy_buffer_to_buffer(&colors, 0, &faces, start, size);
+            }));
+        }
         let rays = self
             .rays
             .as_ref()
@@ -356,8 +407,10 @@ impl Shared {
                 texels,
             ],
             rays,
-            root: shapes.last().map_or(0, |s| s.faces.end),
+            root,
             placements: placed.instances.len().try_into()?,
+            colors: first_color,
+            tinted: placed.tinted,
             bounds: placed.bounds,
             device: self.device.clone(),
             pending: Mutex::new(Pending {

@@ -15,15 +15,18 @@ use gltf::{
     texture::MagFilter,
     texture::WrappingMode,
 };
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
 };
-use voxlets::bake::{Mesh, Vertex, Wrap};
+use voxlets::bake::{MAX_COLOR, Mesh, Vertex, Wrap, valid_color};
 
 /// Custom property on a node, primitive, mesh or material.
 const TAG: &str = "bake_tag";
+/// Node property that supplies the linear RGB tint for [`Placement::color`].
+const COLOR: &str = "bake_color";
 
 /// Original JSON fields needed to preserve transform precision and texture settings.
 #[derive(serde::Deserialize)]
@@ -146,7 +149,17 @@ impl Model {
     ///
     /// Reads the default scene, or the first scene if no default is set. Missing data,
     /// skinning, shape keys and blended transparency return errors. Check [`Model::warnings`]
-    /// for ignored features such as animations and vertex colours.
+    /// for ignored features such as animations.
+    ///
+    /// The material colour is multiplied by the first vertex colour set (`COLOR_0`) and
+    /// the node's optional `bake_color` property, an array of linear red, green and blue
+    /// values. Children inherit neither `bake_color` nor `bake_tag`. RGB values outside
+    /// 0 to [`MAX_COLOR`](voxlets::bake::MAX_COLOR) cause an error. Values above 1 brighten
+    /// the material. All-white vertex colours are omitted.
+    ///
+    /// Extra colour sets and vertex opacity below 1 produce warnings and are ignored.
+    /// For materials with an alpha cutoff, vertex opacity below 1 causes an error instead.
+    /// Put opacity in the colour texture to preserve transparent areas.
     ///
     /// Following the glTF standard, a material without a metalness value counts as fully
     /// metal.
@@ -334,24 +347,22 @@ impl Model {
                         (id, None)
                     }
                 };
-                let mesh_data = triangles(&primitive, buffers, placed, &scene.materials[id], id)
+                let mut notes = vec![];
+                let settings = &scene.materials[id];
+                let mesh_data = triangles(&primitive, buffers, placed, settings, id, &mut notes)
                     .with_context(|| label.clone())?;
+                let notes = notes.iter().map(|note| format!("{label}: {note}"));
+                self.warnings.extend(notes);
                 scene.surfaces.push(Surface {
                     name: mesh.name().map(str::to_owned),
                     tag: tag(primitive.extras(), label)?,
                     mesh_tag: tag(mesh.extras(), label)?,
                     material: id,
+                    vertex_colors: !mesh_data.colors.is_empty(),
                     triangles: mesh_data.faces.len().try_into()?,
                     bounds: bounds(&mesh_data),
                 });
                 self.meshes.push(mesh_data);
-                if primitive
-                    .attributes()
-                    .any(|(s, _)| matches!(s, Semantic::Colors(_)))
-                {
-                    self.warnings
-                        .push(format!("{label}: ignoring its vertex colours"));
-                }
             }
             ids.insert(mesh.index(), first..scene.surfaces.len());
         }
@@ -361,6 +372,7 @@ impl Model {
                 self.scene.placements.push(Placement {
                     surface,
                     transform: object.transform,
+                    color: object.color,
                     node: object.node,
                     node_name: object.name.clone(),
                     node_tag: object.tag.clone(),
@@ -524,6 +536,7 @@ struct Object {
     node: usize,
     name: Option<String>,
     tag: Option<String>,
+    color: Option<Vec3>,
     transform: Mat4,
 }
 
@@ -606,6 +619,7 @@ fn objects(document: &Document, raw: &Raw) -> Result<Vec<Object>> {
                 node: node.index(),
                 name: node.name().map(str::to_owned),
                 tag: tag(node.extras(), &label)?,
+                color: color(node.extras(), &label)?,
                 transform: Mat4::from(Affine3A::from_cols_array(
                     &transform.as_affine3a().to_cols_array(),
                 )),
@@ -618,13 +632,15 @@ fn objects(document: &Document, raw: &Raw) -> Result<Vec<Object>> {
     Ok(found)
 }
 
-/// Reads one triangle list and rejects incomplete faces or missing vertex data.
+/// Reads a triangle list, rejecting incomplete faces or missing vertex data.
+/// Records warnings for ignored colour sets and opacity.
 fn triangles(
     primitive: &gltf::Primitive,
     buffers: &[gltf::buffer::Data],
     placed: Option<TexturePlacement>,
     settings: &Material,
     material: usize,
+    notes: &mut Vec<&'static str>,
 ) -> Result<Mesh> {
     ensure!(
         primitive.mode() == Mode::Triangles,
@@ -706,18 +722,41 @@ fn triangles(
         "a normal or texture position isn't a finite number"
     );
 
-    // Ignoring vertex opacity could fill holes in a masked material.
+    let mut colors = vec![];
     let color = [Dimensions::Vec3, Dimensions::Vec4];
-    if settings.cutoff.is_some() && has(Semantic::Colors(0), "vertex colours", &color, &fractions)?
-    {
-        let colors = reader.read_colors(0);
-        let colors = colors.context("its vertex colours can't be read")?;
+    if has(Semantic::Colors(0), "vertex colours", &color, &fractions)? {
+        let stored = reader.read_colors(0);
+        let stored = stored.context("its vertex colours can't be read")?;
+        let stored: Vec<_> = stored.into_rgba_f32().map(Vec4::from).collect();
+        ensure!(stored.len() == count, "wrong number of vertex colours");
         ensure!(
-            colors.into_rgba_f32().all(|[_, _, _, a]| a >= 1.),
-            "its vertex colours are partly transparent, which isn't supported. \
-             Put the opacity in the colour texture"
+            stored.iter().all(|c| valid_color(c.truncate())),
+            "a vertex colour is negative, too large or not a number"
         );
+        // Ignoring vertex opacity could fill holes in a masked material.
+        if !stored.iter().all(|c| c.w >= 1.) {
+            ensure!(
+                settings.cutoff.is_none(),
+                "its vertex colours are partly transparent, which isn't supported. \
+                 Put the opacity in the colour texture"
+            );
+            notes.push("ignoring the opacity of its vertex colours");
+        }
+        // Multiplying by white leaves the material unchanged, so skip an all-white buffer.
+        if stored.iter().any(|c| c.truncate() != Vec3::ONE) {
+            colors.extend(stored.iter().map(|c| c.truncate()));
+        }
     }
+    let more = |(semantic, _)| matches!(semantic, Semantic::Colors(1..));
+    if primitive.attributes().any(more) {
+        notes.push("ignoring all but its first set of vertex colours");
+    }
+    let mut mesh = Mesh {
+        vertices,
+        colors,
+        faces,
+        material,
+    };
 
     // Stored tangents describe the original texture axes. Recalculate them if the
     // texture turns or flips, or if the surface needs flat normals.
@@ -729,22 +768,18 @@ fn triangles(
             let stored = reader.read_tangents();
             let stored = stored.context("its tangents can't be read")?;
             ensure!(stored.len() == count, "wrong number of tangents");
-            for (v, t) in vertices.iter_mut().zip(stored) {
+            for (v, t) in mesh.vertices.iter_mut().zip(stored) {
                 v.tangent = Vec4::from(t);
             }
             ensure!(
-                vertices.iter().all(|v| v.tangent.is_finite()),
+                mesh.vertices.iter().all(|v| v.tangent.is_finite()),
                 "a tangent isn't a finite number"
             );
         } else {
-            return tangents::generate(vertices, faces, material);
+            return tangents::generate(mesh);
         }
     }
-    Ok(Mesh {
-        vertices,
-        faces,
-        material,
-    })
+    Ok(mesh)
 }
 
 /// Returns false for absent data. Rejects sparse, empty, mistyped or out-of-bounds
@@ -786,16 +821,33 @@ fn readable(
     Ok(true)
 }
 
-/// Returns `None` for an absent `bake_tag`. A present tag must be a nonblank string.
-fn tag(extras: &gltf::json::Extras, owner: &str) -> Result<Option<String>> {
+/// Reads a named property from glTF extras, returning `None` if it is missing.
+fn property(extras: &gltf::json::Extras, name: &str) -> Result<Option<serde_json::Value>> {
     let Some(extras) = extras else {
         return Ok(None);
     };
-    let values: serde_json::Value = serde_json::from_str(extras.get())?;
-    match values.get(TAG) {
+    let mut values: serde_json::Value = serde_json::from_str(extras.get())?;
+    Ok(values.get_mut(name).map(serde_json::Value::take))
+}
+
+/// Reads an optional `bake_tag`. Rejects blank strings and values of other types.
+fn tag(extras: &gltf::json::Extras, owner: &str) -> Result<Option<String>> {
+    match property(extras, TAG)? {
         None => Ok(None),
-        Some(serde_json::Value::String(tag)) if !tag.trim().is_empty() => Ok(Some(tag.clone())),
+        Some(serde_json::Value::String(tag)) if !tag.trim().is_empty() => Ok(Some(tag)),
         Some(other) => bail!("{owner} has a {TAG} that isn't a name: {other}"),
+    }
+}
+
+/// Reads an optional `bake_color`. Rejects anything except three channels from 0 to [`MAX_COLOR`].
+fn color(extras: &gltf::json::Extras, owner: &str) -> Result<Option<Vec3>> {
+    let Some(value) = property(extras, COLOR)? else {
+        return Ok(None);
+    };
+    let color = <[f32; 3]>::deserialize(&value).map(Vec3::from);
+    match color {
+        Ok(color) if valid_color(color) => Ok(Some(color)),
+        _ => bail!("{owner} has a {COLOR} that isn't three numbers from 0 to {MAX_COLOR}: {value}"),
     }
 }
 

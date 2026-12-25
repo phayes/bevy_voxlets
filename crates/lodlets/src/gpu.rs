@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use pecania::workgroup::gpu::Runtime;
 use std::{ops::Range, sync::Arc};
-use voxlets::bake::{Readback, Vertex, wait_for};
+use voxlets::bake::{Readback, Vertex, valid_color, wait_for};
 use wgpu::{self as w, BufferUsages as U, util::DeviceExt};
 
 mod bake;
@@ -68,7 +68,12 @@ pub struct GeneratedMesh {
     /// (3), texture coordinates (2), normal (3) and tangent (4). Set all three vertex
     /// normals to zero for a flat triangle.
     pub vertices: Region,
-    /// How many vertices the buffer holds. Some may be unused.
+    /// One linear RGB multiplier per vertex, stored as three consecutive `f32` values.
+    /// Each channel must be between 0 and [`MAX_COLOR`](voxlets::bake::MAX_COLOR). Values
+    /// above 1 brighten the material. Only the final colour is capped at 1 per channel.
+    /// Use `None` to omit the colour buffer.
+    pub colors: Option<Region>,
+    /// Number of vertices in the buffers, including any unused by the triangles.
     pub vertex_count: u32,
     /// Three `u32` indices below `vertex_count` per triangle. Reserve space for the full
     /// triangle capacity. With `None`, each consecutive triple of vertices forms a triangle.
@@ -83,6 +88,10 @@ pub struct GeneratedPlacement {
     /// Position in [`GeneratedModel::meshes`].
     pub mesh: usize,
     pub transform: Mat4,
+    /// Optional tint for every material in this copy of the mesh. See [`Placement::color`]
+    /// for the format and limits. To tint only the leaves, put the leaves and wood in
+    /// separate meshes.
+    pub color: Option<Vec3>,
     pub name: Option<String>,
     /// A tag here overrides all material tags for this copy.
     pub tag: Option<String>,
@@ -107,11 +116,14 @@ pub struct GeneratedModel {
     pub placements: Vec<GeneratedPlacement>,
 }
 
-/// Checked triangles for one surface. Vertices that match exactly are shared.
+/// Validated triangles for one surface. Two corners share a vertex only when all vertex
+/// data, including colour, matches exactly.
 #[derive(Clone, Debug)]
 pub struct GpuSurface {
     /// Tightly packed [`Vertex`] values.
     pub vertices: w::Buffer,
+    /// Three `f32` values per vertex in RGB order when [`Surface::vertex_colors`] is set.
+    pub colors: Option<w::Buffer>,
     pub vertex_count: u32,
     /// Three `u32` vertex numbers per triangle.
     pub indices: w::Buffer,
@@ -132,19 +144,21 @@ const PER_TRIANGLE: u32 = 2;
 const SORTED: u32 = 4;
 const KEEP_UV: u32 = 8;
 const KEEP_TANGENT: u32 = 16;
+const COLORED: u32 = 32;
 
 /// Report header length in `u32` words. Each material adds `STRIDE` words.
 const HEADER: usize = 3;
 const STRIDE: usize = 7;
 
 /// Errors in order of bit position in the shader's report, lowest bit first.
-const PROBLEMS: [&str; 6] = [
+const PROBLEMS: [&str; 7] = [
     "has more triangles than its buffers can hold",
     "ends partway through a triangle",
     "uses a material number that doesn't exist",
     "refers to a vertex that doesn't exist",
     "has a vertex value that isn't a finite number",
     "has too many vertices that are hard to tell apart",
+    "has a vertex colour that is negative, too large or not a number",
 ];
 
 /// Layout must match `Params` in `gather.wesl`.
@@ -176,6 +190,7 @@ struct Pipelines {
     number: w::ComputePipeline,
     emit_indices: w::ComputePipeline,
     emit_vertices: w::ComputePipeline,
+    emit_colors: w::ComputePipeline,
     texels: w::ComputePipeline,
 }
 
@@ -251,6 +266,7 @@ impl Importer {
                 number: pipeline("number"),
                 emit_indices: pipeline("emit_indices"),
                 emit_vertices: pipeline("emit_vertices"),
+                emit_colors: pipeline("emit_colors"),
                 texels: compile(&load(crate::TEXELS), "main"),
             },
             lod: lods::Pipelines::new(|entry| compile(&split, entry)),
@@ -277,6 +293,10 @@ impl Importer {
             ensure!(
                 m.is_finite() && m.row(3) == glam::Vec4::W && m.inverse().is_finite(),
                 "placement {i} is squashed flat or has an invalid transform"
+            );
+            ensure!(
+                p.color.is_none_or(valid_color),
+                "placement {i} has a colour that is negative, too large or not a number"
             );
         }
         for (i, m) in model.materials.iter().enumerate() {
@@ -341,9 +361,17 @@ impl Importer {
                     mesh.material == surface.material,
                     "a mesh and its surface use different materials"
                 );
+                ensure!(
+                    [0, mesh.vertices.len()].contains(&mesh.colors.len()),
+                    "a mesh needs one colour for each vertex, or none"
+                );
+                let colors = (!mesh.colors.is_empty())
+                    .then(|| filled(bytemuck::cast_slice(&mesh.colors)))
+                    .transpose()?;
                 Ok(GeneratedMesh {
                     name: surface.name.clone(),
                     vertices: filled(bytemuck::cast_slice(&mesh.vertices))?,
+                    colors,
                     vertex_count: mesh.vertices.len().try_into()?,
                     indices: Some(filled(bytemuck::cast_slice(&mesh.faces))?),
                     triangles: TriangleCount::Known(mesh.faces.len().try_into()?),
@@ -360,6 +388,7 @@ impl Importer {
                 .map(|p| GeneratedPlacement {
                     mesh: p.surface,
                     transform: p.transform,
+                    color: p.color,
                     name: p.node_name.clone(),
                     tag: p.node_tag.clone(),
                 })
@@ -472,7 +501,7 @@ impl Import {
                     count: live,
                     ..params
                 };
-                let [_, _, _, materials, _] = shared.inputs(mesh)?;
+                let [_, _, _, materials, ..] = shared.inputs(mesh)?;
                 let encoder = batches.step()?;
                 shared.run(
                     encoder,
@@ -524,6 +553,7 @@ impl Import {
                         tag: None,
                         mesh_tag: None,
                         material,
+                        vertex_colors: mesh.colors.is_some(),
                         triangles: count,
                         bounds: (corner(1), corner(4)),
                     },
@@ -575,7 +605,7 @@ impl Import {
             let encoder = batches.step()?;
             shared.run(encoder, &pipelines.emit_indices, params, count, &entries);
             let mut entries = shared.corners(mesh, piece.order.as_ref())?;
-            entries.extend(joined);
+            entries.extend(joined.clone());
             entries.push((11, vertices.as_entire_binding()));
             shared.run(
                 encoder,
@@ -584,6 +614,32 @@ impl Import {
                 piece.params.count,
                 &entries,
             );
+
+            // Write colours in a separate pass to stay within the shader's buffer limit.
+            let colors = if piece.surface.vertex_colors {
+                let output = shared.output(u64::from(vertex_count) * 12);
+                let output = output.with_context(label)?;
+                let [_, _, indices, _, _, colors] = shared.inputs(mesh)?;
+                let order = piece.order.as_ref().unwrap_or(&shared.empty);
+                let mut entries = joined.to_vec();
+                entries.extend([
+                    (2, indices),
+                    (6, output.as_entire_binding()),
+                    (7, order.as_entire_binding()),
+                    (13, colors),
+                ]);
+                let count = piece.params.count;
+                shared.run(
+                    encoder,
+                    &pipelines.emit_colors,
+                    piece.params,
+                    count,
+                    &entries,
+                );
+                Some(output)
+            } else {
+                None
+            };
 
             // Keep each mesh's surfaces contiguous so a placement can refer to one range.
             let range: &mut Range<usize> = &mut ranges[piece.mesh];
@@ -594,6 +650,7 @@ impl Import {
             found.push(piece.surface);
             surfaces.push(GpuSurface {
                 vertices,
+                colors,
                 vertex_count,
                 indices,
             });
@@ -610,6 +667,7 @@ impl Import {
                 );
                 let mut scene = scene.clone();
                 for (surface, measured) in scene.surfaces.iter_mut().zip(found) {
+                    surface.vertex_colors = measured.vertex_colors;
                     surface.triangles = measured.triangles;
                     surface.bounds = measured.bounds;
                 }
@@ -626,6 +684,7 @@ impl Import {
                         ranges[p.mesh].clone().map(move |surface| Placement {
                             surface,
                             transform: p.transform,
+                            color: p.color,
                             node,
                             node_name: p.name.clone(),
                             node_tag: p.tag.clone(),
@@ -825,7 +884,9 @@ impl Shared {
         let corners = params.count;
         let table = self.output(u64::from(params.places) * 4)?;
         let [firsts, kept, blocks] = piece.joined.entries();
-        let inputs = self.corners(mesh, piece.order.as_ref())?;
+        let mut inputs = self.corners(mesh, piece.order.as_ref())?;
+        let [.., colors] = self.inputs(mesh)?;
+        inputs.push((13, colors));
         let table = (8, table.as_entire_binding());
 
         // Give each different vertex a place in the table, then look every corner up.
@@ -863,6 +924,7 @@ impl Shared {
             TriangleMaterial::PerTriangle(_) => PER_TRIANGLE,
         };
         let indexed = if mesh.indices.is_some() { INDEXED } else { 0 };
+        let colored = if mesh.colors.is_some() { COLORED } else { 0 };
         let corners = capacity.checked_mul(3);
         let corners = corners.context("has room for too many triangles")?;
         ensure!(
@@ -875,14 +937,14 @@ impl Shared {
             capacity,
             unit,
             materials: materials.try_into()?,
-            flags: indexed | per_triangle,
+            flags: indexed | per_triangle | colored,
             ..Params::default()
         })
     }
 
     /// Checks buffer sizes, alignment and usage. Slot 0 is a placeholder so array indices
-    /// match shader bindings 1 through 4.
-    fn inputs<'a>(&'a self, mesh: &'a GeneratedMesh) -> Result<[w::BindingResource<'a>; 5]> {
+    /// match shader bindings 1 to 4. Entry 5 supplies vertex colours at binding 13.
+    fn inputs<'a>(&'a self, mesh: &'a GeneratedMesh) -> Result<[w::BindingResource<'a>; 6]> {
         let align = u64::from(self.device.limits().min_storage_buffer_offset_alignment);
         let bind = |region: Option<&'a Region>, bytes: u64| {
             let Some(Region { buffer, offset }) = region else {
@@ -932,6 +994,7 @@ impl Shared {
             bind(mesh.indices.as_ref(), capacity * 12)?,
             bind(materials, capacity * 4)?,
             bind(count, 4)?,
+            bind(mesh.colors.as_ref(), u64::from(mesh.vertex_count) * 12)?,
         ])
     }
 
@@ -957,13 +1020,14 @@ impl Shared {
         let words = (place.end - place.start) as usize / 4;
         let params = self.params(mesh, (words - HEADER) / STRIDE)?;
         ensure!(params.capacity > 0, "has no room for triangles");
-        let [_, vertices, indices, ids, count] = self.inputs(mesh)?;
+        let [_, vertices, indices, ids, count, colors] = self.inputs(mesh)?;
         let entries = [
             (1, vertices),
             (2, indices),
             (3, ids),
             (4, count),
             (5, reports.binding(index)),
+            (13, colors),
         ];
         self.run(
             encoder,

@@ -212,6 +212,7 @@ impl Part {
             meshes: meshes
                 .map(|&(id, material)| voxlets::bake::Mesh {
                     vertices: model.meshes[id].vertices.clone(),
+                    colors: model.meshes[id].colors.clone(),
                     faces: model.meshes[id].faces.clone(),
                     material,
                 })
@@ -239,6 +240,7 @@ impl Part {
             contents.placements.push(voxlets::bake::Placement {
                 mesh,
                 transform: placement.transform,
+                color: placement.color,
             });
         }
         contents

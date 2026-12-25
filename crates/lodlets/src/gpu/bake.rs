@@ -108,11 +108,13 @@ impl Importer {
             .map(|&(id, material)| {
                 let GpuSurface {
                     vertices,
+                    colors,
                     vertex_count,
                     indices,
                 } = source.surfaces[id].clone();
                 GpuMesh {
                     vertices,
+                    colors,
                     vertex_count,
                     indices,
                     triangles: source.scene.surfaces[id].triangles,

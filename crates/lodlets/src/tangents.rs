@@ -76,12 +76,14 @@ impl Geometry for Corners<'_> {
 }
 
 /// Generates glTF tangents with MikkTSpace. Splits shared vertices where adjacent
-/// triangles need different tangents.
-pub(crate) fn generate(
-    vertices: Vec<Vertex>,
-    faces: Vec<[u32; 3]>,
-    material: usize,
-) -> Result<Mesh> {
+/// triangles need different tangents. Replaces any existing tangents.
+pub(crate) fn generate(mesh: Mesh) -> Result<Mesh> {
+    let Mesh {
+        vertices,
+        colors,
+        faces,
+        material,
+    } = mesh;
     // Fall back to the face normal when a vertex normal has zero length.
     let normals = faces
         .iter()
@@ -104,6 +106,7 @@ pub(crate) fn generate(
     // Share a vertex only where its tangent also matches.
     let mut ids = HashMap::new();
     let mut joined = Vec::with_capacity(vertices.len());
+    let mut joined_colors = vec![];
     let tangents = corners.tangents;
     let faces = faces
         .iter()
@@ -116,6 +119,7 @@ pub(crate) fn generate(
                         tangent: tangents[k],
                         ..vertices[face[k] as usize]
                     });
+                    joined_colors.extend(colors.get(face[k] as usize));
                     joined.len() as u32 - 1
                 })
             })
@@ -123,6 +127,7 @@ pub(crate) fn generate(
         .collect();
     Ok(Mesh {
         vertices: joined,
+        colors: joined_colors,
         faces,
         material,
     })
@@ -133,7 +138,8 @@ mod tests {
     use super::*;
     use glam::Vec3;
 
-    fn quad(flip: bool) -> (Vec<Vertex>, Vec<[u32; 3]>) {
+    /// Builds a quad with material 3 and a distinct colour at each vertex.
+    fn quad(flip: bool) -> Mesh {
         // The picture stands upright on a wall facing +Z. glTF counts down from its top.
         let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
         let vertices = corners
@@ -144,14 +150,18 @@ mod tests {
                 ..Default::default()
             })
             .to_vec();
-        (vertices, vec![[0, 1, 2], [0, 2, 3]])
+        Mesh {
+            vertices,
+            colors: (0..4).map(|i| Vec3::splat(i as f32)).collect(),
+            faces: vec![[0, 1, 2], [0, 2, 3]],
+            material: 3,
+        }
     }
 
     #[test]
     fn tangents_follow_the_picture() {
         for (flip, across) in [(false, Vec3::X), (true, Vec3::NEG_X)] {
-            let (vertices, faces) = quad(flip);
-            let mesh = generate(vertices, faces, 3).unwrap();
+            let mesh = generate(quad(flip)).unwrap();
             assert_eq!((mesh.vertices.len(), mesh.material), (4, 3));
             for v in &mesh.vertices {
                 assert!((v.tangent.truncate() - across).length() < 1e-5);
@@ -164,22 +174,26 @@ mod tests {
 
     #[test]
     fn a_mirrored_seam_splits_its_vertices() {
-        let (mut vertices, mut faces) = quad(false);
+        let mut quad = quad(false);
         // Add a neighbour to the right that shows the same picture reversed.
         for y in [0., 1.] {
-            vertices.push(Vertex {
+            quad.colors.push(Vec3::splat(4. + y));
+            quad.vertices.push(Vertex {
                 position: Vec3::new(2., y, 0.),
                 normal: Vec3::Z,
                 uv: Vec2::new(0., 1. - y),
                 ..Default::default()
             });
         }
-        faces.extend([[1, 4, 5], [1, 5, 2]]);
-        let mesh = generate(vertices, faces, 0).unwrap();
-        assert_eq!(mesh.vertices.len(), 8);
-        for (face, side) in mesh.faces.iter().zip([1., 1., -1., -1.]) {
-            for &i in face {
+        let faces = [[0, 1, 2], [0, 2, 3], [1, 4, 5], [1, 5, 2]];
+        quad.faces = faces.to_vec();
+        let mesh = generate(quad).unwrap();
+        assert_eq!((mesh.vertices.len(), mesh.colors.len()), (8, 8));
+        for ((face, old), side) in mesh.faces.iter().zip(faces).zip([1., 1., -1., -1.]) {
+            for (&i, old) in face.iter().zip(old) {
                 assert_eq!(mesh.vertices[i as usize].tangent.w, side);
+                // Every copy of a vertex keeps its colour.
+                assert_eq!(mesh.colors[i as usize], Vec3::splat(old as f32));
             }
         }
     }

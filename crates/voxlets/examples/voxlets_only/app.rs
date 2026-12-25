@@ -122,6 +122,7 @@ impl App {
             previous: world,
             seed: id as u32,
             shadows: false,
+            custom: [0; 2],
         });
         let depth = self.screen.depth_copy.create_view(&Default::default());
         let mut frame = self.renderer.prepare(

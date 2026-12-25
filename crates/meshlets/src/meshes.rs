@@ -65,7 +65,12 @@ pub struct Batch {
     pub reflectance: f32,
     pub mesh_triangles: u32,
     pub first_left_out: u32,
-    pub pad: [u32; 4],
+    /// Offset of the first vertex colour in `f32` values, or zero if the mesh has none.
+    pub first_vertex_color: u32,
+    /// Offset of the placement tints in units of one transform matrix. Zero if this mesh
+    /// has no tinted placements.
+    pub first_placement_color: u32,
+    pub pad: [u32; 2],
 }
 const _: () = assert!(size_of::<Batch>() == 256);
 
@@ -78,7 +83,8 @@ pub struct MeshBuffers<'a> {
     /// Vertex indices grouped by meshlet.
     pub lists: &'a w::Buffer,
     pub triangles: &'a w::Buffer,
-    /// Tightly packed [`Vertex`](crate::Vertex) values.
+    /// Tightly packed [`Vertex`](crate::Vertex) values followed by optional colours
+    /// in vertex order. See [`MeshSource::first_color`].
     pub vertices: &'a w::Buffer,
 }
 
@@ -115,13 +121,18 @@ pub struct MeshSource<'a> {
     /// Largest number of triangles in one meshlet.
     pub triangles: u32,
     pub surface: Surface<'a>,
+    /// Offset of the first colour in [`MeshBuffers::vertices`], counted in `f32` values.
+    /// Use `None` for an uncoloured mesh. Otherwise, append three consecutive `f32` values
+    /// per vertex after the last vertex, in linear RGB order. Each channel multiplies the
+    /// surface colour and can exceed 1 to brighten it.
+    pub first_color: Option<u32>,
 }
 
 impl<'a> MeshSource<'a> {
     /// Describes a mesh that Pecania has divided into meshlets. Make the tables from
     /// `lod.hierarchy` with [`MeshletTables`](crate::MeshletTables). `vertices` holds one
     /// [`Vertex`](crate::Vertex) for each position that Pecania got, then one for each row of
-    /// `lod.grown`.
+    /// `lod.grown`. If colours follow the vertices, set [`Self::first_color`] after construction.
     ///
     /// Returns an error if there are no meshlets.
     pub fn new(
@@ -153,14 +164,26 @@ impl<'a> MeshSource<'a> {
             counts: [hierarchy.meshlets.len(), hierarchy.groups.len()],
             triangles: triangles.context("a mesh has no meshlets")?,
             surface,
+            first_color: None,
         })
     }
 }
 
+/// One copy of a mesh.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacementSource {
+    /// Zero-based index of the mesh to draw.
+    pub mesh: usize,
+    /// Transforms positions from mesh coordinates to object coordinates.
+    pub transform: Mat4,
+    /// Optional linear RGB tint for this copy. It multiplies the surface and vertex colours.
+    /// Use 1 to leave a channel unchanged or a value above 1 to brighten it.
+    pub color: Option<Vec3>,
+}
+
 /// Placements that belong together, such as all the leaves of a tree.
 pub struct PartSource {
-    /// Mesh index and object-space transform of each placement.
-    pub placements: Vec<(usize, Mat4)>,
+    pub placements: Vec<PlacementSource>,
     /// Placement width in pixels at the midpoint of the fade, or zero to never fade.
     pub fade_out: f32,
     /// Whether the part shares its pixels with something else, such as voxels. `fade_out`
@@ -273,17 +296,20 @@ impl Meshes {
     ) -> Result<Self> {
         // Group each part's placements by mesh, then sort each group by position.
         let mut rows = vec![];
+        let mut colors = vec![];
+        let mut colored = vec![false; meshes.len()];
         let mut sections = vec![];
         // Whether each mesh fades at all, and whether something else takes over its pixels.
         let mut fades = vec![[false; 2]; meshes.len()];
         for (p, mut part) in parts.into_iter().enumerate() {
-            part.placements.sort_by_key(|(mesh, _)| *mesh);
-            for own in part.placements.chunk_by(|a, b| a.0 == b.0) {
-                let mesh = own[0].0;
-                let first = rows.len();
-                rows.extend(own.iter().map(|(_, transform)| *transform));
-                sort(&mut rows[first..]);
-                let first = u32::try_from(first)?;
+            part.placements.sort_by_key(|own| own.mesh);
+            for own in part.placements.chunk_by_mut(|a, b| a.mesh == b.mesh) {
+                sort(own);
+                let mesh = own[0].mesh;
+                let first = u32::try_from(rows.len())?;
+                rows.extend(own.iter().map(|own| own.transform));
+                colors.extend(own.iter().map(|own| own.color.unwrap_or(Vec3::ONE)));
+                colored[mesh] |= own.iter().any(|own| own.color.is_some());
                 let sphere = meshes[mesh].limits.sphere;
                 let chunks = chunks(&rows[first as usize..], first, sphere);
                 fades[mesh][0] |= part.joins || part.fade_out > 0.;
@@ -296,11 +322,20 @@ impl Meshes {
                 });
             }
         }
+
+        // Sharing one buffer for transforms and tints saves a shader binding.
+        let count = rows.len();
+        if colored.contains(&true) {
+            rows.extend(colors.chunks(4).map(|four| {
+                let color = |i: usize| four.get(i).map_or(Vec4::ZERO, |color| color.extend(0.));
+                Mat4::from_cols(color(0), color(1), color(2), color(3))
+            }));
+        }
+        let first_color = u32::try_from(count)?;
         let bytes: &[u8] = bytemuck::cast_slice(&rows);
         ensure!(
             bytes.len() as u64 <= binding_limit(device),
-            "the model has {} placements, which is more than this device can use",
-            rows.len()
+            "the model has {count} placements, which is more than this device can use"
         );
         let placements = device.create_buffer_init(&w::util::BufferInitDescriptor {
             label: Some("LODlets placements"),
@@ -315,10 +350,12 @@ impl Meshes {
         let sources = meshes.iter().map(|mesh| (&mesh.buffers, mesh.counts));
         let sources: Vec<_> = sources.collect();
         let tables = Tables::new((device, queue), pipelines, &sources, &placements)?;
-        let list = meshes.iter().zip(fades).zip(&tables.own);
+        let list = meshes.iter().zip(fades).zip(&tables.own).zip(colored);
         let list = list
-            .map(|((mesh, fades), own)| {
-                DrawMesh::new(device, pipelines, (mesh, own), fades, &placements)
+            .map(|(((mesh, fades), own), colored)| {
+                let mut new = DrawMesh::new(device, pipelines, (mesh, own), fades, &placements)?;
+                new.batch.first_placement_color = if colored { first_color } else { 0 };
+                Ok(new)
             })
             .collect::<Result<_>>()?;
         let all = || sections.iter().flat_map(|s: &Section| &s.chunks);
@@ -345,6 +382,11 @@ impl Meshes {
 }
 
 impl DrawMesh {
+    /// Whether the mesh has vertex colours or any of its placements has a tint.
+    pub fn colored(&self) -> bool {
+        self.batch.first_vertex_color != 0 || self.batch.first_placement_color != 0
+    }
+
     fn new(
         device: &w::Device,
         pipelines: &Pipelines,
@@ -381,6 +423,7 @@ impl DrawMesh {
             glow: surface.glow,
             metallic: surface.metallic,
             reflectance: surface.reflectance,
+            first_vertex_color: mesh.first_color.unwrap_or(0),
             ..Zeroable::zeroed()
         };
         let textures = [surface.color_map, surface.normal_map];
@@ -436,14 +479,15 @@ impl DrawMesh {
 }
 
 /// Sorts placements by position so chunks tend to contain nearby copies.
-fn sort(placements: &mut [Mat4]) {
-    let points = placements.iter().map(|m| m.w_axis.truncate());
+fn sort(placements: &mut [PlacementSource]) {
+    let point = |own: &PlacementSource| own.transform.w_axis.truncate();
+    let points = placements.iter().map(point);
     let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
     let (low, high) = points.fold(start, |(low, high), p| (low.min(p), high.max(p)));
     let scale = 1023. / (high - low).max_element().max(1e-30);
-    placements.sort_by_cached_key(|m| {
+    placements.sort_by_cached_key(|own| {
         // Interleave ten bits per axis to form a Morton key.
-        let cell = ((m.w_axis.truncate() - low) * scale).as_uvec3();
+        let cell = ((point(own) - low) * scale).as_uvec3();
         (0..10).fold(0u32, |key, bit| {
             let [x, y, z] = cell.to_array().map(|c| (c >> bit) & 1);
             key | (x | y << 1 | z << 2) << (3 * bit)

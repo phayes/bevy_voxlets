@@ -3,7 +3,7 @@ use super::{
     draw::{self, Program, Shader},
     gpu::Formats,
     handoff::{self, FarPart, Handoff},
-    meshes::{MeshSource, Meshes, PartSource, Surface},
+    meshes::{MeshSource, Meshes, PartSource, PlacementSource, Surface},
     streamer::{StreamedVoxels, Streamer},
     voxels::{self, ModelVoxels, VoxelSource, Voxels},
 };
@@ -89,11 +89,17 @@ impl DrawModel {
         // Parts that switch to voxels must not fade out because of their size too.
         let parts = layout.parts.iter().zip(&layout.part_meshes).enumerate();
         let parts = parts.map(|(p, (part, meshes))| {
-            let transform = |&i: &usize| layout.scene.placements[i].transform;
-            let transforms = part.placements.iter().map(transform);
+            let placements = part.placements.iter().zip(meshes).map(|(&i, &mesh)| {
+                let own = &layout.scene.placements[i];
+                PlacementSource {
+                    mesh,
+                    transform: own.transform,
+                    color: own.color,
+                }
+            });
             let joins = handoff.fades(p);
             PartSource {
-                placements: meshes.iter().copied().zip(transforms).collect(),
+                placements: placements.collect(),
                 fade_out: if joins { 0. } else { part.policy.fade_out },
                 joins,
             }
@@ -151,7 +157,8 @@ fn source<'a>(
         normal_map: texture(material.normal_texture)?,
         sampler: sampler(device, (material.wrap, material.smooth)),
     };
-    let source = MeshSource::new(&lod.meshlets, tables, &lod.vertices, look)?;
+    let mut source = MeshSource::new(&lod.meshlets, tables, &lod.vertices, look)?;
+    source.first_color = lod.first_color;
     Ok((source, surface.material))
 }
 

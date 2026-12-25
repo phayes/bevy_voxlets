@@ -82,7 +82,9 @@ fn tested(in: Corner, @builtin(front_facing) front: bool) -> MyGBuffer {
 }
 ```
 
-`surface` returns the colour, normal, roughness and so on. `store` and `MyGBuffer` are yours.
+`surface` returns the colour, normal, roughness and so on. The colour already includes
+[those of the vertices and of each copy](models.md#vary-the-colours). `store` and `MyGBuffer` are
+yours.
 
 | You draw | Import from | Vertex shader calls | Pixel shader calls |
 | --- | --- | --- | --- |
@@ -175,6 +177,25 @@ Shadow maps use `moved_shadow_corner`. Call `clamped` on its result on devices w
 it, for example for autumn or snow. Change all three in the same way, or things change colour at
 the switch. Each also gives you the position in the world: `in.world` for triangles and far meshes,
 and `world` in the result of `camera_hit`.
+
+### Tell objects apart
+
+Each `Object` has two numbers for your own shaders, `custom`. LODlets passes them on and never
+uses them. They could be an ID, to find out which tree was clicked, or an index into a table of
+yours with more data. You can change them in any frame.
+
+| Shader | Where to read them |
+| --- | --- |
+| Pixel shader for triangles | `in.custom`, but not for shadow maps |
+| Vertex shader for triangles | `rest(instance, index).custom`, also for shadow maps |
+| Voxels | `items[in.item].custom`, from `voxlets::voxels` |
+| Far meshes | Not available |
+
+- **A far mesh can't tell its members apart,** because it joins many objects. Colour differences
+  that must last at any distance belong in [the baked colours](models.md#vary-the-colours). To find
+  the object that was clicked, compare the position in the world with your own list.
+- **Stored shadows don't notice when the numbers change.** If your shaders use them to change the
+  shape of a shadow, change `Look::version` too. This only matters with `store_shadows`.
 
 ## Load a model
 

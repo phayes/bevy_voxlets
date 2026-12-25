@@ -7,13 +7,15 @@ struct Corner {
     @location(0) world: vec3f,
     @location(1) uv: vec2f,
     @location(2) normal: vec3f,
+    @location(3) color: vec3f,
 }
 
 @vertex
 fn corner(
     @location(0) position: vec3f, @location(1) uv: vec2f, @location(2) normal: vec3f,
+    @location(3) color: vec3f,
 ) -> Corner {
-    return Corner(clip_from_world * vec4f(position, 1.), position, uv, normal);
+    return Corner(clip_from_world * vec4f(position, 1.), position, uv, normal, color);
 }
 
 struct Output {
@@ -37,7 +39,7 @@ fn leaf(in: Corner) -> Output {
     // The colour of the picture in linear light, and the vein.
     let color = pow((vec3f(88., 134., 46.) / 255. + 0.055) / 1.055, vec3f(2.4));
     let vein = 1. + 0.35 * (1. - smoothstep(0., 0.06, abs(in.uv.x - 0.5)));
-    return Output(vec4f(color * vein, 0.82), vec4f(0.5 * seen + 0.5, 0.6), vec2f(0.));
+    return Output(vec4f(color * in.color * vein, 0.82), vec4f(0.5 * seen + 0.5, 0.6), vec2f(0.));
 }
 
 @fragment

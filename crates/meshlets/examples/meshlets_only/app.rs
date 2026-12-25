@@ -4,7 +4,7 @@ use glam::{Mat4, UVec2, Vec3, Vec4};
 use meshlets::{
     MeshletTables, Vertex,
     draw::{Kind, Pipelines, Program, Totals},
-    meshes::{MeshSource, Meshes, PartSource, Surface},
+    meshes::{MeshSource, Meshes, PartSource, PlacementSource, Surface},
     pecania::workgroup::gpu::{MeshletInput, Runtime},
     renderer::{
         Bindings, Camera, Canvas, Formats, FrameView, Look, Object, PreviousUniform, Renderer,
@@ -81,6 +81,7 @@ pub fn copies(places: &[Mat4]) -> Vec<Object> {
         seed,
         shadows: false,
         reach: 0.,
+        custom: [0; 2],
     };
     places.iter().zip(0..).map(copy).collect()
 }
@@ -153,7 +154,11 @@ impl App {
         };
         let source = MeshSource::new(&lod, &tables, &mesh.vertices, surface)?;
         let part = PartSource {
-            placements: vec![(0, Mat4::IDENTITY)],
+            placements: vec![PlacementSource {
+                mesh: 0,
+                transform: Mat4::IDENTITY,
+                color: None,
+            }],
             fade_out: 1.,
             joins: false,
         };

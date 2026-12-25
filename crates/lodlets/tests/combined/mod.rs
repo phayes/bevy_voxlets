@@ -45,6 +45,8 @@ fn listed(meshlets: &[Meshlet], groups: &[MeshletGroup], listed: &[u32], limit: 
 /// The CPU's copy of one mesh in a combined model.
 struct Drawn {
     vertices: Vec<Vertex>,
+    /// Empty without vertex colours.
+    colors: Vec<Vec3>,
     meshlets: Vec<Meshlet>,
     groups: Vec<MeshletGroup>,
     order: Vec<u32>,
@@ -56,8 +58,15 @@ struct Drawn {
 impl Drawn {
     fn new(device: &w::Device, queue: &w::Queue, model: &GpuModel, mesh: usize) -> Self {
         let lod = &model.lods[model.layout.meshes[mesh].lod];
+        let mut vertices: Vec<f32> = read(device, queue, &lod.vertices);
+        let colors = lod.first_color.map(|first| {
+            assert_eq!(first, 12 * lod.vertex_count);
+            vertices.split_off(first as usize)
+        });
+        let colors = colors.unwrap_or_default();
         Self {
-            vertices: read(device, queue, &lod.vertices),
+            vertices: bytemuck::cast_slice(&vertices).to_vec(),
+            colors: bytemuck::cast_slice(&colors).to_vec(),
             meshlets: read(device, queue, &lod.meshlets.meshlets),
             groups: read(device, queue, &model.tables[mesh].groups),
             order: read(device, queue, &model.tables[mesh].order),
@@ -272,6 +281,16 @@ fn neighbouring_materials_stay_joined() {
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn leaves_grow_to_replace_those_that_are_gone() {
+    leaves_grow(false);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn colored_leaves_keep_their_colors_as_they_grow() {
+    leaves_grow(true);
+}
+
+fn leaves_grow(colored: bool) {
     let (device, queue) = open();
     let baker = ModelBaker::new(&device, &queue).unwrap();
     const SIDE: u32 = 40;
@@ -285,6 +304,10 @@ fn leaves_grow_to_replace_those_that_are_gone() {
     });
     let faces = (0..SIDE * SIDE).flat_map(|i| [[0, 1, 2], [0, 2, 3]].map(|f| f.map(|v| 4 * i + v)));
     let mut model = plain(leaves.collect(), faces.collect());
+    if colored {
+        let vertices = model.meshes[0].vertices.iter();
+        model.meshes[0].colors = vertices.map(|v| paint(v.position)).collect();
+    }
     model
         .scene
         .placements
@@ -354,6 +377,17 @@ tags: { Plain: {}, Full: { grow: 0.9 } }";
             }
         );
     }
+    if colored {
+        // Even a vertex moved by growth keeps the colour from its original position.
+        let from = trees[1].vertices.iter().take(count).copied();
+        let rows: Vec<[u32; 4]> = read(&device, &queue, &grown.meshlets.grown);
+        let from = from.chain(rows.iter().map(|row| originals[row[3] as usize]));
+        let expected: Vec<_> = from.map(|v| paint(v.position)).collect();
+        assert_eq!(trees[1].colors, expected);
+        assert_eq!(trees[0].colors, expected[..count]);
+    } else {
+        assert!(trees.iter().all(|tree| tree.colors.is_empty()));
+    }
 
     // Saving keeps the vertices of both trees.
     let file = baker.read(&baked, [2; 16]).unwrap();
@@ -364,6 +398,7 @@ tags: { Plain: {}, Full: { grow: 0.9 } }";
     for (own, grow) in trees.iter().zip([0., 0.9]) {
         let restored = tree(&restored, grow);
         assert_eq!(own.vertices, restored.vertices);
+        assert_eq!(own.colors, restored.colors);
         for m in 0..own.meshlets.len() {
             assert_eq!(own.corners(m), restored.corners(m));
         }
@@ -524,6 +559,7 @@ fn both_workflows_give_the_same_model() {
     for mesh in 0..restored.layout.meshes.len() {
         let [x, y] = [&models[0], &restored].map(|m| Drawn::new(&device, &queue, m, mesh));
         assert_eq!(x.vertices, y.vertices);
+        assert_eq!((x.colors.len(), &x.colors), (x.vertices.len(), &y.colors));
         assert_eq!((&x.groups, &x.order), (&y.groups, &y.order));
         assert_eq!(x.limits, y.limits);
         assert_eq!(x.meshlets, y.meshlets);
@@ -697,6 +733,7 @@ fn damaged_files_are_errors() {
     let baker = ModelBaker::new(&device, &queue).unwrap();
     let mut model = plain(square(), vec![[0, 1, 2], [0, 2, 3]]);
     model.scene.materials[0].color_texture = Some(0);
+    model.meshes[0].colors = vec![Vec3::new(3., 0.5, 0.); 4];
     model.images.push(Image {
         width: 2,
         height: 2,
@@ -762,6 +799,12 @@ fn damaged_files_are_errors() {
     fails(find(7), &|b| b[0] ^= 1, "wrong size");
     let word = |bytes: &mut Vec<u8>| bytes.extend([0; 4]);
     fails(find(8), &word, "wrong length");
+    let color = |bytes: &mut Vec<u8>| bytes.extend([0; 12]);
+    fails(find(13), &color, "wrong number of vertex colours");
+    for value in [-1., f32::NAN, 1e6] {
+        let change = |b: &mut Vec<u8>| b[4..8].copy_from_slice(&f32::to_le_bytes(value));
+        fails(find(13), &change, "a vertex colour is negative");
+    }
 
     // Each voxel level has a section of its own at the end, coarsest first.
     let levels = file.voxels()[0].as_ref().unwrap().levels();
@@ -785,6 +828,7 @@ fn damaged_files_are_errors() {
     let mut bad = good.clone();
     let vertices = &mut bad[find(2)].1;
     vertices.truncate(vertices.len() - size_of::<Vertex>());
+    bad[find(13)].1.truncate(3 * size_of::<Vec3>());
     let file = ModelFile::from_bytes(&assemble(&start, &bad)).unwrap();
     let error = baker.upload(&file).unwrap().finish().err().unwrap();
     assert!(error.to_string().contains("damaged"), "{error}");
@@ -927,6 +971,7 @@ fn other_texture_formats_are_converted_to_save_them() {
             .map(|material| GeneratedMesh {
                 name: None,
                 vertices: buffer(bytemuck::cast_slice(&square())),
+                colors: None,
                 vertex_count: 4,
                 indices: Some(buffer(bytemuck::cast_slice(&[0u32, 1, 2, 0, 2, 3]))),
                 triangles: TriangleCount::Known(2),
@@ -937,6 +982,7 @@ fn other_texture_formats_are_converted_to_save_them() {
             .map(|mesh| GeneratedPlacement {
                 mesh,
                 transform: Mat4::IDENTITY,
+                color: None,
                 name: None,
                 tag: None,
             })

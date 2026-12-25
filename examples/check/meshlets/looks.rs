@@ -272,7 +272,7 @@ fn compare_still(
     let world = check.app.world_mut();
     let mesh = world
         .resource_mut::<Assets<Mesh>>()
-        .add(subject.moved(pose.to_matrix()));
+        .add(subject.moved(pose.to_matrix(), None));
     let material = world
         .resource_mut::<Assets<StandardMaterial>>()
         .add(subject.base.clone());

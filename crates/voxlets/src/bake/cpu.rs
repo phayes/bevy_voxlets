@@ -146,8 +146,8 @@ impl Prepared {
                 inv,
                 base,
                 count,
+                color: tint,
                 force_scalar,
-                ..
             } = placed[inst_id as usize];
             let local = Ray {
                 o: inv.transform_point3(ray.o),
@@ -199,12 +199,24 @@ impl Prepared {
                         .try_normalize()
                         .unwrap_or(n);
                 }
+                // Cap the product so a multiplier above 1 can brighten a dark channel.
+                let mut color = tex.rgba.truncate();
+                if !self.colors.is_empty() {
+                    let [a, b, c] = [i, j, k].map(|x| self.colors[x as usize]);
+                    color *= a * wa + b * wb + c * wc;
+                }
+                if self.placed.tinted {
+                    color *= accel::unpack_color(tint);
+                }
+                if self.placed.tinted || !self.colors.is_empty() {
+                    color = color.min(Vec3::ONE);
+                }
                 let normal = |n| inv.transpose().transform_vector3(n).normalize();
                 let weight = 1. / normal(geometric).abs().element_sum();
                 best = Hit {
                     depth: t,
                     winner: (inst_id, id),
-                    color: tex.rgba.truncate(),
+                    color,
                     normal: normal(n),
                     directional: force_scalar == 0,
                     weight,

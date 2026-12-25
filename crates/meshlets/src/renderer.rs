@@ -74,6 +74,10 @@ pub struct Object {
     /// The furthest that your shader moves any vertex with `moved_corner`, in world units. Zero
     /// if it moves none. Nothing moves if it's negative or not finite. Larger values draw more meshlets than are in view, so keep it small.
     pub reach: f32,
+    /// Two unsigned integers for your shaders, such as an object ID and a table index.
+    /// Read `in.custom` in the fragment shader or the `custom` field returned by `rest` in
+    /// the vertex shader. Use `[0, 0]` if unused.
+    pub custom: [u32; 2],
 }
 
 /// One camera's buffers, kept from frame to frame. Use a renderer for each camera.
@@ -177,10 +181,9 @@ impl Renderer {
             .list_bytes
             .min(lodlets_core::gpu::binding_limit(device));
         let plan = Plan::new(order, &placed, ENTRIES.map(|bytes| (most / bytes).max(1)));
-        let poses = objects.iter().map(|object| Pose {
-            world: object.world,
-            previous: object.previous,
-        });
+        let poses = objects
+            .iter()
+            .map(|object| Pose::new(object.world, object.previous, object.custom));
         let phase = camera.pattern.phase();
         let meshlets = draw::Frame::new(
             (device, queue),

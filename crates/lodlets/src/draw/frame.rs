@@ -74,6 +74,16 @@ pub struct Object {
     /// Multiplies the movement, from 0 to 1. You can change it from frame to frame, for example
     /// when the wind dies down.
     pub strength: f32,
+    /// Two unsigned integers for your shaders. For example, store an object ID to identify
+    /// what the user clicked. Use `[0, 0]` if unused.
+    ///
+    /// Triangle shaders read `in.custom` and voxel shaders read `items[in.item].custom`.
+    /// You can change both values every frame without baking again.
+    ///
+    /// Far meshes combine objects and receive `[0, 0]`. Bake colour differences that should
+    /// remain visible at any distance. If changing these values affects shadows, also
+    /// update [`Look::version`] to refresh cached shadows.
+    pub custom: [u32; 2],
 }
 
 /// How much a frame draws.
@@ -206,10 +216,7 @@ impl Renderer {
         let voxel_size = |object: &Object| (object.voxel_scale * quality.voxel_size).max(0.);
         let mut poses: Vec<_> = objects
             .iter()
-            .map(|object| Pose {
-                world: object.world,
-                previous: object.previous,
-            })
+            .map(|object| Pose::new(object.world, object.previous, object.custom))
             .collect();
         let (mut models, mut materials, mut versions) = (vec![], vec![], vec![]);
         for look in looks {
@@ -300,6 +307,7 @@ impl Renderer {
             seed: object.seed,
             voxel_size: voxel_size(object),
             shadows: object.shadows,
+            custom: object.custom,
             key: key(object),
         });
         let own_views =
@@ -397,8 +405,8 @@ impl Renderer {
         let first_far = objects.len();
         for (i, mesh) in (first_far..).zip(&choice.meshes) {
             placed.push(mesh.object(far_model, voxels.shares(i)));
-            let (world, previous) = (mesh.world, mesh.world);
-            poses.push(Pose { world, previous });
+            // A far mesh combines several objects, so it has no single pair of custom values.
+            poses.push(Pose::new(mesh.world, mesh.world, [0; 2]));
         }
 
         let most = ENTRIES.map(|bytes| (most / bytes).max(1));

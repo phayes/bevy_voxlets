@@ -51,6 +51,7 @@ pub fn tree() -> Model {
     let mut random = Random(1);
     let mut wood = Mesh {
         vertices: vec![],
+        colors: vec![],
         faces: vec![],
         material: 0,
     };
@@ -73,6 +74,12 @@ pub fn tree() -> Model {
     }
     add(&mut model, "Wood", wood, &[Mat4::IDENTITY]);
     add(&mut model, "Leaf", twig(&mut random), &twigs);
+
+    // Tint each copy of the same twig mesh so leaves near the trunk look darker.
+    for twig in &mut model.scene.placements[1..] {
+        let away = twig.transform.w_axis.truncate().with_y(0.).length();
+        twig.color = Some(Vec3::splat(0.5 + 0.4 * away));
+    }
     model
 }
 
@@ -85,6 +92,7 @@ fn add(model: &mut Model, name: &str, mesh: Mesh, places: &[Mat4]) {
     let places = places.iter().map(|&transform| Placement {
         surface,
         transform,
+        color: None,
         node: surface,
         node_name: Some(name.into()),
         node_tag: None,
@@ -95,6 +103,7 @@ fn add(model: &mut Model, name: &str, mesh: Mesh, places: &[Mat4]) {
         tag: None,
         mesh_tag: None,
         material: mesh.material,
+        vertex_colors: !mesh.colors.is_empty(),
         triangles: mesh.faces.len() as u32,
         bounds: (low, high),
     });
@@ -134,10 +143,15 @@ fn branch(mesh: &mut Mesh, [foot, tip]: [Vec3; 2], [wide, narrow]: [f32; 2]) {
 fn twig(random: &mut Random) -> Mesh {
     let mut mesh = Mesh {
         vertices: vec![],
+        colors: vec![],
         faces: vec![],
         material: 1,
     };
-    for _ in 0..14 {
+    for i in 0..14 {
+        // Give all four vertices of a leaf the same shade.
+        let shade = 0.8 + 0.1 * (i % 5) as f32;
+        mesh.colors.extend([Vec3::new(shade, 1., shade); 4]);
+
         let mut signed = || 2. * random.next() - 1.;
         let place = 0.22 * Vec3::new(signed(), 0.7 * signed(), signed());
         let along = (place.normalize() + 0.4 * Vec3::new(signed(), signed(), signed())).normalize();

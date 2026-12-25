@@ -213,6 +213,8 @@ impl App {
             voxel_scale: 1.,
             reach: scene.sway,
             strength: scene.wind,
+            // A shader could write this ID to a texture to identify the tree under the cursor.
+            custom: [id as u32, 0],
         });
         let objects: Vec<_> = objects.collect();
 

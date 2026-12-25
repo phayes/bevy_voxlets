@@ -63,6 +63,26 @@ Give each part of the model a tag in one of these ways. The first one found wins
 
 Anything without a tag uses the settings under `defaults`.
 
+#### Vary the colours
+
+Copies of one mesh can have different colours and still share their triangles. The leaves of a
+tree can be darker inside its crown, for example.
+
+| Colour | Where to put it in glTF | Where to put it in GPU buffers |
+| --- | --- | --- |
+| For each vertex | The first set of vertex colours, `COLOR_0`. Their opacity isn't used. | `GeneratedMesh::colors` |
+| For each copy | A custom property named `bake_color` on the node, such as `[1.2, 0.8, 0.3]` | `GeneratedPlacement::color` |
+
+The final colour is the texture × the material's colour × the vertex colour × the copy's colour.
+All are linear, not sRGB. Single values can exceed 1, because only the final colour is limited
+to 1. Voxels and far meshes have the final colour baked in, so they match the triangles.
+
+In a copy's colour, avoid a channel that is hundreds of times smaller than the others. It can be
+rounded to zero.
+
+**A copy's colour applies to its whole mesh.** If the wood and leaves of a twig need different
+colours, make them separate nodes with a mesh each. `bake_color` doesn't affect child nodes.
+
 ### 2. Write the settings
 
 Put them beside the model. `pine.glb` uses `pine.bake.yaml`. If that doesn't exist, it uses
@@ -100,6 +120,7 @@ The other settings have defaults that suit most models:
 | `solid` | Whether to make every voxel opaque, and leave out some of the thin ones so that light still gets through. They draw faster, take less space and flicker less. Good for leaves, needles and grass. Closed surfaces such as rocks would get holes, and thin things only a few voxels wide could disappear. | `false` |
 | `compact` | Whether to save the voxels in a smaller format. They then usually need half to two thirds of the memory, but their shading and density are rounded a little. | `false` |
 | `normal_weight`, `uv_weight` | How strongly to protect shading and textures while simplifying. | `0.5`, `1` |
+| `color_weight` | The same for vertex colours. With `0`, a pattern painted on a flat surface disappears. It makes no difference to leaves that each have a single colour. | `0.5` |
 | `far` | Whether the voxels join a far mesh. | `true` |
 
 A misspelled setting stops the bake with an error. So does a `bake_tag` that isn't listed. For the
@@ -270,7 +291,9 @@ use bevy::prelude::*;
 use bevy_lodlets::{LodColorPlugin, LodColorValues, LodletsPlugin};
 
 const SNOW: &str = "
-    fn recolor(color: vec3f, world: vec3f, normal: vec3f, values: array<vec4f, 4>) -> vec3f {
+    fn recolor(
+        color: vec3f, world: vec3f, normal: vec3f, custom: vec2u, values: array<vec4f, 4>,
+    ) -> vec3f {
         return mix(color, vec3f(0.9), values[0].x * smoothstep(0.4, 0.8, normal.y));
     }
 ";
@@ -288,9 +311,16 @@ fn main() {
 ```
 
 - **Colours are linear**, not sRGB.
-- **The function runs for every voxel and far mesh.** It can't tell models or materials apart.
-  To change only leaves, check whether the colour is green.
+- **The function runs for every voxel and far mesh.** It can't tell materials apart. To change
+  only leaves, check whether the colour is green.
 - **`LodColorValues`** holds 16 numbers of your choice, which you can change at any time.
+- **`custom` holds two numbers for each model**, from `LodModel::custom`. Use them to change the
+  voxels of one model without baking it again, for example to highlight it. Triangles can't read
+  them, because Bevy's materials have no place for them. Give the model
+  [materials of its own](#6-use-your-own-materials) for the same change.
+- **Far meshes always get zeros as `custom`**, because each joins many models. A change that
+  depends on it disappears where a far mesh takes over. Colour differences that must last at any
+  distance belong in [the colours that you bake](#vary-the-colours).
 
 ## Bake a model already on the GPU
 
@@ -300,7 +330,8 @@ example](../examples/model/grow.rs) is a complete version of the steps below.
 **1. Write the triangles.** Each vertex takes 48 bytes, all of them `f32`: position (3),
 texture position (2), normal (3) and tangent (4). `Vertex` has the same layout in Rust. Every
 three vertices form a triangle unless you also supply indices. A triangle whose
-three normals are zero looks flat.
+three normals are zero looks flat. [Vertex colours](#vary-the-colours) are optional and go in a
+list of their own, with three `f32` values each.
 
 The shader can write its triangle count to a buffer, so your code doesn't have to know it.
 The buffers can be larger than what the shader uses.
@@ -498,8 +529,8 @@ pine took 1.7 s with frames of up to 64 ms. Bake while a loading screen is up if
 - **Models can't be animated.** Skinning and shape keys (morph targets) stop the bake with
   an error. Animations are ignored with a warning. For wind and similar effects, see
   [let triangles move](#7-let-triangles-move).
-- **Materials are opaque or masked.** Blended transparency is an error. Vertex colours are
-  ignored with a warning.
+- **Materials are opaque or masked.** Blended transparency is an error. The
+  opacity of vertex colours is ignored with a warning, or an error on a masked material.
 - **Voxels and far meshes are always matte.** They have no metal and don't glow, so shiny
   parts change as they switch. The bake warns about them. Use `meshlets` to keep such a part
   the same at every distance.

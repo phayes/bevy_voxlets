@@ -51,6 +51,9 @@ pub struct Object {
     /// Varies the pattern of soft edges between objects.
     pub seed: u32,
     pub shadows: bool,
+    /// Two unsigned integers for your shaders, such as an object ID and a table index.
+    /// Read them as `items[in.item].custom` in voxel shaders. Use `[0, 0]` if unused.
+    pub custom: [u32; 2],
 }
 
 /// One camera's buffers, kept from frame to frame. Use a renderer for each camera.
@@ -110,6 +113,7 @@ impl Renderer {
             seed: object.seed,
             voxel_size: settings.voxel_size.max(0.),
             shadows: object.shadows,
+            custom: object.custom,
             key: (object.id, 0),
         });
         let voxels = draw::Frame::new(

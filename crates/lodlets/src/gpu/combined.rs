@@ -2,7 +2,10 @@
 use super::*;
 use crate::{
     Image, ModelConfig, ModelLayout, ModelPlan,
-    gpu::file::{FileLod, GrownVertex},
+    gpu::{
+        file::{FileLod, GrownVertex},
+        lods::Originals,
+    },
 };
 use meshlets::{GpuTables, MeshletTables};
 use pecania::workgroup::gpu::{EncodedMeshlets, MeshletLists, MeshletLod};
@@ -15,10 +18,14 @@ use voxlets::{
 #[derive(Clone, Debug)]
 pub struct GpuLod {
     /// Tightly packed [`Vertex`] values indexed by the meshlets. The surface's own vertices come
-    /// first, then any that [`Policy::grow`](crate::Policy::grow) added.
+    /// first, followed by vertices added by [`Policy::grow`](crate::Policy::grow). Optional
+    /// RGB values follow all vertices in the same order.
     pub vertices: w::Buffer,
     /// Number of vertices, including those that were added.
     pub vertex_count: u32,
+    /// Offset of the first colour in `vertices`, measured in `f32` values. Each vertex has
+    /// three consecutive values in linear RGB order. `None` means there are no vertex colours.
+    pub first_color: Option<u32>,
     /// Use [`GpuTables`] to select meshlets for drawing. The groups and nodes here ignore
     /// the minimum surface area each part must keep.
     pub meshlets: Arc<MeshletLod>,
@@ -144,23 +151,30 @@ impl ModelBaker {
 
         // Copy the vertices of each surface once, and those that were added for every use.
         let mut encoder = device.create_command_encoder(&Default::default());
-        let mut start_of = |buffer: &w::Buffer, size: u64| {
+        let mut copy = |buffer: &w::Buffer, start: u64, size: u64| {
             Readback::record_with(device, &mut encoder, size, |encoder, staging| {
-                encoder.copy_buffer_to_buffer(buffer, 0, staging, 0, size);
+                encoder.copy_buffer_to_buffer(buffer, start, staging, 0, size);
             })
         };
         let mut vertices = std::collections::BTreeMap::new();
+        let mut colors = std::collections::BTreeMap::new();
         let mut grown = vec![];
         for (lod, info) in model.lods.iter().zip(&layout.lods) {
             let added = lod.meshlets.grown_count;
             let originals = lod.vertex_count.checked_sub(added);
             let originals = originals.context("a mesh has the wrong number of vertices")?;
-            let originals = u64::from(originals) * size_of::<Vertex>() as u64;
+            let bytes = |size: usize| u64::from(originals) * size as u64;
             vertices
                 .entry(info.surface)
-                .or_insert_with(|| start_of(&lod.vertices, originals));
+                .or_insert_with(|| copy(&lod.vertices, 0, bytes(size_of::<Vertex>())));
+            if let Some(first) = lod.first_color {
+                let start = u64::from(first) * 4;
+                colors
+                    .entry(info.surface)
+                    .or_insert_with(|| copy(&lod.vertices, start, bytes(size_of::<Vec3>())));
+            }
             let bytes = u64::from(added) * size_of::<GrownVertex>() as u64;
-            grown.push((added > 0).then(|| start_of(&lod.meshlets.grown, bytes)));
+            grown.push((added > 0).then(|| copy(&lod.meshlets.grown, 0, bytes)));
         }
         let mut encoded = vec![];
         for lod in &model.lods {
@@ -196,6 +210,9 @@ impl ModelBaker {
         let vertices = vertices
             .into_iter()
             .map(|(surface, copy)| Ok((surface, copy.wait()?)));
+        let colors = colors
+            .into_iter()
+            .map(|(surface, copy)| Ok((surface, copy.wait()?)));
         let copies = encoded.into_iter().zip(grown);
         let lods = model.lods.iter().zip(copies).map(|(lod, copies)| {
             let ([table, stream], grown) = copies;
@@ -224,6 +241,7 @@ impl ModelBaker {
             fingerprint,
             layout.clone(),
             vertices.collect::<Result<_>>()?,
+            colors.collect::<Result<_>>()?,
             lods.collect::<Result<_>>()?,
             voxels.collect::<Result<_>>()?,
             images.collect::<Result<_>>()?,
@@ -266,12 +284,19 @@ impl ModelBaker {
 
         let mut vertices = std::collections::BTreeMap::new();
         for (&surface, list) in file.vertices() {
-            vertices.insert(surface, (shared.table(list)?, list.len() as u32));
+            let colors = file.colors().get(&surface);
+            let colors = colors.map(|list| shared.table(list)).transpose()?;
+            vertices.insert(surface, (shared.table(list)?, colors, list.len() as u32));
         }
         let lods = file.lods().iter().zip(&layout.lods).map(|(lod, info)| {
-            let (vertices, count) = &vertices[&info.surface];
+            let (vertices, colors, count) = &vertices[&info.surface];
+            let originals = Originals {
+                vertices,
+                colors: colors.as_ref(),
+                count: *count,
+            };
             let meshlets = shared.unpack(batches.step()?, lod, *count, &damaged)?;
-            shared.with_grown(batches.step()?, (vertices, *count), meshlets)
+            shared.with_grown(batches.step()?, originals, meshlets)
         });
         let lods = lods.collect::<Result<Vec<_>>>()?;
         let report = Readback::record(device, batches.step()?, &damaged);

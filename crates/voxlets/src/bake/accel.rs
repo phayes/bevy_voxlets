@@ -22,8 +22,25 @@ pub(crate) struct Instance {
     pub inv: Mat4,
     pub base: u32,
     pub count: u32,
-    pub pad: u32,
+    /// Placement tint encoded by [`pack_color`], or zero when [`Placed::tinted`] is false.
+    pub color: u32,
     pub force_scalar: u32,
+}
+
+/// Encodes a colour that passes [`valid_color`] using 9 bits per channel and a shared
+/// exponent. Matches Nibe's `pack_rgb9e5ufloat`.
+pub(crate) fn pack_color(color: Vec3) -> u32 {
+    // Use the smallest exponent that lets the brightest channel fit in 9 bits after rounding.
+    let largest = color.max_element();
+    let fits = |e: &i32| (largest * 2f32.powi(24 - e)).round() < 512.;
+    let exponent = (0..31).find(fits).unwrap_or(31);
+    let channels = (color * 2f32.powi(24 - exponent)).round().as_uvec3();
+    channels.x | channels.y << 9 | channels.z << 18 | (exponent as u32) << 27
+}
+
+pub(crate) fn unpack_color(packed: u32) -> Vec3 {
+    let channels = Vec3::from_array([0, 9, 18].map(|shift| (packed >> shift & 511) as f32));
+    channels * 2f32.powi((packed >> 27) as i32 - 24)
 }
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -280,19 +297,30 @@ pub(crate) struct Placed {
     pub boxes: Vec<Bounds>,
     /// Box enclosing every placement.
     pub bounds: Bounds,
+    /// Whether any placement supplies a tint.
+    pub tinted: bool,
+}
+
+/// One copy of a shape for [`Placed::new`].
+pub(crate) struct Copied {
+    pub shape: u32,
+    pub transform: Mat4,
+    pub color: Option<Vec3>,
+    /// Use the same voxel density in every direction for this copy.
+    pub force_scalar: bool,
 }
 
 impl Placed {
-    /// Pass a shape index, a transform and a flag for each copy. Set the flag to give
-    /// its voxels the same density in every direction.
-    ///
-    /// Returns an error for no copies or a transform without a finite affine inverse.
-    /// Panics if a shape index is out of range.
-    pub fn new(shapes: &[Shape], copies: impl Iterator<Item = (u32, Mat4, bool)>) -> Result<Self> {
+    /// Returns an error if there are no copies, a tint fails [`valid_color`], or a transform
+    /// is not finite and affine with a finite inverse. Panics on an out-of-range shape index.
+    pub fn new(shapes: &[Shape], copies: &[Copied]) -> Result<Self> {
         let mut instances = vec![];
         let mut boxes = vec![];
         let mut kept = vec![];
-        for (id, transform, force_scalar) in copies {
+        let tinted = copies.iter().any(|c| c.color.is_some());
+        for copy in copies {
+            let (id, transform) = (copy.shape, copy.transform);
+            let color = copy.color.unwrap_or(Vec3::ONE);
             ensure!(
                 transform.is_finite()
                     && transform.row(3) == Vec4::W
@@ -301,13 +329,17 @@ impl Placed {
             );
             let inv = transform.inverse();
             ensure!(inv.is_finite(), "invalid transform");
+            ensure!(
+                valid_color(color),
+                "a placement has a colour that is negative, too large or not a number"
+            );
             let shape = &shapes[id as usize];
             instances.push(Instance {
                 inv,
                 base: shape.faces.start,
                 count: shape.faces.len() as u32,
-                pad: 0,
-                force_scalar: force_scalar.into(),
+                color: if tinted { pack_color(color) } else { 0 },
+                force_scalar: copy.force_scalar.into(),
             });
             boxes.push(shape.bounds.transform(transform));
             kept.push((id, transform));
@@ -318,6 +350,7 @@ impl Placed {
             copies: kept,
             boxes,
             bounds: bounds.context("no placements")?,
+            tinted,
         })
     }
 }
@@ -325,6 +358,8 @@ impl Placed {
 /// Validated triangles, textures and placements. Reuse these for different voxel sizes.
 pub struct Prepared {
     pub(crate) vertices: Vec<Vertex>,
+    /// Colours in vertex order. Empty if no included mesh supplies vertex colours.
+    pub(crate) colors: Vec<Vec3>,
     pub(crate) faces: Vec<[u32; 4]>,
     pub(crate) shapes: Vec<Shape>,
     pub(crate) placed: Placed,
@@ -398,6 +433,11 @@ impl Prepared {
             texels.extend_from_slice(&m.texels);
         }
 
+        // Fill missing colours with white so all meshes can use the same vertex indices for RGB.
+        let mut meshes = src.meshes.iter().enumerate();
+        let colored = meshes.any(|(i, mesh)| included(i) && !mesh.colors.is_empty());
+        let mut colors = vec![];
+
         let mut shapes = vec![];
         let mut numbers = vec![None; src.meshes.len()];
         for (idx, mesh) in src.meshes.iter().enumerate() {
@@ -405,6 +445,14 @@ impl Prepared {
                 continue;
             }
             ensure!(!mesh.faces.is_empty(), "empty mesh");
+            ensure!(
+                mesh.colors.is_empty() || mesh.colors.len() == mesh.vertices.len(),
+                "a mesh has the wrong number of vertex colours"
+            );
+            ensure!(
+                all(&mesh.colors, |&c| valid_color(c)),
+                "a vertex colour is negative, too large or not a number"
+            );
             let finite = |v: &Vertex| {
                 v.position.is_finite()
                     && v.normal.is_finite()
@@ -421,6 +469,10 @@ impl Prepared {
             let surface = remap[mesh.material];
             append(&mut vertices, &mesh.vertices, |_, v| *v);
             let end = u32::try_from(vertices.len())?;
+            if colored {
+                colors.extend_from_slice(&mesh.colors);
+                colors.resize(vertices.len(), Vec3::ONE);
+            }
             append(&mut faces, &mesh.faces, |_, &[a, b, c]| {
                 [base + a, base + b, base + c, surface]
             });
@@ -440,9 +492,14 @@ impl Prepared {
             let scalar = selection.is_some_and(|(fits, layout)| {
                 layout == Fit::Directional && fits[p.mesh] == Some(Fit::Scalar)
             });
-            copies.extend(number.map(|shape| (shape, p.transform, scalar)));
+            copies.extend(number.map(|shape| Copied {
+                shape,
+                transform: p.transform,
+                color: p.color,
+                force_scalar: scalar,
+            }));
         }
-        let placed = Placed::new(&shapes, copies.into_iter())?;
+        let placed = Placed::new(&shapes, &copies)?;
 
         let mut hash = XxHash3_128::new();
         for bytes in [
@@ -455,8 +512,14 @@ impl Prepared {
             hash.write(&(bytes.len() as u64).to_le_bytes());
             hash.write(bytes);
         }
+        // Preserve existing cache keys for sources without colours.
+        if colored || placed.tinted {
+            hash.write(&[placed.tinted.into()]);
+            hash.write(bytemuck::cast_slice(&colors));
+        }
         Ok(Self {
             vertices,
+            colors,
             faces,
             shapes,
             placed,
@@ -580,6 +643,29 @@ impl Prepared {
             }
         }
         ids
+    }
+}
+
+#[test]
+fn packed_colors_stay_close() {
+    assert_eq!(pack_color(Vec3::ONE), 0x84020100);
+    assert_eq!(pack_color(Vec3::ZERO), 0);
+    assert_eq!(unpack_color(pack_color(Vec3::ZERO)), Vec3::ZERO);
+    // Check rounding at the midpoint and at the nearest representable value below it.
+    let half = 2f32.powi(-9);
+    assert_eq!(
+        pack_color(Vec3::new(1., half, half.next_down())),
+        0x80000300
+    );
+    // Rounding up to 512 requires a larger shared exponent.
+    let values = [1e-6, 0.3, 0.99999, 1.7, 4.2, 511.6, MAX_COLOR];
+    for largest in values {
+        let color = Vec3::new(largest, 0.4 * largest, 0.01 * largest);
+        for color in [color, Vec3::new(color.z, color.x, color.y)] {
+            let apart = (unpack_color(pack_color(color)) - color).abs();
+            let most = (largest / 511.).max(2f32.powi(-25));
+            assert!(apart.max_element() <= most, "{color}");
+        }
     }
 }
 
