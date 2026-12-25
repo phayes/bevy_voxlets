@@ -1018,6 +1018,28 @@ fn wait_for_far_meshes(app: &mut App, scene: &Scene, count: usize) {
     panic!("the far meshes take too long");
 }
 
+/// Splits the image into squares, so that a missing tree can't hide behind the others. Returns the
+/// smallest part of the expected leaves in any square.
+fn least_leaves(own: &Shot, expected: &Shot) -> f64 {
+    let [own, expected] = [own, expected].map(|shot| {
+        let across = SIZE.x as usize / SQUARE;
+        let mut squares = vec![0; across * (SIZE.y as usize / SQUARE)];
+        for i in (0..shot.depth.len()).filter(|&i| shot.leaf(i)) {
+            let (x, y) = (i % SIZE.x as usize, i / SIZE.x as usize);
+            squares[y / SQUARE * across + x / SQUARE] += 1;
+        }
+        squares
+    });
+    // Skip squares with only the edge of a tree.
+    let pairs = own.iter().zip(&expected).filter(|(_, all)| **all > 50);
+    let parts = pairs.map(|(&own, &all)| f64::from(own) / f64::from(all));
+    let (count, least) = parts.fold((0, f64::INFINITY), |(n, least), own| {
+        (n + 1, least.min(own))
+    });
+    assert!(count > 0, "there are no leaves");
+    least
+}
+
 /// Rows of trees, 5 units apart, on the square of ground for one far mesh.
 fn grove(side: i32, corner: Vec3) -> Vec<Mat4> {
     let place = |i: i32| 5. * Vec3::new((i % side) as f32, 0., (i / side) as f32) + 2.;
@@ -1039,7 +1061,7 @@ fn trees_can_move_away_from_their_far_mesh() {
         ..scene(camera(130.), HandoffMode::Auto, 1.)
     };
     // A small step, and one to other ground.
-    for step in [Vec3::new(0.7, 0., 0.4), Vec3::new(-20., 0., 0.)] {
+    for (step, groups) in [(Vec3::new(0.7, 0., 0.4), 1), (Vec3::new(-20., 0., 0.), 2)] {
         wait_for_far_meshes(&mut app, &still, 1);
         assert_eq!(app.counts.far_draws, 1);
         let mut moved = trees.clone();
@@ -1067,6 +1089,17 @@ fn trees_can_move_away_from_their_far_mesh() {
             eprintln!("{step}, frame {frame}: {found:?} pixels differ");
             assert!(found.iter().all(|&own| own < 30));
         }
+
+        // The next mesh shows the tree in its new place.
+        let trees = &moved;
+        let scene = Scene { trees, ..still };
+        wait_for_far_meshes(&mut app, &scene, groups);
+        assert_eq!(draw(&mut app, &scene).voxels[0], 0);
+        assert_eq!(app.counts.far_draws, groups);
+        let own = Shot::new(&device, &queue, &app.screen);
+        let least = least_leaves(&own, &Shot::new(&device, &queue, &fresh.screen));
+        eprintln!("{step}: the new mesh has at least {least} of the leaves in every square");
+        assert!(least > 0.7);
     }
 }
 
@@ -1124,6 +1157,8 @@ fn trunks_stay_with_a_far_mesh() {
             (app.counts.far_draws, app.counts.crowds),
             (1, usize::from(crowds))
         );
+        // The mesh has replaced all leaves.
+        assert_eq!(draw(&mut app, &scene).voxels[0], 0);
         let own = Shot::new(&device, &queue, &app.screen);
         let found = wood(&own);
         let both = expected.iter().zip(&found).filter(|(a, b)| **a && **b);
@@ -1159,40 +1194,42 @@ fn trees_come_back_when_their_far_mesh_is_dropped() {
     wait_for_far_meshes(&mut app, &scene, 4);
     assert_eq!(app.counts.far_draws, 4);
 
-    // Leaves in squares of the image, so that a missing tree can't hide behind the others.
-    let squares = |shot: &Shot| {
-        let mut squares = vec![0; SIZE.x as usize / SQUARE * (SIZE.y as usize / SQUARE)];
-        for i in (0..shot.depth.len()).filter(|&i| shot.leaf(i)) {
-            let (x, y) = (i % SIZE.x as usize, i / SIZE.x as usize);
-            squares[y / SQUARE * (SIZE.x as usize / SQUARE) + x / SQUARE] += 1;
-        }
-        squares
-    };
-    // Room for a single mesh, then for all of them, and again.
-    let (mut last, mut changes, mut least) = (4, 0, f64::INFINITY);
-    for i in 0..240 {
-        app.far_bytes = if i / 80 % 2 == 0 { 1 } else { 512 << 20 };
-        scene.camera = camera_at(130., 20. * (0.05 * f64::from(i)).sin());
+    let (mut frame, mut least) = (0, f64::INFINITY);
+    let mut check = |bytes: u64| {
+        app.far_bytes = bytes;
+        scene.camera = camera_at(130., 20. * (0.05 * f64::from(frame)).sin());
         let (_, far) = app.draw(&scene).unwrap();
         plain.draw(&Scene { far: None, ..scene }).unwrap();
-        changes += usize::from(far.ready != last);
-        last = far.ready;
-        let own = squares(&Shot::new(&device, &queue, &app.screen));
-        let expected = squares(&Shot::new(&device, &queue, &plain.screen));
-        for (&own, &expected) in own.iter().zip(&expected) {
-            // Skip squares with only the edge of a tree.
-            if expected > 50 {
-                least = least.min(f64::from(own) / f64::from(expected));
-            }
-        }
+        let own = Shot::new(&device, &queue, &app.screen);
+        least = least.min(least_leaves(
+            &own,
+            &Shot::new(&device, &queue, &plain.screen),
+        ));
+        // Far meshes and voxels don't cover exactly the same pixels.
         assert!(
-            least > 0.6,
-            "frame {i}: only {least} of the leaves in a square"
+            least > 0.7,
+            "frame {frame}: only {least} of the leaves in a square"
         );
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        frame += 1;
+        far.ready
+    };
+    for _ in 0..2 {
+        // Room for a single mesh.
+        for _ in 0..30 {
+            assert_eq!(check(1), 1);
+        }
+        // Room for all of them, until they have faded in again.
+        let mut done = 0;
+        for _ in 0..2000 {
+            done += usize::from(check(512 << 20) == 4);
+            if done == 32 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(done, 32, "the far meshes take too long");
     }
-    eprintln!("{changes} changes, and at least {least} of the leaves in every square");
-    assert!(changes >= 2);
+    eprintln!("at least {least} of the leaves in every square, in {frame} frames");
 }
 
 /// Trees belong to the tile that has their origin, but reach into the next one.
@@ -1204,12 +1241,15 @@ fn trees_are_drawn_across_the_edge_of_their_tile() {
     let lens = perspective_infinite_reverse(0.8, shape, 0.1);
     let half = f64::from(0.4f32.tan() * shape).atan();
     for mode in [HandoffMode::Mesh, HandoffMode::Voxels] {
-        let shots = [0., 16.].map(|shift| {
+        // The last one handles the trees one by one, each with its own bounds.
+        let shots = [(0., true), (16., true), (0., false)].map(|(shift, crowds)| {
             let mut app = start(&device, &queue);
-            // The trees stand just inside of the edge at 32, or in the middle of a tile.
+            // The trees stand just inside of the edge at 32, or in the middle of a tile. They are
+            // so close together that only their leaves reach into view, and not even a sphere
+            // around their origins.
             let at = |x: f64, z: f64| DVec3::new(x - shift, 2.6, z);
             let trees: Vec<_> = (0..5)
-                .map(|i| at(31.9, -2. - 5. * f64::from(i)).with_y(0.).as_vec3())
+                .map(|i| at(31.9, -2. - 0.1 * f64::from(i)).with_y(0.).as_vec3())
                 .map(Mat4::from_translation)
                 .collect();
             // The left edge of the image runs along the edge of the tile, a little further out.
@@ -1220,15 +1260,20 @@ fn trees_are_drawn_across_the_edge_of_their_tile() {
                 let place = camera.clip_from_world * tree.w_axis;
                 assert!(place.x < -place.w, "the origin is in view");
             }
-            let scene = Scene {
+            let mut scene = Scene {
                 trees: &trees,
                 ..scene(camera, mode, 1.)
             };
+            scene.settings.crowds = crowds;
             draw(&mut app, &scene);
-            assert_eq!((app.counts.objects, app.counts.crowds), (0, 1));
+            let expected = if crowds { (0, 1) } else { (5, 0) };
+            assert_eq!((app.counts.objects, app.counts.crowds), expected);
             Shot::new(&device, &queue, &app.screen)
         });
-        let [edge, middle] = shots.each_ref().map(|shot| {
+        let found = shots[0].differences(&shots[2]);
+        eprintln!("{mode:?}: {found:?} pixels differ without crowds");
+        assert!(found.iter().all(|&own| own < 30));
+        let [edge, middle, _] = shots.each_ref().map(|shot| {
             let leaves = (0..shot.depth.len()).filter(|&i| shot.leaf(i));
             leaves.count()
         });
@@ -1247,30 +1292,49 @@ fn a_hundred_thousand_trees_are_all_drawn() {
     let trees = (0..COUNT as i32).map(|i| Mat4::from_translation(4.5 * place(i)));
     let trees: Vec<_> = trees.collect();
     // From high above, everything is in view.
-    let eye = DVec3::new(0., 2200., 1.);
+    let eye = DVec3::new(0., 1750., 1.);
     let lens = camera(1.).clip_from_view;
     let camera = Camera::new(look_at_mat4(eye, DVec3::ZERO, DVec3::Y), lens, SIZE);
     for tree in &trees {
         let place = camera.clip_from_world * tree.w_axis;
         assert!(place.x.abs() < place.w && place.y.abs() < place.w);
     }
-    for crowds in [true, false] {
+    let mut shoot = |crowds: bool| {
         let mut scene = Scene {
             shadow_reach: 420.,
             trees: &trees,
             ..scene(camera, HandoffMode::Auto, 1.)
         };
         scene.settings.crowds = crowds;
-        match app.draw(&scene) {
-            Ok((totals, _)) => {
-                let voxels = totals.expect("a report").voxels;
-                eprintln!("{:?}, {voxels:?} voxels", app.counts);
-                assert_eq!(voxels[0], COUNT);
-            }
-            // Too many for the device is fine, as long as the app hears about it.
-            Err(error) => eprintln!("crowds: {crowds}, {error:#}"),
+        // Later frames reuse the lists and the voxel sizes of the first.
+        for _ in 0..3 {
+            let voxels = match app.draw(&scene) {
+                Ok((totals, _)) => totals.expect("a report").voxels,
+                // Too many for the device is fine, as long as the app hears about it.
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    assert!(error.contains("but this device allows"), "{error}");
+                    eprintln!("skipped: {error}");
+                    return None;
+                }
+            };
+            eprintln!("{:?}, {voxels:?} voxels", app.counts);
+            assert_eq!(voxels[0], COUNT);
         }
-    }
+        let shot = Shot::new(&device, &queue, &app.screen);
+        Some((app.counts, shot))
+    };
+    let (Some((counts, own)), Some((others, expected))) = (shoot(true), shoot(false)) else {
+        return;
+    };
+    assert!(counts.crowds > 1000 && counts.objects < 1000);
+    assert_eq!((others.crowds, others.objects), (0, COUNT as usize));
+    // The number alone could hide that one tile is drawn twice and another isn't. A missing tile
+    // changes about 60 pixels.
+    let found = own.differences(&expected);
+    let leaves = (0..own.depth.len()).filter(|&i| own.leaf(i)).count();
+    eprintln!("{found:?} pixels differ, and {leaves} show leaves");
+    assert!(leaves > 50_000 && found.iter().all(|&own| own < 10));
 }
 
 #[test]
