@@ -21,8 +21,8 @@ and still see gaps in the canopy across a valley.
 LODlets has four levels of APIs:
 
 1. A [WESL](https://wesl-lang.dev/) shader toolkit for building your own LOD system with meshlets, voxlets and lodlets.
-2. A general purpose Rust toolkit for building meshlets, voxlets and lodlets. 
-3. A more specialized wgpu crate specialized to wgpu.
+2. A general purpose Rust toolkit. 
+3. A more specialized wgpu crate, but still pretty general.
 4. `bevy_lodlets`, a ready-to-use plugin for [Bevy](https://bevy.org/).
 
 **LODlets is pre-alpha.** It needs a [fork of wgpu](docs/renderer.md#add-it-to-your-app), and the
