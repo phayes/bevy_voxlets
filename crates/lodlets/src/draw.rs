@@ -8,6 +8,7 @@ use meshlets::{draw, hidden, meshes, plan};
 use voxlets::{draw as voxels, streamer};
 
 mod atlas;
+mod bounds;
 mod frame;
 mod groups;
 mod handoff;

@@ -1,7 +1,10 @@
 //! Keeps objects from frame to frame, so that those that stay the same cost no uploads.
 use super::{frame::Object, ids::ObjectId};
 use glam::Mat4;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// An object in its slot.
 #[derive(Clone, Copy, Debug)]
@@ -22,7 +25,6 @@ pub struct Entry {
 ///
 /// Each object keeps its slot, a number that shaders use too. The slot of a removed object goes
 /// to one that is added later.
-#[derive(Default)]
 pub struct Scene {
     slots: Vec<Option<Entry>>,
     numbers: HashMap<ObjectId, u32>,
@@ -34,7 +36,26 @@ pub struct Scene {
     moving: Vec<u32>,
     /// Slots whose rows differ from those of the last frame, in increasing order.
     changed: Vec<u32>,
+    pending: bool,
     frame: u64,
+    id: u64,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            slots: vec![],
+            numbers: HashMap::new(),
+            free: vec![],
+            edited: vec![],
+            moving: vec![],
+            changed: vec![],
+            pending: false,
+            frame: 0,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
+    }
 }
 
 impl Scene {
@@ -50,6 +71,7 @@ impl Scene {
         if slot as usize == self.slots.len() {
             self.slots.push(None);
         }
+        self.pending = true;
         self.numbers.insert(object.id, slot);
         self.slots[slot as usize] = Some(Entry {
             object,
@@ -74,6 +96,7 @@ impl Scene {
         if own.object == old {
             return true;
         }
+        self.pending = true;
         if !std::mem::replace(&mut own.edited, true) {
             self.edited.push(slot);
         }
@@ -85,14 +108,23 @@ impl Scene {
         let Some(slot) = self.numbers.remove(&id) else {
             return false;
         };
+        self.pending = true;
         self.slots[slot as usize] = None;
         self.free.push(slot);
+        self.edited.push(slot);
         true
+    }
+
+    /// Whether anything has changed since the last call to [`Self::advance`]. Cameras can't draw
+    /// the scene then, because they would show different versions of it.
+    pub fn pending(&self) -> bool {
+        self.pending
     }
 
     /// Starts a frame with all changes so far. Call this once per frame, before preparing any
     /// camera.
     pub fn advance(&mut self) {
+        self.pending = false;
         self.frame += 1;
         self.changed.clear();
         self.changed.append(&mut self.edited);
@@ -101,9 +133,9 @@ impl Scene {
         self.changed.sort_unstable();
         self.changed.dedup();
         let (slots, moving) = (&mut self.slots, &mut self.moving);
-        self.changed.retain(|&slot| {
+        for &slot in &self.changed {
             let Some(own) = &mut slots[slot as usize] else {
-                return false;
+                continue;
             };
             let world = own.object.world;
             own.edited = false;
@@ -111,8 +143,12 @@ impl Scene {
             if own.previous != world {
                 moving.push(slot);
             }
-            true
-        });
+        }
+    }
+
+    /// Tells scenes apart. No two scenes have the same number.
+    pub(super) fn id(&self) -> u64 {
+        self.id
     }
 
     /// The number of the current frame, which counts calls to [`Self::advance`].
@@ -120,7 +156,7 @@ impl Scene {
         self.frame
     }
 
-    /// Slots to upload in this frame, in increasing order. Slots of removed objects aren't in it.
+    /// Slots that differ from the last frame, in increasing order. Some can be empty now.
     pub fn changed(&self) -> &[u32] {
         &self.changed
     }
@@ -168,7 +204,7 @@ mod tests {
     fn object(id: u64, x: f32) -> Object {
         Object {
             id: ObjectId(id),
-            look: 0,
+            look: Some(0),
             world: at(x),
             mode: HandoffMode::Auto,
             seed: 0,
@@ -248,14 +284,47 @@ mod tests {
 
         scene.remove(ObjectId(5));
         scene.advance();
-        assert!(scene.changed().is_empty() && scene.get(0).is_none());
+        assert!(scene.changed() == [0] && scene.get(0).is_none());
+        scene.advance();
+        assert!(scene.changed().is_empty());
         assert!(!scene.edit(ObjectId(5), |_| ()));
+    }
+
+    #[test]
+    fn changes_wait_for_the_next_frame() {
+        let mut scene = scene(3);
+        assert!(!scene.pending());
+        scene.insert(object(1, 1.));
+        assert!(!scene.pending(), "nothing is different");
+        scene.edit(ObjectId(1), |own| own.seed = 5);
+        assert!(scene.pending());
+        scene.advance();
+        assert!(!scene.pending());
+        scene.remove(ObjectId(1));
+        assert!(scene.pending());
+        scene.advance();
+        assert!(!scene.pending());
+    }
+
+    #[test]
+    fn slots_depend_only_on_the_order_of_changes() {
+        let mut scene = scene(4);
+        for id in [2, 0] {
+            scene.remove(ObjectId(id));
+        }
+        for id in [7, 8, 9] {
+            scene.insert(object(id, 0.));
+        }
+        let slots = [7, 8, 9].map(|id| scene.slot(ObjectId(id)));
+        assert_eq!(slots, [Some(0), Some(2), Some(4)]);
+        scene.advance();
+        assert_eq!(scene.changed(), [0, 2, 4]);
     }
 
     #[test]
     fn only_removal_forgets_the_past() {
         let mut scene = scene(1);
-        scene.edit(ObjectId(0), |own| (own.look, own.world) = (1, at(4.)));
+        scene.edit(ObjectId(0), |own| (own.look, own.world) = (Some(1), at(4.)));
         scene.advance();
         let own = scene.get(0).unwrap();
         assert_eq!((own.previous, own.born), (at(0.), 1));

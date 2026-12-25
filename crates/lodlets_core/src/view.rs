@@ -255,6 +255,34 @@ impl Stretch {
     }
 }
 
+/// The planes around what a view can see, in world space. For quick tests of many spheres that
+/// may pass a few too many.
+pub struct Frustum(Vec<Vec4>);
+
+impl Frustum {
+    pub fn new(view: &View) -> Self {
+        let turn = view.view_from_world.transpose();
+        let lens = Lens::new(view);
+        let planes = lens.planes.iter().map(|&(normal, offset)| {
+            let plane = turn * normal.extend(offset).as_dvec4();
+            (plane / plane.truncate().length()).as_vec4()
+        });
+        Self(planes.collect())
+    }
+
+    /// Pass a sphere with its radius in W. A false result rules out the entire sphere, and always
+    /// does so for a radius of negative infinity.
+    pub fn sees(&self, sphere: Vec4) -> bool {
+        let center = sphere.truncate();
+        let size = center.abs().element_sum();
+        self.0.iter().all(|plane| {
+            // Allow for rounding in large worlds.
+            let slack = 1e-5 * (size + plane.w.abs());
+            plane.truncate().dot(center) + plane.w >= -(sphere.w + slack)
+        })
+    }
+}
+
 /// What a view can see, in its own space.
 pub struct Lens {
     /// Inward unit normals and offsets for the planes bounding the view.

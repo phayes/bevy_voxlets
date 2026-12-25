@@ -107,6 +107,15 @@ impl Object<'_> {
         })
     }
 
+    /// Whether every part that a far mesh can replace is drawn entirely as voxels.
+    pub fn far(&self, camera: &Eye) -> bool {
+        let mut parts = self.handoff.far_parts(self.voxels, self.mode).peekable();
+        parts.peek().is_none() || {
+            let shares: Vec<_> = self.decide(camera).collect();
+            parts.all(|part| shares[part.number] == ALL)
+        }
+    }
+
     /// How much of its movement the model makes, from 0 to 1. Voxels can't move, so this is
     /// zero before any part starts to turn into them. The whole model shares one number to stay
     /// in one piece. Parts that are always voxels don't count.

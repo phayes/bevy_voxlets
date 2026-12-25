@@ -803,12 +803,14 @@ impl Groups {
     }
 
     /// Choose far meshes for one camera. Pass objects in the same order as `shares`,
-    /// with each object's key, drawing mode and model.
+    /// with each object's key, drawing mode and model. For all other members, `away` must tell
+    /// whether the parts in far meshes are drawn entirely as voxels.
     pub(super) fn choose(
         &mut self,
         (camera, eye, quality): (&View, &Eye, &ViewQuality),
         objects: &[(Key, HandoffMode, &Arc<DrawModel>)],
         shares: &Shares,
+        away: impl Fn(Key) -> bool,
     ) -> Choice {
         let mut choice = Choice {
             tags: vec![NONE; objects.len()],
@@ -850,15 +852,20 @@ impl Groups {
             let place = &ready.place;
             let (size, half) = sizes(place);
             let share = share(size, half).min(ready.eased);
+            if share == 0 {
+                continue;
+            }
             // Every sample must have one owner. Wait until all included parts are fully voxels.
-            let members = ready.recipe.members.iter().map(|m| {
-                let i = *numbers.get(&m.key)?;
+            let members = ready.recipe.members.iter().filter_map(|m| {
+                let Some(&i) = numbers.get(&m.key) else {
+                    return (!away(m.key)).then_some(None);
+                };
                 let (_, mode, model) = objects[i];
                 let mut parts = model.far_parts(mode);
-                parts.all(|p| shares.of(i)[p.number] == ALL).then_some(i)
+                Some(parts.all(|p| shares.of(i)[p.number] == ALL).then_some(i))
             });
             let members: Option<Vec<usize>> = members.collect();
-            let Some(members) = members.filter(|_| share > 0) else {
+            let Some(members) = members else {
                 continue;
             };
             let tag = rules::far_tag(seed(id), share as u16);

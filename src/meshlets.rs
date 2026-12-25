@@ -446,9 +446,8 @@ impl Kept {
 
         let mut old = std::mem::take(&mut self.ids);
         for object in &scene.objects {
-            let Some(&look) = object.set.and_then(|set| numbers[set]) else {
-                continue;
-            };
+            // Keep objects without materials too, so that their motion is right from the start.
+            let look = object.set.and_then(|set| numbers[set]).copied();
             let id = object.object_id();
             if old.remove(&id).is_some_and(|model| model != object.id) {
                 self.scene.remove(id);
@@ -468,7 +467,10 @@ impl Kept {
                 custom: object.custom,
             });
         }
-        for id in old.into_keys() {
+        // Slots must not depend on the order of a hash map.
+        let mut gone: Vec<_> = old.into_keys().collect();
+        gone.sort_unstable();
+        for id in gone {
             self.scene.remove(id);
         }
         self.scene.advance();

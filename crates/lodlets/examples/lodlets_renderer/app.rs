@@ -206,7 +206,7 @@ impl App {
         // Trees that stay the same cost nothing. An app would only pass on what changes.
         let objects = scene.trees.iter().zip(0..).map(|(&world, id)| Object {
             id: ObjectId(id),
-            look: 0,
+            look: Some(0),
             world,
             mode: scene.mode,
             seed: lodlets::draw::seed(id),

@@ -425,7 +425,7 @@ fn load(
 fn object(id: u32, world: Mat4) -> Object {
     Object {
         id: ObjectId(id.into()),
-        look: 0,
+        look: Some(0),
         world,
         mode: HandoffMode::Auto,
         seed: lodlets::draw::seed(id.into()),

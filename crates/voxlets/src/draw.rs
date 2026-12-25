@@ -510,6 +510,9 @@ pub struct Shares {
     values: Vec<u32>,
     /// Starting index of each object's part shares in `values`.
     first: Vec<u32>,
+    /// The most shares that later frames could have. Without enough room, a camera forgets its
+    /// voxel sizes when their number grows.
+    pub room: u64,
 }
 
 impl Shares {
@@ -938,8 +941,10 @@ impl Frame {
     ) -> Result<Self> {
         // Check the state buffer size before allocating per-view lists.
         let parts = shares.values.len() as u64;
-        let bytes = parts.max(1).saturating_mul(8 * (1 + eyes.len() as u64));
-        check(device, bytes)?;
+        let bytes = |parts: u64| parts.max(1).saturating_mul(8 * (1 + eyes.len() as u64));
+        let most = check(device, bytes(parts))?;
+        let wide = bytes(parts.max(shares.room));
+        let bytes = if wide <= most { wide } else { bytes(parts) };
         let count = parts as u32;
 
         // Growing the buffer loses the previous frame's choices. Discard their offsets too.

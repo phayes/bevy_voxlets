@@ -1,5 +1,6 @@
 //! Draws every model for one camera and its shadow maps.
 use super::{
+    bounds::{Bounds, Shape},
     draw::{self, ENTRIES, Lists, Material, Pose},
     gpu::{Bindings, Canvas, Targets, binding_limit},
     groups::Groups,
@@ -12,15 +13,16 @@ use super::{
     scene::Scene,
     shadow::{self, Layer, Shadows},
     streamer::Wants,
-    view::{FrameView, Lens},
+    view::{FrameView, Frustum, Lens},
     voxels::{self, Eye, Want},
 };
 use crate::ViewQuality;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use glam::{DMat4, Mat4};
 use lodlets_core::rules::HandoffMode;
 use std::{
     collections::HashMap,
+    ops::Deref,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -46,7 +48,8 @@ pub struct FrameSettings {
 /// A model and what to draw its meshes with. Objects with the same look are drawn together.
 pub struct Look {
     pub model: Arc<DrawModel>,
-    /// One material per mesh, or none to use the shader in [`Pipelines`].
+    /// One material per mesh, or none to use the shader in [`Pipelines`]. That one never moves
+    /// anything, so [`Object::reach`] has no effect then.
     pub materials: Vec<Material>,
     /// Change this number whenever the materials could change the model's shadow.
     pub version: u64,
@@ -57,8 +60,8 @@ pub struct Look {
 pub struct Object {
     pub id: ObjectId,
     /// Index into the list of looks that you pass to [`Renderer::prepare`]. Give a look the same
-    /// number in every frame.
-    pub look: usize,
+    /// number in every frame. An object without a look isn't drawn.
+    pub look: Option<usize>,
     /// Must be finite and invertible. Leave out objects with a scale of zero.
     pub world: Mat4,
     pub mode: HandoffMode,
@@ -89,6 +92,24 @@ pub struct Object {
     /// remain visible at any distance. If changing these values affects shadows, also
     /// update [`Look::version`] to refresh cached shadows.
     pub custom: [u32; 2],
+}
+
+/// An object that a camera or one of its shadow maps might see.
+struct Shown<'a> {
+    /// Index of its look among those that are ready.
+    look: usize,
+    /// Replaces [`Object::reach`].
+    reach: f32,
+    previous: Mat4,
+    object: &'a Object,
+}
+
+impl Deref for Shown<'_> {
+    type Target = Object;
+
+    fn deref(&self) -> &Object {
+        self.object
+    }
 }
 
 /// How much a frame draws.
@@ -142,6 +163,7 @@ struct Uploads {
 /// Everything that stays from frame to frame, for all cameras.
 #[derive(Default)]
 pub struct Renderer {
+    bounds: Bounds,
     /// Far meshes. Update them once per frame before drawing.
     pub groups: Groups,
     /// The voxels that cameras want, for [`Loader::update`](super::Loader::update).
@@ -234,7 +256,8 @@ impl Renderer {
     /// `None` aren't drawn. Use that for looks that aren't ready.
     ///
     /// Returns an error if a list is too long for the device. Panics without a camera, or if
-    /// an object's look is outside the list.
+    /// an object's look is outside the list. Returns an error too if the scene has changes since
+    /// its last frame started.
     pub fn prepare(
         &mut self,
         (device, queue): (&w::Device, &w::Queue),
@@ -244,6 +267,10 @@ impl Renderer {
         (looks, scene): (Vec<Option<Look>>, &Scene),
         targets: Targets,
     ) -> Result<Frame> {
+        ensure!(
+            !scene.pending(),
+            "call Scene::advance after changing a scene and before drawing it"
+        );
         let mut clock = Clock::start();
         let (mut models, mut materials, mut versions) = (vec![], vec![], vec![]);
         // Where each look is in these lists.
@@ -255,28 +282,9 @@ impl Renderer {
             materials.push(look.materials);
             versions.push(look.version);
         }
-        let (mut objects, mut previous) = (vec![], vec![]);
-        for (_, own) in scene.iter() {
-            let Some(look) = rows[own.object.look] else {
-                continue;
-            };
-            let mut object = Object { look, ..own.object };
-            if materials[look].is_empty() {
-                // The built-in shader doesn't move anything.
-                object.reach = 0.;
-            }
-            objects.push(object);
-            previous.push(own.previous);
-        }
         let quality = &settings.quality;
         let error = |object: &Object| (object.error_scale * quality.triangle_error).max(0.);
         let voxel_size = |object: &Object| (object.voxel_scale * quality.voxel_size).max(0.);
-        let mut poses: Vec<_> = objects
-            .iter()
-            .zip(&previous)
-            .map(|(object, &previous)| Pose::new(object.world, previous, object.custom))
-            .collect();
-        let key = |object: &Object| -> Key { (object.id, models[object.look].id) };
         // Use the same voxels for the whole frame.
         let fields: Vec<_> = models.iter().map(|model| model.voxels.current()).collect();
 
@@ -292,6 +300,38 @@ impl Renderer {
         if settings.paint {
             eyes[0].paint();
         }
+
+        // From here on, look only at objects that any of the views might see.
+        let shapes = rows.iter().map(|&row| {
+            let model = &models[row?];
+            let spheres = [
+                (model.meshes.center, model.meshes.radius),
+                (model.coarse.center, model.coarse.radius),
+            ];
+            let parts = model.coarse.parts() as u32;
+            Some(Shape { spheres, parts })
+        });
+        self.bounds.update(scene, shapes.collect());
+        let frusta: Vec<_> = all.iter().map(Frustum::new).collect();
+        let look = |object: &Object| object.look.and_then(|look| rows[look]);
+        let shown = self.bounds.seen(&frusta).into_iter().filter_map(|slot| {
+            let own = scene.get(slot)?;
+            let look = look(&own.object)?;
+            // The built-in shader doesn't move anything.
+            let still = materials[look].is_empty();
+            Some(Shown {
+                look,
+                reach: if still { 0. } else { own.object.reach },
+                previous: own.previous,
+                object: &own.object,
+            })
+        });
+        let objects: Vec<_> = shown.collect();
+        let mut poses: Vec<_> = objects
+            .iter()
+            .map(|own| Pose::new(own.world, own.previous, own.custom))
+            .collect();
+        let key = |own: &Shown| -> Key { (own.id, models[own.look].id) };
         let (camera, viewport) = (ids[0], viewports[0]);
         let most = settings.list_bytes.min(binding_limit(device));
         let others = self.uploads.iter().filter(|(other, _)| **other != camera);
@@ -347,21 +387,37 @@ impl Renderer {
         // Only switch to a far mesh after voxels have fully replaced the triangles.
         let members = objects
             .iter()
-            .map(|object| (key(object), object.mode, &models[object.look]));
+            .map(|own| (key(own), own.mode, &models[own.look]));
         let members: Vec<_> = members.collect();
         let seer = (&all[0], &eyes[0], quality);
-        let choice = self.groups.choose(seer, &members, &shares);
+        // Members that no view sees must have turned into voxels too.
+        let away = |(id, model): Key| {
+            let Some(own) = scene.slot(id).and_then(|slot| scene.get(slot)) else {
+                return false;
+            };
+            let Some(look) = look(&own.object).filter(|&look| models[look].id == model) else {
+                return false;
+            };
+            handoff::Object {
+                handoff: &models[look].handoff,
+                voxels: &models[look].coarse,
+                world: own.object.world,
+                mode: own.object.mode,
+            }
+            .far(&eyes[0])
+        };
+        let choice = self.groups.choose(seer, &members, &shares, away);
         for mesh in &choice.meshes {
             shares.push([mesh.left_out]);
         }
+        shares.room = self.bounds.parts() + choice.meshes.len() as u64;
         clock.lap("prepare: far meshes");
 
-        let placed = objects.iter().zip(&previous);
-        let placed = placed.map(|(object, &previous)| voxels::Object {
+        let placed = objects.iter().map(|object| voxels::Object {
             model: object.look,
             voxels: &fields[object.look],
             world: object.world,
-            previous,
+            previous: object.previous,
             seed: object.seed,
             voxel_size: voxel_size(object),
             shadows: object.shadows,
@@ -410,7 +466,7 @@ impl Renderer {
                 center: model.center,
                 radius: model.radius,
                 world: object.world.as_dmat4(),
-                previous: previous[i].as_dmat4(),
+                previous: object.previous.as_dmat4(),
                 shadows: object.shadows,
                 error: error(object),
                 shares,
