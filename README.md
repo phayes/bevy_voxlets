@@ -5,73 +5,69 @@
   <img src="assets/logo/wordmarks/leafy.png" width="293" alt="LODlets">
 </p>
 
-LODlets is a hybrid level of detail (LOD) system that combines the best of both meshlets and voxlets.  
+LODlets is a hybrid level of detail (LOD) system. As a model gets smaller on screen,
+LODlets draws it with less detail. That way you can see individual leaves up close
+and still see gaps in the canopy across a valley.
 
- - Close up, all geometry is rendered using full meshes 
- - At middle distances, it splits:
-    - solid objects are rendered using meshlets
-    - sparse objects are rendered using voxlets (hierarchical voxels trees)
- - At very far distances, voxlets are baked back into meshlets at runtime.
+- Up close, LODlets draws the full mesh (all the triangles in the model).
+- At middle distances, you can choose how LODlets draws each part of a model.
+  - Solid parts like a tree trunk use **meshlets**, small groups of triangles that
+    LODlets can simplify independently.
+  - Sparse parts like leaves use **voxlets**, a hierarchy of voxels at different
+    sizes. A voxel is like a pixel in 3D.
+- Far away, LODlets can turn the voxlets of many models back into meshlets at
+  runtime, drawing a whole group as one **far mesh**.
 
-This project is both a [WESL](https://wesl-lang.dev/) and rust toolkit for building your own LOD system using meshlets, voxlets, or the hybrid lodlet system. It also ships with a ready-to-use `bevy_lodlets` crate for using LODlets in [Bevy](https://bevy.org/).
+LODlets provides Rust libraries and [WESL](https://wesl-lang.dev/) shaders for building
+your own LOD system with meshlets, voxlets or both. It also comes with `bevy_lodlets`,
+a ready-to-use plugin for [Bevy](https://bevy.org/).
 
-**LODlets is pre-alpha.** It needs [forks of Bevy and wgpu](docs/implementation.md#add-to-a-bevy-app),
-and its API and file formats still change. See [what works so far](docs/early-alpha.md).
+**LODlets is pre-alpha.** It needs a [fork of wgpu](docs/renderer.md#add-it-to-your-app), and the
+plugin also needs a [fork of Bevy](docs/implementation.md#add-to-a-bevy-app).
+The API and file formats can change. See [what works so far](docs/early-alpha.md).
 
 ![A trail through trees and rocks overlooking a forested valley in Wooded Ridge](docs/ridge.webp)
 
-*At full detail, Wooded Ridge’s 4,219 trees, undergrowth, rocks and terrain
-add up to **63.2 billion triangles**. This view uses voxlets for the entire
-landscape. [Tree models adapted from the JRC's RAMI data.](docs/test-assets.md#source-and-reuse)*
+*An earlier renderer drew this view of Wooded Ridge using voxels everywhere.
+[Tree models adapted from the JRC's RAMI data.](docs/test-assets.md#source-and-reuse)*
 
-## Voxlets or meshlets?
+## Try it
 
-**Voxlets** work well when the gaps matter as much as the shape. Think
-of a wire fence or a tree canopy. Long after individual leaves disappear
-from view, you can still see patches of sky between the branches.
-
-**Meshlets** are small groups of triangles that get simpler with distance.
-They're a good choice for solid objects like a carved statue or a stone arch,
-where you want to keep a crisp outline.
-
-**One model can use both.** Tag its parts, and the trunk of a tree stays
-meshlets while its leaves turn into voxlets. Far away, the voxlets of many
-trees can become a single mesh. See [combined models](docs/models.md).
-
-## Getting started
-
-### Try a small model
+Run this from the repository root. The example makes its own bush and rock.
 
 ```sh
 cargo run --release --example model
 ```
 
-This makes a small bush and a rock, bakes them and draws them. Zoom out with **S**
-and press **C** to see where meshlets change to voxlets. Add `-- --grow` for a tree
-made by a compute shader, whose triangles never leave the GPU. To use your own models, [bake a
-tagged glTF file](docs/models.md#bake-a-tagged-model) or
-[geometry already on the GPU](docs/models.md#bake-a-model-already-on-the-gpu).
+Press **C** to colour the meshlets orange and the voxels blue. Hold **S** to
+zoom out. Watch the leaves turn blue while the rock stays orange. Hold **W**
+to zoom back in.
 
 ### Wooded Ridge
 
-First [download the two trees](docs/test-assets.md#rebuild-the-pair). Then walk through a small wood,
-or fill the whole valley with more than 4,000 trees:
+First [download and convert the two tree models](docs/test-assets.md#rebuild-the-pair).
+On the first run, Ridge prepares the models for drawing and saves them for later.
+This step, called baking, takes under a minute on an M1 Max.
+
+The first command starts you on the trail. The second starts you at the overlook
+with more than 4,000 trees across the valley.
 
 ```sh
 cargo run --release --locked --example ridge
 cargo run --release --locked --example ridge -- --wooded --view overlook
 ```
 
-The first start bakes the models. **Space** stops the walk, and **WASD** and the mouse let you fly.
-**O** jumps to the overlook, **F** to a view from far away and **R** back to the trail. **C** shows
-meshlets in orange, voxlets in blue and far meshes in pink.
+Press **Space** to pause the walk. Use **WASD** to fly and drag with the left
+mouse button to look around. Press **F** for a distant view and **C** to see
+far meshes in pink. Press **R** to return to the trail.
 
-### Use it in your own project
+## Use your own models
 
-- **With Bevy:** [add the plugin to your app](docs/implementation.md#add-to-a-bevy-app), then
-  [bake and draw your models](docs/models.md).
-- **With your own renderer:** [build it with the libraries](docs/renderer.md) `meshlets`, `voxlets`
-  or `lodlets`. They only need [wgpu](https://wgpu.rs).
+- **Bevy** — [Add the plugin and set up a deferred camera](docs/implementation.md#add-to-a-bevy-app).
+  Then [tag and bake a glTF model](docs/models.md#bake-a-tagged-model) or
+  [bake triangles already on the GPU](docs/models.md#bake-a-model-already-on-the-gpu).
+- **wgpu** — [Build your own renderer](docs/renderer.md#choose-a-library) with
+  `meshlets`, `voxlets` or the combined `lodlets` library.
 
 ## License
 

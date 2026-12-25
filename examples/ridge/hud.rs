@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 const KEYS: &str = "\
 Space  Pause     Arrows  Along the trail     Drag, WASD, Q/E  Look and fly     Shift  Faster
-R  Trail     O  Overlook     P  Pines     F  Far view     V  Only voxels     1 2 3  Quality
+R  Trail     O  Overlook     P  Pines     F  Far view     V  Leaves as voxels     1 2 3  Quality
 C  Meshlets in orange, voxels in blue, far meshes in pink     H  Hide     Esc  Exit";
 
 /// The latest numbers from the render world, which runs beside the main one.

@@ -243,7 +243,6 @@ fn main() -> Result<()> {
     if let Some(folder) = &args.capture {
         return capture(app, &args.view, folder);
     }
-    hud::install(&mut app);
     let exit = app.add_systems(Update, (switch, travel).chain()).run();
     ensure!(exit.is_success(), "the example stopped because of an error");
     Ok(())
@@ -286,6 +285,10 @@ fn app(headless: bool, memory: u64) -> App {
             ..default()
         })
         .add_plugins((plugins, LodletsPlugin));
+    // Rendering moves to its own thread below, so add everything that runs there first.
+    if !headless {
+        hud::install(&mut app);
+    }
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
