@@ -14,10 +14,6 @@ use bevy::{
     render::{RenderApp, renderer::RenderDevice},
 };
 use std::path::Path;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU32, Ordering},
-};
 use wgpu::{self as w, BufferUsages as U};
 
 const KERNEL: &str = r#"
@@ -37,7 +33,6 @@ fn snapshot(@builtin(global_invocation_id) id:vec3u){
 #[derive(Resource, Clone)]
 pub struct Timer {
     query: Option<w::QuerySet>,
-    live: Option<Live>,
     resolve: w::Buffer,
     read: w::Buffer,
     mark: w::ComputePipeline,
@@ -77,31 +72,6 @@ pub(crate) fn read(d: &w::Device, b: &w::Buffer) -> Result<Vec<u8>> {
     b.unmap();
     Ok(bytes)
 }
-/// Latest nonblocking whole-view measurement. Skip busy readbacks instead of
-/// stalling a live camera to get a timestamp every frame.
-#[derive(Clone, Resource)]
-pub struct Live {
-    period: f32,
-    pending: Arc<AtomicBool>,
-    ms: Arc<AtomicU32>,
-}
-impl Live {
-    pub fn milliseconds(&self) -> f32 {
-        f32::from_bits(self.ms.load(Ordering::Relaxed))
-    }
-    pub fn install(app: &mut App, device: &w::Device, period: f32) -> Result<Timer> {
-        let live = Live {
-            period,
-            pending: default(),
-            ms: default(),
-        };
-        let mut t = Timer::install(app, device, true)?;
-        t.live = Some(live.clone());
-        app.sub_app_mut(RenderApp).insert_resource(t.clone());
-        app.insert_resource(live);
-        Ok(t)
-    }
-}
 impl Timer {
     pub fn install(app: &mut App, d: &w::Device, timed: bool) -> Result<Self> {
         let adapter = app
@@ -125,7 +95,6 @@ impl Timer {
         });
         let timer = Self {
             query,
-            live: None,
             resolve: buffer(d, 32, U::QUERY_RESOLVE | U::COPY_SRC),
             read: buffer(d, 32, U::COPY_DST | U::MAP_READ),
             mark: pipeline(d, "boundary"),
@@ -252,31 +221,8 @@ fn finish(
             &timer.shared,
             Some((q, 2)),
         );
-        if !timer
-            .live
-            .as_ref()
-            .is_some_and(|live| live.pending.swap(true, Ordering::AcqRel))
-        {
-            e.resolve_query_set(q, 0..4, &timer.resolve, 0);
-            e.copy_buffer_to_buffer(&timer.resolve, 0, &timer.read, 0, 32);
-            if let Some(live) = timer.live.clone() {
-                let b = timer.read.clone();
-                e.map_buffer_on_submit(&timer.read, w::MapMode::Read, .., move |status| {
-                    if status.is_ok() {
-                        if let Ok(data) = b.slice(..).get_mapped_range() {
-                            let first = u64::from_ne_bytes(data[..8].try_into().unwrap());
-                            let last = u64::from_ne_bytes(data[24..].try_into().unwrap());
-                            if first != 0 && last >= first {
-                                let ms = (last - first) as f32 * live.period * 1e-6;
-                                live.ms.store(ms.to_bits(), Ordering::Relaxed);
-                            }
-                        }
-                        b.unmap();
-                    }
-                    live.pending.store(false, Ordering::Release);
-                });
-            }
-        }
+        e.resolve_query_set(q, 0..4, &timer.resolve, 0);
+        e.copy_buffer_to_buffer(&timer.resolve, 0, &timer.read, 0, 32);
     }
     if let Some((p, b, cpu)) = &timer.capture {
         dispatch(d.wgpu_device(), e, t, p, b, None);

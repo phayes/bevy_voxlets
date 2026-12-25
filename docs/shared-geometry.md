@@ -81,7 +81,7 @@ Each tree would still bake its own voxels, because every crown is different. Kee
 1. **Measure** ten oaks that share sprigs against ten separate copies.
 2. **Settle** the public types, the placement layout and how files refer to geometry.
 3. **Make geometry an asset,** with values for each placement and shared textures.
-4. **Build the pool** after the old `Voxlet` renderer is removed (step 8 of the plan), so that it's written only once.
+4. **Build the pool.** The old `Voxlet` renderer is gone, so it only has to be written once.
 5. **Later:** page sizes, unloading rules, streamed meshlets, and `.lodlets` files that hold only shared geometry.
 
 ## Risks and open questions

@@ -4,7 +4,10 @@
 or chain CLI jobs with [`--next`](implementation.md#bake-the-trees). A batch
 shares the device and pipelines. Each job gets its own source, recipe,
 buffers and output file. The CPU and GPU produce the same layout.
-The runtime and traversal methods still consume the same asset.
+
+> **Bakes no longer compute error scores.** They estimated how much detail each coarser level loses,
+> and were removed with the [original renderer](old-path.md). All times on this page include them, so
+> bakes should now be a little faster than shown. That has not been measured.
 
 ## What changed
 
@@ -30,12 +33,8 @@ The runtime and traversal methods still consume the same asset.
   cells. The compute shader search [gets a quarter of that](#limiting-each-submission). The list uses 264 bytes per cell, up to 5.5 MiB per default
   batch. At very low sample counts the per-axis dispatch limit can allow
   a larger list. For 65,535 cells this is 16.5 MiB. The lists are temporary.
-- Calibrate each adjacent pair on the GPU with the same six directions
-  and 64 rays per direction as the CPU reference. Integrate both predicted
-  transmittances at the midpoint and end of each chord. Check the original
-  source for the first accepted hit. Preserve empty and forbidden
-  substitutions explicitly. Store one score per parent after the parent's
-  voxels, which stays within eight storage buffers.
+- Compute the error scores on the GPU, which the CPU did before. This step
+  has since been removed.
 
 ## End-to-end measurements
 
@@ -94,8 +93,9 @@ The table shows median bake times in milliseconds.
 | Linden | 224 | 204 | 142 | 150 |
 | Scots pine | 474 | 54 | 236 | 113 |
 
-The hardware replaces the full search of the tree. The baker needs that search in two
-places: for the error scores, and for cells with more than 32 candidate triangles.
+The hardware replaces the full search of the tree. The baker needs that search for cells
+with more than 32 candidate triangles. When this was measured, it also needed it for the
+error scores.
 In the pine, 74–97% of cells at each level are that crowded. In the linden's finest
 level it is 0.2%, so most of its rays still use the short lists.
 
@@ -220,7 +220,7 @@ investigated.
 
 **Since 23 December 2026, the GPU baker no longer sends triangles, textures or voxels
 back to the CPU until you save them.** It builds every search tree, finds the voxels to
-fill, packs them and compares levels by itself. In the timed runs the files were
+fill and packs them by itself. In the timed runs the files were
 byte-identical to the ones from the version before.
 
 These are median times in milliseconds for the GPU bake on an RTX 3050 Laptop, with
@@ -322,6 +322,8 @@ keeps half the list memory of 64 for similar performance. With eight
 pairs, linden took 197.7 ms in the earlier batch trial.
 
 ## Output checks
+
+These checks compared the old and new bakers while files still held error scores.
 
 Compare matching version, digest, grid and fit. Decode the union of
 occupied cells. For each record compare albedo, six half-precision SGGX

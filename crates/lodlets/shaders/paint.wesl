@@ -191,7 +191,7 @@ struct Cell { owner:u32, packed_xyz:u32, offset:u32, rank:u32 }
 @group(0) @binding(24) var<storage,read_write> counts:array<atomic<u32>>;
 @group(0) @binding(25) var<storage,read_write> bins2:array<vec2u>;
 fn decode3(i:u32,dim:vec3u)->vec3u{return vec3u(i%dim.x,(i/dim.x)%dim.y,i/(dim.x*dim.y));}
-fn header(i:u32,b:u32,dim:vec3u)->u32 {
+fn header(i:u32,b:u32)->u32 {
     return coarse(i).x+select(0u,4u,PACKED)+3u*b;
 }
 fn record(i:u32,b:u32,bit:u32,rank:u32)->Cell {
@@ -221,7 +221,7 @@ fn compact_cells(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_in
     if !present(i){return;}
     let dim=child(i).dims/4u;
     for(var b=lane;b<dim.x*dim.y*dim.z;b+=64u){
-        let h=header(i,b,dim);
+        let h=header(i,b);
         if h==EMPTY {continue;}
         let mask=vec2u(word(h),word(h+1u));
         let n=countOneBits(mask.x)+countOneBits(mask.y);
@@ -252,7 +252,7 @@ fn bin_bricks(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index
     if !present(i){return;}
     let dim=child(i).dims/4u;
     for(var b=lane;b<dim.x*dim.y*dim.z;b+=64u){
-        let h=header(i,b,dim);
+        let h=header(i,b);
         if h==EMPTY || (word(h)|word(h+1u))==0u {continue;}
         let rect=footprint(i,4u*decode3(b,dim),4.);
         let lo=vec2u(max(vec2f(),floor(rect.xy/8.)));
@@ -329,7 +329,7 @@ fn brick_source(@builtin(global_invocation_id) id:vec3u){
         let bounds=slab(o-vec3f(pos)*item.edge,d,vec3f(4.*item.edge));
         if bounds.x>=bounds.y || bounds.y<=spans[p*16u].lo*speed ||
             bounds.x>=spans[p*16u+n-1u].hi*speed {continue;}
-        let h=header(key.x,key.y,dim);
+        let h=header(key.x,key.y);
         var rank=word(h+2u);
         for(var k=0u;k<2u;k++){
             var bits=word(h+k);

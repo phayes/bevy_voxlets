@@ -474,7 +474,8 @@ fn scaled_coverage_and_opaque_reverse_depth() -> Result<()> {
     Ok(())
 }
 
-/// Voxels scattered through about a quarter of a grid, with various densities.
+/// Voxels scattered through a grid, with various densities. About a third of the 4x4x4 blocks
+/// are empty, some of them next to each other. The rest are about a quarter full.
 fn scattered(grid: voxlets::Grid, fit: Fit) -> Result<Level> {
     let mut state = 0x2545_f491u32;
     let mut next = || {
@@ -495,7 +496,9 @@ fn scattered(grid: voxlets::Grid, fit: Fit) -> Result<Level> {
             },
         };
         let record = [0xff, 0x3c00, 0x3c00_0000, 0x3c00_0000, own[0], own[1]];
-        chosen.is_multiple_of(4).then_some((i, record))
+        let block = grid.coords(i) / 4;
+        let empty = (block.x + block.y / 2 + block.z) % 3 == 1;
+        (!empty && chosen.is_multiple_of(4)).then_some((i, record))
     });
     Ok(Level::pack(grid, fit, cells.collect::<Vec<_>>())?)
 }

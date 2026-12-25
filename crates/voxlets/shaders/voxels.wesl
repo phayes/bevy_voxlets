@@ -204,11 +204,6 @@ public fn sample_normal(hit:Hit,item:Instance,seed:u32,flags:u32,lane:u32)->vec3
 fn pixel_key(p:vec2f,seed:u32)->u32 {
     return (u32(p.x)+65537u*u32(p.y))^(seed*0xda3e39cbu);
 }
-// Signed projected coordinates are intentional when the pivot is offscreen.
-public fn pixel_shift(anchor:vec2f)->u32 {
-    let cell=vec2i(floor(anchor));
-    return bitcast<u32>(cell.x)+65537u*bitcast<u32>(cell.y);
-}
 public fn key(pixel:vec2f,shift:u32,seed:u32)->u32 {
     return (pixel_key(pixel,0u)-shift)^pixel_key(vec2f(0.),seed);
 }

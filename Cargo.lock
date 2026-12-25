@@ -912,7 +912,6 @@ dependencies = [
  "bevy",
  "bytemuck",
  "clap",
- "half",
  "image",
  "lodlets",
  "lodlets_core",

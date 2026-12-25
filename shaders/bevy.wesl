@@ -12,10 +12,6 @@ struct DepthOutput {
     @builtin(frag_depth) z:f32, @location(2) g:vec4u,
     @location(3) route:u32, @location(0) n:vec4f, @location(1) motion:vec2f,
 }
-// The same, for a pass that leaves depth and motion alone.
-struct SurfaceOutput {
-    @location(2) g:vec4u, @location(3) route:u32, @location(0) n:vec4f,
-}
 
 // Encode a surface normal in the two 12-bit components Bevy expects for deferred lighting.
 fn oct(n:vec3f)->u32{

@@ -1,6 +1,5 @@
-//! Deterministic ground cover shared by the forest benchmark and ridge demo.
-//! The benchmark keeps all four surfaces as ordinary opaque Bevy meshes.
-use bevy::{asset::RenderAssetUsages, mesh::Indices, prelude::*};
+//! The ridge's ground, grass, shrubs and rocks. They are the same in every run.
+use bevy::prelude::*;
 
 pub struct Sequence(u32);
 impl Sequence {
@@ -62,17 +61,6 @@ impl Surface {
         self.positions.push(pos.to_array());
         self.colors.push(albedo.extend(1.).to_array());
     }
-    pub fn mesh(self) -> Mesh {
-        let mut m = Mesh::new(
-            wgpu::PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
-        );
-        m.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
-        m.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
-        m.insert_indices(Indices::U32(self.indices));
-        m.compute_smooth_normals();
-        m
-    }
 }
 pub const GROUND_STEPS: u32 = 400;
 fn ground(rng: &mut Sequence) -> Surface {
@@ -133,20 +121,6 @@ fn cover(rng: &mut Sequence) -> Surface {
         grass.finish_part();
     }
     grass
-}
-pub fn spawn(w: &mut World) {
-    let mat = w
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial {
-            double_sided: true,
-            cull_mode: None,
-            perceptual_roughness: 0.98,
-            ..default()
-        });
-    for surface in surfaces() {
-        let h = w.resource_mut::<Assets<Mesh>>().add(surface.mesh());
-        w.spawn((Mesh3d(h), MeshMaterial3d(mat.clone())));
-    }
 }
 
 pub fn surfaces() -> [Surface; 4] {

@@ -97,7 +97,8 @@ for hit distance, with matching hits and misses. The linden had 9,296
 occupied bricks and the pine had 1,350. These counts describe the fine
 fields tested. Each run used one identity instance and a scalar field.
 
-Reproduce the probe on the target device after preparing the
+The probe has since been removed, so check out commit `05f78fc` first. Then
+reproduce it on the target device after preparing the
 [forest fixtures](forest.md#walk-the-ridge).
 
 ```sh

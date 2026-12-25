@@ -2,7 +2,9 @@
 
 **Status: a research note from 20 December 2026, kept as it was written.** All four
 experiments, and the single shared allocation, have since been built and measured.
-See [field memory and streaming](memory.md) for the results. Sizes and descriptions of the
+See [voxel memory](memory.md) for the results. One [compact format](memory.md#the-compact-format)
+combines the savings that were kept. The sparse directory, the shared allocation and the separate
+formats were removed with the [original renderer](old-path.md). Sizes and descriptions of the
 "current" renderer below are from before that work.
 
 **Optimize resident GPU memory and peak memory during streaming.** Track

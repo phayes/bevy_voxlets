@@ -1,5 +1,9 @@
 # Projection painting on a fixed surface net
 
+> **A record of an experiment.** Far meshes are still painted this way, but the capture program was
+> removed with the [original renderer](old-path.md), which had written its trees. To run its
+> commands, check out commit `05f78fc`.
+
 **Status** — Projection painting is the selected far LOD. These early
 image checks isolate the material fit on a fixed mesh. See the later
 [Wooded Ridge comparisons](wooded-ridge.md#faster-projection-baking) for
@@ -9,7 +13,7 @@ plugin defaults and Voxlet asset format remain unchanged.
 [Proposal](projection-painting.md) · [Proxy study](proxy-meshes.md) ·
 [GPU passes](../crates/lodlets/shaders/paint.wesl) ·
 [Host scheduling](../crates/lodlets/src/far/paint.rs) ·
-[Captures](../tools/proxies/src/bin/painting.rs)
+[Captures](https://github.com/phayes/lodlets/blob/05f78fc/tools/proxies/src/bin/painting.rs)
 
 The [Wooded Ridge study](wooded-ridge.md) takes the 1×1 projection-only
 candidate into Bevy, then varies support spacing and material resolution

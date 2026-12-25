@@ -1,4 +1,4 @@
-//! Identical camera, trail and lighting for comparing the ridge scenes.
+//! The ridge's camera, its path along the trail, and the lights.
 use super::terrain;
 use bevy::{
     anti_alias::taa::TemporalAntiAliasing,

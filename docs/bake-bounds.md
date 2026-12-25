@@ -157,4 +157,4 @@ python3 tools/proxies/ridge/bounds.py time
 ```
 
 `check` compares meshes and can share the machine. `time` needs an idle one. The scenes are `trees`, `varied` and
-`industrial`. `tools/proxies/sizing` holds the offline ray count.
+`industrial`. In the same commit, `tools/proxies/sizing` holds the offline ray count.

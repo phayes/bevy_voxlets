@@ -391,7 +391,7 @@ fn layers(check: &mut Check) -> Result<()> {
     };
 
     let first = image(check, &mut (0..1))?;
-    for (count, tolerance) in [(1, 0.02), (2, 0.02), (4, 0.01), (9, 0.002)] {
+    for (count, tolerance) in [(1, 0.02), (2, 0.02), (4, 0.01), (9, 0.001)] {
         let all = image(check, &mut (0..count))?;
         let again = image(check, &mut (0..count).rev())?;
         ensure!(all == again, "{count} objects: the order matters");
