@@ -246,6 +246,27 @@ impl Stretch {
         }
     }
 
+    /// Pass the bounds from world to view coordinates. Returns those from object to view
+    /// coordinates for any object whose own transform has these properties: `stretch` limits the
+    /// scale of a vector in any direction, and `uneven` is at least the result of [`uneven`].
+    pub fn over(self, stretch: [f32; 2], uneven: f32) -> Self {
+        let even = self.even && uneven < 1.0001;
+        // The estimates can be too high by the square root of 3 for each transform, and the ratio
+        // by twice that.
+        let [low, high, ratio] = if even {
+            [0.999, 1.001, 1.]
+        } else {
+            [1. / 27f32.sqrt(), 3., 3.]
+        };
+        Self {
+            least: low * self.least * stretch[0],
+            most: high * self.most * stretch[1],
+            ratio: ratio * self.ratio * uneven,
+            even,
+            offset: self.offset,
+        }
+    }
+
     /// Bounds the radius in view units for a sphere given in object coordinates.
     /// Allow for shader rounding when large translations nearly cancel and place a
     /// copy close to the camera.

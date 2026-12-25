@@ -1003,6 +1003,7 @@ fn draw_models(
         skip_hidden: skip,
         paint,
         store_shadows: scene.drawing.shadow_cache != ShadowCache::Off,
+        crowds: true,
         list_bytes: scene.settings.list_bytes,
     };
     let targets = Targets {

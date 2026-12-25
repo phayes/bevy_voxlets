@@ -3,6 +3,7 @@ use crate::MeshletLimits;
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat4, DVec3, Mat3A, Mat4, Vec2, Vec3, Vec4};
 use lodlets_core::{
+    gpu::Crowd,
     rules::ALL,
     view::{Lens, Seen, Stretch, View, stretch, uneven},
 };
@@ -133,11 +134,26 @@ impl Movement {
     }
 }
 
-/// A model placed in the world.
+/// Objects with the same model and settings that the plan handles as one. Shaders find the
+/// transform of each. For the object that stands for them, use the identity as its transforms and
+/// give the centre and radius of a sphere in the world that encloses them all. Leave its row at
+/// zero, along with its seed and the eye in its gauge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Many {
+    pub crowd: Crowd,
+    /// Limits how much any of the transforms scales a vector.
+    pub stretch: [f32; 2],
+    /// The largest result of [`uneven`] for one of the transforms.
+    pub uneven: f32,
+}
+
+/// A model placed in the world, or [`Many`] of them.
 #[derive(Clone, Debug)]
 pub struct Object<'a> {
     /// Where shaders find the object's [`Row`](lodlets_core::gpu::Row).
     pub row: u32,
+    /// Set this for a crowd. All of its objects must have the same shares and movement.
+    pub many: Option<Many>,
     /// Model index for this frame.
     pub model: usize,
     pub sections: &'a [Section],
@@ -223,17 +239,23 @@ impl Gauge {
     }
 
     /// Appends one fade state per chunk in section order. Supply a limit for every
-    /// mesh. An invalid mesh index in a fading section panics.
+    /// mesh. An invalid mesh index in a fading section panics. For [`Many`] objects, also pass
+    /// the centre and radius of the sphere around them.
     pub fn fades(
         &self,
         (camera, lens): (&View, &Lens),
-        world: DMat4,
+        (world, many): (DMat4, Option<(&Many, Vec3, f32)>),
         sections: &[Section],
         limits: &[Arc<MeshletLimits>],
         fades: &mut Vec<Fade>,
     ) {
         let view_from_object = camera.view_from_world * world;
-        let own = Stretch::new(lens, view_from_object);
+        let mut own = Stretch::new(lens, view_from_object);
+        let mut everywhere = None;
+        if let Some((many, center, radius)) = many {
+            everywhere = Some((center, own.reach(center, radius)));
+            own = own.over(many.stretch, many.uneven);
+        }
         for section in sections {
             let halfway = section.fade_out;
             if halfway <= 0. {
@@ -244,9 +266,10 @@ impl Gauge {
             fades.extend(section.chunks.iter().map(|chunk| {
                 let mut distances = [1., 1.];
                 if lens.perspective {
-                    let center = view_from_object.transform_point3(chunk.center.as_dvec3());
+                    let (center, radius) = everywhere
+                        .unwrap_or_else(|| (chunk.center, own.reach(chunk.center, chunk.radius)));
+                    let center = view_from_object.transform_point3(center.as_dvec3());
                     let apart = center.as_vec3().distance(lens.eye);
-                    let radius = own.reach(chunk.center, chunk.radius);
                     distances = [0.999 * apart - radius, 1.001 * apart + radius];
                     distances = distances.map(|d| d.max(NEAREST));
                 }
@@ -264,6 +287,17 @@ impl Gauge {
     }
 }
 
+/// An object as [`Fades`] needs it.
+pub struct Fader<'a> {
+    pub sections: &'a [Section],
+    pub limits: &'a [Arc<MeshletLimits>],
+    pub world: DMat4,
+    /// Whether its placements may fade.
+    pub fading: bool,
+    /// For a crowd, also the centre and radius of the sphere around it.
+    pub many: Option<(Many, Vec3, f32)>,
+}
+
 /// How visible the small placements of several objects are to a camera.
 pub struct Fades {
     states: Vec<Fade>,
@@ -272,28 +306,28 @@ pub struct Fades {
 }
 
 impl Fades {
-    /// Each object has its sections and limits, its object-to-world transform and whether its
-    /// placements may fade. See [`Gauge::new`] for `fade_out`.
+    /// See [`Gauge::new`] for `fade_out`.
     pub fn new<'a>(
         camera: &View,
         fade_out: f32,
-        objects: impl IntoIterator<Item = (&'a [Section], &'a [Arc<MeshletLimits>], DMat4, bool)>,
+        objects: impl IntoIterator<Item = Fader<'a>>,
     ) -> Self {
         let lens = Lens::new(camera);
         let mut states = vec![];
-        let objects = objects
-            .into_iter()
-            .map(|(sections, limits, world, fading)| {
-                let start = states.len();
-                let gauge = Gauge::new(camera, &lens, world, fade_out);
-                if fading {
-                    gauge.fades((camera, &lens), world, sections, limits, &mut states);
-                } else {
-                    let chunks = sections.iter().map(|s| s.chunks.len()).sum::<usize>();
-                    states.resize(start + chunks, Fade::None);
-                }
-                (gauge, start..states.len())
-            });
+        let objects = objects.into_iter().map(|own| {
+            let start = states.len();
+            let gauge = Gauge::new(camera, &lens, own.world, fade_out);
+            if own.fading {
+                let many = own.many.as_ref();
+                let place = (own.world, many.map(|(many, at, r)| (many, *at, *r)));
+                let (sections, limits) = (own.sections, own.limits);
+                gauge.fades((camera, &lens), place, sections, limits, &mut states);
+            } else {
+                let chunks = own.sections.iter().map(|s| s.chunks.len()).sum::<usize>();
+                states.resize(start + chunks, Fade::None);
+            }
+            (gauge, start..states.len())
+        });
         let objects = objects.collect();
         Self { states, objects }
     }
@@ -342,6 +376,89 @@ pub struct Item {
     pub batch: u32,
 }
 
+/// Tells a shader to write a [`Pair`] for each object of a piece from [`Crowd::split`]. Matches
+/// `PairJob` in `spread.wesl`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct PairJob {
+    /// Where the objects start in the list of members.
+    first_member: u32,
+    count: u32,
+    first_pair: u32,
+    /// Row of [`Plan::seers`].
+    seer: u32,
+    threshold: f32,
+    first_share: u32,
+    /// See [`Gauge`]. The shader finds the eye.
+    scale: f32,
+    reach: f32,
+    strengths: u32,
+    /// The number of jobs, in every row, because the buffer can be longer.
+    jobs: u32,
+    pad: [u32; 2],
+}
+
+/// Tells a shader to copy an [`Item`] for each object of a piece from [`Crowd::split`]. Matches
+/// `ItemJob` in `spread.wesl`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct ItemJob {
+    /// The item of the first object. Those that follow have the next pairs.
+    item: Item,
+    first_item: u32,
+    count: u32,
+    /// The number of jobs, as in [`PairJob`].
+    jobs: u32,
+}
+
+/// What [`PairJob`]s need to know about a view. Positions have two parts whose sum is more
+/// accurate than one number. Matches `Seer` in `spread.wesl`.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Seer {
+    /// The view's transform from world space, without its translation.
+    turn: Mat4,
+    /// Transform to the last frame's clip space for positions relative to `last_eye`.
+    last_clip: Mat4,
+    /// Where the origin of view space is in the world.
+    eye: [Vec4; 2],
+    last_eye: [Vec4; 2],
+    /// Where the camera's rays meet in the world. The first W is zero for parallel rays.
+    camera: [Vec4; 2],
+}
+
+/// Splits a position into the closest one in single precision and the rest.
+fn halves(p: DVec3) -> [Vec4; 2] {
+    let high = p.as_vec3();
+    [high.extend(0.), (p - high.as_dvec3()).as_vec3().extend(0.)]
+}
+
+impl Seer {
+    /// Pass the camera and its lens too, which decide how things fade.
+    fn new(view: &View, (camera, lens): (&View, &Lens)) -> Self {
+        let origin = |view: DMat4| view.inverse().w_axis.truncate();
+        let turn = |view: DMat4| DMat4 {
+            w_axis: glam::DVec4::W,
+            ..view
+        };
+        let last = view.last.map(|(view, clip)| {
+            let turned = clip.as_dmat4() * turn(view);
+            (turned.as_mat4(), halves(origin(view)))
+        });
+        let (last_clip, last_eye) = last.unwrap_or_default();
+        let world_from_view = camera.view_from_world.inverse();
+        let mut eye = halves(world_from_view.transform_point3(lens.eye.as_dvec3()));
+        eye[0].w = lens.perspective.into();
+        Self {
+            turn: turn(view.view_from_world).as_mat4(),
+            last_clip,
+            eye: halves(origin(view.view_from_world)),
+            last_eye,
+            camera: eye,
+        }
+    }
+}
+
 /// Entry counts for visible placements, candidate groups and meshlets to draw, in order.
 pub type Lengths = [u64; 3];
 
@@ -356,6 +473,8 @@ pub struct Batch {
     /// Whether the objects in it move. See [`Movement::moves`].
     pub moves: bool,
     pub items: Range<u32>,
+    /// Which of [`Plan::item_jobs`] write its items. Empty if the items are in [`Plan::items`].
+    pub jobs: Range<u32>,
     /// Largest group count per placement in this batch.
     pub tests: u32,
     /// Starting indices and reserved entry counts in the three selection lists.
@@ -381,6 +500,13 @@ pub struct Plan {
     pub views: BTreeMap<usize, Projection>,
     pub pairs: Vec<Pair>,
     pub items: Vec<Item>,
+    /// These write further pairs and items for crowds, after the others.
+    pub pair_jobs: Vec<PairJob>,
+    pub item_jobs: Vec<ItemJob>,
+    pub seers: Vec<Seer>,
+    /// The number of pairs and items, including those that shaders write.
+    pub pair_count: u32,
+    pub item_count: u32,
     /// Batches in draw order, grouped by round and then by view.
     pub batches: Vec<Batch>,
     /// Batch ranges that can share the lists. Finish each round before the next
@@ -397,6 +523,8 @@ impl Plan {
     ///
     /// Set the last value of a view to leave out objects that stay still, for example because
     /// their shadows are already stored. Batches with moving objects come last in each view.
+    ///
+    /// Panics if there are crowds, but no view zero.
     pub fn new<'v>(
         views: impl IntoIterator<Item = (usize, &'v View, bool)>,
         objects: &[Object],
@@ -404,6 +532,9 @@ impl Plan {
     ) -> Self {
         let mut plan = Self::default();
         let mut batches = vec![];
+        let views: Vec<_> = views.into_iter().collect();
+        let camera = views.iter().find(|(v, ..)| *v == 0);
+        let camera = camera.map(|(_, view, _)| (*view, Lens::new(view)));
         for (v, view, only_moving) in views {
             let lens = Lens::new(view);
             let projection = Projection {
@@ -417,6 +548,7 @@ impl Plan {
 
             // Collect visible chunks by model, mesh and whether they can fade.
             let mut meshes = BTreeMap::<_, Vec<Need>>::new();
+            let mut seer = None;
             for object in objects {
                 if !object.seen.by(v) || view.shadow && !object.shadows {
                     continue;
@@ -427,17 +559,42 @@ impl Plan {
                 }
                 let view_from_object = view.view_from_world * object.world;
                 let threshold = (object.error * view.error_scale).min(MOST_ERROR);
-                let pair = plan.pairs.len() as u32;
+                let crowd = object.many.map(|many| many.crowd);
+                let pair = match crowd {
+                    Some(_) => plan.pair_count,
+                    None => plan.pairs.len() as u32,
+                };
                 // Allow for rounding when the vertex shader does the same.
                 let extra = 1.001 * view_scale * object.movement.furthest();
                 let place = (view_from_object, extra);
                 let count = needs(&lens, place, threshold, object, |mesh, need| {
-                    // Keep batches that can skip the fade check separate.
-                    let own = meshes.entry((moves, object.model, mesh, need.fades));
-                    let own = own.or_default();
-                    need.split(pair, most, own);
+                    // Keep batches that can skip the fade check separate. Shaders write the items
+                    // of crowds, so they can't share a batch with others.
+                    let own = (moves, crowd.is_some(), object.model, mesh, need.fades);
+                    need.split(pair, most, meshes.entry(own).or_default());
                 });
-                if count > 0 {
+                if let Some(crowd) = crowd.filter(|_| count > 0) {
+                    let seer = *seer.get_or_insert_with(|| {
+                        let (camera, lens) = camera.as_ref().expect("crowds need a camera");
+                        plan.seers.push(Seer::new(view, (camera, lens)));
+                        plan.seers.len() as u32 - 1
+                    });
+                    plan.pair_jobs
+                        .extend(crowd.split().map(|(before, own)| PairJob {
+                            first_member: own.first,
+                            count: own.count,
+                            first_pair: pair + before,
+                            seer,
+                            threshold,
+                            first_share: object.first_share,
+                            scale: object.gauge.scale,
+                            reach: object.movement.limit(),
+                            strengths: object.movement.packed(),
+                            jobs: 0,
+                            pad: [0; 2],
+                        }));
+                    plan.pair_count += crowd.count;
+                } else if count > 0 {
                     let last = view.last.map_or(Mat4::ZERO, |(view_from_world, clip)| {
                         clip * (view_from_world * object.previous).as_mat4()
                     });
@@ -457,11 +614,28 @@ impl Plan {
                     });
                 }
             }
-            for ((moves, model, mesh, _), mut needs) in meshes {
+            for ((moves, crowds, model, mesh, _), mut needs) in meshes {
                 needs.sort_by_key(|need| std::cmp::Reverse(need.item.groups));
-                plan.batch((v, model, mesh, moves), &needs, most, &mut batches);
+                let own = (v, model, mesh, moves, crowds);
+                plan.batch(own, &needs, most, &mut batches);
             }
         }
+        // What shaders write follows the rest.
+        let (pairs, items) = (plan.pairs.len() as u32, plan.items.len() as u32);
+        for batch in batches.iter_mut().filter(|b| !b.jobs.is_empty()) {
+            batch.items = batch.items.start + items..batch.items.end + items;
+        }
+        let jobs = plan.pair_jobs.len() as u32;
+        for job in &mut plan.pair_jobs {
+            (job.first_pair, job.jobs) = (job.first_pair + pairs, jobs);
+        }
+        let jobs = plan.item_jobs.len() as u32;
+        for job in &mut plan.item_jobs {
+            (job.first_item, job.jobs) = (job.first_item + items, jobs);
+            job.item.pair += pairs;
+        }
+        plan.pair_count += pairs;
+        plan.item_count += items;
         plan.arrange(batches, most);
         plan
     }
@@ -470,7 +644,7 @@ impl Plan {
     /// decreasing group count so placements with similar workloads stay together.
     fn batch(
         &mut self,
-        (view, model, mesh, moves): (usize, usize, usize, bool),
+        (view, model, mesh, moves, crowds): (usize, usize, usize, bool, bool),
         needs: &[Need],
         most: Lengths,
         batches: &mut Vec<Batch>,
@@ -483,10 +657,32 @@ impl Plan {
                 fits(total, most)
                     && tests < MOST_TESTS
                     && tests - total[1] <= MOST_WASTED
-                    && b.items.len() < MOST_ITEMS
+                    && b.items.len() + need.objects as usize <= MOST_ITEMS
             });
-            let at = self.items.len() as u32;
-            self.items.push(need.item);
+            let first_job = self.item_jobs.len() as u32;
+            let at;
+            if crowds {
+                at = self.item_count;
+                self.item_count += need.objects;
+                let own = Crowd {
+                    first: 0,
+                    count: need.objects,
+                };
+                self.item_jobs
+                    .extend(own.split().map(|(before, own)| ItemJob {
+                        item: Item {
+                            pair: need.item.pair + before,
+                            ..need.item
+                        },
+                        first_item: at + before,
+                        count: own.count,
+                        jobs: 0,
+                    }));
+            } else {
+                at = self.items.len() as u32;
+                self.items.push(need.item);
+            }
+            let jobs = first_job..self.item_jobs.len() as u32;
             if !fits {
                 batches.extend(open.take());
             }
@@ -494,7 +690,8 @@ impl Plan {
                 (Some(b), Some(total)) => {
                     b.most = total;
                     b.tests = b.tests.max(need.item.groups);
-                    b.items.end = at + 1;
+                    b.items.end = at + need.objects;
+                    b.jobs.end = jobs.end;
                 }
                 _ => {
                     open = Some(Batch {
@@ -503,7 +700,8 @@ impl Plan {
                         mesh,
                         fades: need.fades,
                         moves,
-                        items: at..at + 1,
+                        items: at..at + need.objects,
+                        jobs,
                         tests: need.item.groups,
                         first: [0; 3],
                         most: need.lengths(),
@@ -524,8 +722,13 @@ impl Plan {
                 self.rounds.push(start..i);
                 (start, next) = (i, [0; 3]);
             }
-            for item in &mut self.items[batch.items.start as usize..batch.items.end as usize] {
-                item.batch = i as u32;
+            if batch.jobs.is_empty() {
+                for item in &mut self.items[batch.items.start as usize..batch.items.end as usize] {
+                    item.batch = i as u32;
+                }
+            }
+            for job in &mut self.item_jobs[batch.jobs.start as usize..batch.jobs.end as usize] {
+                job.item.batch = i as u32;
             }
             batch.first = next;
             next = add(next, batch.most);
@@ -552,6 +755,9 @@ fn fits(need: Lengths, most: Lengths) -> bool {
 #[derive(Clone, Copy)]
 struct Need {
     item: Item,
+    /// How many objects need the chunk. More than one only in a crowd, whose pairs follow each
+    /// other.
+    objects: u32,
     fades: bool,
     /// Maximum meshlets to reserve per placement.
     meshlets: u32,
@@ -559,7 +765,7 @@ struct Need {
 
 impl Need {
     fn lengths(&self) -> Lengths {
-        let n = u64::from(self.item.count);
+        let n = u64::from(self.objects) * u64::from(self.item.count);
         [
             n,
             n * u64::from(self.item.groups),
@@ -567,12 +773,23 @@ impl Need {
         ]
     }
 
-    /// Halves the chunk until each piece fits the lists or contains just one placement.
-    /// Append the pieces in their original order.
+    /// Halves the crowd and then the chunk until each piece fits the lists or contains just one
+    /// placement. Append the pieces in their original order.
     fn split(mut self, pair: u32, most: Lengths, list: &mut Vec<Self>) {
         self.item.pair = pair;
-        if fits(self.lengths(), most) || self.item.count == 1 {
+        let tests = self.lengths()[1] < MOST_TESTS;
+        let fits = tests && self.objects as usize <= MOST_ITEMS && fits(self.lengths(), most);
+        if fits || self.objects * self.item.count == 1 {
             list.push(self);
+            return;
+        }
+        if self.objects > 1 {
+            let half = self.objects / 2;
+            let mut rest = self;
+            self.objects = half;
+            rest.objects -= half;
+            self.split(pair, most, list);
+            rest.split(pair + half, most, list);
             return;
         }
         let half = self.item.count / 2;
@@ -596,11 +813,19 @@ fn needs(
     object: &Object,
     mut found: impl FnMut(usize, Need),
 ) -> usize {
-    let own = Stretch::new(lens, view_from_object);
+    let mut own = Stretch::new(lens, view_from_object);
     let center = view_from_object.transform_point3(DVec3::from(object.center));
-    let radius = own.reach(object.center, object.radius) + extra;
-    if !lens.sees(center.as_vec3(), radius) {
+    let radius = own.reach(object.center, object.radius);
+    if !lens.sees(center.as_vec3(), radius + extra) {
         return 0;
+    }
+    // Any chunk of a crowd can be anywhere in its sphere.
+    let mut everywhere = None;
+    let mut objects = 1;
+    if let Some(many) = &object.many {
+        everywhere = Some((center.as_vec3(), radius));
+        own = own.over(many.stretch, many.uneven);
+        objects = many.crowd.count;
     }
     let mut count = 0;
     let mut fades = object.fades;
@@ -617,9 +842,10 @@ fn needs(
                 continue;
             }
             let fading = fade == Fade::Some;
-            let center = view_from_object.transform_point3(DVec3::from(chunk.center));
-            let center = center.as_vec3();
-            let radius = own.reach(chunk.center, chunk.radius);
+            let (center, radius) = everywhere.unwrap_or_else(|| {
+                let center = view_from_object.transform_point3(DVec3::from(chunk.center));
+                (center.as_vec3(), own.reach(chunk.center, chunk.radius))
+            });
             if !lens.sees(center, radius + extra) {
                 continue;
             }
@@ -662,6 +888,7 @@ fn needs(
                         first_vertex: object.first_vertex,
                         batch: 0,
                     },
+                    objects,
                     fades: share != 0 || fading,
                     meshlets: limits.meshlets(near, far),
                 },
@@ -719,6 +946,7 @@ mod tests {
     fn object<'a>(sections: &'a [Section], limits: &'a [Arc<MeshletLimits>]) -> Object<'a> {
         Object {
             row: 0,
+            many: None,
             model: 0,
             sections,
             limits,
@@ -797,6 +1025,143 @@ mod tests {
         assert_eq!(found, [(0, 1), (1, 0), (1, 1), (2, 1)]);
     }
 
+    /// Plans many objects at once and then one by one. The crowd must have room for everything
+    /// that any of its objects needs, and may skip only what they all skip.
+    #[test]
+    fn crowds_cover_what_each_object_needs() {
+        let mut seed = 7u32;
+        let mut number = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        let errors = (0..40).map(|i| 0.5 * 0.8f32.powi(i)).collect();
+        let bands = (0..90).map(|i| [0.5 * 0.9f32.powi(i), 0.45 * 0.9f32.powi(i)]);
+        let mut limits = MeshletLimits::from_errors(errors, bands, Vec4::W);
+        limits.width = 0.3;
+        let limits = [Arc::new(limits.clone()), Arc::new(limits)];
+        let small = |i: usize| {
+            let at = Vec3::new((i % 9) as f32 - 4., (i / 9) as f32 - 5., (i % 5) as f32);
+            let turn = Quat::from_rotation_y(i as f32);
+            Mat4::from_scale_rotation_translation(Vec3::new(1., 0.6, 1.2), turn, at)
+        };
+        let sections = [
+            section(0, &(0..100).map(small).collect::<Vec<_>>()),
+            Section {
+                fade_out: 3.,
+                ..section(1, &(0..90).map(small).collect::<Vec<_>>())
+            },
+        ];
+        // Encloses all placements.
+        let radius = 13.;
+        let (mut covered, mut skipped, mut states) = (0, 0, [0; 3]);
+        for round in 0..400 {
+            let size = [1., 0.05, 12.][round % 3];
+            let odd = [0., 0.4, 0.9][round / 3 % 3];
+            let count = 5;
+            let middle = 200. * Vec3::new(number() - 0.5, number() - 0.5, -8. * number().powi(3));
+            let worlds = (0..count).map(|_| {
+                let mut point = || Vec3::new(number(), number(), number());
+                let scale = size * (Vec3::ONE - odd * point()) * Vec3::new(-1., 1., 1.);
+                let turn = Quat::from_scaled_axis(5. * point());
+                Mat4::from_scale_rotation_translation(scale, turn, middle + 20. * point())
+            });
+            let worlds: Vec<_> = worlds.collect();
+
+            // The least and the most that each one stretches anything.
+            let ends = worlds.iter().map(|world| {
+                let linear = Mat3A::from_mat4(*world);
+                [
+                    stretch(linear.inverse().transpose()).recip(),
+                    stretch(linear),
+                ]
+            });
+            let ends: Vec<_> = ends.collect();
+            let many = Many {
+                crowd: Crowd {
+                    first: 0,
+                    count: count as u32,
+                },
+                stretch: [
+                    ends.iter().map(|own| own[0]).fold(f32::INFINITY, f32::min),
+                    ends.iter().map(|own| own[1]).fold(0., f32::max),
+                ],
+                uneven: ends.iter().map(|own| own[1] / own[0]).fold(1., f32::max),
+            };
+            let centers = || worlds.iter().map(|world| world.w_axis.truncate());
+            let center = centers().sum::<Vec3>() / count as f32;
+            let away = centers().map(|own| own.distance(center)).fold(0., f32::max);
+            let around = 1.001 * (away + many.stretch[1] * radius);
+
+            let mut camera = view(false);
+            camera.view_from_world = DMat4::from_rotation_x(0.3 * f64::from(number()));
+            let shadow = View {
+                clip_from_view: parallel() * Mat4::from_scale(Vec3::splat(0.02)),
+                ..view(true)
+            };
+            let fader = |world, many| Fader {
+                sections: &sections,
+                limits: &limits,
+                world,
+                fading: true,
+                many,
+            };
+            let faders = worlds.iter().map(|world| fader(world.as_dmat4(), None));
+            let whole = fader(DMat4::IDENTITY, Some((many, center, around)));
+            let fades = Fades::new(&camera, 1., faders.chain([whole]));
+            let (_, all) = fades.of(count);
+            for state in all {
+                states[*state as usize] += 1;
+            }
+
+            let movement = Movement::new([0., 3.][round % 2]);
+            for view in [&camera, &shadow] {
+                let lens = Lens::new(view);
+                let find = |object: &Object| {
+                    let place = view.view_from_world * object.world;
+                    let extra = 1.001 * object.movement.furthest();
+                    let mut found = BTreeMap::new();
+                    needs(&lens, (place, extra), 1., object, |mesh, need| {
+                        found.insert((mesh, need.item.first), need);
+                    });
+                    found
+                };
+                let crowd = find(&Object {
+                    many: Some(many),
+                    center,
+                    radius: around,
+                    fades: all,
+                    movement,
+                    ..object(&sections, &limits)
+                });
+                assert!(crowd.values().all(|need| need.objects == count as u32));
+                for (i, world) in worlds.iter().enumerate() {
+                    let (_, own) = fades.of(i);
+                    for (whole, own) in all.iter().zip(own) {
+                        assert!(*whole == Fade::Some || whole == own);
+                    }
+                    let single = find(&Object {
+                        world: world.as_dmat4(),
+                        radius,
+                        fades: own,
+                        movement,
+                        ..object(&sections, &limits)
+                    });
+                    skipped += crowd.len() - single.len();
+                    for (chunk, need) in single {
+                        let whole = crowd.get(&chunk).expect("a crowd needs all chunks");
+                        assert_eq!(whole.item.count, need.item.count);
+                        assert!(whole.item.groups >= need.item.groups);
+                        assert!(whole.meshlets >= need.meshlets);
+                        assert!(whole.fades || !need.fades);
+                        covered += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("{covered} chunks, {skipped} more for crowds, {states:?} fades");
+        assert!(covered > 1000 && states.iter().all(|&count| count > 20));
+    }
+
     #[test]
     fn copies_that_fade_are_drawn_apart() {
         let limits = [Arc::default()];
@@ -835,7 +1200,8 @@ mod tests {
             let gauge = Gauge::new(&camera, &lens, world, fade_out);
             let mut fades = vec![];
             let both = [limits[0].clone(), limits[0].clone()];
-            gauge.fades((&camera, &lens), world, &sections, &both, &mut fades);
+            let place = (world, None);
+            gauge.fades((&camera, &lens), place, &sections, &both, &mut fades);
             assert_eq!(fades[..2], [Fade::None; 2]);
             let object = Object {
                 fades: &fades,
@@ -1107,6 +1473,7 @@ mod tests {
             fades: false,
             moves: false,
             items: 0..1,
+            jobs: 0..0,
             tests: 1,
             first: [0; 3],
             most: [1; 3],

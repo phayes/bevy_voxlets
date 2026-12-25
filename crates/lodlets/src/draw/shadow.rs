@@ -1,7 +1,6 @@
 //! Reuses model shadows while the light view and the models casting shadows stay unchanged.
 use super::{
     ids::{Key, ViewId},
-    model::DrawModel,
     plan::Fade,
     view::{Lens, Seen, View},
     voxels::Eye,
@@ -14,9 +13,10 @@ use wgpu as w;
 /// Maximum bytes for cached model shadow layers across all cameras.
 const LIMIT: u64 = 64 << 20;
 
-/// A model placed in the world.
+/// A model placed in the world, or a tile whose objects are all drawn in the same way.
 pub struct Object<'a> {
-    pub model: &'a DrawModel,
+    /// The spheres around the triangles and around the voxels, before [`Values::world`].
+    pub spheres: [(Vec3, f32); 2],
     pub values: Values,
     /// Fraction of each part drawn as voxels, or `UNDECIDED` during a transition.
     pub shares: &'a [u32],
@@ -26,13 +26,25 @@ pub struct Object<'a> {
     pub seen: Seen,
 }
 
+/// Tells objects and tiles apart.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Who {
+    One {
+        key: Key,
+        /// See [`Entry::born`](super::Entry::born).
+        born: u64,
+        seed: u32,
+    },
+    /// The version changes with any object of the tile.
+    Tile { scene: u64, version: u64 },
+}
+
 /// Placement and detail settings that can change the object's shadow.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Values {
-    /// Identifies the previous voxel size for this object, which affects the next choice.
-    pub key: Key,
+    /// Identifies the previous voxel size too, which affects the next choice.
+    pub who: Who,
     pub world: Mat4,
-    pub seed: u32,
     pub error: f32,
     pub voxel_size: f32,
     /// Multiplier for the on-screen width at half visibility.
@@ -211,19 +223,14 @@ impl Scene {
         let lens = Lens::new(view);
         let (mut low, mut high) = (Vec2::ONE, -Vec2::ONE);
         for object in objects {
-            let model = object.model;
             let moves = object.values.moves;
             if moves && object.shares.iter().all(|&share| share == 0) {
                 continue;
             }
             let world = object.values.world;
             let view_from_object = view.view_from_world * world.as_dmat4();
-            let spheres = [
-                (model.meshes.center, model.meshes.radius),
-                (model.coarse.center, model.coarse.radius),
-            ];
             let mut seen = false;
-            for &(center, radius) in &spheres[usize::from(moves)..] {
+            for &(center, radius) in &object.spheres[usize::from(moves)..] {
                 if lens.sees_inside(view_from_object, center, radius) {
                     seen = true;
                     let clip_from_object = view.clip_from_view * view_from_object.as_mat4();

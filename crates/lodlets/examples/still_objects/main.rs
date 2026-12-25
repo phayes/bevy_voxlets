@@ -49,6 +49,9 @@ const SPACING: f32 = 4.5;
 /// Frames before timing starts.
 const WARMUP: usize = 12;
 const MOST_MARKS: u32 = 64;
+/// What a device needs to time single steps. Apple's GPUs don't have all of it.
+const TIMESTAMPS: w::Features =
+    w::Features::TIMESTAMP_QUERY.union(w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
 
 struct Args {
     counts: Vec<u32>,
@@ -117,7 +120,8 @@ impl Times {
 struct Stage {
     screen: Screen,
     shadows: Vec<w::TextureView>,
-    queries: w::QuerySet,
+    /// `None` if the device can't time single steps.
+    queries: Option<w::QuerySet>,
     marks: RefCell<Vec<&'static str>>,
 }
 
@@ -141,14 +145,17 @@ impl Stage {
             });
             texture.create_view(&Default::default())
         };
-        Self {
-            screen: Screen::new(device, SIZE),
-            shadows: (0..CASCADES.len()).map(shadow).collect(),
-            queries: device.create_query_set(&w::QuerySetDescriptor {
+        let queries = device.features().contains(TIMESTAMPS).then(|| {
+            device.create_query_set(&w::QuerySetDescriptor {
                 label: None,
                 ty: w::QueryType::Timestamp,
                 count: MOST_MARKS,
-            }),
+            })
+        });
+        Self {
+            screen: Screen::new(device, SIZE),
+            shadows: (0..CASCADES.len()).map(shadow).collect(),
+            queries,
             marks: Default::default(),
         }
     }
@@ -186,10 +193,11 @@ impl Canvas for Stage {
     }
 
     fn mark(&self, encoder: &mut w::CommandEncoder, done: &'static str) {
+        let Some(queries) = &self.queries else { return };
         let mut marks = self.marks.borrow_mut();
         let row = marks.len() as u32;
         if row < MOST_MARKS {
-            encoder.write_timestamp(&self.queries, row);
+            encoder.write_timestamp(queries, row);
             marks.push(done);
         }
     }
@@ -257,6 +265,7 @@ fn run(
     let half = 0.5 * f64::from(side) * f64::from(SPACING);
     let frame_settings = FrameSettings {
         store_shadows: true,
+        crowds: true,
         ..settings(ViewQuality::HIGH)
     };
 
@@ -353,7 +362,9 @@ fn run(
         lap("record");
         let marks = stage.marks.take();
         let used = 0..marks.len() as u32;
-        encoder.resolve_query_set(&stage.queries, used, &resolved, 0);
+        if let Some(queries) = &stage.queries {
+            encoder.resolve_query_set(queries, used, &resolved, 0);
+        }
         encoder.copy_buffer_to_buffer(&resolved, 0, &read, 0, bytes);
         queue.submit([encoder.finish()]);
         lap("submit");
@@ -361,6 +372,7 @@ fn run(
 
         read.map_async(w::MapMode::Read, .., |result| result.expect("read times"));
         device.poll(w::PollType::wait_indefinitely())?;
+        let finished = start.elapsed() - total;
         let stamps: Vec<u64> = bytemuck::pod_collect_to_vec(&read.get_mapped_range(..)?);
         read.unmap();
         drawn = renderer.collect(|_| true).pop().or(drawn);
@@ -380,7 +392,7 @@ fn run(
         let period = 1e-6 * f64::from(queue.get_timestamp_period());
         // Several shadow maps can have a step of the same name. Add those up.
         let mut own: Vec<(&'static str, u64)> = vec![];
-        for (pair, &name) in stamps.windows(2).zip(&marks[1..]) {
+        for (pair, &name) in stamps.windows(2).zip(marks.iter().skip(1)) {
             let ticks = pair[1].saturating_sub(pair[0]);
             match own.iter_mut().find(|(other, _)| *other == name) {
                 Some((_, sum)) => *sum += ticks,
@@ -390,8 +402,12 @@ fn run(
         for (name, ticks) in own {
             gpu.add(name, ticks as f64 * period);
         }
-        let all = stamps[marks.len() - 1].saturating_sub(stamps[0]);
-        gpu.add("TOTAL", all as f64 * period);
+        if let Some(last) = marks.len().checked_sub(1) {
+            let all = stamps[last].saturating_sub(stamps[0]);
+            gpu.add("TOTAL", all as f64 * period);
+        }
+        // This also counts time in which the GPU waits for work.
+        gpu.add("waiting for the GPU", 1e3 * finished.as_secs_f64());
         uploaded.add("uploaded", 1e-6 * frame.counts().uploaded as f64);
         stored = frame.layers().filter(|(_, layer)| layer.ready).count();
     }
@@ -454,9 +470,9 @@ async fn open() -> Result<(w::Device, w::Queue)> {
     let info = adapter.get_info();
     println!("{} | {:?} | {}", info.name, info.backend, info.driver_info);
     let most = adapter.limits();
-    let needed = w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    let wanted = TIMESTAMPS | w::Features::DEPTH_CLIP_CONTROL;
     let options = w::DeviceDescriptor {
-        required_features: needed | adapter.features() & w::Features::DEPTH_CLIP_CONTROL,
+        required_features: adapter.features() & wanted,
         required_limits: w::Limits {
             max_buffer_size: most.max_buffer_size,
             max_storage_buffer_binding_size: most.max_storage_buffer_binding_size,

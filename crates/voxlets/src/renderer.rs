@@ -129,26 +129,23 @@ impl Renderer {
         queue.write_buffer(&rows, 0, own);
         let placed = (0..).zip(objects).map(|(row, object)| draw::Object {
             row,
+            crowd: None,
             model: object.model,
             voxels: &models[object.model],
             world: object.world,
             voxel_size: settings.voxel_size.max(0.),
             shadows: object.shadows,
             seen: Seen::ALL,
-            since: place(object).since,
+            known: self.uploads.knows(self.places.stamp(), place(object).since),
         });
+        let placed: Vec<_> = placed.collect();
         let voxels = draw::Frame::new(
             (device, queue),
             pipelines,
             &mut self.uploads,
             (&all, &eyes, &ids),
-            (&rows, self.places.stamp()),
-            (
-                models.to_vec(),
-                &placed.collect::<Vec<_>>(),
-                shares,
-                &vec![NONE; objects.len()],
-            ),
+            (&rows, None, self.places.stamp()),
+            (models.to_vec(), &placed, shares, &vec![NONE; objects.len()]),
             targets,
         )?;
         Ok(Frame {

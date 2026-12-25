@@ -144,13 +144,13 @@ impl Renderer {
 
         let faders = objects.iter().map(|object| {
             let own = &meshes[object.look];
-            let world = object.world.as_dmat4();
-            (
-                &own.sections[..],
-                &own.limits[..],
-                world,
-                settings.error > 0.,
-            )
+            plan::Fader {
+                sections: &own.sections,
+                limits: &own.limits,
+                world: object.world.as_dmat4(),
+                fading: settings.error > 0.,
+                many: None,
+            }
         });
         let fades = Fades::new(&all[0], settings.fade_out, faders);
         let placed = objects.iter().enumerate().map(|(i, object)| {
@@ -158,6 +158,7 @@ impl Renderer {
             let (gauge, fades) = fades.of(i);
             plan::Object {
                 row: i as u32,
+                many: None,
                 model: object.look,
                 sections: &own.sections,
                 limits: &own.limits,
@@ -202,7 +203,7 @@ impl Renderer {
             (&mut self.uploads, &mut self.lists),
             &plan,
             (&meshes, &materials),
-            &rows,
+            (&rows, None),
             (&zeros, settings.sharpness, phase, settings.paint),
         )?;
         Ok(Frame {

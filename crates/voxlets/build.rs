@@ -39,6 +39,7 @@ fn main() {
         "field",
         "encode",
         "levels",
+        "spread",
     ] {
         let rays = name == "bake_rays";
         compiler.options.features.set("voxlet_ray", rays);

@@ -1,6 +1,7 @@
 //! Keeps objects from frame to frame, so that those that stay the same cost no uploads.
 use super::{frame::Object, ids::ObjectId};
 use glam::Mat4;
+use lodlets_core::rules::HandoffMode;
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
@@ -12,11 +13,15 @@ pub struct Entry {
     pub object: Object,
     /// Where the object was in the last frame.
     pub previous: Mat4,
+    /// [`Object::strength`] in the last frame.
+    pub last_strength: f32,
+    /// [`Object::mode`] in the last frame. Voxels didn't move then, whatever the strength.
+    pub last_mode: HandoffMode,
     /// The number of the first frame with this object. What cameras remember about the slot from
     /// earlier frames belongs to another one.
     pub born: u64,
-    /// Where the last frame showed the object, or `None` if it's new.
-    shown: Option<Mat4>,
+    /// The object as the last frame showed it, or `None` if it's new.
+    shown: Option<Object>,
     /// Whether the slot is already in [`Scene::edited`].
     edited: bool,
 }
@@ -31,11 +36,13 @@ pub struct Scene {
     free: Vec<u32>,
     /// Slots with changes since the last call to [`Self::advance`].
     edited: Vec<u32>,
-    /// Slots of objects that moved in the current frame. They stand still in the next one,
-    /// unless they move again.
+    /// Slots of objects whose place, strength or mode changed in the current frame. In the next one,
+    /// the same values belong to the last frame too, unless they change again.
     moving: Vec<u32>,
-    /// Slots whose rows differ from those of the last frame, in increasing order.
+    /// Slots that differ from the last frame in any way, in increasing order.
     changed: Vec<u32>,
+    /// Those that shaders can tell apart from the last frame.
+    redrawn: Vec<u32>,
     pending: bool,
     frame: u64,
     id: u64,
@@ -51,6 +58,7 @@ impl Default for Scene {
             edited: vec![],
             moving: vec![],
             changed: vec![],
+            redrawn: vec![],
             pending: false,
             frame: 0,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -76,6 +84,8 @@ impl Scene {
         self.slots[slot as usize] = Some(Entry {
             object,
             previous: object.world,
+            last_strength: object.strength,
+            last_mode: object.mode,
             born: self.frame + 1,
             shown: None,
             edited: true,
@@ -132,16 +142,27 @@ impl Scene {
         // A slot can be here several times, for example if its object moved and was then replaced.
         self.changed.sort_unstable();
         self.changed.dedup();
+        self.redrawn.clear();
         let (slots, moving) = (&mut self.slots, &mut self.moving);
         for &slot in &self.changed {
             let Some(own) = &mut slots[slot as usize] else {
+                self.redrawn.push(slot);
                 continue;
             };
-            let world = own.object.world;
+            let now = own.object;
             own.edited = false;
-            own.previous = own.shown.replace(world).unwrap_or(world);
-            if own.previous != world {
+            let shown = own.shown.replace(now);
+            let last = shown.unwrap_or(now);
+            let old_previous = std::mem::replace(&mut own.previous, last.world);
+            (own.last_strength, own.last_mode) = (last.strength, last.mode);
+            let moved = last.world != now.world;
+            if moved || (last.strength, last.mode) != (now.strength, now.mode) {
                 moving.push(slot);
+            }
+            let same = (last.world, old_previous) == (now.world, own.previous)
+                && (last.custom, last.seed) == (now.custom, now.seed);
+            if shown.is_none() || !same {
+                self.redrawn.push(slot);
             }
         }
     }
@@ -159,6 +180,12 @@ impl Scene {
     /// Slots that differ from the last frame, in increasing order. Some can be empty now.
     pub fn changed(&self) -> &[u32] {
         &self.changed
+    }
+
+    /// Those of [`Self::changed`] whose [`Row`](lodlets_core::gpu::Row) differs, apart from the
+    /// place for voxel sizes. A change of strength, for example, needs no new row.
+    pub fn redrawn(&self) -> &[u32] {
+        &self.redrawn
     }
 
     /// The number of slots, including empty ones.
@@ -195,7 +222,6 @@ impl Scene {
 mod tests {
     use super::*;
     use glam::Vec3;
-    use lodlets_core::rules::HandoffMode;
 
     fn at(x: f32) -> Mat4 {
         Mat4::from_translation(Vec3::new(x, 0., 0.))
@@ -264,6 +290,40 @@ mod tests {
         assert_eq!((scene.changed(), own(&scene)), (&[1][..], (at(6.), at(6.))));
         scene.advance();
         assert!(scene.changed().is_empty());
+    }
+
+    #[test]
+    fn only_some_changes_need_a_new_row() {
+        let mut scene = scene(2);
+        assert_eq!(scene.redrawn(), [0, 1]);
+        let mut found = |change: fn(&mut Object)| {
+            scene.edit(ObjectId(1), change);
+            let frames = [0; 3].map(|_| {
+                scene.advance();
+                (scene.changed().len(), scene.redrawn().len())
+            });
+            let own = scene.get(1).unwrap();
+            assert_eq!(own.last_strength, own.object.strength);
+            frames
+        };
+        // The next frame changes too when something depends on the last one.
+        let twice = [(1, 0), (1, 0), (0, 0)];
+        assert_eq!(found(|own| own.strength = 0.5), twice);
+        assert_eq!(found(|own| own.mode = HandoffMode::Mesh), twice);
+        assert_eq!(found(|own| own.world = at(5.)), [(1, 1), (1, 1), (0, 0)]);
+        let once = [(1, 0), (0, 0), (0, 0)];
+        assert_eq!(found(|own| own.reach = 1.), once);
+        assert_eq!(found(|own| own.shadows = false), once);
+        assert_eq!(found(|own| own.error_scale = 2.), once);
+        let once = [(1, 1), (0, 0), (0, 0)];
+        assert_eq!(found(|own| own.seed = 4), once);
+        assert_eq!(found(|own| own.custom = [1, 2]), once);
+        scene.edit(ObjectId(1), |own| own.strength = 0.25);
+        scene.advance();
+        assert_eq!(scene.get(1).unwrap().last_strength, 0.5);
+        scene.remove(ObjectId(1));
+        scene.advance();
+        assert_eq!(scene.redrawn(), [1]);
     }
 
     #[test]

@@ -94,6 +94,9 @@ struct Args {
     no_shadows: bool,
     #[arg(long, default_value_t = 1.5)]
     cell_pixels: f32,
+    /// Keep every crown still, as in a landscape without wind. The camera still moves.
+    #[arg(long, requires = "pairs")]
+    still: bool,
 }
 
 fn add(world: &mut World, voxels: StoredVoxels) -> Result<Handle<LodModelAsset>> {
@@ -141,7 +144,7 @@ fn update(
 fn main() -> Result<()> {
     let a = Args::parse();
     ensure!(
-        (1..=4096).contains(&a.count)
+        (1..=250_000).contains(&a.count)
             && a.pixels.is_finite()
             && a.pixels > 0.
             && a.spacing.is_finite()
@@ -332,6 +335,7 @@ fn main() -> Result<()> {
     let queue = app.world().resource::<RenderQueue>().clone();
     let timer = measure::Timer::install(&mut app, device.wgpu_device(), a.pairs > 0)?;
     let mut results = [vec![], vec![]];
+    let mut cpu = [vec![], vec![]];
     // Reset the temporal history when switching scenes. Warm up both replays.
     let rounds = if a.pairs == 0 { 1 } else { 2 };
     for (r, samples) in results.iter_mut().enumerate().take(rounds) {
@@ -351,9 +355,12 @@ fn main() -> Result<()> {
         }
         for i in 0..(48 + a.pairs) {
             let t = i as f32 / 60.;
-            for (j, &id) in trees.iter().enumerate() {
-                app.world_mut().get_mut::<Sway>(id).unwrap().0 =
-                    if a.gratings.is_some() { 0. } else { pose(j, t) };
+            // Writing a pose marks the crown as changed, even if it stays the same.
+            if !a.still {
+                for (j, &id) in trees.iter().enumerate() {
+                    app.world_mut().get_mut::<Sway>(id).unwrap().0 =
+                        if a.gratings.is_some() { 0. } else { pose(j, t) };
+                }
             }
             app.world_mut()
                 .get_mut::<Transform>(camera)
@@ -364,8 +371,11 @@ fn main() -> Result<()> {
             } else {
                 1.4 * (t * 0.23).sin()
             };
+            let start = std::time::Instant::now();
             app.update();
+            let elapsed = 1e3 * start.elapsed().as_secs_f64();
             if i >= 48 {
+                cpu[r].push(elapsed);
                 let period = queue.get_timestamp_period();
                 samples.push(timer.time(device.wgpu_device(), period)?);
                 // Time only frames that draw every crown in full detail.
@@ -386,7 +396,8 @@ fn main() -> Result<()> {
         ensure!(stats.ready == if enabled { assets.len() } else { 0 });
     }
     if a.pairs > 0 {
-        measure::report(results)?;
+        measure::report("GPU", results)?;
+        measure::report("CPU", cpu)?;
     }
     if let Some(path) = a.capture {
         let size = UVec2::new(WIDTH, HEIGHT);

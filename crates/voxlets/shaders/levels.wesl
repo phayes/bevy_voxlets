@@ -152,16 +152,17 @@ fn anchor(m: mat4x4f, lower: vec3f) -> u32 {
     return bitcast<u32>(cell.x) + 65537u * bitcast<u32>(cell.y);
 }
 
-// Use one workgroup per object in this view to list visible parts with a nonzero voxel share.
+// List visible parts with a nonzero voxel share. Use one workgroup for every THREADS objects in
+// this view.
 @compute @workgroup_size(THREADS)
 fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
-    let i = id.y * ROW + id.x;
+    let i = (id.y * ROW + id.x) * THREADS + thread;
     if i >= eye.count { return; }
     let sight = sights[eye.first + i];
     let object = objects[sight.object];
     let m = eye.clip_from_world * object.world;
     let previous = transpose(object.previous);
-    for (var p = thread; p < sight.parts; p += THREADS) {
+    for (var p = 0u; p < sight.parts; p++) {
         let part = parts[sight.first_part + p];
         var own = state[sight.first_share + p];
         if own == 0u || part.levels == 0u { continue; }
@@ -190,7 +191,6 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
             if levels[part.first_level + k].edge * scale <= sight.voxel_size * margin { break; }
             k -= 1u;
         }
-        state[eye.choices + object.place + p] = k + 1u;
 
         // Draw the nearest coarser voxels until the wanted ones are loaded.
         var drawn = max(k, part.loaded);
@@ -198,9 +198,11 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
             drawn += 1u;
         }
         let level = levels[part.first_level + drawn];
-        if level.empty != 0u { continue; }
         let bounds = project(m, level.low, level.high);
-        if !bounds.seen { continue; }
+        if level.empty == 0u && !bounds.seen { continue; }
+        // Remember nothing about parts out of view, because the CPU leaves out some of them.
+        state[eye.choices + object.place + p] = k + 1u;
+        if level.empty != 0u { continue; }
         atomicMax(&counts[eye.wants + sight.first_part + p], part.levels - k);
         let item = sight.first_item + p;
         items[item] = Instance(

@@ -60,10 +60,13 @@ const PICK: &str = include_str!(concat!(env!("OUT_DIR"), "/pick.wgsl"));
 /// depth, with 1 at the near plane and 0 in the distance.
 #[cfg(any(feature = "gpu", test))]
 const PYRAMID: &str = include_str!(concat!(env!("OUT_DIR"), "/pyramid.wgsl"));
+/// Lists the objects of each crowd for [`PICK`].
+#[cfg(any(feature = "gpu", test))]
+const SPREAD: &str = include_str!(concat!(env!("OUT_DIR"), "/spread.wgsl"));
 
 #[test]
 fn shaders_validate() {
-    for source in [MARK, PICK, PYRAMID] {
+    for source in [MARK, PICK, PYRAMID, SPREAD] {
         let shader = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         let flags = naga::valid::ValidationFlags::all();
