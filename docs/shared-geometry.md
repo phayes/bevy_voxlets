@@ -1,12 +1,12 @@
 # Suggestion: share baked geometry between models
 
-**Status: a suggestion, not a decision.** It comes from work on Procgena's trees. It was checked by reading the `lodlets` branch at `8fa2b47` plus its uncommitted changes on 2026-12-24. Nothing here has been built or measured.
+**Status: a suggestion, not a decision.** It comes from work on Procgena's trees. It was last checked against the code at `69b6d49` on 2026-12-24. Nothing here has been built or measured. [Issue 24](https://github.com/phayes/lodlets/issues/24) lists the comparison to make first.
 
 ## In short
 
 Make baked geometry an asset of its own. A model then only says which geometry goes where, and adds its own voxels. Copies of the same mesh in different models could share one bake, one place in GPU memory and, with a shared pool, one draw.
 
-The public types, the placement layout and the way files refer to geometry are best settled before the streaming step (step 7 of the [LODlets plan](lodlets-plan.md)) is finished, because it touches the same code. The rest can come later.
+Voxels already stream from files, but meshlets still load with their model (step 7 of the [LODlets plan](lodlets-plan.md)). The public types, the placement layout and the way files refer to geometry are best settled before meshlets stream too, because that would touch the same code.
 
 ## The problem
 
@@ -15,7 +15,7 @@ Procgena is replacing leaf cards with *sprigs*: small twigs with modelled leaves
 Within one model, LODlets already handles this well. It builds meshlets once for each mesh, however many placements use it. **Nothing is shared between models**, so for ten different oaks:
 
 - **The same sprigs are baked ten times.** No meshlets are kept from one `ModelBaker::bake` call to the next.
-- **The same data is stored ten times,** including the tables used to select meshlets, which `Tables::new` copies for each model.
+- **The same data is stored ten times,** including the tables used to select meshlets (`MeshletTables`), which are made and uploaded for each model.
 - **Copies can't be drawn together.** Batches are split by model and mesh, so ten oaks need at least ten times as many as one.
 
 There is also a gap within a single model: a placement holds only a transform. Procgena gives each sprig a leaf tint, a twig shade and a wind joint, and LODlets has nowhere to put them. Without tint, every copy of a sprig has the same colour.
@@ -40,11 +40,11 @@ Today, the locks cover only surfaces that use meshlets in the current model. The
 
 | Belongs to | Settings |
 | --- | --- |
-| Geometry | Triangles, material slots, kept UVs and tangents, meshlet sizes, simplification weights |
+| Geometry | Triangles, material slots, kept UVs and tangents, meshlet sizes, simplification weights, `grow` |
 | Part of a model | The material in each slot, `keep_area`, fading, and the switch to voxels |
 | Placement | Transform, tag and a small block of extra values |
 
-`keep_area` can stay with the model because it only changes the selection tables, not the meshlets.
+`keep_area` can stay with the model because it only changes the selection tables, not the meshlets. `grow` belongs to the geometry, because it enlarges leaves while the meshlets are built.
 
 ### Extra values for each placement
 
@@ -54,7 +54,7 @@ Give each placement a small block of fixed size that materials and the `displace
 
 Keep the meshlet data and placements of all models in shared buffers, divided into fixed-size pages. Each geometry stays within one page. Batches can then be split by page and material instead of by model, so sprigs from many trees can be drawn together.
 
-The far meshes' `Atlas` already does a simpler version of this. Unloading should follow step 7's rule of one fixed list per frame, so that memory isn't reused while the GPU still needs it.
+The far meshes' `Atlas` already does a simpler version of this. Unloading should follow the same rule as voxel streaming, where each frame uses one fixed list of what is loaded, so that memory isn't reused while the GPU still needs it.
 
 ### Identity
 
@@ -78,10 +78,11 @@ Each tree would still bake its own voxels, because every crown is different. Kee
 
 ## Suggested order
 
-1. **Before step 7 is finished:** settle the public types, the placement layout and how files refer to geometry.
-2. **After step 7:** make geometry an asset, with values for each placement and shared textures.
-3. **After step 8 removes the old renderer:** build the pool, so that it's written only once.
-4. **Later:** page sizes, unloading rules, streamed meshlets, and `.lodlets` files that hold only shared geometry.
+1. **Measure** ten oaks that share sprigs against ten separate copies.
+2. **Settle** the public types, the placement layout and how files refer to geometry.
+3. **Make geometry an asset,** with values for each placement and shared textures.
+4. **Build the pool** after the old `Voxlet` renderer is removed (step 8 of the plan), so that it's written only once.
+5. **Later:** page sizes, unloading rules, streamed meshlets, and `.lodlets` files that hold only shared geometry.
 
 ## Risks and open questions
 
