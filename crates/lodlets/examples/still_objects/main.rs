@@ -11,6 +11,7 @@
 //! shadow maps follow the moving camera exactly, so none can be kept. That is the worst case.
 //! There are no far meshes. Use `--crowds off` to let the CPU handle each tree individually.
 //! Use `--passes 1` to time a single pass that draws voxels from near to far.
+//! Use `--split 16` to divide the leaves of each tree into parts of up to 16 twigs.
 //!
 //! Use `--shadows stay` to keep the shadow maps over the same ground as the camera moves.
 //! This lets most frames reuse shadows, as they could under a fixed lamp.
@@ -28,6 +29,7 @@ mod app;
 #[allow(dead_code)]
 #[path = "../lodlets_renderer/screen.rs"]
 mod screen;
+#[allow(dead_code)]
 #[path = "../lodlets_renderer/tree.rs"]
 mod tree;
 
@@ -81,6 +83,8 @@ struct Args {
     /// Maximum number of passes to draw the camera's voxels. Defaults to 4.
     /// See [`FrameSettings::voxel_passes`] for how this affects performance.
     passes: usize,
+    /// The most twigs in each part of the leaves. All of them share one part if this is `None`.
+    split: Option<u32>,
     /// True for `--shadows follow` (the default). With `stay`, the maps cover their starting area.
     shadows_follow: bool,
 }
@@ -106,6 +110,7 @@ impl Args {
             view: Place::Inside,
             crowds: true,
             passes: settings(ViewQuality::HIGH).voxel_passes,
+            split: None,
             shadows_follow: true,
         };
         let mut args = std::env::args().skip(1);
@@ -121,6 +126,7 @@ impl Args {
                 "--frames" => own.frames = value.parse()?,
                 "--models" => own.models = value.parse()?,
                 "--passes" => own.passes = value.parse()?,
+                "--split" => own.split = Some(value.parse()?),
                 "--width" => own.width = Some(value.parse()?),
                 "--view" => {
                     own.view = match value.as_str() {
@@ -277,7 +283,8 @@ fn main() -> Result<()> {
     let args = Args::parse()?;
     let (device, queue) = pollster::block_on(open())?;
     let gpu = (&device, &queue);
-    let source = tree::bake(gpu)?;
+    let source = tree::bake_split(gpu, args.split)?;
+    println!("{} parts in each tree", source.layout().parts.len());
     for &count in &args.counts {
         for moves in [false, true] {
             // Start again each time, so that no case profits from the one before.
@@ -351,7 +358,7 @@ fn run(
     let (mut cpu, mut gpu) = (Times::default(), Times::default());
     let mut last = None;
     let (mut uploaded, mut drawn, mut stored) = (Times::default(), None, 0);
-    let mut handled = [0; 2];
+    let mut handled = [0; 3];
     for number in 0..WARMUP + args.frames {
         // A slow walk, at about 3 units a second.
         let step = if moves { 0.05 * number as f64 } else { 0. };
@@ -503,7 +510,8 @@ fn run(
         gpu.add("waiting for the GPU", 1e3 * finished.as_secs_f64());
         uploaded.add("uploaded", 1e-6 * frame.counts().uploaded as f64);
         stored += frame.layers().filter(|(_, layer)| layer.ready).count();
-        handled = [frame.counts().objects, frame.counts().crowds];
+        let counts = frame.counts();
+        handled = [counts.objects, counts.crowds, counts.draws];
     }
 
     let place = match args.view {
@@ -518,8 +526,9 @@ fn run(
     uploaded.print("Uploads per frame, MB");
     let maps = args.frames * CASCADES.len();
     println!("  shadow maps kept: {stored} of {maps} in all frames");
-    let [objects, crowds] = handled;
+    let [objects, crowds, draws] = handled;
     println!("  the CPU handled {objects} trees one by one and {crowds} crowds");
+    println!("  draw calls: {draws}");
     println!("  lists: {:.1} MB", renderer.list_bytes() as f64 / 1e6);
     println!("  drawn: {:?}", drawn.context("the GPU reported nothing")?);
     Ok(())

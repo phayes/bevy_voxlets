@@ -19,8 +19,16 @@ tags:
 ";
 
 /// Turns the tree into meshlets and voxels. An app would do this ahead of time.
-pub fn bake((device, queue): (&w::Device, &w::Queue)) -> Result<Source> {
-    let config = ModelConfig::from_yaml(CONFIG)?;
+pub fn bake(gpu: (&w::Device, &w::Queue)) -> Result<Source> {
+    bake_split(gpu, None)
+}
+
+/// Like [`bake`], but divides the leaves into parts with up to `twigs` twigs each. Every part can
+/// change to voxels on its own.
+pub fn bake_split((device, queue): (&w::Device, &w::Queue), twigs: Option<u32>) -> Result<Source> {
+    let split = twigs.map_or(String::new(), |twigs| format!(", split: {twigs}"));
+    let config = CONFIG.replace("use: both", &format!("use: both{split}"));
+    let config = ModelConfig::from_yaml(&config)?;
     let baker = ModelBaker::new(device, queue)?;
     let source = baker.importer().upload(&tree())?.finish()?;
     let plan = ModelPlan::new(&source.scene, &config)?;
