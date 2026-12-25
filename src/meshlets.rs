@@ -45,7 +45,7 @@ use lodlets::draw::{
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use wgpu as w;
 
@@ -226,6 +226,27 @@ pub struct ShowRepresentations;
 #[derive(Component, ExtractComponent, Clone, Copy, Debug, Default)]
 #[extract_app(RenderApp)]
 pub struct MatteMeshlets;
+
+/// Times each step of drawing on the GPU. Insert it in the render world. For benchmarks only.
+#[doc(hidden)]
+#[derive(Resource, Clone)]
+pub struct StepTimes {
+    /// Timestamps. The device needs `TIMESTAMP_QUERY_INSIDE_ENCODERS`.
+    pub queries: w::QuerySet,
+    /// The step that ended at each timestamp of this frame. Empty it after every frame.
+    pub steps: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl StepTimes {
+    fn mark(&self, encoder: &mut w::CommandEncoder, done: &'static str) {
+        let mut steps = self.steps.lock().unwrap();
+        let row = steps.len() as u32;
+        if row < self.queries.count() {
+            encoder.write_timestamp(&self.queries, row);
+            steps.push(done);
+        }
+    }
+}
 
 /// GPU memory budgets shared by all [`LodModel`] entities. Set detail with [`LodQuality`].
 #[derive(Resource, Clone, Copy, Debug)]
@@ -798,6 +819,7 @@ struct Screen<'a> {
     size: w::Extent3d,
     viewport: UVec4,
     lights: &'a [(&'a ShadowView, &'a ExtractedView, &'a ViewUniformOffset)],
+    times: Option<&'a StepTimes>,
 }
 
 impl Canvas for Screen<'_> {
@@ -829,12 +851,18 @@ impl Canvas for Screen<'_> {
             self.size,
         );
     }
+
+    fn mark(&self, encoder: &mut w::CommandEncoder, done: &'static str) {
+        if let Some(times) = self.times {
+            times.mark(encoder, done);
+        }
+    }
 }
 
 fn draw_models(
     camera: ViewQuery<CameraData>,
     shadows: Query<(&ShadowView, &ExtractedView, &ViewUniformOffset), Without<Camera3d>>,
-    (scene, number): (Res<Scene>, Res<FrameCount>),
+    (scene, number, times): (Res<Scene>, Res<FrameCount>, Option<Res<StepTimes>>),
     (mut models, mut stats): (ResMut<Models>, ResMut<LodModelStats>),
     (views, last_views): (Res<ViewUniforms>, Res<PreviousViewUniforms>),
     (bevy_views, groups): (Res<PrepassViewBindGroup>, Res<MaterialBindGroupAllocators>),
@@ -933,6 +961,7 @@ fn draw_models(
         paint,
         store_shadows: scene.drawing.shadow_cache != ShadowCache::Off,
         crowds: true,
+        slices: true,
         list_bytes: scene.settings.list_bytes,
     };
     let targets = Targets {
@@ -971,6 +1000,7 @@ fn draw_models(
         size: textures.size,
         viewport,
         lights: &lights,
+        times: times.as_deref(),
     };
     let light_offsets: Vec<_> = lights.iter().map(|(_, _, offset)| offset.offset).collect();
     let bindings = Bindings {
@@ -980,6 +1010,7 @@ fn draw_models(
     };
     let clip = scene.drawing.opaque_depth_clipping;
     let encoder = ctx.command_encoder();
+    screen.mark(encoder, "start");
     let renderer = &mut models.renderer;
     renderer.record(
         (device, pipelines),

@@ -23,7 +23,9 @@ public fn box_corner(instance: u32, index: u32) -> Box {
     );
     let item = lists[list_start.x + instance];
     let rect = items[item].rect;
-    return Box(vec4f(mix(rect.xy, rect.zw, corners[index]), 0., 1.), item);
+    // No voxel is nearer than this.
+    let depth = clamp(items[item].nearest, 0., 1.);
+    return Box(vec4f(mix(rect.xy, rect.zw, corners[index]), depth, 1.), item);
 }
 
 public struct VoxelHit {

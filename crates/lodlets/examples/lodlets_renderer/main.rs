@@ -99,10 +99,11 @@ async fn open() -> Result<(w::Device, w::Queue)> {
     let instance = w::Instance::new(options);
     let adapter = w::util::initialize_adapter_from_env_or_default(&instance, None).await?;
     println!("{}", adapter.get_info().name);
-    // The defaults are enough apart from the size of buffers. The feature speeds up shadows.
+    // The defaults are enough apart from the size of buffers. The features only save time.
     let most = adapter.limits();
+    let faster = w::Features::DEPTH_CLIP_CONTROL | w::Features::SHADER_EARLY_DEPTH_TEST;
     let options = w::DeviceDescriptor {
-        required_features: adapter.features() & w::Features::DEPTH_CLIP_CONTROL,
+        required_features: adapter.features() & faster,
         required_limits: w::Limits {
             max_buffer_size: most.max_buffer_size,
             max_storage_buffer_binding_size: most.max_storage_buffer_binding_size,

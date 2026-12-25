@@ -577,10 +577,13 @@ fn capture(mut app: App, views: &[View], folder: &Path) -> Result<()> {
         }
         let settled = start.elapsed().as_secs_f32();
 
-        let mut times = vec![];
+        let (mut times, mut steps) = (vec![], vec![]);
         for _ in 0..32 {
+            // Forget the frames before this one.
+            timer.forget_steps();
             app.update();
             times.push(timer.time(device, period)?);
+            steps.push(timer.steps(device, period)?);
         }
         times.sort_by(f64::total_cmp);
         let now = stats(&app);
@@ -589,6 +592,7 @@ fn capture(mut app: App, views: &[View], folder: &Path) -> Result<()> {
             "{view:?}: {:.2} ms, settled after {settled:.2} s with at most {longest:.2} ms, {now:?}",
             times[times.len() / 2],
         );
+        measure::report_steps(&steps);
         let path = folder.join(format!("{}.png", view.name()));
         timer.capture(&mut app, device, size, &path)?;
     }

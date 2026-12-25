@@ -25,6 +25,10 @@ pub struct Totals {
     pub meshlets: draw::Totals,
     /// Voxel instances for the camera and for shadows.
     pub voxels: [u64; 2],
+    /// Slices of the camera's view that have voxels. See [`FrameSettings::slices`].
+    ///
+    /// [`FrameSettings::slices`]: super::FrameSettings::slices
+    pub slices: usize,
 }
 
 impl Report {
@@ -76,6 +80,7 @@ impl Report {
         Ok(Some(Totals {
             meshlets,
             voxels: self.voxels.drawn(rest),
+            slices: self.voxels.slices(rest),
         }))
     }
 }

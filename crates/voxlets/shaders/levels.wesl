@@ -61,6 +61,9 @@ public struct Eye {
     voxel_switch: f32,
     // Offset into `counts` of the levels that `fill` wants, with one word per row of `parts`.
     wants: u32,
+    // Depths between slices that are drawn one after the other, nearest first. Unused ones are
+    // zero, which is the farthest. Each slice has its own draw lists.
+    cuts: array<vec4f, 2>,
 }
 
 // An object in a view, or one with shares to calculate. The latter leave the next four numbers at
@@ -139,8 +142,10 @@ fn project(m: mat4x4f, low: vec3f, high: vec3f) -> Bounds {
     let pad = 4. / eye.viewport.zw;
     least = max(least - pad, vec2f(-1.));
     most = min(most + pad, vec2f(1.));
-    // Bias the nearest depth towards the viewer to allow for rounding at a face.
-    return Bounds(vec4f(least, most), nearest + 0.00002, !behind && !beyond && all(least < most));
+    // Bias the nearest depth towards the viewer to allow for rounding at a face. With perspective,
+    // depth gets tiny far away, so there most of the bias has to shrink with it.
+    let biased = select(nearest + 0.00002, nearest * 1.001 + 0.000001, eye.origin.w != 0.);
+    return Bounds(vec4f(least, most), biased, !behind && !beyond && all(least < most));
 }
 
 // Combine the projected corner's pixel coordinates into a wrapping sample offset.
@@ -211,7 +216,10 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
             bounds.rect, level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL) | eye.paint,
             seed, eye.phase, eye.words,
         );
-        let list = p * sight.levels + drawn;
+        let depth = vec4f(clamp(bounds.nearest, 0., 1.));
+        let behind = vec4u(depth < eye.cuts[0]) + vec4u(depth < eye.cuts[1]);
+        let slice = dot(behind, vec4u(1u));
+        let list = (slice * sight.parts + p) * sight.levels + drawn;
         let n = atomicAdd(&counts[4u * (sight.first_count + list) + 1u], 1u);
         lists[sight.first_list + list * sight.room + n] = item;
     }

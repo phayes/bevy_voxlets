@@ -336,6 +336,7 @@ fn main() -> Result<()> {
     let timer = measure::Timer::install(&mut app, device.wgpu_device(), a.pairs > 0)?;
     let mut results = [vec![], vec![]];
     let mut cpu = [vec![], vec![]];
+    let mut steps = vec![];
     // Reset the temporal history when switching scenes. Warm up both replays.
     let rounds = if a.pairs == 0 { 1 } else { 2 };
     for (r, samples) in results.iter_mut().enumerate().take(rounds) {
@@ -374,10 +375,14 @@ fn main() -> Result<()> {
             let start = std::time::Instant::now();
             app.update();
             let elapsed = 1e3 * start.elapsed().as_secs_f64();
+            let period = queue.get_timestamp_period();
+            let own = timer.steps(device.wgpu_device(), period)?;
             if i >= 48 {
                 cpu[r].push(elapsed);
-                let period = queue.get_timestamp_period();
                 samples.push(timer.time(device.wgpu_device(), period)?);
+                if enabled {
+                    steps.push(own);
+                }
                 // Time only frames that draw every crown in full detail.
                 let stats = stats(&app);
                 let loads = stats.streaming;
@@ -397,6 +402,7 @@ fn main() -> Result<()> {
     }
     if a.pairs > 0 {
         measure::report("GPU", results)?;
+        measure::report_steps(&steps);
         measure::report("CPU", cpu)?;
     }
     if let Some(path) = a.capture {
