@@ -833,10 +833,10 @@ fn shadows_that_stay_the_same_are_stored() {
     assert_eq!(redrawn(&trees, 100, 0.), 0, "a still camera");
     assert_eq!(redrawn(&trees, 60, 0.1), 0, "a camera that turns");
 
-    // A layer needs two frames that match. For trees that are handled together, the frame after a
-    // move counts as a change too. The first tree here is handled on its own, and the last one
-    // stands far outside of the shadow map.
-    for (i, count) in [(675, 2), (315, 3), (585, 3), (0, 0)] {
+    // Moving the first tree takes one redraw. The next two belong to groups that also change
+    // on the following frame, so each needs three redraws before reuse resumes. The last tree
+    // is outside the shadow map.
+    for (i, count) in [(675, 1), (315, 3), (585, 3), (0, 0)] {
         trees[i].w_axis.x += 0.5;
         assert_eq!(redrawn(&trees, 10, 0.), count, "tree {i} moves");
     }
@@ -1605,12 +1605,123 @@ fn scattered_trees_look_the_same_in_a_crowd() {
     assert!(worst.iter().all(|&own| own < 30) && fewest < 150);
 }
 
-/// Turning in place should reuse the stored shadows of uniformly scaled trees, even when
-/// some are switching from triangles to voxels (3D pixels). Walking or zooming can change
-/// where that switch happens.
+/// Checks how closely reused shadows match freshly drawn ones as the camera walks through
+/// a forest and trees switch between triangles and voxels.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
-fn turning_among_trees_keeps_their_shadows() {
+fn stored_shadows_stay_close_to_fresh_ones() {
+    let (device, queue) = open();
+    let mut apps = [start(&device, &queue), start(&device, &queue)];
+    let mut trees = forest(30);
+    // Draw the same scene with shadow storage off and on.
+    let mut shoot = |trees: &[Mat4], walk: f64, mode: HandoffMode, sway: f32, far: Option<f32>| {
+        let eye = DVec3::new(1.3 + walk, 9., 2.1);
+        let lens = perspective_infinite_reverse(0.8, SIZE.x as f32 / SIZE.y as f32, 0.1);
+        let place = look_at_mat4(eye, eye + DVec3::new(0., -0.3, -1.), DVec3::Y);
+        let mut own = Scene {
+            shadow_reach: 60.,
+            trees,
+            sway,
+            time: walk as f32,
+            far,
+            ..scene(Camera::new(place, lens, SIZE), mode, 1.)
+        };
+        let shots = [0, 1].map(|i| {
+            own.settings.store_shadows = i == 1;
+            apps[i].draw(&own).unwrap();
+            Shot::new(&device, &queue, &apps[i].screen)
+        });
+        (shots, apps[1].stored)
+    };
+
+    // Use a full switch from triangles to voxels as a baseline for counting changed pixels.
+    let [triangles, voxels] = [HandoffMode::Mesh, HandoffMode::Voxels].map(|mode| {
+        for _ in 0..3 {
+            shoot(&trees, 0., mode, 0., None);
+        }
+        shoot(&trees, 0., mode, 0., None).0[0].shadow.clone()
+    });
+    let apart = |a: &[f32], b: &[f32]| {
+        let differ = |(a, b): &(&f32, &f32)| (*a - *b).abs() > 1e-3 * a.max(**b);
+        a.iter().zip(b).filter(differ).count()
+    };
+    let all = apart(&triangles, &voxels);
+
+    for (sway, far, least) in [(0., None, 32), (SWAY, None, 10), (0., Some(0.3), 32)] {
+        for _ in 0..10 {
+            shoot(&trees, 0., HandoffMode::Auto, sway, far);
+        }
+        let (mut kept, mut worst) = (0, [0; 2]);
+        for i in 0..40 {
+            // Moving a tree should update its shadow immediately.
+            let moves = i % 20 == 19;
+            if moves {
+                trees[465].w_axis.x += 1.;
+            }
+            let walk = 0.05 * f64::from(i);
+            let ([fresh, own], stored) = shoot(&trees, walk, HandoffMode::Auto, sway, far);
+            let found = apart(&fresh.shadow, &own.shadow);
+            // Distant meshes may load a frame apart. They only affect the camera image.
+            let image = fresh.differences(&own);
+            assert!(image[0] < 30 || far.is_some(), "{image:?} at {i}");
+            // Nearby swaying trees always get fresh shadows, even when other shadows are reused.
+            assert!(!moves || !stored || sway > 0., "a tree has moved");
+            kept += u32::from(stored);
+            worst[usize::from(stored)] = found.max(worst[usize::from(stored)]);
+        }
+        eprintln!("{kept} of 40 frames kept their shadows, {worst:?} of {all} pixels at worst");
+        assert!((least..40).contains(&kept));
+        // Allow a small fraction of the baseline pixel changes when reusing shadows.
+        assert!(worst[0] < 30 && worst[1] < all / 400);
+        assert!(worst[1] > 0, "no tree was switching");
+    }
+}
+
+/// After a camera jump, the tree's shadow should match a fresh drawing even if the stored
+/// shadow caught the tree midway through a switch to voxels.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn stored_shadows_follow_a_camera_that_jumps() {
+    let (device, queue) = open();
+    let mut apps = [start(&device, &queue), start(&device, &queue)];
+    let mut shoot = |away: f64, mode: HandoffMode, frames: u32| {
+        let shots = [0, 1].map(|i| {
+            let mut own = scene(camera(away), mode, 1.);
+            own.settings.store_shadows = i == 1;
+            for _ in 0..frames {
+                draw(&mut apps[i], &own);
+            }
+            Shot::new(&device, &queue, &apps[i].screen)
+        });
+        shots[0].differences(&shots[1])[4]
+    };
+    // Load the tree's voxels at both distances before comparing shadows.
+    shoot(100., HandoffMode::Voxels, 3);
+    shoot(3., HandoffMode::Voxels, 3);
+
+    let mut most = 0;
+    for mode in [HandoffMode::Auto, HandoffMode::Mesh] {
+        for i in 0..24 {
+            // Store the shadow, back away slightly, then jump close to the tree.
+            let away = 8. * 1.15f64.powi(i);
+            shoot(away, mode, 3);
+            most = shoot(1.04 * away, mode, 2).max(most);
+            let found = shoot(3., mode, 2);
+            assert!(
+                found < 30,
+                "{found} pixels after a jump from {away} in {mode:?}"
+            );
+        }
+    }
+    eprintln!("up to {most} pixels were out of date before a jump");
+    assert!(most > 0, "the tree never changed");
+}
+
+/// Turning in place should preserve shadows for trees scaled equally in all directions.
+/// Walking or zooming changes their apparent size, so some frames need new shadows.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn moving_among_trees_mostly_keeps_their_shadows() {
     let (device, queue) = open();
     let mut app = start(&device, &queue);
     let trees = forest(30);
@@ -1642,11 +1753,13 @@ fn turning_among_trees_keeps_their_shadows() {
     };
     assert_eq!(redrawn(&trees, [0.; 3]), 0, "a still camera");
     assert_eq!(redrawn(&trees, [0.1, 0., 0.]), 0, "a camera that turns");
-    assert_eq!(redrawn(&trees, [0., 0.05, 0.]), 39, "a camera that walks");
-    assert_eq!(redrawn(&trees, [0., 0., 0.01]), 39, "a camera that zooms");
-    // Tiny steps should eventually trigger a redraw, but not on every frame.
-    let slow = redrawn(&trees, [0., 2e-7, 0.]);
-    assert!((1..39).contains(&slow), "{slow} redraws for a slow camera");
+    // Small steps accumulate until the renderer needs fresh shadows.
+    for (step, name) in [([0., 0.05, 0.], "walks"), ([0., 0., 0.005], "zooms")] {
+        let count = redrawn(&trees, step);
+        eprintln!("a camera that {name} draws new shadows in {count} of 39 frames");
+        assert!((2..13).contains(&count), "{count} for a camera that {name}");
+    }
+    assert_eq!(redrawn(&trees, [0., 2., 0.]), 39, "a camera that races");
 
     // Flatten each tree along one axis so turning can change its apparent size.
     let flat = trees

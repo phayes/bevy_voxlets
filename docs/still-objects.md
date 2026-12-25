@@ -43,12 +43,38 @@ All times are in milliseconds, measured on an M1 Max with Metal on 25 December 2
 that doesn't count. The 400,000 trees had two runs. GPU time is how long the app waited for the GPU.
 
 - **The lists on the GPU grow by up to 4%,** to 499 MB from above and 292 MB with 400,000 trees.
-- **A camera that moves among the trees redraws stored shadows in every frame,** with or without
-  crowds. A shadow map is drawn again if it has any tree that is switching to voxels or fading out,
-  because that depends on the distance. Large tiles that split added about 2 redraws in 40 frames of
-  a camera circling further out. Turning in place redraws nothing, unless a switching object is
-  stretched unevenly.
 - **RTX 3050 timings are still to do.**
+
+## Stored shadows while the camera moves
+
+**If the shadow maps stay in place, a camera that walks now redraws them in 0 to 5% of frames instead
+of all.** That cuts the GPU time by 58 to 73%. It helps lamps, and a sun whose map covers the whole
+landscape. Maps that follow the camera are drawn again whenever they move, as before.
+
+| Trees | Camera | Maps kept | GPU before | GPU now | CPU before | CPU now |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 100,000, dense | Middle | 95% | 111.1 | **46.7** | 3.5 | 2.3 |
+| 112,000, scattered | Middle | 98% | 125.8 | **33.7** | 8.7 | 5.6 |
+| 112,000, scattered | Above | 100% | 199.2 | **54.2** | 9.9 | 6.7 |
+
+These are average times per frame in milliseconds, for a walk at about 3 units per second. Each is the
+median of four runs of 40 frames that took turns with the other version, after one pair that doesn't
+count. "Before" is commit `636ac5e` on the same M1 Max. A still camera takes the same time as before.
+
+Whether a tree casts its shadow as triangles or voxels depends on its distance from the camera. That
+used to make every map with a switching or fading tree out of date as soon as the camera moved. Now:
+
+- **Stored maps go by the camera position at which they were drawn.** They are drawn again once
+  changing trees could look about 5% larger or smaller. The nearest one decides how far that is.
+- **A frame that does redraw costs as much as before,** so some frames take longer than others.
+- **Kept maps are slightly out of date.** Among trees, at most 1,065 pixels of the shadow map differed
+  from a fresh one. If all trees switched at once, 710,791 would.
+- **A fast camera gains less.** Close to the nearest switching trees, 0.3 units per frame at a distance
+  of 14 use up the 5% in about three frames.
+- **Turning in place redraws nothing,** unless a switching object is stretched unevenly.
+
+To repeat this, add `--shadows stay` to the example. The tests `stored_shadows_stay_close_to_fresh_ones`
+and `stored_shadows_follow_a_camera_that_jumps` compare the shadows.
 
 ## Before that: tiles of one size
 
@@ -161,8 +187,8 @@ part left is Bevy's own work in the main world.
   handles them one by one.
 - **Apps still list all members of far meshes in every frame.** That happens before `prepare`, isn't
   part of these times and hasn't been measured.
-- **The GPU redraws stored shadows for two frames after a single tree moves,** and for three if the
-  tree is in a crowd.
+- **The GPU redraws stored shadows once after a single tree moves,** if they were in use before. It
+  takes three frames if the tree is in a crowd.
 
 ## Step 0: before any change
 

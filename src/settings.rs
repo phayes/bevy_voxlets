@@ -22,8 +22,12 @@ pub enum LodSampling {
 /// Whether to reuse the shadows of models across frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShadowCache {
-    /// Keep a shadow map once nothing in it has changed for two frames in a row, and reuse it
-    /// until something does. All cameras together use up to 64 MiB of GPU memory for this.
+    /// Save a shadow map after two matching frames so later frames can skip redrawing it.
+    /// All cameras share a limit of 64 MiB of GPU memory for stored shadows.
+    ///
+    /// Small camera movements can briefly leave shadows out of sync with models that fade out
+    /// or switch from triangles to voxels (3D pixels). If the shadow map moves with the camera,
+    /// the renderer redraws it each time it moves.
     #[default]
     Auto,
     /// Draw all shadows in every frame.

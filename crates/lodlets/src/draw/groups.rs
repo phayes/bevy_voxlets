@@ -855,6 +855,12 @@ impl Groups {
         self.covers.splits(tile)
     }
 
+    /// Checks whether a mesh for distant objects includes any part of this tile.
+    /// Call [`Self::cover`] first.
+    pub(super) fn touches(&self, tile: u32) -> bool {
+        self.covers.touches(tile)
+    }
+
     /// Choose far meshes for one camera, after calling [`Self::cover`]. Pass objects and then
     /// crowds in the same order as `shares`, with the key or tile, drawing mode and model of
     /// each. For members and tiles that aren't there, `away` must tell whether the parts in far

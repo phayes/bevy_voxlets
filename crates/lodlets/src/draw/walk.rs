@@ -57,13 +57,18 @@ pub struct Found<T> {
     pub others: Vec<(u32, Seen)>,
 }
 
-/// Finds potentially visible tiles, starting with the largest. For each candidate group, `whole`
-/// returns `Some` with the data needed to draw it or `None` to try smaller tiles or individual
-/// objects.
+/// Finds potentially visible tiles, largest first. For each tile, `whole` receives the views
+/// that might see it and returns those that can draw it as a group, along with the drawing data.
+/// The remaining views try smaller tiles or individual objects. If `whole` returns `None`,
+/// all candidate views take that path.
 ///
-/// Views choose independently, except that indices 63 and above share one bit in [`Seen`] and
-/// choose together. Results follow a stable traversal order.
-pub fn find<T>(tiles: &Tiles, views: Views, whole: impl Fn(u32, &Tile) -> Option<T>) -> Found<T> {
+/// Views 63 and above share a bit in [`Seen`] and choose together. Other views choose
+/// independently. Results follow a stable traversal order.
+pub fn find<T>(
+    tiles: &Tiles,
+    views: Views,
+    whole: impl Fn(u32, &Tile, Seen) -> Option<(Seen, T)>,
+) -> Found<T> {
     let mut found = Found {
         crowds: vec![],
         others: vec![],
@@ -79,7 +84,7 @@ pub fn find<T>(tiles: &Tiles, views: Views, whole: impl Fn(u32, &Tile) -> Option
 fn visit<T>(
     tiles: &Tiles,
     views: Views,
-    whole: &impl Fn(u32, &Tile) -> Option<T>,
+    whole: &impl Fn(u32, &Tile, Seen) -> Option<(Seen, T)>,
     (number, mut seen): (u32, Seen),
     found: &mut Found<T>,
 ) {
@@ -107,10 +112,10 @@ fn visit<T>(
             seen.without(Seen::which(views.frusta.len(), misfit))
         };
         if !fits.is_empty()
-            && let Some(own) = whole(number, tile)
+            && let Some((able, own)) = whole(number, tile, fits)
         {
-            found.crowds.push((number, fits, own));
-            seen = seen.without(fits);
+            found.crowds.push((number, able, own));
+            seen = seen.without(able);
         }
     }
     if seen.is_empty() {
@@ -207,7 +212,7 @@ mod tests {
             frusta: &frusta,
             scales: &scales,
         };
-        super::find(tiles, views, |number, _| whole(number))
+        super::find(tiles, views, |number, _, seen| Some((seen, whole(number)?)))
     }
 
     /// Lists tile numbers for one view, separating groups from tiles checked object by object.

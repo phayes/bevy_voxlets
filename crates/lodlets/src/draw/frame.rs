@@ -43,7 +43,8 @@ pub struct FrameSettings {
     pub skip_hidden: bool,
     /// Draw meshlets, voxels and far meshes in different colours.
     pub paint: bool,
-    /// Keep the shadows of models that stay still, instead of drawing them every frame.
+    /// Reuse shadows of stationary models to save drawing time. When the camera moves,
+    /// shadows may briefly lag behind models that fade or switch to voxels (3D pixels).
     pub store_shadows: bool,
     /// Let the GPU list distant objects, which saves a lot of CPU time in large scenes. The image
     /// stays the same, apart from tiny rounding errors.
@@ -139,8 +140,19 @@ struct Crowd<'a> {
     seen: Seen,
     /// Whether the camera remembers the voxel sizes from the last frame.
     known: bool,
+    /// True if only the earlier camera lets us draw these objects as a group.
+    earlier: bool,
     /// One of the objects. The others have the same settings.
     object: &'a Object,
+}
+
+/// Drawing settings shared by all objects in a [`Crowd`].
+struct Alike {
+    look: usize,
+    shares: Vec<u32>,
+    movement: Movement,
+    known: bool,
+    earlier: bool,
 }
 
 /// How much a frame draws.
@@ -413,34 +425,82 @@ impl Renderer {
             Some((own, object, look))
         };
         let groups = &self.groups;
-        let alike = |number: u32, tile: &Tile| {
+        // Keep tile choices stable for stored shadows as the camera moves a little.
+        let hold = settings.store_shadows.then(|| {
+            let hold = uploads.shadows.hold((&all[0], &eyes[0]), &ids);
+            hold.filter(|(eye, _)| eye.place() != eyes[0].place())
+        });
+        let hold = hold.flatten();
+        // Find which views can draw the entire tile as one group.
+        let alike = |number: u32, tile: &Tile, views: Seen| {
             // A far mesh replaces a whole crowd or none of it.
             if !settings.crowds || groups.splits(number) {
                 return None;
             }
-            let (own, object, look) = whole(tile)?;
-            let (shares, now) = own.alike(&eyes[0])?;
+            let (rules, object, look) = whole(tile)?;
             let common = &tile.common;
             let known = common
                 .since
                 .map(|since| uploads.voxels.knows(places, since));
+            if known[0] != known[1] {
+                return None;
+            }
+
+            // Use the current camera for moving objects so their shadows follow them.
             let reach = reach(look, object);
-            let mut movement = Movement::default();
-            if reach > 0. {
+            let strengths = common.strengths;
+            let movement = |now: f32| {
+                if reach <= 0. {
+                    return Some(Movement::default());
+                }
                 if common.moved {
                     return None;
                 }
-                let strengths = common.strengths?.map(|strength| strength.clamp(0., 1.));
+                let strengths = strengths?.map(|strength| strength.clamp(0., 1.));
                 let last = match &last_eye {
-                    Some(eye) => own.alike(eye)?.1 * strengths[1],
+                    Some(eye) => rules.alike(eye)?.1 * strengths[1],
                     None => now * strengths[0],
                 };
-                movement = Movement {
+                Some(Movement {
                     reach,
                     strengths: [now * strengths[0], last],
-                };
+                })
+            };
+            let now = rules.alike(&eyes[0]);
+            let now = now.and_then(|(shares, now)| Some((shares, movement(now)?)));
+            let own = |earlier, (shares, movement)| Alike {
+                look,
+                shares,
+                movement,
+                known: known[0],
+                earlier,
+            };
+
+            // A far mesh needs each object's current mix of triangles and voxels.
+            let hold = hold.as_ref().filter(|_| !groups.touches(number));
+            let hold = hold.map(|(eye, stored)| (eye, views.and(*stored)));
+            let Some((eye, stored)) = hold.filter(|(_, stored)| !stored.is_empty()) else {
+                return Some((views, own(false, now?)));
+            };
+            let then = rules.alike(eye);
+            if reach > 0. && then.as_ref().is_some_and(|then| then.1 > 0.) {
+                return Some((views, own(false, now?)));
             }
-            (known[0] == known[1]).then_some((look, shares, movement, known[0]))
+            match (now, then) {
+                (Some(now), Some(then)) if now.0 == then.0 => Some((views, own(false, now))),
+                (Some(now), _) => {
+                    let views = views.without(stored);
+                    (!views.is_empty()).then(|| (views, own(false, now)))
+                }
+                (None, Some((shares, _))) => {
+                    let still = Movement {
+                        reach,
+                        strengths: [0.; 2],
+                    };
+                    Some((stored, own(true, (shares, still))))
+                }
+                (None, None) => None,
+            }
         };
         let views = Views {
             frusta: &frusta,
@@ -451,7 +511,13 @@ impl Renderer {
             let tile = table.tiles.get(number).expect("just found");
             let stretches = tile.common.stretches.expect("checked above");
             let object = scene.get(tile.slots[0]).expect("tiles have objects");
-            let (look, shares, movement, known) = own;
+            let Alike {
+                look,
+                shares,
+                movement,
+                known,
+                earlier,
+            } = own;
             Crowd {
                 number,
                 tile,
@@ -465,6 +531,7 @@ impl Renderer {
                 movement,
                 seen,
                 known,
+                earlier,
                 object: &object.object,
             }
         });
@@ -745,7 +812,7 @@ impl Renderer {
             let ones = objects.iter();
             let ones = ones.map(|own| {
                 let shape = own.object.look.and_then(|look| shapes[look]);
-                (one(own), own.object, own.world, shape)
+                (one(own), own.object, own.world, shape, false)
             });
             let many = crowds.iter().map(|own| {
                 let sphere = own.tile.common.sphere;
@@ -757,25 +824,30 @@ impl Renderer {
                 let shape = Shape {
                     spheres: [sphere; 2],
                 };
-                (who, own.object, Mat4::IDENTITY, Some(shape))
+                (who, own.object, Mat4::IDENTITY, Some(shape), own.earlier)
             });
             let casters = ones.chain(many).zip(&placed);
-            let casters = casters.map(|((who, object, world, shape), own)| shadow::Object {
-                spheres: shape.expect("has a model").spheres,
-                values: shadow::Values {
+            let casters = casters.map(|((who, object, world, shape, earlier), own)| {
+                let values = shadow::Values {
                     who,
                     world,
+                    mode: object.mode,
                     error: error(object),
                     voxel_size: voxel_size(object),
                     fade_out: quality.fade_out,
                     look: versions[own.model],
                     voxels: fields[own.model].version(),
                     moves: own.movement.moves(),
-                },
-                shares: own.shares,
-                fades: own.fades,
-                shadows: object.shadows,
-                seen: own.seen,
+                };
+                shadow::Object {
+                    spheres: shape.expect("has a model").spheres,
+                    values,
+                    shares: own.shares,
+                    fades: own.fades,
+                    earlier,
+                    shadows: object.shadows,
+                    seen: own.seen,
+                }
             });
             uploads.shadows.update(
                 (device, pipelines.meshlets.formats.depth),

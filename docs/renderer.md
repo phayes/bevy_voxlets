@@ -277,7 +277,7 @@ impl Canvas for Screen {
 | `crowds` | Lets the GPU list distant objects that are all drawn alike. Leave it on. The image stays the same, apart from rounding in single pixels. |
 | `slices` | Draws voxels from near to far where many models overlap, so that nearer ones hide others. Leave it on. The image stays the same, apart from rounding in single pixels. `Counts::passes` tells how many passes the camera's voxels took. |
 | `skip_hidden` | Leaves out triangles that are hidden behind others. Helps most in dense scenes. |
-| `store_shadows` | Keeps the shadows of objects that stand still. Combine each of `Frame::layers` with its shadow map after `record`. Shadows of moving triangles go straight to the shadow map. The example doesn't use this. |
+| `store_shadows` | Keeps the shadows of objects that stand still. Combine each of `Frame::layers` with its shadow map after `record`. Shadows of moving triangles go straight to the shadow map. This helps if the light and its shadow map stay in place. The camera may move: kept shadows can be a little out of date where objects switch to voxels or fade out, by a few percent of their size on screen. The example shows how to combine the layers in `join` in `light.wgsl`, but it leaves this setting off. |
 
 ## Limits
 

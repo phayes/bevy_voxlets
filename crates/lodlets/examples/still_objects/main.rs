@@ -11,6 +11,9 @@
 //! shadow maps follow the moving camera exactly, so none can be kept. That is the worst case.
 //! There are no far meshes. Add `--crowds off` to let the CPU handle every tree on its own.
 //!
+//! Use `--shadows stay` to keep the shadow maps over the same ground as the camera moves.
+//! This lets most frames reuse shadows, as they could under a fixed lamp.
+//!
 //! For an overhead view of 100,000 trees scattered across hills, run the example with 12
 //! separately loaded copies of the same model.
 //!
@@ -74,6 +77,8 @@ struct Args {
     view: Place,
     /// See [`FrameSettings::crowds`].
     crowds: bool,
+    /// True for `--shadows follow` (the default). With `stay`, the maps cover their starting area.
+    shadows_follow: bool,
 }
 
 /// Camera positions available through `--view`.
@@ -96,6 +101,7 @@ impl Args {
             width: None,
             view: Place::Inside,
             crowds: true,
+            shadows_follow: true,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -123,6 +129,13 @@ impl Args {
                         "on" => true,
                         "off" => false,
                         _ => bail!("--crowds must be on or off"),
+                    }
+                }
+                "--shadows" => {
+                    own.shadows_follow = match value.as_str() {
+                        "follow" => true,
+                        "stay" => false,
+                        _ => bail!("--shadows must be follow or stay"),
                     }
                 }
                 _ => bail!("unknown option {arg}"),
@@ -157,7 +170,12 @@ impl Times {
         for (name, times) in &mut self.0 {
             times.sort_by(f64::total_cmp);
             let at = |t: f64| times[((times.len() - 1) as f64 * t).round() as usize];
-            println!("    {name:<28}{:>9.3}  (95%: {:.3})", at(0.5), at(0.95));
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            println!(
+                "    {name:<28}{:>9.3}  (95%: {:.3}, mean: {mean:.3})",
+                at(0.5),
+                at(0.95)
+            );
         }
     }
 }
@@ -347,6 +365,8 @@ fn run(
             Place::Above => (WIDE_CASCADES.map(|part| part * width), eye + ahead),
             _ => (CASCADES, eye),
         };
+        let walked = if args.shadows_follow { 0. } else { step };
+        let middle = middle - walked * DVec3::X;
         let depth = 600f32.max(width);
         cameras.extend(cascades.map(|reach| {
             let sun = DVec3::new(0.5, 0.7, 0.35).normalize();
@@ -475,7 +495,7 @@ fn run(
         // This also counts time in which the GPU waits for work.
         gpu.add("waiting for the GPU", 1e3 * finished.as_secs_f64());
         uploaded.add("uploaded", 1e-6 * frame.counts().uploaded as f64);
-        stored = frame.layers().filter(|(_, layer)| layer.ready).count();
+        stored += frame.layers().filter(|(_, layer)| layer.ready).count();
         handled = [frame.counts().objects, frame.counts().crowds];
     }
 
@@ -489,7 +509,8 @@ fn run(
     cpu.print("CPU, ms");
     gpu.print("GPU, ms");
     uploaded.print("Uploads per frame, MB");
-    println!("  stored shadow maps: {stored} of {}", CASCADES.len());
+    let maps = args.frames * CASCADES.len();
+    println!("  shadow maps kept: {stored} of {maps} in all frames");
     let [objects, crowds] = handled;
     println!("  the CPU handled {objects} trees one by one and {crowds} crowds");
     println!("  lists: {:.1} MB", renderer.list_bytes() as f64 / 1e6);

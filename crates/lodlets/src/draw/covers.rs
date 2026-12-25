@@ -125,6 +125,11 @@ impl Covers {
     pub fn splits(&self, tile: u32) -> bool {
         self.tiles.get(&tile) == Some(&false)
     }
+
+    /// True if a mesh for distant objects includes any object in this tile.
+    pub fn touches(&self, tile: u32) -> bool {
+        self.tiles.contains_key(&tile)
+    }
 }
 
 /// The keys of the objects in a tile.

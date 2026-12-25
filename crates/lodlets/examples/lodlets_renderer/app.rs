@@ -75,7 +75,7 @@ pub struct App {
     pub far_bytes: u64,
     /// What the last frame drew.
     pub counts: Counts,
-    /// Whether the last frame could use a stored shadow map. Nothing here draws those yet.
+    /// True if the last frame reused shadows from an earlier frame.
     pub stored: bool,
     /// Another camera to prepare in every frame, and whether it comes first. Its image is never
     /// drawn, so this only tests that cameras don't disturb each other.
@@ -106,6 +106,7 @@ pub struct Shaders {
 /// This app's own pipelines and bindings.
 struct Own {
     ground: w::RenderPipeline,
+    join: w::RenderPipeline,
     shine: w::RenderPipeline,
     light: w::Buffer,
     /// The light, for `ground` and for `shine`.
@@ -330,6 +331,24 @@ impl App {
             &self.screen,
         );
 
+        // Combine stored model shadows with the shadows drawn this frame.
+        for (_, layer) in frame.layers() {
+            let group = device.create_bind_group(&w::BindGroupDescriptor {
+                label: None,
+                layout: &self.own.join.get_bind_group_layout(0),
+                entries: &[w::BindGroupEntry {
+                    binding: 0,
+                    resource: w::BindingResource::TextureView(&layer.depth),
+                }],
+            });
+            let mut pass = lodlets::draw::Canvas::begin(&self.screen, &mut encoder, 1);
+            pass.set_pipeline(&self.own.join);
+            pass.set_bind_group(0, &group, &[]);
+            let [x, y, width, height] = layer.scissor;
+            pass.set_scissor_rect(x, y, width, height);
+            pass.draw(0..3, 0..1);
+        }
+
         // Light the result.
         {
             let image = self.screen.image.create_view(&Default::default());
@@ -490,6 +509,7 @@ impl Own {
         };
         let colors = COLORS.map(|format| Some(format.into()));
         let ground = pipeline("ground_corner", "ground", &colors, Some(depth()));
+        let join = pipeline("whole_image", "join", &[], Some(depth()));
         let image = [Some(screen.image.format().into())];
         let shine = pipeline("whole_image", "shine", &image, None);
 
@@ -516,6 +536,7 @@ impl Own {
             lights,
             images: bind(shine.get_bind_group_layout(1), views),
             ground,
+            join,
             shine,
             light,
         }
