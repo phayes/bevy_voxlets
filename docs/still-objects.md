@@ -43,9 +43,11 @@ All times are in milliseconds, measured on an M1 Max with Metal on 25 December 2
 that doesn't count. The 400,000 trees had two runs. GPU time is how long the app waited for the GPU.
 
 - **The lists on the GPU grow by up to 4%,** to 499 MB from above and 292 MB with 400,000 trees.
-- **A walking camera can redraw stored shadows more often than before.** Large tiles near the distance
-  where objects switch split into smaller ones, and a shadow map that has such a tile is drawn again.
-  This hasn't been measured. Turning the camera redraws nothing.
+- **A camera that moves among the trees redraws stored shadows in every frame,** with or without
+  crowds. A shadow map is drawn again if it has any tree that is switching to voxels or fading out,
+  because that depends on the distance. Large tiles that split added about 2 redraws in 40 frames of
+  a camera circling further out. Turning in place redraws nothing, unless a switching object is
+  stretched unevenly.
 - **RTX 3050 timings are still to do.**
 
 ## Before that: tiles of one size

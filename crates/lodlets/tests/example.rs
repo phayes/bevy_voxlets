@@ -1537,3 +1537,73 @@ fn scattered_trees_look_the_same_in_a_crowd() {
     // Allow a few pixels to differ because of rounding.
     assert!(worst.iter().all(|&own| own < 30) && fewest < 150);
 }
+
+/// Turning in place should reuse the stored shadows of uniformly scaled trees, even when
+/// some are switching from triangles to voxels (3D pixels). Walking or zooming can change
+/// where that switch happens.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn turning_among_trees_keeps_their_shadows() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let trees = forest(30);
+    // Start each camera motion at the same spot in the forest.
+    let camera = |turn: f64, walk: f64, zoom: f32| {
+        let eye = DVec3::new(1.3 + walk, 9., 2.1);
+        let ahead = DVec3::new(turn.sin(), -0.3, -turn.cos());
+        let lens = perspective_infinite_reverse(0.8 * zoom, SIZE.x as f32 / SIZE.y as f32, 0.1);
+        Camera::new(look_at_mat4(eye, eye + ahead, DVec3::Y), lens, SIZE)
+    };
+    fn own(camera: Camera, trees: &[Mat4]) -> Scene<'_> {
+        Scene {
+            shadow_reach: 60.,
+            trees,
+            ..scene(camera, HandoffMode::Auto, 1.)
+        }
+    }
+    let mut redrawn = |trees: &[Mat4], step: [f64; 3]| {
+        let mut count = 0;
+        for i in -10..40 {
+            // Give the voxels time to load before counting redraws.
+            let [turn, walk, zoom] = step.map(|step| step * f64::from(i.max(0)));
+            let mut scene = own(camera(turn, walk, 1. + zoom as f32), trees);
+            scene.settings.store_shadows = true;
+            app.draw(&scene).unwrap();
+            count += u32::from(i > 0 && !app.stored);
+        }
+        count
+    };
+    assert_eq!(redrawn(&trees, [0.; 3]), 0, "a still camera");
+    assert_eq!(redrawn(&trees, [0.1, 0., 0.]), 0, "a camera that turns");
+    assert_eq!(redrawn(&trees, [0., 0.05, 0.]), 39, "a camera that walks");
+    assert_eq!(redrawn(&trees, [0., 0., 0.01]), 39, "a camera that zooms");
+    // Tiny steps should eventually trigger a redraw, but not on every frame.
+    let slow = redrawn(&trees, [0., 2e-7, 0.]);
+    assert!((1..39).contains(&slow), "{slow} redraws for a slow camera");
+
+    // Flatten each tree along one axis so turning can change its apparent size.
+    let flat = trees
+        .iter()
+        .map(|tree| *tree * Mat4::from_scale(Vec3::new(1., 1., 0.6)));
+    let flat: Vec<_> = flat.collect();
+    assert_eq!(redrawn(&flat, [0.1, 0., 0.]), 39, "among flat trees");
+
+    // Draw fresh shadow maps to check that turning changes only a few pixels,
+    // while walking changes many more.
+    let mut fresh = start(&device, &queue);
+    let mut shoot = |camera| {
+        for _ in 0..3 {
+            draw(&mut fresh, &own(camera, &trees));
+        }
+        Shot::new(&device, &queue, &fresh.screen)
+    };
+    let first = shoot(camera(0., 0., 1.));
+    for turn in [0.5, 1.7, 3., 4.4] {
+        let found = shoot(camera(turn, 0., 1.)).differences(&first)[4];
+        eprintln!("{found} pixels of the shadow map differ after turning by {turn}");
+        assert!(found < 30);
+    }
+    let found = shoot(camera(0., 2., 1.)).differences(&first)[4];
+    eprintln!("{found} pixels of the shadow map differ after walking");
+    assert!(found > 100);
+}

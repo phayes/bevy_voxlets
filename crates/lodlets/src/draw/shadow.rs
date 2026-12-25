@@ -2,11 +2,11 @@
 use super::{
     ids::{Key, ViewId},
     plan::Fade,
-    view::{Lens, Seen, View},
+    view::{Lens, Seen, View, uneven},
     voxels::Eye,
 };
-use glam::{Mat4, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
-use lodlets_core::rules::UNDECIDED;
+use glam::{Mat3A, Mat4, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
+use lodlets_core::rules::{UNDECIDED, pixel_scale};
 use std::collections::HashMap;
 use wgpu as w;
 
@@ -58,13 +58,50 @@ pub struct Values {
     pub moves: bool,
 }
 
+/// Camera settings that can change shadows as objects fade or switch from triangles to voxels.
+#[derive(Clone, Copy, Debug)]
+struct Seer {
+    /// Pixels per world unit at a depth of one world unit.
+    scale: f32,
+    /// See [`View::error_scale`]. Objects fade out later in a camera with more detail.
+    error_scale: f32,
+    /// Camera position with one in W, or all zero when distance has no effect on apparent size.
+    eye: Vec4,
+    /// Where the camera's right and up directions lead on screen. Saved only when turning can
+    /// change shadows.
+    turned: Option<[Vec3; 2]>,
+}
+
+impl Seer {
+    /// Set `turns` to include the viewing direction in future comparisons.
+    fn new((view, eye): (&View, &Eye), turns: bool) -> Self {
+        let (clip_from_world, viewport, origin) = eye.place();
+        let sides = [0, 1].map(|i| clip_from_world.row(i).truncate());
+        Self {
+            scale: pixel_scale(clip_from_world, viewport.zw(), 1.),
+            error_scale: view.error_scale,
+            eye: origin * origin.w,
+            turned: turns.then_some(sides),
+        }
+    }
+
+    /// Ignore tiny changes in position and scale that rounding can introduce when the camera
+    /// turns in place. If saved, the viewing direction must match exactly.
+    fn matches(&self, other: &Self) -> bool {
+        let slack = 5e-7 * self.eye.abs().max_element() + 1e-6;
+        (self.scale - other.scale).abs() <= 1e-5 * self.scale
+            && self.error_scale == other.error_scale
+            && self.eye.abs_diff_eq(other.eye, slack)
+            && self.turned == other.turned
+    }
+}
+
 /// Inputs that must agree across frames to reuse a shadow layer.
-#[derive(PartialEq)]
 struct Scene {
     view: View,
     eye: [u32; 64],
     /// Include the camera when its distance affects a voxel transition or fade.
-    camera: Option<(Mat4, Vec4, Vec4)>,
+    camera: Option<Seer>,
     objects: Vec<Values>,
     shares: Vec<u32>,
     fades: Vec<Fade>,
@@ -171,13 +208,19 @@ impl Shadows {
             // Go by what this view sees. Which other objects are in the list depends on the
             // camera, and turning it must not change the scene.
             let objects = objects.iter().filter(|o| o.shadows && o.seen.by(i));
-            let (scene, scissor) = Scene::new((&views[i], &eyes[i]), &eyes[0], objects, size);
+            let camera = (&views[0], &eyes[0]);
+            let (scene, scissor) = Scene::new((&views[i], &eyes[i]), camera, objects, size);
             if scene.objects.is_empty() {
                 continue;
             }
-            // Wait for two matching frames before allocating a layer.
-            let last = old.remove(&id).filter(|(last, _)| *last == scene);
-            let layer = last.map(|(_, layer)| {
+            // Allocate a shadow layer after two matching frames. Keep comparing against the
+            // first frame so small camera movements eventually add up to a detectable change.
+            let last = old.remove(&id).filter(|(last, _)| last.matches(&scene));
+            let (scene, layer) = match last {
+                Some((last, layer)) => (last, Some(layer)),
+                None => (scene, None),
+            };
+            let layer = layer.map(|layer| {
                 layer.unwrap_or_else(|| {
                     // Both dimensions of the scissor rectangle must be positive.
                     let [x, y, width, height] = scissor;
@@ -205,10 +248,23 @@ impl Shadows {
 }
 
 impl Scene {
+    /// Checks whether the two frames can share a shadow layer.
+    fn matches(&self, other: &Self) -> bool {
+        let cameras = match (&self.camera, &other.camera) {
+            (Some(own), Some(other)) => own.matches(other),
+            (own, other) => own.is_none() && other.is_none(),
+        };
+        cameras
+            && (self.view, self.eye) == (other.view, other.eye)
+            && self.objects == other.objects
+            && self.shares == other.shares
+            && self.fades == other.fades
+    }
+
     /// Collects possible shadow casters and the pixel rectangle they can affect.
     fn new<'a>(
         (view, eye): (&View, &Eye),
-        camera: &Eye,
+        camera: (&View, &Eye),
         objects: impl Iterator<Item = &'a Object<'a>>,
         size: UVec2,
     ) -> (Self, [u32; 4]) {
@@ -222,6 +278,8 @@ impl Scene {
         };
         let lens = Lens::new(view);
         let (mut low, mut high) = (Vec2::ONE, -Vec2::ONE);
+        // Track whether to compare camera position and scale, and whether to check direction too.
+        let (mut placed, mut turns) = (false, false);
         for object in objects {
             let moves = object.values.moves;
             if moves && object.shares.iter().all(|&share| share == 0) {
@@ -240,14 +298,18 @@ impl Scene {
             }
             if seen {
                 let fades = if moves { &[] } else { object.fades };
-                if object.shares.contains(&UNDECIDED) || fades.contains(&Fade::Some) {
-                    scene.camera = Some(camera.place());
-                }
+                let switching = object.shares.contains(&UNDECIDED);
+                placed |= switching || fades.contains(&Fade::Some);
+                // Turning can change how large a stretched object appears on screen,
+                // which can change when it switches to voxels.
+                turns |= switching && uneven(Mat3A::from_mat4(world)) > 1.0001;
                 scene.objects.push(object.values);
                 scene.shares.extend(object.shares);
                 scene.fades.extend(fades);
             }
         }
+
+        scene.camera = placed.then(|| Seer::new(camera, turns));
 
         // Flip Y when converting from clip coordinates to texels. Pad by two texels for rounding.
         let texel = |p: Vec2| (0.5 * p + 0.5) * size.as_vec2();
@@ -271,4 +333,55 @@ fn area(clip: Mat4, center: Vec3, radius: f32, perspective: bool) -> (Vec2, Vec2
     let reach = Vec2::from_array(reach) / middle.w;
     let middle = middle.xy() / middle.w;
     (middle - reach, middle + reach)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::draw::{Camera, FrameView};
+    use glam::{
+        DVec3,
+        camera::rh::proj::directx::{orthographic, perspective_infinite_reverse},
+        dcamera::rh::view::look_at_mat4,
+    };
+
+    #[test]
+    fn only_changes_that_affect_shadows_count() {
+        let seer = |eye: DVec3, turn: f64, zoom: f32, detail: f32, turns: bool| {
+            let ahead = DVec3::new(turn.sin(), -0.3, -turn.cos());
+            let lens = perspective_infinite_reverse(0.8 * zoom, 1.5, 0.1);
+            let place = look_at_mat4(eye, eye + ahead, DVec3::Y);
+            let camera = Camera::new(place, lens, UVec2::new(1500, 1000));
+            let mut view = FrameView::new(ViewId([0; 3]), camera);
+            view.detail = detail;
+            Seer::new((&view.view(1.), &Eye::new(&view, (1., 1.), [0; 2])), turns)
+        };
+        for eye in [DVec3::new(1.3, 9., 2.1), DVec3::new(-30_000., 80., 0.)] {
+            let first = seer(eye, 0., 1., 1., false);
+            for i in 0..100 {
+                let turned = seer(eye, 0.1 * f64::from(i), 1., 1., false);
+                assert!(first.matches(&turned), "{turned:?} instead of {first:?}");
+            }
+            assert!(!first.matches(&seer(eye + 0.1 * DVec3::X, 0., 1., 1., false)));
+            assert!(!first.matches(&seer(eye, 0., 1.001, 1., false)));
+            assert!(!first.matches(&seer(eye, 0., 1., 1.1, false)));
+
+            // The direction matters if objects are stretched.
+            let stretched = seer(eye, 0., 1., 1., true);
+            assert!(stretched.matches(&seer(eye, 0., 1., 1., true)));
+            assert!(!stretched.matches(&seer(eye, 0.1, 1., 1., true)));
+            assert!(!stretched.matches(&first));
+        }
+
+        // Without perspective, only the scale matters and not the place.
+        let parallel = |eye: DVec3, half: f32| {
+            let lens = orthographic(-half, half, -half, half, 100., 0.);
+            let place = look_at_mat4(eye, eye - DVec3::Z, DVec3::Y);
+            let view = FrameView::new(ViewId([0; 3]), Camera::new(place, lens, UVec2::splat(1000)));
+            Seer::new((&view.view(1.), &Eye::new(&view, (1., 1.), [0; 2])), false)
+        };
+        let first = parallel(DVec3::ZERO, 10.);
+        assert!(first.matches(&parallel(DVec3::new(50., 3., 0.), 10.)));
+        assert!(!first.matches(&parallel(DVec3::ZERO, 10.1)));
+    }
 }
