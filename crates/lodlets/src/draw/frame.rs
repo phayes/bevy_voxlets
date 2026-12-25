@@ -258,8 +258,13 @@ impl Renderer {
     /// maps, and then the result to [`Self::record`]. Prepare each camera at most once per
     /// submission, because its next frame overwrites the same buffers.
     ///
-    /// Call [`Scene::advance`] once per frame before preparing any camera. Objects whose look is
-    /// `None` aren't drawn. Use that for looks that aren't ready.
+    /// Call [`Scene::advance`] and [`Groups::update`] once per frame before preparing any camera,
+    /// and not again before you submit, because all cameras share the same rows for objects and
+    /// far meshes. Objects whose look is `None` aren't drawn. Use that for looks that aren't
+    /// ready.
+    ///
+    /// The device must be able to bind 144 bytes for every slot of the scene, even for objects
+    /// out of view. With wgpu's default limits, that is enough for about 900,000.
     ///
     /// Returns an error if a list is too long for the device. Panics without a camera, or if
     /// an object's look is outside the list. Returns an error too if the scene has changes since
