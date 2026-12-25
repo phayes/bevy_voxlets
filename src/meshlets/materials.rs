@@ -221,13 +221,16 @@ pub(super) struct Choices(HashMap<[usize; 2], Choice>);
 struct Choice {
     names: Arc<BTreeMap<String, UntypedHandle>>,
     set: MaterialSet,
-    used: bool,
 }
 
 impl Choices {
-    /// Forgets the choices that no entity asked for since the last call.
-    pub fn trim(&mut self) {
-        self.0.retain(|_, choice| std::mem::take(&mut choice.used));
+    /// Forgets the choices that no entity can ask for again.
+    pub fn trim(&mut self, made: &Made) {
+        self.0.retain(|_, choice| {
+            let own = made.0.get(&choice.set.id());
+            let current = own.is_some_and(|own| Arc::ptr_eq(own, &choice.set.own));
+            current && Arc::strong_count(&choice.names) > 1
+        });
     }
 
     /// Returns `None` until the model has its own materials.
@@ -250,10 +253,8 @@ impl Choices {
         let choice = self.0.entry(key).or_insert_with(|| Choice {
             names: names.0.clone(),
             set: MaterialSet::new(own, &names.0),
-            used: true,
         });
         debug_assert!(Arc::ptr_eq(&choice.names, &names.0));
-        choice.used = true;
         Some(choice.set.clone())
     }
 }
