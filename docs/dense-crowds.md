@@ -19,7 +19,7 @@ One run of 24 frames for each scene:
 **Nearly all of it is rays through voxels.** If the shader discards every pixel of the camera's boxes
 at once, they take about 4 ms.
 
-## Drawing nearer trees first
+## The prototype: drawing nearer trees first
 
 The prototype is on the branch `issue-24-slices-prototype`. It makes three changes:
 
@@ -45,17 +45,25 @@ deep, 4 slices took 9.9 ms instead of 10.8 in a single run.
   hide a whole block.
 - **A test of the depth at the start of the shader** saved nothing more.
 
-Images haven't been compared yet. Two runs of `grove` give different noise, so its captures can't
-show whether they match.
+## The finished version
 
-## What a finished version needs
+- **Tiles stay on.** The CPU picks depths that split a view into eight slices with about as many
+  voxels each. A shader then puts each box of voxels into its slice.
+- **The camera draws two slices per pass,** so there are four passes. The order within a pass still
+  helps the GPU skip pixels.
+- **Shadow maps use slices too,** in one pass, because their rays don't stop at other surfaces.
+- **Slices are used only where boxes of voxels cover the image about four times over.** Other scenes
+  are drawn in one pass, as before.
+- **Images stay the same.** The test `trees_look_the_same_in_slices` finds at most one pixel that
+  differs. It also covers devices with and without early depth tests.
 
-- Shaders have to sort trees into slices, because they list the trees in tiles.
-- Slices should be used only where trees overlap a lot, because they cost 0.2 ms with few trees.
-- Apple's GPUs may pay more for each extra pass. That needs a test on the M1 Max.
-- Shadow voxels don't use slices yet.
+**Its final timings are still missing.** Another program was using the GPU at the time.
 
-This alone doesn't reach 10 ms. The rays that remain need to get cheaper too.
+Still to do:
+
+- Apple's GPUs may pay more for each extra pass. That needs a test on the M1 Max. Set
+  `FrameSettings::slices` to `false` to compare.
+- This alone probably doesn't reach 10 ms. The rays that remain need to get cheaper too.
 
 ## Measure it
 

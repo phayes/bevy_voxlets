@@ -197,8 +197,8 @@ impl Renderer {
                 Some(light) => [bindings.lights[light], 0],
                 None => bindings.offsets,
             };
-            for number in 0..voxels.passes(view) {
-                if clip && number > 0 {
+            for number in 0..voxels.passes(view, clip) {
+                if number > 0 {
                     canvas.copy_depth(encoder);
                 }
                 let mut pass = canvas.begin(encoder, view);

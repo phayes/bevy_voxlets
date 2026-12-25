@@ -15,7 +15,7 @@ fn corner(@builtin(instance_index) instance: u32, @builtin(vertex_index) index: 
     return box_corner(instance, index);
 }
 
-@fragment
+@fragment @early_depth_test(less_equal)
 fn camera(in: Box) -> DepthOutput { return output(in, camera_hit(in, 0.)); }
 
 // Stops rays at surfaces that are already drawn.

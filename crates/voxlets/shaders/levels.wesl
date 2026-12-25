@@ -142,8 +142,10 @@ fn project(m: mat4x4f, low: vec3f, high: vec3f) -> Bounds {
     let pad = 4. / eye.viewport.zw;
     least = max(least - pad, vec2f(-1.));
     most = min(most + pad, vec2f(1.));
-    // Bias the nearest depth towards the viewer to allow for rounding at a face.
-    return Bounds(vec4f(least, most), nearest + 0.00002, !behind && !beyond && all(least < most));
+    // Bias the nearest depth towards the viewer to allow for rounding at a face. With perspective,
+    // depth gets tiny far away, so there most of the bias has to shrink with it.
+    let biased = select(nearest + 0.00002, nearest * 1.001 + 0.000001, eye.origin.w != 0.);
+    return Bounds(vec4f(least, most), biased, !behind && !beyond && all(least < most));
 }
 
 // Combine the projected corner's pixel coordinates into a wrapping sample offset.

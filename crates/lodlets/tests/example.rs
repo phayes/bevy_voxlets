@@ -671,12 +671,21 @@ fn trees_look_the_same_in_a_crowd() {
     assert!(worst.iter().all(|&own| own < 30) && wrong == 0);
 }
 
-/// Draws the same frames twice, once with voxels from near to far and once in any order.
+/// Draws the same frames with voxels in any order, from near to far, and from near to far on a
+/// device that can skip those behind other things.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn trees_look_the_same_in_slices() {
-    let (device, queue) = open();
-    let mut apps = [true, false].map(|slices| (slices, start(&device, &queue)));
+    let plain = open();
+    let early = open_with(w::Features::SHADER_EARLY_DEPTH_TEST);
+    if early.is_none() {
+        eprintln!("this device lacks early depth tests");
+    }
+    let devices = [(false, &plain), (true, &plain)].into_iter();
+    let devices = devices.chain(early.iter().map(|own| (true, own)));
+    let mut apps: Vec<_> = devices
+        .map(|(slices, own)| (slices, own, start(&own.0, &own.1)))
+        .collect();
     // Close enough together for many to overlap.
     let mut trees = forest(40);
     for tree in &mut trees {
@@ -694,29 +703,37 @@ fn trees_look_the_same_in_slices() {
         };
         // With and without the trees that the GPU lists.
         for crowds in [true, false] {
-            let shots = apps.each_mut().map(|(slices, app)| {
+            let shots = apps.iter_mut().map(|(slices, (device, queue), app)| {
                 let settings = FrameSettings {
                     crowds,
                     slices: *slices,
                     ..own.settings
                 };
                 let totals = draw(app, &Scene { settings, ..own });
-                let shot = Shot::new(&device, &queue, &app.screen);
-                (shot, totals.voxels, app.counts.passes)
+                let shot = Shot::new(device, queue, &app.screen);
+                (shot, totals, app.counts.passes)
             });
-            let [(sliced, drawn, passes), (whole, expected, one)] = &shots;
-            assert_eq!((drawn, *one), (expected, 1));
-            assert!(drawn[0] > 0);
-            let found = sliced.differences(whole);
-            eprintln!("{i}: {passes} passes, {found:?} pixels differ");
-            (most, split) = (most.max(*passes), split + usize::from(*passes > 1));
-            for (worst, found) in worst.iter_mut().zip(found) {
-                *worst = found.max(*worst);
+            let shots: Vec<_> = shots.collect();
+            let (whole, expected, passes) = &shots[0];
+            assert_eq!((expected.slices, *passes), (1, 1));
+            for (sliced, totals, passes) in &shots[1..] {
+                assert_eq!(totals.voxels, expected.voxels);
+                // The GPU really has to use the slices.
+                assert!(totals.slices >= *passes, "{} slices", totals.slices);
+                let found = sliced.differences(whole);
+                eprintln!(
+                    "{i}: {} slices, {passes} passes, {found:?} pixels differ",
+                    totals.slices
+                );
+                (most, split) = (most.max(totals.slices), split + usize::from(*passes > 1));
+                for (worst, found) in worst.iter_mut().zip(found) {
+                    *worst = found.max(*worst);
+                }
             }
         }
     }
-    eprintln!("{split} of 80 frames have up to {most} passes, {worst:?} pixels at worst");
-    assert!(most == 4 && split < 80);
+    eprintln!("up to {most} slices, {split} images in several passes, {worst:?} pixels at worst");
+    assert!(most == 8 && (10..80).contains(&split));
     // Rounding may move single pixels, but never a whole box of voxels.
     assert!(worst.iter().all(|&own| own < 30));
 }

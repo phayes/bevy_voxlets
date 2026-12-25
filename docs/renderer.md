@@ -115,6 +115,11 @@ The functions for voxels and far meshes check this themselves.
 Voxels and far meshes store only a colour and a normal. Their `Surface` always has the same
 roughness and no metal.
 
+**Add `@early_depth_test(less_equal)` to pixel shaders for voxels.** Then the GPU can skip voxels
+behind other things, which helps in dense crowds. Turn on `Features::SHADER_EARLY_DEPTH_TEST` too,
+if the device has it. LODlets removes the attribute if not. Write the attribute exactly like this,
+because LODlets looks for that text.
+
 Compile the shaders when your app starts, or in a build script:
 
 ```rust
@@ -267,6 +272,7 @@ impl Canvas for Screen {
 | --- | --- |
 | `quality` | How soon to use simpler triangles and voxels. Start with a preset of `ViewQuality`. |
 | `crowds` | Lets the GPU list distant objects that are all drawn alike. Leave it on. The image stays the same, apart from rounding in single pixels. |
+| `slices` | Draws voxels from near to far where many models overlap, so that nearer ones hide others. Leave it on. The image stays the same, apart from rounding in single pixels. `Counts::passes` tells how many passes the camera's voxels took. |
 | `skip_hidden` | Leaves out triangles that are hidden behind others. Helps most in dense scenes. |
 | `store_shadows` | Keeps the shadows of objects that stand still. Combine each of `Frame::layers` with its shadow map after `record`. Shadows of moving triangles go straight to the shadow map. The example doesn't use this. |
 

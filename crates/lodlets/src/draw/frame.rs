@@ -48,7 +48,7 @@ pub struct FrameSettings {
     /// stays the same, apart from tiny rounding errors.
     pub crowds: bool,
     /// Draw voxels from near to far where many models overlap, which saves GPU time. The image
-    /// stays the same.
+    /// stays the same, apart from tiny rounding errors.
     pub slices: bool,
     /// Target bytes for each list of meshlets. Larger scenes are drawn in several rounds.
     pub list_bytes: u64,
@@ -160,7 +160,8 @@ pub struct Counts {
     /// Objects that the CPU handled one by one, and groups of objects that it left to the GPU.
     pub objects: usize,
     pub crowds: usize,
-    /// Passes that draw the camera's voxels.
+    /// Passes that draw the camera's voxels. It's always one if [`Renderer::record`] doesn't stop
+    /// rays at other surfaces.
     pub passes: usize,
 }
 
@@ -810,7 +811,7 @@ impl Renderer {
             uploaded: table.uploaded + table.listed + voxels.uploaded() + uploaded,
             objects: objects.len(),
             crowds: crowds.len(),
-            passes: voxels.passes(0),
+            passes: voxels.passes(0, true),
             ..Default::default()
         };
         let calls = meshlets.iter().flat_map(draw::Frame::draw_calls);
@@ -904,7 +905,7 @@ impl Renderer {
                 Some(light) => [bindings.lights[light], 0],
                 None => bindings.offsets,
             };
-            for number in 0..voxels.passes(view) {
+            for number in 0..voxels.passes(view, clip) {
                 let mut pass = begin(target, encoder, view, false);
                 voxels.draw(&pipelines.voxels, &mut pass, (view, number), offsets, clip);
                 drop(pass);

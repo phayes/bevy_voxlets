@@ -5,7 +5,7 @@ use lodlets_core::view::View;
 
 /// The most slices of a view.
 pub const MOST: usize = 8;
-/// The camera's passes. Each has the same number of slices.
+/// The most passes of a camera, which share its slices evenly.
 const PASSES: usize = 4;
 /// How often boxes of voxels have to cover the image, on average, before slices are worth it.
 const LAYERS: f32 = 4.;
@@ -33,8 +33,9 @@ pub struct Clump {
     pub count: u32,
 }
 
-/// Finds where to split a view. An object belongs to the first slice whose depth isn't larger
-/// than the object's own depth at its nearest point.
+/// Finds where to split a view. A box of voxels belongs to the first slice whose depth isn't larger
+/// than the depth of the box's nearest corner. This only estimates the slices from the centers of
+/// objects, so they don't come out exactly alike.
 ///
 /// Pass only objects with voxels that the view might see.
 pub fn cuts(view: &View, clumps: impl Iterator<Item = Clump>) -> Cuts {
@@ -71,7 +72,12 @@ pub fn cuts(view: &View, clumps: impl Iterator<Item = Clump>) -> Cuts {
         let samples = if reach > 0. { SAMPLES } else { 1 };
         for i in 0..samples {
             let along = (2 * i + 1) as f32 / samples as f32 - 1.;
-            let distance = (middle + reach * along).max(start);
+            let distance = middle + reach * along;
+            if !parallel && distance < -size {
+                // Behind the camera.
+                continue;
+            }
+            let distance = distance.max(start);
             let w = clip.row(3).dot(Vec4::new(0., 0., -distance, 1.));
             let pixels = size * scale / w.max(1e-3);
             let area = (AREA * pixels * pixels).min(image);
@@ -106,9 +112,9 @@ pub fn count(cuts: &Cuts) -> usize {
     1 + cuts.iter().filter(|&&cut| cut > 0.).count()
 }
 
-/// The pass that draws a slice for the camera, or for a shadow map, which has one pass.
-pub fn pass(slice: usize, shadow: bool) -> usize {
-    if shadow { 0 } else { slice * PASSES / MOST }
+/// The pass that draws one of the camera's `count` slices.
+pub fn pass(slice: usize, count: usize) -> usize {
+    slice * count.min(PASSES) / count
 }
 
 #[cfg(test)]
@@ -147,7 +153,7 @@ mod tests {
         used
     }
 
-    /// How many objects each slice has, chosen like `fill` does.
+    /// How many objects have their center in each slice.
     fn sizes(view: &View, cuts: &Cuts, objects: impl Iterator<Item = Clump>) -> Vec<usize> {
         let mut sizes = vec![0; count(cuts)];
         for own in objects {
@@ -203,12 +209,20 @@ mod tests {
         // They surround the camera, and some are behind it.
         let found = cuts(&own, row(1000, -5., 0.01, 5.));
         assert!(list(&found).iter().all(|cut| (0. ..=1.).contains(cut)));
+        // Those behind it don't count.
+        assert_eq!(count(&cuts(&own, row(1000, -500., 0.01, 5.))), 1);
     }
 
     #[test]
     fn passes_go_from_near_to_far() {
-        let passes: Vec<_> = (0..MOST).map(|slice| pass(slice, false)).collect();
-        assert_eq!(passes, [0, 0, 1, 1, 2, 2, 3, 3]);
-        assert!((0..MOST).all(|slice| pass(slice, true) == 0));
+        let passes = |count| {
+            (0..count)
+                .map(|slice| pass(slice, count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(passes(8), [0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(passes(5), [0, 0, 1, 2, 3]);
+        assert_eq!(passes(2), [0, 1]);
+        assert_eq!(passes(1), [0]);
     }
 }

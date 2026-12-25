@@ -20,6 +20,7 @@ use lodlets_core::{
 };
 use std::{
     borrow::Cow,
+    collections::HashSet,
     ops::Range,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
@@ -94,6 +95,8 @@ const _: () = assert!(size_of::<Eye>() as u64 == STRIDE);
 /// Shaders can have this at entry points that draw voxels, whose boxes are as near as their nearest
 /// voxel could be. It's removed if the device can't do it.
 pub const EARLY: &str = "@early_depth_test(less_equal)";
+/// The most bytes of draw lists for views in slices. Views aren't split if they need more.
+const SLICED_BYTES: u64 = 128 << 20;
 /// Highlight flag. Must match `PAINTED_VOXELS` in `scene.wesl`.
 const PAINTED_VOXELS: u32 = 2;
 
@@ -880,18 +883,14 @@ struct Draw {
     view: usize,
     /// Nearer slices have lower numbers and are drawn earlier.
     slice: usize,
+    /// The pass that draws the slice if rays stop at the depth of earlier ones.
+    pass: usize,
     part: usize,
     level: usize,
     /// Indirect draw command index in `counts`.
     row: usize,
     /// Uniform row index in `starts`.
     start: usize,
-}
-
-impl Draw {
-    fn pass(&self) -> usize {
-        slices::pass(self.slice, self.view > 0)
-    }
 }
 
 /// Candidate objects, draw calls and list capacities for each view.
@@ -989,6 +988,12 @@ impl Lists {
                                 model: objects[own[0]].model,
                                 view,
                                 slice,
+                                // Rays only stop in the camera's view.
+                                pass: if view == 0 {
+                                    slices::pass(slice, slices)
+                                } else {
+                                    0
+                                },
                                 part: p,
                                 level,
                                 row: lists.counts + list,
@@ -1106,17 +1111,28 @@ impl Frame {
             let voxels = object.voxels;
             lenses[v].sees_inside(view_from_object, voxels.center, voxels.radius)
         };
-        let voxels = (0..objects.len()).filter(|&o| shares.of(o).iter().any(|&own| own != 0));
-        let voxels: Vec<_> = voxels.collect();
-        let cuts = |(v, view)| {
-            let own = voxels.iter().filter(|&&o| !uploads.unsliced && seen(v, o));
-            slices::cuts(view, own.map(|&o| objects[o].clump()))
+        let solid = |o| shares.of(o).iter().any(|&own| own != 0);
+        let solid: Vec<bool> = (0..objects.len()).map(solid).collect();
+        let seen = |v| -> Vec<bool> {
+            let all = solid.iter().enumerate();
+            all.map(|(o, &solid)| solid && seen(v, o)).collect()
         };
-        let mut cuts: Vec<_> = views[..eyes.len()].iter().enumerate().map(cuts).collect();
-        let list = |cuts: &[Cuts]| Lists::new(device, cuts, objects, (&shares, far), seen);
+        let seen: Vec<_> = (0..eyes.len()).map(seen).collect();
+        let mut cuts = vec![Cuts::default(); eyes.len()];
+        if !uploads.unsliced {
+            for ((cuts, view), seen) in cuts.iter_mut().zip(views).zip(&seen) {
+                let own = objects.iter().zip(seen).filter(|(_, seen)| **seen);
+                *cuts = slices::cuts(view, own.map(|(object, _)| object.clump()));
+            }
+        }
+        let list = |cuts: &[Cuts]| {
+            let seen = |v: usize, o: usize| seen[v][o];
+            Lists::new(device, cuts, objects, (&shares, far), seen)
+        };
         let mut lists = list(&cuts);
-        if lists.is_err() {
-            // Slices need longer lists.
+        let long = |lists: &Lists| 4 * lists.entries > SLICED_BYTES;
+        if cuts.iter().any(|cuts| slices::count(cuts) > 1) && lists.as_ref().map_or(true, long) {
+            // Every slice has lists that are long enough for all objects.
             cuts.fill(Cuts::default());
             lists = list(&cuts);
         }
@@ -1339,12 +1355,12 @@ impl Frame {
         self.draws.retain(|draw| views(draw.view));
     }
 
-    /// How many passes to draw this view in. It's more than one where many objects overlap in the
-    /// camera's view. Later passes have what is farther away. Copy the depth after each one, so
-    /// that rays in the next can stop there.
-    pub fn passes(&self, view: usize) -> usize {
-        let own = self.draws.iter().filter(|draw| draw.view == view);
-        own.map(Draw::pass).max().map_or(1, |last| last + 1)
+    /// How many passes to draw this view in. With `clip`, it's more than one where many objects
+    /// overlap in the camera's view. Later passes have what is farther away. Copy the depth after
+    /// each one, so that rays in the next can stop there.
+    pub fn passes(&self, view: usize, clip: bool) -> usize {
+        let own = self.draws.iter().filter(|draw| clip && draw.view == view);
+        own.map(|draw| draw.pass).max().map_or(1, |last| last + 1)
     }
 
     /// Number of retained draw calls for this view.
@@ -1415,8 +1431,8 @@ impl Frame {
             pass.set_bind_group(3, &own.group, &[]);
         }
         let mut last = None;
-        let draws = self.draws.iter();
-        for draw in draws.filter(|d| (d.view, d.pass()) == (view, number)) {
+        let draws = self.draws.iter().filter(|draw| draw.view == view);
+        for draw in draws.filter(|draw| !clip || draw.pass == number) {
             let field = self.models[draw.model].fields[draw.part][draw.level].as_ref();
             let field = field.expect("only loaded levels are listed");
             if last.replace(field.packed) != Some(field.packed) {
@@ -1444,7 +1460,11 @@ impl Frame {
     pub fn tally(&self) -> Tally {
         let models = self.models.iter();
         Tally {
-            draws: self.draws.iter().map(|d| (d.row, d.view > 0)).collect(),
+            draws: self
+                .draws
+                .iter()
+                .map(|draw| (draw.row, (draw.view == 0).then_some(draw.slice)))
+                .collect(),
             first: 4 * self.rows,
             models: models.map(|m| (m.id, m.parts.clone())).collect(),
         }
@@ -1463,8 +1483,8 @@ pub struct Want {
 
 /// Makes sense of the words in [`Frame::counts`], once they are back on the CPU.
 pub struct Tally {
-    /// Command row and shadow flag for each draw call.
-    draws: Vec<(usize, bool)>,
+    /// Command row for each draw call, and its slice if it's for the camera.
+    draws: Vec<(usize, Option<usize>)>,
     /// Index of the word with the first part's wanted level.
     first: usize,
     models: Vec<(u64, Arc<[Part]>)>,
@@ -1474,10 +1494,17 @@ impl Tally {
     /// How many boxes of voxels were drawn for the camera and for shadows.
     pub fn drawn(&self, counts: &[u32]) -> [u64; 2] {
         let mut totals = [0; 2];
-        for &(row, shadow) in &self.draws {
-            totals[usize::from(shadow)] += u64::from(counts[4 * row + 1]);
+        for &(row, slice) in &self.draws {
+            totals[usize::from(slice.is_none())] += u64::from(counts[4 * row + 1]);
         }
         totals
+    }
+
+    /// How many of the camera's slices had any voxels.
+    pub fn slices(&self, counts: &[u32]) -> usize {
+        let draws = self.draws.iter().filter(|(row, _)| counts[4 * row + 1] > 0);
+        let used: HashSet<_> = draws.filter_map(|&(_, slice)| slice).collect();
+        used.len()
     }
 
     /// The finest voxels that the camera or its shadows wanted of each part in view.
@@ -1511,7 +1538,7 @@ mod tests {
             coarsest: None,
         };
         let tally = Tally {
-            draws: vec![(0, false), (2, true)],
+            draws: vec![(0, Some(0)), (2, None)],
             first: 12,
             models: vec![
                 (7, [part(3), part(0)].into()),
@@ -1522,7 +1549,7 @@ mod tests {
         assert_eq!(counts.len(), tally.first);
         // The finest of three levels, nothing, the coarsest of five and nothing.
         counts.extend([3, 0, 1, 0]);
-        assert_eq!(tally.drawn(&counts), [10, 30]);
+        assert_eq!((tally.drawn(&counts), tally.slices(&counts)), ([10, 30], 1));
         let want = |model, part, level| Want { model, part, level };
         let wants: Vec<_> = tally.wants(&counts).collect();
         assert_eq!(wants, [want(7, 0, 0), want(9, 0, 4)]);
