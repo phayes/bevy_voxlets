@@ -30,8 +30,8 @@ result.
 The example makes its own models, so there is nothing to download.
 
 ```sh
-cargo run --release --features models --example model
-cargo run --release --features models --example model -- --grow
+cargo run --release --example model
+cargo run --release --example model -- --grow
 ```
 
 The first bakes a small bush and a rock from a glTF file made in memory. The second grows a
@@ -45,7 +45,7 @@ always shows voxels, and **3** goes back to choosing by distance. Press **Q** to
 To see a far mesh, draw many copies:
 
 ```sh
-cargo run --release --features models --example model -- --grow --copies 16 --far 0.3
+cargo run --release --example model -- --grow --copies 16 --far 0.3
 ```
 
 ## Bake a tagged model
@@ -146,13 +146,13 @@ This writes `pine.lodlets` beside `pine.glb`. Models that haven't changed are sk
 try this without a model of your own, save the example's:
 
 ```sh
-cargo run --release --features models --example model -- --save bakes/bush
+cargo run --release --example model -- --save bakes/bush
 ```
 
 ### 5. Draw it
 
-Turn on the `models` feature, and [set up the camera](implementation.md#add-to-a-bevy-app)
-as for any voxlet.
+[Add the plugin and set up the camera](implementation.md#add-to-a-bevy-app), then spawn as many
+copies as you like:
 
 ```rust
 use bevy::prelude::*;

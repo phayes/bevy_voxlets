@@ -3,7 +3,7 @@ use super::*;
 use crate::encoding::{Encoding, Plan, Profile};
 
 /// Number of 32-bit words per level. Must match the report layout in `field.wesl`.
-pub(super) const REPORT: usize = 11;
+pub(super) const REPORT: usize = 10;
 const INVALID: u32 = 1;
 const NOT_HALF: u32 = 2;
 const NOT_BYTES: u32 = 4;
@@ -50,8 +50,8 @@ impl Pipelines {
 pub(super) fn blank_report() -> [u32; REPORT] {
     let mut words = [0; REPORT];
     // Start each minimum above every value the shader might find.
-    words[3] = u32::MAX;
-    words[5..8].fill(u32::MAX);
+    words[2] = u32::MAX;
+    words[4..7].fill(u32::MAX);
     words
 }
 
@@ -67,15 +67,14 @@ pub(super) fn profile(
         problems & INVALID == 0,
         "the GPU produced voxels that can't be stored"
     );
-    let lowest = filled().map(|r| r[3]).min();
-    let highest = filled().map(|r| r[4]).max();
+    let lowest = filled().map(|r| r[2]).min();
+    let highest = filled().map(|r| r[3]).max();
     let levels = reports.iter().zip(grids).map(|(r, grid)| {
         let corner = |at: usize, step: u32| {
             let cell = glam::UVec3::from_slice(&r[at..at + 3]) + step;
             grid.lower + cell.as_vec3() * grid.edge
         };
-        let occupied = (r[0] > 0).then(|| (corner(5, 0), corner(8, 1)));
-        (r[2] as usize, occupied)
+        (r[0] > 0).then(|| (corner(4, 0), corner(7, 1)))
     });
     Ok(Profile::from_parts(
         lowest.filter(|_| lowest == highest),
@@ -89,10 +88,9 @@ pub(super) fn profile(
 #[derive(Clone, Debug)]
 pub struct GpuLevel {
     pub grid: Grid,
-    /// Starts with [`Level::words`]. Each level except the finest then has one `f32` per
-    /// 4×4×4 block measuring the error from drawing it in place of the next finer cells.
+    /// The voxels in the format of [`Level::words`].
     pub buffer: w::Buffer,
-    /// Number of 32-bit words before the error values.
+    /// Number of 32-bit words in the buffer.
     pub words: u32,
     /// Number of occupied cells.
     pub cells: u32,
@@ -122,12 +120,9 @@ struct EncodeParams {
     pad: [u32; 2],
 }
 
-/// Shaders that store finished levels in the smaller formats.
+/// Shaders that store finished levels in the compact format.
 pub(super) struct Encoder {
     copy_blocks: w::ComputePipeline,
-    group_blocks: w::ComputePipeline,
-    rank: w::ComputePipeline,
-    fill_groups: w::ComputePipeline,
     records: w::ComputePipeline,
 }
 
@@ -137,9 +132,6 @@ impl Encoder {
         let pipeline = |entry| compile(entry, &[]);
         Self {
             copy_blocks: pipeline("copy_blocks"),
-            group_blocks: pipeline("group_blocks"),
-            rank: pipeline("rank"),
-            fill_groups: pipeline("fill_groups"),
             records: pipeline("records"),
         }
     }
@@ -147,23 +139,16 @@ impl Encoder {
 
 impl GpuVoxels {
     /// Returns a GPU buffer and its layout for each level, finest first. Use [`Plan::byte_len`]
-    /// for the size of the drawing data. Unchanged levels reuse their original buffers, which
-    /// may contain extra error values at the end.
-    ///
-    /// `sparse` leaves empty blocks out of the block directory where that saves space.
+    /// for the size of the drawing data. [`Encoding::Original`] returns the existing buffers.
     ///
     /// The first conversion with a baker compiles shaders. Returns an error if an output
     /// buffer exceeds the device limit or the GPU rejects the submission.
-    pub fn encode(
-        &self,
-        baker: &GpuBaker,
-        encoding: Encoding,
-        sparse: bool,
-    ) -> Result<Vec<(w::Buffer, Plan)>> {
+    pub fn encode(&self, baker: &GpuBaker, encoding: Encoding) -> Result<Vec<(w::Buffer, Plan)>> {
         let shared = &baker.0;
         let mut encoder = shared.device.create_command_encoder(&Default::default());
-        let results = (0..self.levels.len())
-            .map(|k| self.encode_level(shared, &mut encoder, k, encoding, sparse))
+        let levels = self.levels.iter();
+        let results = levels
+            .map(|level| self.encode_level(shared, &mut encoder, level, encoding))
             .collect::<Result<_>>()?;
         shared.submit(encoder)?;
         Ok(results)
@@ -173,15 +158,13 @@ impl GpuVoxels {
         &self,
         shared: &Shared,
         encoder: &mut w::CommandEncoder,
-        k: usize,
+        level: &GpuLevel,
         encoding: Encoding,
-        sparse: bool,
     ) -> Result<(w::Buffer, Plan)> {
-        let level = &self.levels[k];
         let cells = level.cells as usize;
         let plan = self
             .profile
-            .plan_size(level.grid, self.fit, cells, k, encoding, sparse);
+            .plan_size(level.grid, self.fit, cells, encoding);
         let Some(prefix) = plan.prefix() else {
             return Ok((level.buffer.clone(), plan));
         };
@@ -210,24 +193,17 @@ impl GpuVoxels {
             (2, output.as_entire_binding()),
         ];
         // Split large levels into batches that fit the workgroup limit.
-        let mut run = |pipeline, entries: &[Entry], items: u32, per_group: u32| {
-            for range in ranges(items.div_ceil(per_group), MOST_GROUPS) {
+        let mut run = |pipeline, items: u32| {
+            for range in ranges(items.div_ceil(64), MOST_GROUPS) {
                 let params = EncodeParams {
-                    start: range.start * per_group,
+                    start: range.start * 64,
                     ..params
                 };
-                shared.run(encoder, pipeline, &params, entries, range.len() as u32);
+                shared.run(encoder, pipeline, &params, &entries, range.len() as u32);
             }
         };
-        if plan.grouped() {
-            let groups = blocks.map(|n| n.div_ceil(4)).element_product();
-            run(&shaders.group_blocks, &entries, groups, 1);
-            run(&shaders.rank, &entries[1..], 1, 1);
-            run(&shaders.fill_groups, &entries, groups, 1);
-        } else {
-            run(&shaders.copy_blocks, &entries, blocks.element_product(), 64);
-        }
-        run(&shaders.records, &entries, level.cells.div_ceil(2), 64);
+        run(&shaders.copy_blocks, blocks.element_product());
+        run(&shaders.records, level.cells.div_ceil(2));
         Ok((output, plan))
     }
 
@@ -239,19 +215,12 @@ impl GpuVoxels {
     pub fn upload(baker: &GpuBaker, voxels: &Voxels) -> Result<Self> {
         let shared = &baker.0;
         let usage = U::STORAGE | U::COPY_SRC | U::COPY_DST;
-        let levels = voxels.levels().iter().enumerate().map(|(k, level)| {
-            // The finest level has no finer neighbour to compare against.
-            let errors = k.checked_sub(1).and_then(|finer| voxels.cluster(finer));
-            let errors: &[u32] = errors.map_or(&[], |(_, e)| bytemuck::cast_slice(e));
+        let levels = voxels.levels().iter().map(|level| {
             let words = level.words();
-            let buffer = shared.empty("voxels", (words.len() + errors.len()) as u64 * 4, usage)?;
-            let end = words.len() as u64 * 4;
+            let buffer = shared.empty("voxels", level.byte_len() as u64, usage)?;
             shared
                 .queue
                 .write_buffer(&buffer, 0, bytemuck::cast_slice(words));
-            shared
-                .queue
-                .write_buffer(&buffer, end, bytemuck::cast_slice(errors));
             Ok(GpuLevel {
                 grid: level.grid(),
                 buffer,
@@ -281,10 +250,9 @@ impl GpuVoxels {
     /// Records a copy to the CPU. You can record several copies on the same encoder.
     /// Submit it, call [`wait_for`] on the submission, then call [`VoxelCopy::wait`] for each copy.
     pub fn record_copy(&self, device: &w::Device, encoder: &mut w::CommandEncoder) -> VoxelCopy {
-        let copy = |level: &GpuLevel| VoxelLevelCopy {
-            grid: level.grid,
-            words: level.words as usize,
-            read: Readback::record(device, encoder, &level.buffer),
+        let copy = |level: &GpuLevel| {
+            let read = Readback::record(device, encoder, &level.buffer);
+            (level.grid, read)
         };
         VoxelCopy {
             fit: self.fit,
@@ -296,14 +264,7 @@ impl GpuVoxels {
 /// A pending copy to the CPU recorded by [`GpuVoxels::record_copy`].
 pub struct VoxelCopy {
     fit: Fit,
-    levels: Vec<VoxelLevelCopy>,
-}
-
-struct VoxelLevelCopy {
-    grid: Grid,
-    /// Number of voxel words before the per-block error values.
-    words: usize,
-    read: Readback,
+    levels: Vec<(Grid, Readback)>,
 }
 
 impl VoxelCopy {
@@ -311,16 +272,10 @@ impl VoxelCopy {
     /// Submit the copy first. Unless it has finished, another thread must poll the device
     /// or this call can block indefinitely. Returns an error for lost or invalid data.
     pub fn wait(self, source: [u8; 16]) -> Result<Voxels> {
-        let mut levels = vec![];
-        let mut errors = vec![];
-        for level in self.levels {
-            let mut words: Vec<u32> = level.read.wait()?;
-            let tail = words.split_off(level.words);
-            if !levels.is_empty() {
-                errors.push(tail.into_iter().map(f32::from_bits).collect());
-            }
-            levels.push(Level::from_words(level.grid, self.fit, words)?);
-        }
-        Ok(Voxels::from_calibrated(source, levels, errors)?)
+        let levels = self.levels.into_iter().map(|(grid, read)| {
+            let words = read.wait()?;
+            Ok(Level::from_words(grid, self.fit, words)?)
+        });
+        Ok(Voxels::new(source, levels.collect::<Result<_>>()?)?)
     }
 }

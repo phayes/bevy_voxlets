@@ -18,7 +18,7 @@ fn main() -> Result<()> {
         "the files come from different sources or recipes"
     );
 
-    for (k, (x, y)) in a.levels().iter().zip(b.levels()).enumerate() {
+    for (x, y) in a.levels().iter().zip(b.levels()) {
         ensure!(x.grid() == y.grid(), "the grids differ");
         let g = x.grid();
         let (mut cells, mut occupancy, mut records) = (0, 0, 0);
@@ -53,23 +53,6 @@ fn main() -> Result<()> {
             g.edge,
             sum / (3 * cells).max(1) as f64
         );
-        if let (Some((_, m)), Some((_, n))) = (a.cluster(k), b.cluster(k)) {
-            let blocked = |e: f32| e == f32::MAX;
-            let rules = m
-                .iter()
-                .zip(n)
-                .filter(|(m, n)| blocked(**m) != blocked(**n));
-            let worst = m
-                .iter()
-                .zip(n)
-                .filter(|(m, n)| !blocked(**m) && !blocked(**n))
-                .map(|(m, n)| (m - n).abs())
-                .fold(0f32, f32::max);
-            println!(
-                "  scores: largest change {worst:.6}, {} blocks change between allowed and forbidden",
-                rules.count()
-            );
-        }
     }
     Ok(())
 }

@@ -1,5 +1,9 @@
 # Wooded Ridge at a distance
 
+> **A record of an experiment.** The viewer and this version of the scene were removed with the
+> [original renderer](old-path.md). To run its commands, check out commit `05f78fc`. The
+> [`ridge` example](../README.md#wooded-ridge) draws the same valley with far meshes today.
+
 Wooded Ridge contains 3,796 lindens, 423 Scots pines and 599 groups of other
 scenery. The ordinary example includes the walk, the overlook and a repeatable
 far orbit. The far LOD viewer uses the same scene and adds

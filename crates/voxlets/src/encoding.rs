@@ -1,26 +1,35 @@
-//! Choose how to store voxel data on the GPU. The data in CPU memory and on disk stays unchanged.
-//! A profile scans the immutable asset once, never in the per-view selection loop.
+//! The formats in which files and the GPU store voxels.
 use super::*;
 
+/// How to store voxels.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
 pub enum Encoding {
-    /// Upload voxel data to the GPU without repacking it.
+    /// With full precision, as in [`Level::words`].
     #[default]
     Original,
-    /// Elide a constant albedo only when all levels agree.
-    Lossless,
-    /// As Lossless, plus half precision scalar extinction when representable.
-    HalfRate,
-    /// As Lossless, plus six eight-bit SGGX coefficients when representable.
-    Normals8,
-    /// Combine HalfRate and Normals8.
+    /// Usually a third to a half smaller, with slightly rounded shading and density.
+    ///
+    /// Each saving only applies where the voxels allow it. A colour that all voxels share is
+    /// stored once. Densities take half as much space if they fit in half precision, and
+    /// shading values take a byte each if none are too large or too small.
     Compact,
+}
+
+impl Encoding {
+    /// Reads the number that a file stores for an encoding.
+    pub(crate) fn from_tag(tag: u32) -> Result<Self> {
+        match tag {
+            0 => Ok(Self::Original),
+            1 => Ok(Self::Compact),
+            _ => Err(Error::Invalid("the voxels have an unsupported format")),
+        }
+    }
 }
 
 pub(crate) const CONSTANT: u32 = 1;
 pub(crate) const NORMALS: u32 = 2;
 pub(crate) const HALF: u32 = 4;
-pub(crate) const GROUPS: u32 = 8;
 
 /// Occupied bounds at each voxel size and the storage options common to all levels.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,7 +42,6 @@ pub struct Profile {
     color: Option<u32>,
     half: bool,
     normals: bool,
-    nonempty: Vec<usize>,
     occupied: Vec<Option<(Vec3, Vec3)>>,
 }
 
@@ -50,35 +58,25 @@ impl Profile {
         let mut same = true;
         let mut half = true;
         let mut normals = true;
-        let mut nonempty = vec![];
         let mut occupied = vec![];
         for l in data.levels() {
-            let (blocks, records) = l.words().split_at(l.header());
+            // Find the outermost occupied cells.
             let g = l.grid();
             let mut lo = g.dims;
             let mut hi = UVec3::ZERO;
-            let mut count = 0;
-            for (block, h) in blocks.as_chunks::<3>().0.iter().enumerate() {
-                let mut mask = u64::from(h[0]) | (u64::from(h[1]) << 32);
-                if mask == 0 {
-                    continue;
-                }
-                count += 1;
-                while mask != 0 {
-                    let c = g.coords(block as u32 * 64 + mask.trailing_zeros());
-                    lo = lo.min(c);
-                    hi = hi.max(c + 1);
-                    mask &= mask - 1;
-                }
+            for c in l.occupied_cells() {
+                lo = lo.min(c);
+                hi = hi.max(c + 1);
             }
-            nonempty.push(count);
-            occupied.push((count != 0).then(|| {
+            occupied.push((l.occupied() != 0).then(|| {
                 (
                     g.lower + lo.as_vec3() * g.edge,
                     g.lower + hi.as_vec3() * g.edge,
                 )
             }));
-            for r in records.chunks_exact(l.fit.stride()) {
+
+            // Check which savings every voxel allows.
+            for r in l.words()[l.header()..].chunks_exact(l.fit.stride()) {
                 same &= *color.get_or_insert(r[0]) == r[0];
                 if half && l.fit == Fit::Scalar {
                     // Reject subnormal results too. Some GPUs flush them to zero.
@@ -98,7 +96,6 @@ impl Profile {
             color: color.filter(|_| same),
             half,
             normals,
-            nonempty,
             occupied,
         }
     }
@@ -107,81 +104,57 @@ impl Profile {
     ///
     /// Pass the shared colour word or `None` if colours vary. Set `half` only if all densities
     /// fit in half precision and `normals` only if every shading value fits in a byte.
-    /// For each level, finest first, give the number of nonempty blocks and the minimum and
-    /// maximum corners of the occupied cells in bake coordinates. Use `None` for an empty level.
+    /// For each level, finest first, give the minimum and maximum corners of the occupied cells
+    /// in bake coordinates. Use `None` for an empty level.
     pub fn from_parts(
         color: Option<u32>,
         half: bool,
         normals: bool,
-        levels: impl IntoIterator<Item = (usize, Option<(Vec3, Vec3)>)>,
+        levels: impl IntoIterator<Item = Option<(Vec3, Vec3)>>,
     ) -> Self {
-        let (nonempty, occupied) = levels.into_iter().unzip();
         Self {
             color,
             half,
             normals,
-            nonempty,
-            occupied,
+            occupied: levels.into_iter().collect(),
         }
     }
 
-    /// Outermost occupied cell faces in bake coordinates, before encoding.
-    /// Parent substitutions still need the full region's conservative bound.
+    /// The minimum and maximum corners of the occupied cells in bake coordinates, or `None` if
+    /// the level is empty. Panics if there is no such level.
     pub fn occupied_bounds(&self, level: usize) -> Option<(Vec3, Vec3)> {
         self.occupied[level]
     }
 
-    /// Heap capacity of the per-level profile, shared by every placement.
-    pub fn heap_bytes(&self) -> usize {
-        self.nonempty.capacity() * size_of::<usize>()
-            + self.occupied.capacity() * size_of::<Option<(Vec3, Vec3)>>()
+    /// Chooses the format for a level of the voxels that this profile describes.
+    pub fn plan(&self, l: &Level, encoding: Encoding) -> Plan {
+        self.plan_size(l.grid, l.fit, l.occupied(), encoding)
     }
 
-    /// The sparse directory is adaptive per level. Keep the flat one on a tie.
-    pub fn plan(&self, l: &Level, k: usize, encoding: Encoding, sparse: bool) -> Plan {
-        self.plan_size(l.grid, l.fit, l.occupied(), k, encoding, sparse)
-    }
+    /// Like [`Self::plan`], for voxels that aren't in memory. Pass the level's grid, fit and
+    /// number of occupied cells.
+    pub fn plan_size(&self, grid: Grid, fit: Fit, occupied: usize, encoding: Encoding) -> Plan {
+        // Take every saving that the voxels allow.
+        let compact = encoding == Encoding::Compact;
+        let constant = compact && self.color.is_some();
+        let normals = compact && self.normals;
+        let half = compact && self.half && fit == Fit::Scalar;
 
-    /// Pass the grid, fit and occupied cell count for level `k` (zero is finest).
-    /// With `sparse`, the plan omits empty blocks only if that saves space.
-    /// Panics if `k` is outside this profile.
-    pub fn plan_size(
-        &self,
-        grid: Grid,
-        fit: Fit,
-        occupied: usize,
-        k: usize,
-        encoding: Encoding,
-        sparse: bool,
-    ) -> Plan {
-        let header = grid.cells() as usize / 64 * 3;
-        let constant = self.color.is_some() && encoding != Encoding::Original;
-        let half = self.half
-            && fit == Fit::Scalar
-            && matches!(encoding, Encoding::HalfRate | Encoding::Compact);
-        let normals = self.normals && matches!(encoding, Encoding::Normals8 | Encoding::Compact);
-        let groups = ((grid.dims + 15) / 16).element_product() as usize;
-        let active = groups + self.nonempty[k];
-        let grouped = sparse && active * 3 < header;
-        let prefix = if encoding == Encoding::Original && !sparse {
-            0
-        } else {
-            4
-        };
-        let end = prefix + if grouped { active * 3 } else { header };
+        // Densities that don't fit beside the shading values go before all records, in pairs.
+        let prefix = if compact { 4 } else { 0 };
+        let end = prefix + grid.cells() as usize / 64 * 3;
         let rates = half && !normals;
         let payload = end + if rates { occupied.div_ceil(2) } else { 0 };
         let stride = usize::from(!constant)
-            + match (normals, half, fit) {
-                (true, true, _) => 2,
-                (true, false, _) => 3,
-                (false, true, _) => 3,
-                _ => fit.stride() - 1,
+            + match (normals, half) {
+                (true, true) => 2,
+                (true, false) | (false, true) => 3,
+                (false, false) => fit.stride() - 1,
             };
+
         let flags = (u32::from(constant) * CONSTANT)
             | (u32::from(normals) * NORMALS)
-            | (u32::from(half) * HALF)
-            | (u32::from(grouped) * GROUPS);
+            | (u32::from(half) * HALF);
         Plan {
             flags,
             color: self.color.unwrap_or(0),
@@ -194,6 +167,7 @@ impl Profile {
     }
 }
 
+/// The format of one level.
 #[derive(Debug, Clone, Copy)]
 pub struct Plan {
     flags: u32,
@@ -227,9 +201,6 @@ impl Plan {
             self.end as u32,
         ])
     }
-    pub fn grouped(self) -> bool {
-        self.flags & GROUPS != 0
-    }
     pub fn variable_color(self) -> bool {
         self.flags & CONSTANT == 0
     }
@@ -239,46 +210,18 @@ impl Plan {
     pub fn normals8(self) -> bool {
         self.flags & NORMALS != 0
     }
+    /// Converts the level that this plan was made for.
     pub fn encode(self, level: &Level) -> std::borrow::Cow<'_, [u32]> {
         let Some(prefix) = self.prefix() else {
             return std::borrow::Cow::Borrowed(level.words());
         };
         let (header, records) = level.words().split_at(level.header());
         let mut out = Vec::with_capacity(self.words);
-        // Offsets are relative to this mip, including when bound through an index.
         out.extend(prefix);
-        if self.grouped() {
-            let dims = level.grid.dims / 4;
-            let groups = (dims + 3) / 4;
-            let n = groups.element_product();
-            out.resize(4 + n as usize * 3, 0);
-            for group in 0..n {
-                let base = out.len() as u32;
-                let p = 4 * UVec3::new(
-                    group % groups.x,
-                    group / groups.x % groups.y,
-                    group / groups.x / groups.y,
-                );
-                let mut mask = 0u64;
-                for bit in 0..64 {
-                    let b = p + UVec3::new(bit % 4, bit / 4 % 4, bit / 16);
-                    if b.cmpge(dims).any() {
-                        continue;
-                    }
-                    let i = 3 * (b.x + dims.x * (b.y + dims.y * b.z)) as usize;
-                    if header[i] | header[i + 1] != 0 {
-                        mask |= 1 << bit;
-                        out.extend_from_slice(&header[i..i + 3]);
-                    }
-                }
-                let i = 4 + group as usize * 3;
-                out[i..i + 3].copy_from_slice(&[mask as u32, (mask >> 32) as u32, base]);
-            }
-        } else {
-            out.extend_from_slice(header);
-        }
+        out.extend_from_slice(header);
         debug_assert_eq!(out.len(), self.end);
-        // Half-only trials pack pairs separately. No per-record 16-bit padding.
+
+        // Leave room for densities that are stored separately.
         out.resize(self.payload, 0);
         for (i, r) in records.chunks_exact(level.fit.stride()).enumerate() {
             if self.variable_color() {
@@ -315,39 +258,34 @@ impl Plan {
         assert_eq!(out.len(), self.words);
         std::borrow::Cow::Owned(out)
     }
+}
 
-    // Decode a cell on the CPU into the original six-word layout so tests can
-    // check cell locations and measure precision loss before running on the GPU.
-    pub fn decode(self, l: &Level, words: &[u32], c: UVec3) -> Option<[u32; 6]> {
-        if c.cmpge(l.grid.dims).any() {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decodes one voxel into the six words that [`Level::pack`] takes.
+    fn decode(plan: Plan, l: &Level, words: &[u32], c: UVec3) -> Option<[u32; 6]> {
+        // Count the voxels before this one.
+        let id = l.grid.index(c);
+        let block = plan.prefix + 3 * (id / 64) as usize;
+        let mask = u64::from(words[block]) | u64::from(words[block + 1]) << 32;
+        let bit = 1u64 << (id % 64);
+        if mask & bit == 0 {
             return None;
         }
-        let id = l.grid.index(c);
-        let rank = |h: usize, bit: u32| {
-            let mask = u64::from(words[h]) | (u64::from(words[h + 1]) << 32);
-            let b = 1u64 << bit;
-            (mask & b != 0).then(|| (mask & (b - 1)).count_ones() as usize)
-        };
-        let block = if self.grouped() {
-            let groups = (l.grid.dims + 15) / 16;
-            let q = c / 16;
-            let h = 4 + 3 * (q.x + groups.x * (q.y + groups.y * q.z)) as usize;
-            let b = c / 4 % 4;
-            words[h + 2] as usize + 3 * rank(h, b.x + 4 * b.y + 16 * b.z)?
-        } else {
-            self.prefix + 3 * (id / 64) as usize
-        };
-        let index = words[block + 2] as usize + rank(block, id % 64)?;
-        let start = self.payload + index * self.stride;
+        let index = words[block + 2] as usize + (mask & (bit - 1)).count_ones() as usize;
+
+        let start = plan.payload + index * plan.stride;
         let mut out = [0; 6];
-        out[0] = if self.variable_color() {
+        out[0] = if plan.variable_color() {
             words[start]
         } else {
-            self.color
+            plan.color
         };
-        let src = &words[start + usize::from(self.variable_color())..];
+        let src = &words[start + usize::from(plan.variable_color())..];
         let mut k = 0;
-        if self.normals8() {
+        if plan.normals8() {
             let [a, e, g, b] = src[0].to_le_bytes();
             let [c, f, _, _] = src[1].to_le_bytes();
             let diag = |x: u8| f32::from(x) / 254.;
@@ -360,7 +298,7 @@ impl Plan {
             out[2] = pack(off(c), diag(e));
             out[3] = pack(off(f), diag(g));
             k = src[1] >> 16;
-            if !self.half_rate() {
+            if !plan.half_rate() {
                 out[4] = src[2];
                 if l.fit == Fit::Directional {
                     out[5] = k;
@@ -368,29 +306,28 @@ impl Plan {
             }
         } else {
             out[1..4].copy_from_slice(&src[..3]);
-            if self.half_rate() {
-                k = words[self.end + index / 2] >> (16 * (index % 2));
+            if plan.half_rate() {
+                k = words[plan.end + index / 2] >> (16 * (index % 2));
             } else {
                 out[4..l.fit.stride()].copy_from_slice(&src[3..l.fit.stride() - 1]);
             }
         }
-        if self.half_rate() {
+        if plan.half_rate() {
             out[4] = f16::from_bits(k as u16).to_f32().to_bits();
         }
         Some(out)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn make(fit: Fit, k: f32, same: bool) -> Voxels {
+    /// Two sizes of voxels with density `k`. Unless `same`, their colours differ. With `large`,
+    /// some shading values don't fit in a byte.
+    fn make(fit: Fit, k: f32, same: bool, large: bool) -> Voxels {
         let g = Grid {
             dims: UVec3::new(36, 20, 28),
             lower: Vec3::splat(-1.),
             edge: 0.01,
         };
-        let mut r = [0x123456, 0xb0003c00, 0x38003000, 0x3400b100, k.to_bits(), 0];
+        let first = if large { 0xb0003e00 } else { 0xb0003c00 };
+        let mut r = [0x123456, first, 0x38003000, 0x3400b100, k.to_bits(), 0];
         if fit == Fit::Directional {
             r[4] = 0x40004000;
             r[5] = 0x3c00;
@@ -401,11 +338,12 @@ mod tests {
             r[0] = 0x102030;
         }
         let coarse = Level::pack(cluster_grid(g), fit, [(0, r)]).unwrap();
-        Voxels::exact([0; 16], vec![fine, coarse]).unwrap()
+        Voxels::new([0; 16], vec![fine, coarse]).unwrap()
     }
+
     #[test]
     fn occupied_bounds_follow_cell_faces_each_mip() {
-        let data = make(Fit::Scalar, 1., true);
+        let data = make(Fit::Scalar, 1., true, false);
         let profile = Profile::new(&data);
         let g = data.levels()[0].grid;
         assert_eq!(profile.occupied_bounds(0), Some((g.lower, g.upper())));
@@ -415,67 +353,81 @@ mod tests {
             Some((g.lower, g.lower + Vec3::splat(g.edge)))
         );
         let empty = Level::pack(g, Fit::Scalar, []).unwrap();
-        let data = Voxels::exact([0; 16], vec![empty]).unwrap();
+        let data = Voxels::new([0; 16], vec![empty]).unwrap();
         assert!(Profile::new(&data).occupied_bounds(0).is_none());
     }
+
     #[test]
-    fn every_address_and_partial_group() {
-        use Encoding::*;
-        for fit in [Fit::Scalar, Fit::Directional] {
-            for same in [false, true] {
-                let data = make(fit, 1.1247, same);
-                let p = Profile::new(&data);
-                for mode in [Original, Lossless, HalfRate, Normals8, Compact] {
-                    for (k, l) in data.levels().iter().enumerate() {
-                        let plan = p.plan(l, k, mode, true);
-                        assert!(plan.grouped());
-                        assert_eq!(plan.variable_color(), !same || mode == Original);
-                        let words = plan.encode(l);
-                        let flat = p.plan(l, k, mode, false);
-                        let plain = flat.encode(l);
-                        for i in 0..l.grid.cells() {
-                            let c = l.grid.coords(i);
-                            let actual = plan.decode(l, &words, c);
-                            assert_eq!(actual, flat.decode(l, &plain, c));
-                            let Some(r) = actual else {
-                                assert!(l.record(c).is_none());
-                                continue;
-                            };
-                            let orig = l.record(c).unwrap();
-                            assert!(valid_record(&r, fit));
-                            assert_eq!(r[0], orig[0]);
-                            if plan.normals8() {
-                                for (a, b) in factors(&r).into_iter().zip(factors(orig)) {
-                                    assert!((a - b).abs() <= 0.0045);
-                                }
-                            } else {
-                                assert_eq!(r[1..4], orig[1..4]);
-                            }
-                            if plan.half_rate() {
-                                assert!(
-                                    (f32::from_bits(r[4]) / f32::from_bits(orig[4]) - 1.).abs()
-                                        <= 0.0005
-                                );
-                            } else {
-                                assert_eq!(r[4..fit.stride()], orig[4..]);
-                            }
+    fn every_voxel_survives_in_every_format() {
+        for i in 0..32 {
+            let is = |bit: u32| i >> bit & 1 != 0;
+            let fit = if is(0) { Fit::Directional } else { Fit::Scalar };
+            let [same, large, dense, compact] = [is(1), is(2), is(3), is(4)];
+            let rate = if dense { 1e12 } else { 1.1247 };
+            let data = make(fit, rate, same, large);
+            let encoding = if compact {
+                Encoding::Compact
+            } else {
+                Encoding::Original
+            };
+            let profile = Profile::new(&data);
+            for l in data.levels() {
+                let plan = profile.plan(l, encoding);
+                assert_eq!(plan.variable_color(), !(same && compact));
+                assert_eq!(plan.normals8(), compact && !large);
+                assert_eq!(plan.half_rate(), compact && !dense && fit == Fit::Scalar);
+
+                let words = plan.encode(l);
+                assert_eq!(plan.byte_len(), 4 * words.len());
+                for i in 0..l.grid.cells() {
+                    let c = l.grid.coords(i);
+                    let Some(r) = decode(plan, l, &words, c) else {
+                        assert!(l.record(c).is_none());
+                        continue;
+                    };
+                    let orig = l.record(c).unwrap();
+                    assert!(valid_record(&r, fit));
+                    assert_eq!(r[0], orig[0]);
+                    if plan.normals8() {
+                        for (a, b) in factors(&r).into_iter().zip(factors(orig)) {
+                            assert!((a - b).abs() <= 0.0045);
                         }
+                    } else {
+                        assert_eq!(r[1..4], orig[1..4]);
+                    }
+                    if plan.half_rate() {
+                        let [a, b] = [r[4], orig[4]].map(f32::from_bits);
+                        assert!((a / b - 1.).abs() <= 0.0005);
+                    } else {
+                        assert_eq!(r[4..fit.stride()], orig[4..]);
                     }
                 }
             }
         }
     }
+
     #[test]
     fn preserve_extreme_scalar_rates() {
         for rate in [1e-6, 65536., 1e12] {
-            let v = make(Fit::Scalar, rate, true);
+            let v = make(Fit::Scalar, rate, true, false);
             let l = &v.levels()[0];
-            let plan = Profile::new(&v).plan(l, 0, Encoding::Compact, true);
+            let plan = Profile::new(&v).plan(l, Encoding::Compact);
             assert!(!plan.half_rate());
-            assert_eq!(
-                plan.decode(l, &plan.encode(l), UVec3::ZERO).unwrap()[4],
-                rate.to_bits()
-            );
+            let record = decode(plan, l, &plan.encode(l), UVec3::ZERO).unwrap();
+            assert_eq!(record[4], rate.to_bits());
+        }
+    }
+
+    #[test]
+    fn tags_are_fixed_file_values() {
+        assert_eq!(Encoding::from_tag(0).unwrap(), Encoding::Original);
+        assert_eq!(Encoding::from_tag(1).unwrap(), Encoding::Compact);
+        assert_eq!(
+            [Encoding::Original, Encoding::Compact].map(|e| e as u32),
+            [0, 1]
+        );
+        for tag in [2, 4, 256, u32::MAX] {
+            assert!(Encoding::from_tag(tag).is_err());
         }
     }
 }

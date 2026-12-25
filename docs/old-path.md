@@ -1,12 +1,15 @@
-# What only the old `Voxlet` path can do
+# The original `Voxlet` renderer
 
-This list covers the features of the original `Voxlet` renderer that `LodModel` lacks, checked at
-`1cf1ab8`. It decides what [step 7 of the plan](lodlets-plan.md) moves over before step 8 deletes the
-old path. Any mark can still change until step 7 starts. Timings are quoted from earlier documents and
-come from an Apple M1 Max unless they name another GPU.
+**The original renderer was removed on 24 December 2026.** `LodModel` replaces it. To run the old
+one, or a command from a record that uses it, check out commit `05f78fc`, the last published one that
+has it.
+
+The list below was written before the removal, at `1cf1ab8`, to decide what to move to the new path,
+and keeps its wording. Timings come from an Apple M1 Max unless they name another GPU. After it come
+[results](#recorded-results) that have no page of their own.
 
 - **Keep:** move it to the new path.
-- **Replace:** the new path does the same job in another way, or will.
+- **Replace:** the new path does the same job in another way.
 - **Remove:** delete it with the old path.
 
 ## Main decisions
@@ -122,3 +125,71 @@ come from an Apple M1 Max unless they name another GPU.
 - **Examples to move:** Ridge, streaming and handoff. The grove stays as a crowd benchmark.
 - **Shared code to keep:** `sample_mode`, `Composite`, `far_tag`, `pixel_scale`, and the parts of
   `voxels.wesl`, `voxel_view.wesl` and `render.wesl` that trace and shade model voxels.
+
+## Experiments retired earlier
+
+These were already gone before the original renderer was removed. Their code and scripts are at
+[`3674bb2`](https://github.com/phayes/lodlets/tree/3674bb2).
+
+| Setting | Why it was retired |
+| --- | --- |
+| `Splat` | [Drawing each occupied voxel](performance-experiments.md#occupied-cell-splats) took over three times the median GPU time at 108 px |
+| `Tiles` | [Sorting out hidden objects per tile](performance-experiments.md#current-frame-occlusion) cost 2.11 ms behind barriers, against 1.84 ms for depth clipping alone |
+| `Clusters`, `CachedClusters`, `ClusterTable` | [Mixed forests](forest.md) stayed slower than ordinary drawing, even when decisions were reused |
+
+## Recorded results
+
+### Light through several layers
+
+The headless `check` drew stacked layers that each let half of the light through, into a 128 × 128
+image. Layers that are sampled independently should leave `0.5^n` of the sky visible.
+
+| Layers | Expected sky | Measured sky |
+| ---: | ---: | ---: |
+| 1 | 50% | 49.90% |
+| 2 | 25% | 25.05% |
+| 4 | 6.25% | 6.00% |
+| 9 | 0.195% | 0.13% |
+
+### Cost of 64 moving trees
+
+`grove --pairs 300` at 1920 × 1080 on Metal, an Apple M1 Max and Bevy 0.20.1, with TAA and two
+1024² shadow maps. Sizes are the largest extent of a tree on screen. Values are median / p95 GPU
+milliseconds.
+
+| Run | Empty view | With foliage | Difference | Voxel bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 150 px | 1.411 / 2.793 | 6.980 / 8.268 | **5.533 / 6.849** | 1,453,072 |
+| 108 px | 1.384 / 2.561 | 4.352 / 5.840 | **2.941 / 4.535** | 1,453,072 |
+| 108 px, `--spacing 0.42` | 1.346 / 2.416 | 4.549 / 6.007 | **3.153 / 4.593** | 1,453,072 |
+| 108 px, `--no-shadows` | 1.341 / 2.161 | 3.383 / 4.598 | **2.018 / 3.305** | 1,164,504 |
+| 108 px, `--cell-pixels 3` | 1.333 / 2.117 | 3.358 / 4.703 | **2.010 / 3.285** | 350,944 |
+| 43 px | 1.395 / 3.919 | 1.688 / 2.959 | **0.286 / 1.600** | 167,520 |
+| 16 px | 1.327 / 2.327 | 1.504 / 2.903 | **0.174 / 1.578** | 62,376 |
+
+The goal of 2 ms at p95 was met at 43 and 16 px, but not at 108 px.
+
+### Vulkan and Direct3D 12
+
+Results on an RTX 3050 Laptop with Windows 11, NVIDIA driver 621.47, DXC 1.8.2502, Bevy 0.20.1 and
+wgpu 30.0.2, on 22 December 2026. The streaming results on Vulkan used driver 566.07.
+
+| | Metal, M1 Max | Vulkan | Direct3D 12, DXC | Direct3D 12, FXC |
+| --- | --- | --- | --- | --- |
+| Headless `check` | Pass | Pass | Pass | Pass, without `RayQuery` |
+| `RayQuery` traversal | Pass | Pass | Pass | Unavailable |
+| `forest --check-queries` | Pass | **Fails** | Pass | Unavailable |
+| Method comparison images | Pass | Pass | Pass | Pass, without `RayQuery` |
+| `handoff --capture` images | Pass | Pass | Pass | Pass |
+| `streaming --check` | Pass | Pass | Pass | Pass |
+| Streamed Ridge replay | Pass | Pass | Pass | Not run |
+| Ridge far mesh capture | Pass | Pass | Pass | Unsupported |
+
+- **Images matched closely.** Between Metal and the RTX 3050, at most 0.09% of pixels in any frame
+  differed by more than 5 of 255. Between Vulkan and Direct3D 12 it was 0.011%, and between DXC and
+  FXC 0.010%.
+- **On the RTX 3050, ray queries gave exactly the same pixels as direct draws.** So did tile lists,
+  except for up to 11 of 2 million pixels in five frames on Vulkan and FXC.
+- **The failed check is probably a wgpu bug** that can reject a box hit nearer than one already found
+  ([gfx-rs/wgpu#10698](https://github.com/gfx-rs/wgpu/pull/10698)). The wgpu 31 fork used now has the
+  fix, but the check wasn't repeated.

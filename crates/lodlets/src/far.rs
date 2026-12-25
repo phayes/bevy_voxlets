@@ -265,7 +265,7 @@ impl Renderer {
         };
         let compute = shader("LODlets proxy bake", BAKE);
         let draw = shader("LODlets proxy draw", DRAW);
-        let constants = [("2", f64::from(packed)), ("3", f64::from(packed))];
+        let constants = [("2", f64::from(packed))];
         let kernels = KERNELS
             .iter()
             .map(|&(name, bindings)| {

@@ -2,7 +2,7 @@
 // sorted entry and exit points to decide which parts of a ray to sample.
 import package::proxy_bake::{g,fields,present,child,coarse,probe,encode,bins,Sample,finish_probe,bounds_record,box_at,occupied_box,bin_pad};
 import package::proxy_common::{axis,index_of,lattice,tangents};
-import voxlets::voxels::{EMPTY,word,PACKED,GROUPED,directory,descriptor,rate,compact_rate,factor,Events,Ray,RayBounds,walk,transfer,Transfer};
+import voxlets::voxels::{EMPTY,word,PACKED,descriptor,rate,compact_rate,factor,Events,Ray,RayBounds,walk,transfer,Transfer};
 
 struct Plane {
     u:vec4f, v:vec4f, eye:vec4f, origin:vec4f, // origin.w is sample spacing in tile units
@@ -192,11 +192,7 @@ struct Cell { owner:u32, packed_xyz:u32, offset:u32, rank:u32 }
 @group(0) @binding(25) var<storage,read_write> bins2:array<vec2u>;
 fn decode3(i:u32,dim:vec3u)->vec3u{return vec3u(i%dim.x,(i/dim.x)%dim.y,i/(dim.x*dim.y));}
 fn header(i:u32,b:u32,dim:vec3u)->u32 {
-    let base=coarse(i).x;
-    if PACKED && GROUPED && (word(base)&8u)!=0u {
-        return directory(base,dim,decode3(b,dim));
-    }
-    return base+select(0u,4u,PACKED)+3u*b;
+    return coarse(i).x+select(0u,4u,PACKED)+3u*b;
 }
 fn record(i:u32,b:u32,bit:u32,rank:u32)->Cell {
     let item=child(i);
@@ -794,7 +790,7 @@ fn piece(i:u32,o:vec3f,d:vec3f,end:f32,seed:u32)->Piece {
     let bound=RayBounds(vec3f(),item.edge*vec3f(item.dims),end*speed);
     var events=Events(vec4u(EMPTY),vec4f(end*speed));
     transfer=Transfer(0.,end*speed,EMPTY);
-    _=walk(i,item,ray,bound,seed^(item.seed*0x9e3779b9u),coarse(i).x,true,&events);
+    _=walk(item,ray,bound,seed^(item.seed*0x9e3779b9u),coarse(i).x,true,&events);
     events.distances/=speed;
     return Piece(events,transfer.tau,transfer.first/speed,transfer.offset,0u);
 }

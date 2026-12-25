@@ -752,9 +752,6 @@ fn same_voxels(a: &Voxels, b: &Voxels) {
             assert_eq!(a[4..], b[4..], "level {k}, {cell}");
         }
     }
-    for k in 1..a.levels().len() {
-        assert_eq!(a.cluster(k - 1).unwrap().1, b.cluster(k - 1).unwrap().1);
-    }
 }
 
 /// Compares GPU bakes of one part from uploaded and GPU-generated geometry.

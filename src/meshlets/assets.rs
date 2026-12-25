@@ -138,7 +138,7 @@ mod tests {
             let cells = (0..grid.cells()).step_by(7).map(|i| (i, cell(i)));
             Level::pack(grid, Fit::Scalar, cells).unwrap()
         };
-        Voxels::exact([id; 16], vec![level(fine), level(coarse)]).unwrap()
+        Voxels::new([id; 16], vec![level(fine), level(coarse)]).unwrap()
     }
 
     /// The same voxels in both kinds of files, and a model that ends too early.

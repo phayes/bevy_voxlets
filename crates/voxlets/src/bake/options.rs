@@ -1,8 +1,5 @@
 //! Authoring policies. Only the selected geometry and resolved fits reach the bakers.
 use super::*;
-pub(super) mod calibration;
-#[cfg(feature = "cut-study")]
-mod study;
 use std::collections::BTreeMap;
 
 /// Project-defined names, keyed by index in the source. A mesh (one primitive)

@@ -1,8 +1,9 @@
-//! Aligned coarse candidates are part of the standard asset.
+//! How the grids of different voxel sizes line up.
 use super::*;
 
-/// A 4³ block on this grid covers exactly one cluster of 2³ fine blocks.
-/// There can be padding on the positive faces. Rays stop at the fine bounds.
+/// The grid for voxels twice as wide, with the same lower corner. Each of its blocks of 4×4×4
+/// cells covers 2×2×2 blocks of the finer grid, so it can extend past the finer grid's upper
+/// faces.
 pub fn cluster_grid(g: Grid) -> Grid {
     Grid {
         lower: g.lower,
@@ -14,6 +15,7 @@ pub fn cluster_grid(g: Grid) -> Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn aligned_round_trip_rejects_malformed_and_truncated_data() {
         let g = Grid {
@@ -24,24 +26,21 @@ mod tests {
         let c = cluster_grid(g);
         assert_eq!(c.dims, UVec3::new(4, 8, 8));
         assert_eq!(c.lower, g.lower);
+
         let empty = |grid| Level::pack(grid, Fit::Scalar, []).unwrap();
-        let asset =
-            Voxels::from_calibrated([0; 16], vec![empty(g), empty(c)], vec![vec![0.2; 4]]).unwrap();
+        let asset = Voxels::new([0; 16], vec![empty(g), empty(c)]).unwrap();
         let mut buf = vec![];
         asset.write(&mut buf).unwrap();
         assert_eq!(asset, Voxels::decode(&buf).unwrap());
         for i in 0..buf.len() {
             assert!(Voxels::decode(&buf[..i]).is_err());
         }
-        for bad in [f32::NAN, f32::INFINITY, -1.] {
-            let errors = vec![vec![0.2, 0.2, 0.2, bad]];
-            assert!(Voxels::from_calibrated([0; 16], vec![empty(g), empty(c)], errors).is_err());
-        }
-        assert!(
-            Voxels::from_calibrated([0; 16], vec![empty(g), empty(g)], vec![vec![0.2; 4]]).is_err()
-        );
-        assert!(Voxels::from_calibrated([0; 16], vec![empty(g), empty(c)], vec![]).is_err());
+
+        let directional = Level::pack(c, Fit::Directional, []).unwrap();
+        assert!(Voxels::new([1; 16], vec![empty(g), directional]).is_err());
+        assert!(Voxels::new([1; 16], vec![]).is_err());
         for bad in [
+            g,
             Grid {
                 lower: Vec3::ZERO,
                 ..c
@@ -52,15 +51,7 @@ mod tests {
                 ..c
             },
         ] {
-            assert!(Voxels::exact([1; 16], vec![empty(g), empty(bad)]).is_err());
+            assert!(Voxels::new([1; 16], vec![empty(g), empty(bad)]).is_err());
         }
-        let exact = Voxels::exact([9; 16], vec![empty(g), empty(c)]).unwrap();
-        assert!(exact.cluster(1).is_none());
-        assert!(std::ptr::eq(
-            exact.cluster(0).unwrap().0,
-            &exact.levels()[1]
-        ));
-
-        assert!(exact.cluster(0).unwrap().1.iter().all(|&x| x == f32::MAX));
     }
 }

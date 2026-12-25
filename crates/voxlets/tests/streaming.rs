@@ -147,7 +147,7 @@ impl Bed {
     fn expected(&mut self, level: usize) -> Vec<[u8; 4]> {
         let voxels = baked(&self.device, &self.queue);
         let levels = voxels.levels()[level..].to_vec();
-        let voxels = Baked::exact([1; 16], levels).unwrap();
+        let voxels = Baked::new([1; 16], levels).unwrap();
         let streamer = std::mem::replace(&mut self.streamer, Streamer::new(None));
         let model = self.add_stored(&StoredVoxels::new(&voxels, false));
         self.settle(&model);
@@ -330,7 +330,7 @@ fn a_size_without_any_voxels_never_stands_in() {
     let last = levels.last().unwrap();
     let grid = cluster_grid(last.grid());
     levels.push(Level::pack(grid, last.fit(), []).unwrap());
-    let stored = StoredVoxels::new(&Baked::exact([1; 16], levels).unwrap(), false);
+    let stored = StoredVoxels::new(&Baked::new([1; 16], levels).unwrap(), false);
     let mut bytes = vec![];
     stored.write(&mut bytes).unwrap();
     let file = File::new(bytes);

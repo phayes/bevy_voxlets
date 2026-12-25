@@ -1,5 +1,8 @@
 # Bake of bakes · One static generation
 
+> **A record of an experiment.** Its code was removed with the [original renderer](old-path.md). To
+> run its commands, check out commit `05f78fc`.
+
 **Keep it experimental.** One parent can halve camera time for hundreds of
 distant instances. It can also use over 100 times as much field storage
 when the children share a few assets. A group of 64 sometimes beats 256

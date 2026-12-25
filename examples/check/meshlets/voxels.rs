@@ -70,7 +70,7 @@ fn scattered() -> Result<(Voxels, Vec<Cells>)> {
         cells.push(Cells { grid, corners });
         grid = voxlets::cluster_grid(grid);
     }
-    Ok((Voxels::exact([3; 16], levels)?, cells))
+    Ok((Voxels::new([3; 16], levels)?, cells))
 }
 
 fn add(check: &mut Check, voxels: &Voxels) -> Result<Handle<LodModelAsset>> {
@@ -350,7 +350,7 @@ fn veil(check: &mut Check) -> Result<Handle<LodModelAsset>> {
     let half = std::f32::consts::LN_2.to_bits();
     let record = [0x00ff00, 0x3c00, 0x3c000000, 0x3c000000, half, 0];
     let level = Level::pack(grid, Fit::Scalar, [(0, record)])?;
-    add(check, &Voxels::exact([4; 16], vec![level])?)
+    add(check, &Voxels::new([4; 16], vec![level])?)
 }
 
 /// Draws a few frames without any movement and returns the last one.

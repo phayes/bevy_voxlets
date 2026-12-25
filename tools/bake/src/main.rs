@@ -35,12 +35,6 @@ struct Args {
     /// Disable hardware ray tracing for all jobs in this command. Requires --gpu.
     #[arg(long, requires = "gpu")]
     no_ray_tracing: bool,
-    /// Evaluate cuts on the existing output file without replacing it. Emit CSV.
-    #[arg(long, conflicts_with = "gpu")]
-    study_cuts: bool,
-    /// Export direct-to-finest cut errors from an existing bake as JSON on stdout.
-    #[arg(long, conflicts_with_all = ["gpu", "study_cuts"])]
-    cut_scores: bool,
     /// Also bake on the CPU and report discrepancies.
     #[arg(long, requires = "gpu")]
     compare: bool,
@@ -238,10 +232,6 @@ fn jobs(mut job: Args) -> Result<Vec<Args>> {
     let mut outputs = std::collections::HashSet::new();
     for a in &jobs {
         ensure!(
-            jobs.len() == 1 || !(a.study_cuts || a.cut_scores),
-            "cut analysis requires a single job"
-        );
-        ensure!(
             a.output.extension().is_some_and(|e| e == "voxlets")
                 && outputs.insert(&a.output)
                 && jobs
@@ -292,17 +282,6 @@ fn bake_job(a: &Args, shared: &mut Option<GpuBaker>, ray_tracing: bool) -> Resul
     };
     let plan = options.prepare(&source, &tags)?;
     drop(source);
-    if a.cut_scores {
-        let asset = Voxels::decode(&fs::read(&a.output)?)?;
-        let scores = plan.direct_cut_scores(&asset)?;
-        serde_json::to_writer(std::io::stdout().lock(), &(asset.source_hash(), scores))?;
-        return Ok(());
-    }
-    if a.study_cuts {
-        let asset = Voxels::decode(&fs::read(&a.output)?)?;
-        print!("{}", plan.study_cuts(&asset)?);
-        return Ok(());
-    }
     println!(
         "Prepared {:?} field in {:.3}s",
         plan.fit(),
@@ -360,24 +339,6 @@ fn bake_job(a: &Args, shared: &mut Option<GpuBaker>, ray_tracing: bool) -> Resul
     }
     if let Some(dir) = a.output.parent() {
         fs::create_dir_all(dir)?;
-    }
-    for k in 0..asset.levels().len() - 1 {
-        let (level, errors) = asset.cluster(k).unwrap();
-        let mut active = errors
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &e)| {
-                ((level.words()[3 * i] | level.words()[3 * i + 1]) != 0).then_some(e)
-            })
-            .collect::<Vec<_>>();
-        active.sort_unstable_by(f32::total_cmp);
-        if !active.is_empty() {
-            println!(
-                "L{k} {} nonempty coarse blocks, error quartiles {:?}",
-                active.len(),
-                [1, 2, 3].map(|q| active[active.len() * q / 4])
-            );
-        }
     }
     let mut file = BufWriter::new(fs::File::create(&a.output).context("creating .voxlets")?);
     asset.write(&mut file)?;

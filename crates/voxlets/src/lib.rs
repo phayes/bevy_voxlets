@@ -20,6 +20,9 @@ pub mod container;
 #[cfg(feature = "gpu")]
 pub mod draw;
 pub mod encoding;
+mod entry;
+#[cfg(feature = "zstd")]
+mod frames;
 mod jumps;
 pub mod ranges;
 #[cfg(feature = "gpu")]
@@ -27,11 +30,10 @@ pub mod renderer;
 #[cfg(any(feature = "gpu", test))]
 mod shaders;
 mod stored;
-pub mod stream;
 #[cfg(feature = "gpu")]
 pub mod streamer;
-pub mod tiles;
 pub use clusters::cluster_grid;
+pub use entry::LevelEntry;
 use glam::{UVec3, Vec3};
 use half::f16;
 #[cfg(any(feature = "gpu", test))]
@@ -321,76 +323,27 @@ impl Level {
     }
 }
 
-/// A finest-to-coarsest chain with one shared origin. Adjacent levels
-/// have a 2:1 edge ratio. Only the upper faces may acquire extra padding.
+/// The same model at several voxel sizes, finest first. Each size has voxels twice as wide as
+/// the one before it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Voxels {
     source: [u8; 16],
     levels: Vec<Level>,
-    errors: Vec<Vec<f32>>,
 }
 impl Voxels {
-    /// Hand-authored fields without an error model never permit a local
-    /// substitution. Whole-level selection still works as usual.
-    pub fn exact(source: [u8; 16], levels: Vec<Level>) -> Result<Self> {
-        let errors = levels
-            .iter()
-            .skip(1)
-            .map(|parent| vec![f32::MAX; parent.grid().cells() as usize / 64])
-            .collect();
-        Self::from_calibrated(source, levels, errors)
-    }
-
-    /// One error per 8³ region for each adjacent pair. The coarsest level
-    /// has no parent and no errors.
-    pub fn from_calibrated(
-        source: [u8; 16],
-        levels: Vec<Level>,
-        errors: Vec<Vec<f32>>,
-    ) -> Result<Self> {
-        if levels.is_empty()
-            || levels.len() > MAX_LEVELS
-            || levels.len() - 1 != errors.len()
-            || levels.windows(2).zip(&errors).any(|(pair, e)| {
-                let [fine, parent] = [&pair[0], &pair[1]];
-                parent.grid() != cluster_grid(fine.grid())
-                    || fine.fit() != parent.fit()
-                    || e.len() != parent.grid().cells() as usize / 64
-                    || e.iter().any(|v| !v.is_finite() || *v < 0.)
-            })
-        {
-            return Err(Error::Invalid(
-                "expected aligned 2:1 mip levels and one error per parent block",
-            ));
+    /// Pass a fingerprint that identifies the model and how it was baked, and the levels, finest
+    /// first. The grid of each level after the first must be the [`cluster_grid`] of the one
+    /// before it, and all levels must have the same [`Fit`]. Returns an error otherwise, and for
+    /// fewer than one or more than [`MAX_LEVELS`] levels.
+    pub fn new(source: [u8; 16], levels: Vec<Level>) -> Result<Self> {
+        let aligned = levels.windows(2).all(|pair| {
+            let [fine, coarse] = [&pair[0], &pair[1]];
+            coarse.grid() == cluster_grid(fine.grid()) && coarse.fit() == fine.fit()
+        });
+        if !(1..=MAX_LEVELS).contains(&levels.len()) || !aligned {
+            return Err(Error::Invalid("expected aligned 2:1 mip levels"));
         }
-        Ok(Self {
-            source,
-            levels,
-            errors,
-        })
-    }
-
-    /// The returned parent is also the next ordinary render level.
-    pub fn cluster(&self, level: usize) -> Option<(&Level, &[f32])> {
-        self.errors
-            .get(level)
-            .map(|e| (&self.levels[level + 1], e.as_slice()))
-    }
-    /// Capacity of the decoded CPU vectors, including level and score
-    /// descriptors. Excludes the inline Voxels value and allocator overhead.
-    pub fn heap_bytes(&self) -> usize {
-        self.levels.capacity() * size_of::<Level>()
-            + self.errors.capacity() * size_of::<Vec<f32>>()
-            + self
-                .levels
-                .iter()
-                .map(|l| l.words.capacity() * size_of::<u32>())
-                .sum::<usize>()
-            + self
-                .errors
-                .iter()
-                .map(|v| v.capacity() * size_of::<f32>())
-                .sum::<usize>()
+        Ok(Self { source, levels })
     }
 
     pub fn source_hash(&self) -> [u8; 16] {

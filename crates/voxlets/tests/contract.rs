@@ -514,16 +514,10 @@ fn matches_cpu(gpu: &GpuBaker) {
         let plan = options.prepare(&src, &tags).unwrap();
         let cpu = plan.bake().unwrap();
         let device = plan.bake_gpu(gpu).unwrap();
-        for k in 0..cpu.levels().len() - 1 {
-            let (c1, e1) = cpu.cluster(k).unwrap();
-            let (c2, e2) = device.cluster(k).unwrap();
-            assert_eq!(c1.grid(), c2.grid());
-            assert_eq!(c1.occupied(), c2.occupied());
-            assert!(e1.iter().zip(e2).all(|(x, y)| (x - y).abs() < 0.002));
-        }
         assert_eq!(cpu.source_hash(), device.source_hash());
+        assert_eq!(cpu.levels().len(), device.levels().len());
         for (a, b) in cpu.levels().iter().zip(device.levels()) {
-            assert_eq!(a.grid(), b.grid());
+            assert_eq!((a.grid(), a.occupied()), (b.grid(), b.occupied()));
             for i in 0..a.grid().cells() {
                 let c = a.grid().coords(i);
                 for dir in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::ONE.normalize()] {
@@ -735,7 +729,7 @@ fn tagged_bakes_validate_the_recipe_and_custom_grid() {
 }
 
 #[test]
-fn aligned_mips_retrace_source_and_score_only_adjacent_pairs() {
+fn aligned_mips_retrace_the_source() {
     let (mut recipe, bindings) = recipe();
     recipe.edges = vec![0.07, 0.15, 0.33];
     let src = cards(true, true);
@@ -743,18 +737,13 @@ fn aligned_mips_retrace_source_and_score_only_adjacent_pairs() {
     recipe.edges = vec![0.07, 0.14, 0.28];
     let plan = recipe.prepare(&src, &bindings).unwrap();
     let base = plan.bake().unwrap();
-    for (k, level) in base.levels().iter().enumerate() {
-        let Some((coarse, scores)) = base.cluster(k) else {
-            assert_eq!(k + 1, base.levels().len());
-            continue;
-        };
-        assert!(std::ptr::eq(coarse, &base.levels()[k + 1]));
+    assert_eq!(base.levels().len(), 3);
+    for pair in base.levels().windows(2) {
+        let [level, coarse] = [&pair[0], &pair[1]];
         assert!(coarse.grid().upper().cmpge(level.grid().upper()).all());
         assert_eq!(coarse.grid().edge, level.grid().edge * 2.);
         assert_eq!(coarse.grid().lower, level.grid().lower);
         assert_eq!(coarse, &plan.cpu_level(coarse.grid()).unwrap());
-        assert!(scores.iter().all(|s| s.is_finite() && *s >= 0.));
-        assert_eq!(scores.len(), coarse.grid().cells() as usize / 64);
     }
     recipe.seed += 1;
     let other = recipe.prepare(&src, &bindings).unwrap();
@@ -801,8 +790,7 @@ fn dense_overflow_and_partial_blocks(gpu: &GpuBaker) {
             "{samples} samples: CPU {cpu}, GPU {device}"
         );
     }
-    // Exercise a submission tail, upper padding, scalar and directional
-    // scoring and both empty and occupied parents in the same dispatch.
+    // Exercise a submission tail, upper padding and both fits.
     let mut source = cards(false, false);
     source.placements.push(Placement {
         mesh: 0,
@@ -815,14 +803,10 @@ fn dense_overflow_and_partial_blocks(gpu: &GpuBaker) {
         let a = p.bake(&edges, s).unwrap();
         let b = gpu.bake(&p, &edges, s).unwrap();
         assert_eq!(a.source_hash(), b.source_hash());
-        assert_eq!(a.levels()[0].occupied(), b.levels()[0].occupied());
-        for i in 0..edges.len() - 1 {
-            let left = a.cluster(i).unwrap().1;
-            let right = b.cluster(i).unwrap().1;
-            assert_eq!(left.len(), right.len());
-            for (j, (&x, &y)) in left.iter().zip(right).enumerate() {
-                assert!((x - y).abs() < 0.002, "mip {i} block {j}: {x} vs {y}");
-            }
+        assert_eq!(a.levels().len(), b.levels().len());
+        for (a, b) in a.levels().iter().zip(b.levels()) {
+            assert_eq!(a.occupied(), b.occupied());
+            assert!(most_different(a, b) < 0.002);
         }
     }
 }
@@ -875,7 +859,6 @@ fn cpu_bakes_large_meshes() {
     });
     assert!(whole.levels()[0].occupied() > 625);
     assert_eq!(whole.levels(), split.levels());
-    assert_eq!(whole.cluster(0).unwrap().1, split.cluster(0).unwrap().1);
 }
 
 #[cfg(feature = "gpu")]
@@ -889,22 +872,14 @@ fn gpu_builds_trees_for_large_meshes() {
             gpu.bake(&p, &edges, settings()).unwrap()
         });
         assert!(whole.levels()[0].occupied() > 10_000);
-        let scores = |v: &Voxels, i| v.cluster(i).unwrap().1.to_vec();
         if !gpu.uses_ray_tracing() {
             assert_eq!(whole.levels(), split.levels());
-            for i in 0..edges.len() - 1 {
-                assert_eq!(scores(&whole, i), scores(&split, i));
-            }
             continue;
         }
         // Allow small differences because ray tracing hardware can produce
         // slightly different voxel values even between identical bakes.
         for (a, b) in whole.levels().iter().zip(split.levels()) {
             assert!(most_different(a, b) < 0.05);
-        }
-        for i in 0..edges.len() - 1 {
-            let (a, b) = (scores(&whole, i), scores(&split, i));
-            assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 0.002));
         }
     }
 }
@@ -976,6 +951,25 @@ fn gpu_builds_trees_of_every_size() {
     }
 }
 
+/// Two voxels with shading values too large for the byte format. Baking never makes these.
+/// Their densities only fit in half precision if `thin`.
+#[cfg(feature = "gpu")]
+fn oversized(fit: Fit, thin: bool) -> Voxels {
+    let rates = match (fit, thin) {
+        (Fit::Scalar, true) => [2f32.to_bits(), 0],
+        (Fit::Scalar, false) => [1e12f32.to_bits(), 0],
+        (Fit::Directional, _) => [0x4000_3c00, 0x3800],
+    };
+    let record = |rgb| [rgb, 0x3e00, 0x3c00_0000, 0x3c00_0000, rates[0], rates[1]];
+    let cells = [(0, record(0xff)), (37, record(0xff00)), (70, record(0xff))];
+    let grid = Grid {
+        lower: Vec3::ZERO,
+        edge: 0.1,
+        dims: UVec3::new(8, 4, 4),
+    };
+    Voxels::new([0; 16], vec![Level::pack(grid, fit, cells).unwrap()]).unwrap()
+}
+
 /// Compares GPU and CPU encodings of the same voxels in each compact format.
 #[cfg(feature = "gpu")]
 #[test]
@@ -1008,27 +1002,25 @@ fn gpu_stores_the_same_formats_as_the_cpu() {
 
     // Track which formats appear so a missing case fails the test.
     let mut seen = std::collections::HashSet::new();
+    let mut colors = std::collections::HashSet::new();
     for (device, queue, gpu) in open_devices(&wgpu::Limits::default()) {
-        for ((source, edges), fit) in models
-            .iter()
-            .flat_map(|model| [Fit::Scalar, Fit::Directional].map(|fit| (model, fit)))
-        {
-            let scene = gpu.upload(&source.prepare().unwrap()).unwrap();
-            let s = Settings { fit, ..settings() };
-            let field = gpu.start(&scene, edges, s).unwrap().finish().unwrap();
+        let mut fields = vec![];
+        for fit in [Fit::Scalar, Fit::Directional] {
+            for (source, edges) in &models {
+                let scene = gpu.upload(&source.prepare().unwrap()).unwrap();
+                let s = Settings { fit, ..settings() };
+                fields.push(gpu.start(&scene, edges, s).unwrap().finish().unwrap());
+            }
+            for thin in [false, true] {
+                fields.push(GpuVoxels::upload(&gpu, &oversized(fit, thin)).unwrap());
+            }
+        }
+        for field in fields {
+            let fit = field.fit;
             let voxels = field.read(&gpu, [0; 16]).unwrap();
             let profile = Profile::new(&voxels);
-            for (encoding, sparse) in [
-                Encoding::Original,
-                Encoding::Lossless,
-                Encoding::HalfRate,
-                Encoding::Normals8,
-                Encoding::Compact,
-            ]
-            .into_iter()
-            .flat_map(|encoding| [false, true].map(|sparse| (encoding, sparse)))
-            {
-                let stored = field.encode(&gpu, encoding, sparse).unwrap();
+            for encoding in [Encoding::Original, Encoding::Compact] {
+                let stored = field.encode(&gpu, encoding).unwrap();
                 assert_eq!(stored.len(), voxels.levels().len());
                 let mut encoder = device.create_command_encoder(&Default::default());
                 let mut copies: Vec<_> = stored
@@ -1038,42 +1030,27 @@ fn gpu_stores_the_same_formats_as_the_cpu() {
                 queue.submit([encoder.finish()]).unwrap();
                 device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                 for (k, (level, copy)) in voxels.levels().iter().zip(&mut copies).enumerate() {
-                    let plan = profile.plan(level, k, encoding, sparse);
-                    let mut words = copy.take::<u32>().unwrap().unwrap();
-                    words.truncate(stored[k].1.byte_len() / 4);
+                    let plan = profile.plan(level, encoding);
+                    let words = copy.take::<u32>().unwrap().unwrap();
                     assert!(
                         words[..] == plan.encode(level)[..],
-                        "{fit:?} level {k} as {encoding:?}, sparse {sparse}: {plan:?} and {:?}",
+                        "{fit:?} level {k} as {encoding:?}: {plan:?} and {:?}",
                         stored[k].1
                     );
+                    assert_eq!(stored[k].1.byte_len(), 4 * words.len());
                     assert_eq!(field.profile.occupied_bounds(k), profile.occupied_bounds(k));
-                    let choices = [
-                        plan.grouped(),
-                        plan.variable_color(),
-                        plan.half_rate(),
-                        plan.normals8(),
-                    ];
                     if encoding == Encoding::Compact && level.occupied() > 0 {
-                        seen.extend(choices.into_iter().enumerate().map(|c| (fit as u32, c)));
+                        seen.insert((fit as u32, plan.half_rate(), plan.normals8()));
+                        colors.insert((fit as u32, plan.variable_color()));
                     }
                 }
             }
         }
     }
-    for fit in [Fit::Scalar, Fit::Directional] {
-        for (choice, name) in ["grouped", "coloured", "half", "bytes"].iter().enumerate() {
-            for on in [false, true] {
-                // Half precision requires scalar density. The baked shading values fit in bytes.
-                let possible = match *name {
-                    "half" => fit == Fit::Scalar || !on,
-                    "bytes" => on,
-                    _ => true,
-                };
-                let tested = seen.contains(&(fit as u32, (choice, on)));
-                assert_eq!(tested, possible, "{fit:?}, {name}: {on}");
-            }
-        }
-    }
+    // Four formats for one density per voxel, and two for three densities, which are always in
+    // half precision already.
+    assert_eq!(seen.len(), 6, "{seen:?}");
+    assert_eq!(colors.len(), 4, "{colors:?}");
 }
 
 /// Cancelling one bake mid-flight must leave other bakes of the same model usable.
@@ -1212,9 +1189,8 @@ fn gpu_bakes_grids_with_many_blocks() {
     let source = source.prepare().unwrap();
     let edges = [0.005, 0.01];
     let expected = source.bake(&edges, settings()).unwrap();
-    // The fine level exceeds the dispatch limit and the coarse level exceeds the scoring limit.
+    // The fine level needs more than one dispatch.
     assert!(expected.levels()[0].grid().cells() / 64 > 65_535);
-    assert!(expected.levels()[1].grid().cells() / 64 > 8_192);
     for gpu in open_gpu() {
         let field = gpu.bake(&source, &edges, settings()).unwrap();
         for (a, b) in expected.levels().iter().zip(field.levels()) {
@@ -1222,9 +1198,6 @@ fn gpu_bakes_grids_with_many_blocks() {
             assert!(a.occupied().abs_diff(b.occupied()) < 5);
             assert!(most_different(a, b) < 0.05);
         }
-        let [a, b] = [&expected, &field].map(|v| v.cluster(0).unwrap().1);
-        assert_eq!(a.len(), b.len());
-        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.005));
     }
 }
 

@@ -37,13 +37,12 @@ struct Shared {
     encoder: OnceLock<field::Encoder>,
 }
 
-/// Pipelines for finding occupied cells, sampling triangles and comparing voxel levels.
+/// Pipelines for finding occupied cells and sampling triangles.
 struct Tracing {
     mark_blocks: w::ComputePipeline,
     mark: w::ComputePipeline,
     prepare_cells: w::ComputePipeline,
     bake: w::ComputePipeline,
-    calibrate: w::ComputePipeline,
 }
 
 impl Tracing {
@@ -55,7 +54,6 @@ impl Tracing {
             mark: pipeline("mark", &[]),
             prepare_cells: pipeline("prepare_cells", &cap),
             bake: pipeline("bake", &cap),
-            calibrate: pipeline("calibrate", &[]),
         }
     }
 }

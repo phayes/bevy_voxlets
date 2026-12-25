@@ -1,5 +1,8 @@
 # Split camera shading and projected occupancy
 
+> **A record of an experiment.** Its code was removed with the [original renderer](old-path.md). To
+> run its commands, check out commit `05f78fc`.
+
 **Dense list cameras automatically separate visibility from shading.**
 The [tile-list renderer](scene-traversal.md) uses the existing overlap
 test of eight viewport areas of clipped rectangles. Splitting also needs

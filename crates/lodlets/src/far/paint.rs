@@ -208,7 +208,7 @@ impl Painter {
             label: Some("Projection painting"),
             source: w::ShaderSource::Wgsl(PAINT.into()),
         });
-        let constants = [("2", f64::from(packed)), ("3", f64::from(packed))];
+        let constants = [("2", f64::from(packed))];
         let options = |decode| w::PipelineCompilationOptions {
             constants: if decode { &constants } else { &[] },
             ..Default::default()

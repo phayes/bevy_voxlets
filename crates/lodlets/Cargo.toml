@@ -53,7 +53,6 @@ half.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 naga = { version = "=31.0.0", features = ["wgsl-in"] }
 pollster.workspace = true
-voxlets = { workspace = true, features = ["aggregate-study"] }
 wesl = { version = "=0.6.0", features = ["naga-ext"] }
 
 [[example]]

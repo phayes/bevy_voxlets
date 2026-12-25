@@ -6,13 +6,16 @@ intermediate distances and [projection-painted Surface Nets](proxy-meshes.md)
 at long range. The far mesh bakes directly from coarsest resident fields.
 It needs no intermediate 3D aggregate. Applications own group boundaries.
 
-[Combined models](models.md) join all three in the plugin. One tagged model
-bakes into meshlets and voxlets, and groups of models get a far mesh.
+[Combined models](models.md) join all three. One tagged model bakes into
+meshlets and voxlets, and groups of models get a far mesh. They replaced the
+[original voxel renderer](old-path.md) on 24 December 2026.
 
-**Next up** · Add quality presets for combined models. Verify the
-[early alpha scope](early-alpha.md) in clean CI and on the next target backend.
-Keep dedicated ray hardware on a separate track.
-The Stage 5 quality and GPU targets remain open.
+**Next up** · Make [dense crowds faster](https://github.com/phayes/lodlets/issues/24).
+Repeat the checks and timings on Vulkan and Direct3D 12. Then go through the
+[release checklist](early-alpha.md).
+
+The stages below are the history of the voxel renderer. They mention code and
+settings that no longer exist.
 
 | Stage | Status | Review and evidence |
 | --- | --- | --- |
@@ -21,7 +24,7 @@ The Stage 5 quality and GPU targets remain open.
 | [2. Stochastic first hits](#2-stochastic-first-hits) | CPU review | [First hits and motion](experiments.md#2-stochastic-first-hits) |
 | [3. Fixed binary occupancy](#3-fixed-binary-occupancy) | CPU review | [Masks and storage](experiments.md#3-fixed-binary-occupancy) |
 | [4. Side-by-side Bevy evaluation](#4-side-by-side-bevy-evaluation) | Reviewed on Metal | [Lit comparison](stage4.md) · [GPU probe](gpu.md) · [Zoom reversal](experiments.md#4-zoom-reversal-control) |
-| [5. Production decision](#5-production-decision) | Implementing | [Decisions](stage5.md) · [First results](implementation.md) · [Visual quality](visual-quality.md) |
+| [5. Production decision](#5-production-decision) | Implementing | [Decisions](stage5.md) · [First results](old-path.md#recorded-results) · [Visual quality](visual-quality.md) |
 
 After each experiment, pause for review. Use the [review template](#review-template)
 to record the result, link it in the table, and update **Next up**. An
@@ -240,7 +243,7 @@ original alpha-masked mesh. This path stays independent of
   diameter settings for repeatable comparisons and test residency changes.
 - [x] Profile camera, cascades and depth refresh. Compare [error-based
   cluster LOD, GPU occlusion and splats](performance-experiments.md) with
-  the same traversal control. [Archive the losing paths](early-alpha.md#retired-experiments).
+  the same traversal control. [Archive the losing paths](old-path.md#experiments-retired-earlier).
 - [x] Replay a [mixed forest](forest.md) with terrain, mesh fades and
   independent shadow views. Compare a per-ray region cache and a shared
   selection table against recalculating the cluster choice at every step.

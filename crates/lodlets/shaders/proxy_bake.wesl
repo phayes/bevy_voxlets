@@ -159,7 +159,7 @@ fn probe(k:u32,p:vec3u,o:vec3f,d:vec3f,end:f32,seed:u32,material:bool)->Sample {
         let bound=RayBounds(vec3f(),item.edge*vec3f(item.dims),end*speed);
         var events=Events(vec4u(EMPTY),vec4f(end*speed));
         transfer=Transfer(0.,end*speed,EMPTY);
-        _=walk(i,item,ray,bound,seed^(item.seed*0x9e3779b9u),coarse(i).x,material,&events);
+        _=walk(item,ray,bound,seed^(item.seed*0x9e3779b9u),coarse(i).x,material,&events);
         tau+=transfer.tau;
         if !material {continue;}
         if transfer.offset==EMPTY {continue;}

@@ -44,7 +44,7 @@ public fn camera_hit(in: Box, stop: f32) -> VoxelHit {
     let item = items[in.item];
     if !owns(item, in.at.xy, item.phase) { discard; }
     let seed = sample_key(item, in.at.xy, false);
-    let hit = trace(in.item, item, in.at.xy, seed, stop, 0u);
+    let hit = trace(item, in.at.xy, seed, stop, 0u);
     if hit.offset == EMPTY { discard; }
     let place = item.model * vec4f(hit.pos, 1.);
     let clip = view.clip * place;
@@ -72,7 +72,7 @@ public fn shadow_hit(in: Box) -> f32 {
     let ray = Ray((item.inv * vec4f(start, 1.)).xyz, normalize((item.inv * vec4f(along, 0.)).xyz));
     var unused: Events;
     let bounds = full_bounds(item, pixel, ray, 0.);
-    let hit = walk(in.item, item, ray, bounds, sample_key(item, pixel, true), 0u, false, &unused);
+    let hit = walk(item, ray, bounds, sample_key(item, pixel, true), 0u, false, &unused);
     if hit.offset == EMPTY { discard; }
     let clip = view.clip * item.model * vec4f(hit.pos, 1.);
     if clip.z < 0. { discard; }

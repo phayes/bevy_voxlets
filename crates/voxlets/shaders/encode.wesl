@@ -1,8 +1,6 @@
 // Compress a baked voxel field. Write the four header words on the host first.
-// Run copy_blocks to keep all block entries. To omit empty blocks, run group_blocks,
-// rank and fill_groups in that order. Finish with records to write the voxels.
+// Run copy_blocks for the block entries and records for the voxels, in any order.
 import package::half::pack_nearest;
-import package::sum::running_sum;
 
 struct Params {
     // Size of the field in blocks.
@@ -11,12 +9,12 @@ struct Params {
     stride: u32,
     output_stride: u32,
     flags: u32,
-    // Word offsets for the voxel data and the end of the block directory.
+    // Word offsets for the voxel data and the end of the block entries.
     payload: u32,
     end: u32,
     // Number of occupied cells.
     cells: u32,
-    // The first block, group or pair of voxels for this dispatch.
+    // The first block or pair of voxels for this dispatch.
     start: u32,
 }
 const CONSTANT: u32 = 1u;
@@ -35,63 +33,6 @@ fn copy_blocks(@builtin(global_invocation_id) id: vec3u) {
     let block = params.start + id.x;
     if block >= block_count() { return; }
     for (var k = 0u; k < 3u; k++) { output[PREFIX + 3u * block + k] = field[3u * block + k]; }
-}
-
-// Each group covers 4×4×4 blocks. Its 64-bit mask marks occupied blocks.
-// The next word eventually points to the first entry for those blocks.
-fn groups() -> vec3u { return (params.dims + 3u) / 4u; }
-fn group_count() -> u32 {
-    let g = groups();
-    return g.x * g.y * g.z;
-}
-struct Block { filled: bool, at: u32 }
-fn block_in(group: u32, lane: u32) -> Block {
-    let g = groups();
-    let corner = vec3u(group % g.x, (group / g.x) % g.y, group / g.x / g.y);
-    let b = 4u * corner + vec3u(lane % 4u, (lane / 4u) % 4u, lane / 16u);
-    if any(b >= params.dims) { return Block(false, 0u); }
-    let at = 3u * (b.x + params.dims.x * (b.y + params.dims.y * b.z));
-    return Block((field[at] | field[at + 1u]) != 0u, at);
-}
-
-var<workgroup> bits: array<atomic<u32>, 2>;
-@compute @workgroup_size(64)
-fn group_blocks(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let group = params.start + id.x;
-    if block_in(group, lane).filled { atomicOr(&bits[lane / 32u], 1u << (lane % 32u)); }
-    workgroupBarrier();
-    if lane != 0u { return; }
-    let low = atomicLoad(&bits[0]);
-    let high = atomicLoad(&bits[1]);
-    let entry = PREFIX + 3u * group;
-    output[entry] = low;
-    output[entry + 1u] = high;
-    output[entry + 2u] = countOneBits(low) + countOneBits(high);
-}
-
-// Replace each group's count with the number of occupied blocks in earlier groups.
-@compute @workgroup_size(256)
-fn rank(@builtin(local_invocation_index) lane: u32) {
-    _ = running_sum(&output, group_count(), 3u, PREFIX + 2u, lane);
-}
-
-@compute @workgroup_size(64)
-fn fill_groups(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let group = params.start + id.x;
-    let entry = PREFIX + 3u * group;
-    let low = output[entry];
-    let high = output[entry + 1u];
-    let first = PREFIX + 3u * (group_count() + output[entry + 2u]);
-    // All threads must read the count before lane zero replaces it with a word offset.
-    storageBarrier();
-    workgroupBarrier();
-    if lane == 0u { output[entry + 2u] = first; }
-    let block = block_in(group, lane);
-    if !block.filled { return; }
-    let bit = lane % 32u;
-    let own = select(high, low, lane < 32u);
-    let before = countOneBits(own & ((1u << bit) - 1u)) + select(countOneBits(low), 0u, lane < 32u);
-    for (var k = 0u; k < 3u; k++) { output[first + 3u * before + k] = field[block.at + k]; }
 }
 
 // Rounds halves away from zero.

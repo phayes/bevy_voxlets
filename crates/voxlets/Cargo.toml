@@ -15,8 +15,6 @@ gpu = ["bake", "dep:pollster", "dep:tracing", "dep:wgpu", "lodlets_core/gpu"]
 serde = ["dep:serde", "glam/serde"]
 # Compress files, and read compressed ones.
 zstd = ["dep:zstd"]
-aggregate-study = ["bake"]
-cut-study = []
 
 [dependencies]
 lodlets_core.workspace = true

@@ -1,5 +1,8 @@
 # Faster far mesh baking with per-asset bounds
 
+> **A record of an experiment.** Far meshes still use these bounds, but the Ridge harness was removed
+> with the [original renderer](old-path.md). To run its commands, check out commit `05f78fc`.
+
 Results for [issue 18](https://github.com/phayes/bevy_voxlets/issues/18), measured on 21 December 2026.
 
 **Recommendation:** store the box around each source field's occupied cells, plus two diagonal slabs, and use

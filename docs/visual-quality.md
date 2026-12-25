@@ -1,5 +1,8 @@
 # Visual quality in the production viewer
 
+> **A record of the [original renderer](old-path.md),** which has been removed together with this
+> viewer. To run its commands, check out commit `05f78fc`.
+
 **Keep the mesh fade in the viewer. Leave blending between voxel levels
 off by default.** The fade softened the biggest brightness change during
 a zoom reversal by 13% on the linden, 23% on the pine and 51% on a maple
@@ -14,8 +17,9 @@ actual near LODs still need comparison. This replay measures images only.
 
 ## Try the handoff
 
-Follow the [asset preparation instructions](implementation.md#try-it).
-In the [tree viewer](../README.md#interactive-tree-viewer), **1**, **2**
+[Prepare the two trees](test-assets.md#rebuild-the-pair) and
+[bake them](implementation.md#bake-the-trees).
+In the tree viewer, **1**, **2**
 and **3** select geometry, voxels and automatic LOD. Zoom with **W/S**,
 toggle the mesh fade with **F**, voxel level blending with **L** and
 wind with **Space**. The measurements here use a fixed 240 px diameter
@@ -169,7 +173,7 @@ cargo run --release --locked --example tree -- --specimen TICO5 \
 ```
 
 For all 22 runs, prepare both RAMI GLBs and the three Procgena card
-exports. Run the [replay script](../tools/quality/replay.sh) from the repo
+exports. Run the [replay script](https://github.com/phayes/lodlets/blob/05f78fc/tools/quality/replay.sh) from the repo
 root. It builds its own WESL bakes, writes the captures under
 `bakes/quality/` and collects three CSV files. Pass a different output
 directory as the first argument to keep runs separate.
@@ -180,7 +184,7 @@ python3 tools/quality/gallery.py
 ```
 
 Open `bakes/quality/gallery.html` locally to scrub the three synchronized
-replays and inspect 19 still views. The [gallery builder](../tools/quality/gallery.py)
+replays and inspect 19 still views. The [gallery builder](https://github.com/phayes/lodlets/blob/05f78fc/tools/quality/gallery.py)
 uses the Python standard library and embeds the original captured frames.
 The browser magnifies the centre crop for smaller crowns.
 
@@ -195,7 +199,7 @@ The browser magnifies the centre crop for smaller crowns.
 
 ### Measurement details
 
-The [viewer probe](../examples/tree/review.rs) uses a 1440 × 900 deferred
+The [viewer probe](https://github.com/phayes/lodlets/blob/05f78fc/examples/tree/review.rs) uses a 1440 × 900 deferred
 camera with TAA, two 1024² cascades, instance seed 73 and no wood or ground.
 The default pose is 18° azimuth, 7° elevation with sun at 53° and 39°.
 Each still averages raw reverse-depth coverage over 16 frames, or eight

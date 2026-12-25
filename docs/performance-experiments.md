@@ -1,5 +1,8 @@
 # Local voxel LOD, GPU occlusion and splatting
 
+> **A record of an experiment.** Its code was removed with the [original renderer](old-path.md). To
+> run its commands, check out commit `05f78fc`.
+
 **Keep stochastic traversal as the default.** See the [mixed forest
 follow-up](forest.md) for the depth test with near geometry and fades,
 and the two attempts to amortize cluster selection.
@@ -18,7 +21,7 @@ opaque barriers. The 108 px stand still missed the [Stage 5](stage5.md)
 
 The [original review](performance-review.md) describes the proposals and
 earlier controls. The [pre-cleanup revision](https://github.com/phayes/bevy_voxlets/tree/3674bb2)
-contains all five [retired experiments](early-alpha.md#retired-experiments).
+contains all five [retired experiments](old-path.md#experiments-retired-earlier).
 See [scene traversal](scene-traversal.md) for the current defaults.
 These original runs used separate files for local LOD. The current bake
 includes that data for every method.
@@ -215,7 +218,7 @@ moving-error guide. These are frames 0–24 of the default one-pixel path.
 ## Reproduce the comparisons
 
 For the historical matrix, use [revision 3674bb2](https://github.com/phayes/bevy_voxlets/tree/3674bb2)
-and its copy of this document. The current [replay script](../tools/quality/methods.sh)
+and its copy of this document. The current [replay script](https://github.com/phayes/lodlets/blob/05f78fc/tools/quality/methods.sh)
 retains the paired depth-clipping tests. Prepare the [RAMI trees](test-assets.md)
 and [card fixtures](visual-quality.md), then run from the repository root.
 Reserve the GPU and connect AC power before the timing run.

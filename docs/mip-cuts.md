@@ -1,5 +1,9 @@
 # Sharing mip levels and choosing cuts
 
+> **A record of an experiment.** Bakes still share voxel sizes in this way, but cuts were removed
+> with the [original renderer](old-path.md), and files no longer hold error scores. To run its
+> commands, check out commit `05f78fc`.
+
 **Use shared mips in production.** Sharing removed about a fifth of the
 bytes in the tree files. Whole mips remain the default. Two-level cuts
 are selectable. The [matched-quality study](matched-cuts.md) tests
@@ -105,7 +109,7 @@ two-sheet check verifies actual coarse substitutions and retained gaps.
 
 ## Can a single cut span three or four levels?
 
-Yes. The [offline study](../crates/voxlets/src/bake/options/study.rs)
+Yes. The [offline study](https://github.com/phayes/lodlets/blob/05f78fc/crates/voxlets/src/bake/options/study.rs)
 assigns every finest 4³ block one owner. It visits the coarsest blocks
 first and descends wherever a block fails the test. It checks for
 overlap and holes including partial upper faces. A unit test traverses
@@ -178,7 +182,7 @@ sh tools/quality/cuts.sh
 ```
 
 The script reads the three existing forest files. It includes card tests
-when the [quality fixtures](../tools/quality/replay.sh) are present.
+when the [quality fixtures](https://github.com/phayes/lodlets/blob/05f78fc/tools/quality/replay.sh) are present.
 `--study-cuts` checks the source and recipe digest and reads the existing
 file without writing it. The CSVs contain every band and policy. Use
 `--review` on `tree` for the actual shaded comparisons. For example

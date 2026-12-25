@@ -3,8 +3,8 @@ use crate::{
     Error, Level, MAX_LEVELS, Result, Voxels,
     container::{self, Content, Section, Table},
     encoding::{Encoding, Profile},
+    entry::{ENTRY_WORDS, FieldCheck, LevelEntry, check_chain},
     ranges::RangeSource,
-    stream::{ENTRY_WORDS, Layout, LevelEntry, check_chain},
 };
 use std::{borrow::Cow, fmt, io::Write, sync::Arc};
 
@@ -19,8 +19,6 @@ enum Kind {
     Description = 1,
     /// The voxels of one size. The index counts from the finest.
     Level,
-    /// The error of each region when it's replaced by coarser voxels, for all sizes.
-    Errors,
 }
 
 /// One size of voxels, which may still be in its file.
@@ -28,7 +26,7 @@ enum Kind {
 pub struct StoredLevel {
     /// The grid, the bounds and the number of voxels, and the bytes they need on the GPU.
     pub entry: LevelEntry,
-    pub layout: Layout,
+    pub encoding: Encoding,
     data: Data,
 }
 
@@ -65,10 +63,10 @@ impl fmt::Debug for Data {
 impl StoredLevel {
     /// Whether the voxels use a smaller format than [`Level::words`].
     pub fn packed(&self) -> bool {
-        self.layout != Layout::default()
+        self.encoding != Encoding::Original
     }
 
-    /// The voxels in the format of [`Self::layout`], or `None` if they are still in the file.
+    /// The voxels in the format of [`Self::encoding`], or `None` if they are still in the file.
     pub fn words(&self) -> Option<&[u32]> {
         match &self.data {
             Data::Memory(words) => Some(words),
@@ -87,6 +85,12 @@ impl StoredLevel {
     #[cfg(feature = "gpu")]
     pub(crate) fn data(&self) -> &Data {
         &self.data
+    }
+
+    /// Checks the voxels while they are unpacked piece by piece.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn check(&self) -> FieldCheck {
+        FieldCheck::new(self.entry, self.encoding)
     }
 }
 
@@ -112,22 +116,22 @@ impl StoredVoxels {
         let count = voxels.levels().len();
         let last = pinned((0..count).map(|k| profile.occupied_bounds(k).is_none()));
         let levels = voxels.levels().iter().enumerate().map(|(k, level)| {
-            let layout = if compact && k < last {
-                Layout {
-                    encoding: Encoding::Compact,
-                    sparse: false,
-                }
+            let encoding = if compact && k < last {
+                Encoding::Compact
             } else {
-                Layout::default()
+                Encoding::Original
             };
-            let plan = profile.plan(level, k, layout.encoding, layout.sparse);
-            let words = plan.encode(level);
-            let shape = (level.grid(), level.fit());
-            let bounds = profile.occupied_bounds(k);
-            let [cells, bytes] = [level.occupied(), 4 * words.len()].map(|n| n as u32);
+            let words = profile.plan(level, encoding).encode(level);
+            let entry = LevelEntry {
+                grid: level.grid(),
+                fit: level.fit(),
+                bounds: profile.occupied_bounds(k),
+                occupied: level.occupied() as u32,
+                field_bytes: 4 * words.len() as u32,
+            };
             StoredLevel {
-                entry: LevelEntry::new(shape, bounds, cells, bytes),
-                layout,
+                entry,
+                encoding,
                 data: Data::Memory(words.into()),
             }
         });
@@ -158,14 +162,14 @@ impl StoredVoxels {
             let words = level.words().filter(|_| !level.packed())?.to_vec();
             Level::from_words(level.entry.grid, level.entry.fit, words).ok()
         });
-        Voxels::exact(self.source, levels.collect::<Option<_>>()?).ok()
+        Voxels::new(self.source, levels.collect::<Option<_>>()?).ok()
     }
 
     /// Everything about the voxels except their contents, for [`Self::from_description`].
     pub fn describe(&self) -> Vec<u8> {
         let words = self.levels.iter().flat_map(|level| {
             let own = level.entry.to_words().into_iter();
-            own.chain([level.layout.tag()])
+            own.chain([level.encoding as u32])
         });
         words.flat_map(u32::to_le_bytes).collect()
     }
@@ -182,7 +186,7 @@ impl StoredVoxels {
         mut level: impl FnMut(usize) -> Option<(Section, Option<&'a [u8]>)>,
     ) -> Result<Self> {
         let mut levels = vec![];
-        for (k, (entry, layout)) in read_description(description)?.into_iter().enumerate() {
+        for (k, (entry, encoding)) in read_description(description)?.into_iter().enumerate() {
             let (section, stored) = level(k).ok_or(Error::Invalid("some voxels are missing"))?;
             if section.decoded != u64::from(entry.field_bytes) {
                 return Err(Error::Invalid("voxels don't match their description"));
@@ -190,7 +194,9 @@ impl StoredVoxels {
             let data = match (stored, file) {
                 (Some(stored), _) => {
                     let bytes = section.decode(stored)?;
-                    entry.check_field(layout, &bytes)?;
+                    let mut check = FieldCheck::new(entry, encoding);
+                    check.feed(&bytes)?;
+                    check.finish()?;
                     Data::Memory(bytemuck::pod_collect_to_vec(&bytes).into())
                 }
                 (None, Some(source)) => Data::File {
@@ -201,7 +207,7 @@ impl StoredVoxels {
             };
             levels.push(StoredLevel {
                 entry,
-                layout,
+                encoding,
                 data,
             });
         }
@@ -212,10 +218,6 @@ impl StoredVoxels {
     ///
     /// Returns an error if some voxels are still in another file.
     pub fn write(&self, out: impl Write) -> Result<()> {
-        self.write_with(None, out)
-    }
-
-    fn write_with(&self, errors: Option<Vec<u8>>, out: impl Write) -> Result<()> {
         let mut contents = vec![Content {
             kind: Kind::Description as u32,
             index: 0,
@@ -230,11 +232,6 @@ impl StoredVoxels {
                 bytes: Cow::Borrowed(bytemuck::cast_slice(words)),
             });
         }
-        contents.extend(errors.map(|errors| Content {
-            kind: Kind::Errors as u32,
-            index: 0,
-            bytes: errors.into(),
-        }));
         let head = 1 + self.levels.len() - self.coarsest();
         container::write((MAGIC, self.source), contents, head, out)
     }
@@ -261,7 +258,7 @@ impl StoredVoxels {
         bytes: &[u8],
         source: Option<&Arc<dyn RangeSource>>,
     ) -> Result<Self> {
-        // The coarsest voxels follow the description. Region errors may come last.
+        // The coarsest voxels follow the description.
         let mut sections = table.sections.iter();
         let is = |section: &&Section, kind, k: usize| {
             (section.kind, section.index as usize) == (kind as u32, k)
@@ -271,17 +268,11 @@ impl StoredVoxels {
         let stored = first.within(bytes);
         let description = first.decode(stored.ok_or(Error::Invalid("the file is too short"))?)?;
         let levels: Vec<_> = sections.collect();
-        let count = levels
-            .iter()
-            .filter(|s| s.kind == Kind::Level as u32)
-            .count();
-        let known = levels[count..].is_empty()
-            || (levels.len() == count + 1 && is(&levels[count], Kind::Errors, 0));
-        if !known || count * DESCRIBED != description.len() {
+        if levels.len() * DESCRIBED != description.len() {
             return Err(Error::Invalid("the file has the wrong sections"));
         }
         Self::from_description(table.fingerprint, &description, source, |k| {
-            let section = levels.get(count.checked_sub(k + 1)?)?;
+            let section = levels.get(levels.len().checked_sub(k + 1)?)?;
             is(section, Kind::Level, k).then(|| (**section, section.within(bytes)))
         })
     }
@@ -290,7 +281,7 @@ impl StoredVoxels {
 /// Bytes that describe each size of voxels.
 const DESCRIBED: usize = 4 * (ENTRY_WORDS + 1);
 
-fn read_description(bytes: &[u8]) -> Result<Vec<(LevelEntry, Layout)>> {
+fn read_description(bytes: &[u8]) -> Result<Vec<(LevelEntry, Encoding)>> {
     let (rows, rest) = bytes.as_chunks::<DESCRIBED>();
     if !rest.is_empty() || !(1..=MAX_LEVELS).contains(&rows.len()) {
         return Err(Error::Invalid("the voxels have an invalid description"));
@@ -303,12 +294,7 @@ fn read_description(bytes: &[u8]) -> Result<Vec<(LevelEntry, Layout)>> {
         if bytes == 0 || bytes % 4 != 0 || bytes > entry.most_bytes() {
             return Err(Error::Invalid("the voxels have an invalid size"));
         }
-        // The shaders can't draw these.
-        let layout = Layout::from_tag(*tag)?;
-        if layout.sparse {
-            return Err(Error::Invalid("the voxels have an unsupported format"));
-        }
-        Ok((entry, layout))
+        Ok((entry, Encoding::from_tag(*tag)?))
     });
     let rows = rows.collect::<Result<Vec<_>>>()?;
     let entries: Vec<_> = rows.iter().map(|row| row.0).collect();
@@ -328,49 +314,13 @@ fn pinned(empty: impl DoubleEndedIterator<Item = bool> + ExactSizeIterator) -> u
 impl Voxels {
     /// Writes a `.voxlets` file. The voxels are compressed if the `zstd` feature is enabled.
     pub fn write(&self, out: impl Write) -> Result<()> {
-        let errors = self.errors.iter().flatten().copied();
-        let errors = errors.flat_map(f32::to_le_bytes).collect();
-        StoredVoxels::new(self, false).write_with(Some(errors), out)
+        StoredVoxels::new(self, false).write(out)
     }
 
     /// Reads a complete `.voxlets` file. Returns an error if its voxels are in a compact format.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let table = Table::decode(MAGIC, bytes)?;
         let voxels = StoredVoxels::from_bytes(bytes)?.voxels();
-        let voxels = voxels.ok_or(Error::Invalid("the voxels are in a compact format"))?;
-        let last = table.sections.last();
-        let Some(section) = last.filter(|s| s.kind == Kind::Errors as u32) else {
-            return Ok(voxels);
-        };
-
-        // One value for each block of every size except the finest.
-        let range = section.range();
-        let stored = &bytes[range.start as usize..range.end as usize];
-        let errors: Vec<f32> = match section.decode(stored)? {
-            bytes if bytes.len() % 4 == 0 => bytemuck::pod_collect_to_vec(&bytes),
-            _ => return Err(Error::Invalid("region errors have the wrong length")),
-        };
-        let mut rest = &errors[..];
-        let mut own = vec![];
-        for parent in voxels.levels().iter().skip(1) {
-            let blocks = parent.grid().cells() as usize / 64;
-            let split = rest.split_at_checked(blocks);
-            let split = split.ok_or(Error::Invalid("region errors have the wrong length"))?;
-            own.push(split.0.to_vec());
-            rest = split.1;
-        }
-        if !rest.is_empty() {
-            return Err(Error::Invalid("region errors have the wrong length"));
-        }
-        Self::from_calibrated(voxels.source, voxels.levels, own)
-    }
-}
-
-/// Checks voxels while they are unpacked piece by piece. See [`FieldCheck`].
-#[cfg(feature = "gpu")]
-impl StoredLevel {
-    pub(crate) fn check(&self) -> crate::stream::FieldCheck {
-        crate::stream::FieldCheck::new(self.entry, self.layout)
+        voxels.ok_or(Error::Invalid("the voxels are in a compact format"))
     }
 }
 
@@ -401,7 +351,7 @@ mod tests {
             level(middle, &[0, 9, middle.cells() - 1]),
             level(coarse, last),
         ];
-        Voxels::exact([7; 16], levels).unwrap()
+        Voxels::new([7; 16], levels).unwrap()
     }
 
     fn saved(voxels: &StoredVoxels) -> Vec<u8> {
@@ -464,7 +414,7 @@ mod tests {
                 Arc::new(crate::ranges::MemoryRanges(saved(&stored).into()));
             let opened = pollster::block_on(StoredVoxels::open(source)).unwrap();
             for (k, (a, b)) in opened.levels().iter().zip(stored.levels()).enumerate() {
-                assert_eq!((a.entry, a.layout), (b.entry, b.layout));
+                assert_eq!((a.entry, a.encoding), (b.entry, b.encoding));
                 let ready = k >= stored.coarsest();
                 assert_eq!(a.words(), b.words().filter(|_| ready));
                 assert_eq!(a.unread() == 0, ready);

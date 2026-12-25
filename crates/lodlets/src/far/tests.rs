@@ -174,14 +174,14 @@ fn resident(d: &w::Device, packed: bool, gap: bool) -> Result<[w::Buffer; 3]> {
     };
     let fine = level(8, 0.5, 0xff00, false)?;
     let coarse = level(4, 1., 0xff, gap)?;
-    let asset = Voxels::exact([0; 16], vec![fine, coarse])?;
+    let asset = Voxels::new([0; 16], vec![fine, coarse])?;
     let mut words = Vec::new();
     let mut levels = vec![1u32, 2];
     let profile = Profile::new(&asset);
     for (i, l) in asset.levels().iter().enumerate() {
         levels.extend([words.len() as u32, i as u32]);
         if packed {
-            words.extend_from_slice(&profile.plan(l, i, Encoding::Compact, true).encode(l));
+            words.extend_from_slice(&profile.plan(l, Encoding::Compact).encode(l));
         } else {
             words.extend_from_slice(l.words());
         }
@@ -387,10 +387,10 @@ fn scaled_coverage_and_opaque_reverse_depth() -> Result<()> {
         Fit::Scalar,
         (0..64).map(|i| (i, [0xff, 0x3c00, 0x3c000000, 0x3c000000, k.to_bits(), 0])),
     )?;
-    let asset = Voxels::exact([1; 16], vec![level])?;
+    let asset = Voxels::new([1; 16], vec![level])?;
     let level = &asset.levels()[0];
     let data = Profile::new(&asset)
-        .plan(level, 0, Encoding::Compact, true)
+        .plan(level, Encoding::Compact)
         .encode(level);
     let upload = |s: &[u32]| {
         d.create_buffer_init(&w::util::BufferInitDescriptor {
@@ -474,37 +474,79 @@ fn scaled_coverage_and_opaque_reverse_depth() -> Result<()> {
     Ok(())
 }
 
-// Optional integration fixture using the existing local specimens. The
-// resident buffer holds *only* the coarsest levels while the placement
+/// Voxels scattered through about a quarter of a grid, with various densities.
+fn scattered(grid: voxlets::Grid, fit: Fit) -> Result<Level> {
+    let mut state = 0x2545_f491u32;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let cells = (0..grid.cells()).filter_map(|i| {
+        let [chosen, density] = [next(), next()];
+        let own = match fit {
+            Fit::Scalar => [(0.1 + (density % 64) as f32 / 16.).to_bits(), 0],
+            // A different density along each axis, from 0.5 to 2.
+            Fit::Directional => match density % 3 {
+                0 => [0x3c00_3800, 0x4000],
+                1 => [0x4000_3c00, 0x3800],
+                _ => [0x3800_4000, 0x3c00],
+            },
+        };
+        let record = [0xff, 0x3c00, 0x3c00_0000, 0x3c00_0000, own[0], own[1]];
+        chosen.is_multiple_of(4).then_some((i, record))
+    });
+    Ok(Level::pack(grid, fit, cells.collect::<Vec<_>>())?)
+}
+
+/// How much of the light along a ray some placed voxels stop. Looks at every voxel.
+fn opacity(placed: &[(Level, Mat4)], origin: Vec3, direction: Vec3, length: f64) -> f64 {
+    let mut depth = 0.;
+    for (level, transform) in placed {
+        let grid = level.grid();
+        let inverse = transform.as_dmat4().inverse();
+        let start = inverse.transform_point3(origin.as_dvec3());
+        let along = inverse.transform_vector3(direction.as_dvec3());
+        for cell in level.occupied_cells() {
+            // Clip the ray to the voxel.
+            let low = grid.lower.as_dvec3() + cell.as_dvec3() * f64::from(grid.edge);
+            let [a, b] = [low, low + f64::from(grid.edge)].map(|face| (face - start) / along);
+            let from = a.min(b).max_element().max(0.);
+            let to = a.max(b).min_element().min(length);
+            if from < to {
+                let speed = along.length();
+                let rate = level.rate(cell, (along / speed).as_vec3());
+                depth += (to - from) * speed * f64::from(rate);
+            }
+        }
+    }
+    1. - f64::exp(-depth)
+}
+
+// The resident buffer holds *only* the coarsest levels while the placement
 // descriptors deliberately keep the original dimensions and edge.
 #[test]
-#[ignore = "native GPU and local bakes/forest files"]
-fn coarsest_specimens_match_direct_child_rays() -> Result<()> {
-    use voxlets::bake::aggregate::{Child, Scene};
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bakes/forest");
-    let mut assets = Vec::new();
-    for name in ["linden", "pine"] {
-        assets.push(Voxels::decode(&std::fs::read(
-            root.join(format!("{name}.voxlets")),
-        )?)?);
-    }
+#[ignore = "native GPU correctness only"]
+fn coarsest_voxels_match_direct_rays() -> Result<()> {
     let mut records = vec![0u32; 128];
     let mut fields = vec![2u32, 1, 3, 1];
     let mut words = Vec::new();
-    let mut children = Vec::new();
-    for (i, asset) in assets.iter().enumerate() {
-        let fine = asset.levels()[0].grid();
-        let level = asset.levels().last().unwrap();
+    let mut placed = Vec::new();
+    for (i, fit) in [Fit::Scalar, Fit::Directional].into_iter().enumerate() {
+        let fine = voxlets::Grid {
+            lower: Vec3::new(-0.7, 0.3, 1.1),
+            edge: 0.11,
+            dims: UVec3::new(36, 52, 32),
+        };
+        let coarse = voxlets::cluster_grid(voxlets::cluster_grid(fine));
+        let level = scattered(coarse, fit)?;
         let centre = (fine.lower + fine.upper()) * 0.5;
         let model = Mat4::from_translation(Vec3::new(5.21 + 5.3 * i as f32, 7.89, 5.83))
             * Mat4::from_rotation_y(0.42 + i as f32)
             * Mat4::from_rotation_z(0.16)
             * Mat4::from_scale(Vec3::new(1.06, 0.94, 1.3))
             * Mat4::from_translation(-centre);
-        children.push(Child {
-            level,
-            transform: model,
-        });
         let row = &mut records[i * 64..(i + 1) * 64];
         row[..16].copy_from_slice(&model.to_cols_array().map(f32::to_bits));
         row[16..32].copy_from_slice(&model.inverse().to_cols_array().map(f32::to_bits));
@@ -513,10 +555,10 @@ fn coarsest_specimens_match_direct_child_rays() -> Result<()> {
         row[56..59].copy_from_slice(&fine.dims.to_array());
         row[59] = level.fit() as u32;
         row[60] = 17 + i as u32;
-        fields.extend([words.len() as u32, asset.levels().len() as u32 - 1]);
+        fields.extend([words.len() as u32, 2]);
         words.extend_from_slice(level.words());
+        placed.push((level, model));
     }
-    let scene = Scene::new(&children)?;
     let (d, q) = open_gpu(w::Features::empty())?;
     let upload = |s: &[u32]| {
         d.create_buffer_init(&w::util::BufferInitDescriptor {
@@ -613,15 +655,11 @@ fn coarsest_specimens_match_direct_child_rays() -> Result<()> {
     for y in 0..16 {
         for x in 0..16 {
             let [full, _, _, err] = measurements[x + 1 + 18 * (y + 1)];
-            let expected = scene.observe(
-                Vec3::new(x as f32 + 0.5, y as f32 + 0.5, 12.),
-                -Vec3::Z,
-                12.,
-            );
+            let origin = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, 12.);
+            let expected = opacity(&placed, origin, -Vec3::Z, 12.);
             assert!(
-                (full - expected.opacity).abs() < 0.001,
-                "{x},{y} {full} vs {}",
-                expected.opacity
+                (f64::from(full) - expected).abs() < 0.001,
+                "{x},{y} {full} vs {expected}"
             );
             assert!(err < 0.001, "interval error at {x},{y} {err}");
             if full > 0. {

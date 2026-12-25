@@ -2,7 +2,7 @@
 //!
 //! Each section can be read, checked and unpacked without the others. The *head* of a file ends
 //! with the last section that is needed to show anything at all, so one read is enough to start.
-use crate::{Error, Result, ranges::RangeSource, stream::Codec};
+use crate::{Error, Result, ranges::RangeSource};
 use std::{borrow::Cow, io::Write, ops::Range};
 use twox_hash::XxHash3_128;
 
@@ -28,6 +28,15 @@ pub struct Content<'a> {
     pub kind: u32,
     pub index: u32,
     pub bytes: Cow<'a, [u8]>,
+}
+
+/// How a section is stored in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Codec {
+    Raw = 0,
+    /// Compressed as a single Zstandard frame.
+    Zstd = 1,
 }
 
 /// Where a section is in its file, and how to check and unpack it.
@@ -65,8 +74,8 @@ fn pack(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     if bytes.len() < SMALL {
         return Ok(None);
     }
-    let packed = crate::stream::frames::Encoder::new(EFFORT)?.compress(bytes)?;
-    Ok(packed.filter(|packed| packed.len() <= bytes.len() - bytes.len() / 16))
+    let packed = crate::frames::compress(bytes, EFFORT)?;
+    Ok(Some(packed).filter(|packed| packed.len() <= bytes.len() - bytes.len() / 16))
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -301,14 +310,8 @@ impl Section {
 }
 
 #[cfg(feature = "zstd")]
-fn unpack_parts(
-    stored: &[u8],
-    length: usize,
-    mut sink: impl FnMut(&[u8]) -> Result<()>,
-) -> Result<()> {
-    let mut scratch = vec![0; 64 << 10];
-    let mut decoder = crate::stream::frames::Decoder::new()?;
-    decoder.decompress_parts(stored, length, &mut scratch, |bytes, _| sink(bytes))
+fn unpack_parts(stored: &[u8], length: usize, sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    crate::frames::decompress_parts(stored, length, &mut vec![0; 64 << 10], sink)
 }
 
 #[cfg(not(feature = "zstd"))]

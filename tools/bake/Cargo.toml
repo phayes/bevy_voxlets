@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 voxlets_reference = { path = "../reference" }
-voxlets = { workspace = true, features = ["gpu", "serde", "cut-study"] }
+voxlets = { workspace = true, features = ["gpu", "serde"] }
 glam.workspace = true
 clap = { version = "4", features = ["derive"] }
 anyhow.workspace = true

@@ -1,8 +1,6 @@
 //! Bake reusable, object-space voxel LODs from indexed geometry.
 //! Both backends use the same input, candidate cells, sampling sequence and asset format.
 mod accel;
-#[cfg(feature = "aggregate-study")]
-pub mod aggregate;
 mod cpu;
 mod options;
 pub use options::{BakeOptions, BakePlan, BakeTags, TagOptions};
@@ -247,12 +245,7 @@ impl Prepared {
             .into_iter()
             .map(|grid| self.cpu_level(grid, settings))
             .collect::<Result<Vec<_>>>()?;
-        let errors = levels
-            .windows(2)
-            .map(|pair| options::calibration::calibrate(self, &pair[0], &pair[1]))
-            .collect();
-        let key = self.source_key(edges, settings);
-        Ok(Voxels::from_calibrated(key, levels, errors)?)
+        Ok(Voxels::new(self.source_key(edges, settings), levels)?)
     }
     fn source_key(&self, edges: &[f32], s: Settings) -> [u8; 16] {
         let mut key = XxHash3_128::new();

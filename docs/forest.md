@@ -1,5 +1,8 @@
 # Depth clipping, local LOD and scene traversal
 
+> **A record of an experiment.** Its code was removed with the [original renderer](old-path.md),
+> except for depth clipping, which models still use. To run its commands, check out commit `05f78fc`.
+
 **Use current opaque depth as the next software baseline.** In the mixed
 forest it reduced the median additional GPU cost by 42–46%. Reusing local
 LOD choices eliminated most of the decisions, but ordinary traversal still
@@ -24,7 +27,7 @@ sh tools/quality/forest.sh bake
 cargo run --release --locked --example forest -- --method instance
 ```
 
-The [interactive example](../examples/forest/main.rs) follows a 29 m
+The [interactive example](https://github.com/phayes/lodlets/blob/05f78fc/examples/forest/main.rs) follows a 29 m
 path up to a ridge and back. Space pauses, Left and Right scrub, and D
 toggles opaque depth clipping. T cycles camera traversal. The clipping
 change should be invisible. The terrain, boulders, shrubs, grass, trunks
@@ -249,9 +252,9 @@ including sparse views, off-camera casters and zoom reversals.
 
 `--check-queries` is a correctness check for the active Bevy device.
 This M1 Max exposed and enabled `EXPERIMENTAL_RAY_QUERY` on Metal.
-The [probe](../examples/forest/regions.rs) builds one procedural AABB per
+The [probe](https://github.com/phayes/lodlets/blob/05f78fc/examples/forest/regions.rs) builds one procedural AABB per
 occupied 4³ block in each fine scalar field. It sends a full and a halfway
-clipped orthographic ray through each XY cell centre. The [query shader](../examples/forest/regions.wgsl)
+clipped orthographic ray through each XY cell centre. The [query shader](https://github.com/phayes/lodlets/blob/05f78fc/examples/forest/regions.wgsl)
 uses independent per-cell draws. A CPU scan of the packed rates checks
 each hit, miss and distance with a 0.001-cell limit.
 
@@ -272,7 +275,7 @@ sh tools/quality/forest.sh review
 sh tools/quality/forest.sh time
 ```
 
-The [script](../tools/quality/forest.sh) writes to `bakes/forest` by default.
+The [script](https://github.com/phayes/lodlets/blob/05f78fc/tools/quality/forest.sh) writes to `bakes/forest` by default.
 `review` writes PNGs and separate work counters. `time` writes paired CSVs,
 logs and power checks. Both compare `--method instance` with and without
 `--no-depth-clip`. Use `--review DIR` or `--pairs 240 --csv FILE` for one

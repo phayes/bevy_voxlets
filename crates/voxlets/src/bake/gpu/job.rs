@@ -31,7 +31,6 @@ struct Params {
 const MOST_RAYS: u32 = 4_194_304;
 const MOST_COMPUTE_RAYS: u32 = 1_048_576;
 const MOST_MARKED: u32 = 65_535;
-const MOST_SCORED: u32 = 8_192;
 /// Maximum number of outstanding submissions per bake.
 const MOST_RUNNING: usize = 2;
 
@@ -54,8 +53,6 @@ enum Task {
     Keep,
     /// Packs the occupied cells into the final buffers.
     Pack,
-    /// Compares a level with the next finer one, for a range of blocks.
-    Score(usize, Range<u32>),
 }
 
 /// Which stage of the bake produced the next GPU report.
@@ -292,26 +289,22 @@ impl GpuBake {
                 self.stage = Stage::Tracing;
             }
             Stage::Tracing => {
-                // Allocate the final buffers before comparing adjacent levels.
+                // Allocate the final buffers.
                 self.tasks.push_back(Task::Pack);
                 let grids = self.levels.iter().map(|l| l.grid);
                 self.profile = Some(field::profile(reports, grids)?);
-                for (id, (level, report)) in self.levels.iter().zip(reports).enumerate() {
+                for (level, report) in self.levels.iter().zip(reports) {
                     let cells = report[0];
                     let grid = level.grid;
                     let blocks = u64::from(grid.cells() / 64);
                     let words = 3 * blocks + u64::from(cells) * self.settings.fit.stride() as u64;
-                    let scores = if id > 0 { blocks } else { 0 };
                     let usage = U::STORAGE | U::COPY_SRC;
                     self.done.push(GpuLevel {
                         grid,
-                        buffer: shared.empty("voxels", (words + scores) * 4, usage)?,
+                        buffer: shared.empty("voxels", words * 4, usage)?,
                         words: words as u32,
                         cells,
                     });
-                    let blocks = ranges(scores as u32, MOST_SCORED);
-                    self.tasks
-                        .extend(blocks.map(|range| Task::Score(id, range)));
                 }
                 self.stage = Stage::Packing;
             }
@@ -339,7 +332,7 @@ impl GpuBake {
         self.running.push_back(self.baker.0.submit(encoder)?);
         self.submitted += 1;
         if matches!(task, Task::Pack) {
-            // Scoring only needs the packed levels.
+            // Free the working buffers.
             self.levels.clear();
         }
         Ok(())
@@ -422,15 +415,6 @@ impl GpuBake {
                 self.pack(encoder, x, both);
                 self.pack(encoder, y, |id| vec![kept(id)]);
                 self.pack(encoder, z, both);
-            }
-            Task::Score(id, blocks) => {
-                let [fine, coarse] = [&self.done[id - 1], &self.done[*id]];
-                let params = self.params(fine.grid, blocks);
-                let mut entries = self.scene_entries(1..7);
-                entries.push((10, fine.buffer.as_entire_binding()));
-                entries.push((11, coarse.buffer.as_entire_binding()));
-                entries.extend(self.rays_entry());
-                shared.run(encoder, &tracing.calibrate, &params, &entries, params.batch);
             }
         }
     }

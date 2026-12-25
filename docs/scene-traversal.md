@@ -1,5 +1,9 @@
 # Scene traversal on a shared bake
 
+> **A record of an experiment.** Its code was removed with the [original renderer](old-path.md). To
+> run its commands, check out commit `05f78fc`. Models always draw one box per part, which was the
+> fastest way in every scene on ray tracing hardware.
+
 **`Auto` evaluates each camera and light separately.** It considers GPU
 lists when at least 1,024 visible placements have clipped rectangles
 whose combined area covers the viewport at least eight times.
@@ -40,7 +44,7 @@ Use `--no-depth-clip` to turn off clipping by current opaque geometry.
 Use `--scene-shadows` to apply the chosen traversal to lights too.
 In the forest, **T** cycles camera methods and **D** toggles clipping.
 **Space** pauses and the arrow keys scrub. `lists` shares a nearest hit across objects.
-The older per-object tile experiment has [retired](early-alpha.md#retired-experiments).
+The older per-object tile experiment has [retired](old-path.md#experiments-retired-earlier).
 
 Dense full-target list cameras automatically [separate visibility and
 shading](visibility-masks.md). The temporary attachment costs 8 bytes per

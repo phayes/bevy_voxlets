@@ -29,8 +29,7 @@ struct Params {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read_write> headers: array<u32>;
 
-// Each report stores the cell count, flags, nonempty block count, minimum and maximum
-// packed colours, then lower and upper cell coordinates. Bit 0 flags invalid cells,
+// Each report stores the cell count, flags, minimum and maximum packed colours, then lower and upper cell coordinates. Bit 0 flags invalid cells,
 // bit 1 flags densities outside the normal half-precision range and bit 2 flags shading
 // values that cannot be packed into bytes.
 @group(0) @binding(2) var<storage, read_write> report: array<atomic<u32>>;
@@ -176,12 +175,11 @@ fn keep(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     if (low | high) == 0u { return; }
     let slot = params.slot;
     atomicOr(&report[slot + 1u], atomicLoad(&problems));
-    atomicAdd(&report[slot + 2u], 1u);
-    atomicMin(&report[slot + 3u], atomicLoad(&least[0]));
-    atomicMax(&report[slot + 4u], atomicLoad(&most[0]));
+    atomicMin(&report[slot + 2u], atomicLoad(&least[0]));
+    atomicMax(&report[slot + 3u], atomicLoad(&most[0]));
     for (var k = 0u; k < 3u; k++) {
-        atomicMin(&report[slot + 5u + k], atomicLoad(&least[k + 1u]));
-        atomicMax(&report[slot + 8u + k], atomicLoad(&most[k + 1u]));
+        atomicMin(&report[slot + 4u + k], atomicLoad(&least[k + 1u]));
+        atomicMax(&report[slot + 7u + k], atomicLoad(&most[k + 1u]));
     }
 }
 

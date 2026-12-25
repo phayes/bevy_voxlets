@@ -2,7 +2,7 @@
 import lodlets_core::scene::Instance;
 import lodlets_core::surface::screen;
 import lodlets_core::view::{Previous, View};
-import package::voxels::{Events, Hit, Ray, RayBounds, packet_ray, walk};
+import package::voxels::{Events, Hit, Ray, RayBounds, walk};
 
 @group(0) @binding(0) public var<uniform> view:View;
 @group(0) @binding(1) public var<uniform> previous:Previous;
@@ -27,16 +27,10 @@ public fn full_bounds(item:Instance,pixel:vec2f,ray:Ray,stop_z:f32)->RayBounds {
     }
     return RayBounds(vec3f(0.),vec3f(item.dims)*item.edge,dist);
 }
-public fn trace(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->Hit {
+public fn trace(item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->Hit {
     var unused:Events;
     let ray=local_ray(item,pixel);
-    return walk(instance,item,ray,full_bounds(item,pixel,ray,stop_z),seed,field,false,&unused);
-}
-// Four stratified optical samples along a common centre ray. For per-lane
-// depth tests pass the farthest reverse-Z limit, then test each hit.
-public fn packet(instance:u32,item:Instance,pixel:vec2f,seed:u32,stop_z:f32,field:u32)->Events {
-    let ray=local_ray(item,pixel);
-    return packet_ray(instance,item,ray,full_bounds(item,pixel,ray,stop_z),seed,field);
+    return walk(item,ray,full_bounds(item,pixel,ray,stop_z),seed,field,false,&unused);
 }
 public fn motion(item:Instance,hit:Hit,pos:vec4f)->vec2f {
     return screen(view.stable*pos)-screen(previous.stable*vec4f(vec4f(hit.pos,1.)*item.old,1.));

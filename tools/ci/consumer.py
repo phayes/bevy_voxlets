@@ -15,8 +15,7 @@ def check(revision):
     deps = section.split("```toml\n", 1)[1].split("```", 1)[0]
     source = section.split("```rust\n", 1)[1].split("```", 1)[0]
     path = 'path = "../lodlets"'
-    features = ', features = ["gpu-bake"]'
-    if deps.count(path) != 1 or deps.count(features) != 1:
+    if deps.count(path) != 1:
         raise ValueError("Update the installation check for the changed manifest snippet")
     location = f"path = {json.dumps(str(ROOT))}"
     if revision:
@@ -35,13 +34,9 @@ publish = false
     with tempfile.TemporaryDirectory(prefix="lodlets-consumer-") as tmp:
         app = Path(tmp)
         (app / "src").mkdir()
-        for gpu in (False, True):
-            print("Checking", "gpu-bake" if gpu else "default plugin", flush=True)
-            manifest = header + (deps if gpu else deps.replace(features, ""))
-            extra = "\nconst _: usize = size_of::<bevy_lodlets::bake::GpuBaker>();\n" if gpu else ""
-            (app / "Cargo.toml").write_text(manifest, encoding="utf-8")
-            (app / "src/main.rs").write_text(source + extra, encoding="utf-8")
-            subprocess.run(["cargo", "check"], cwd=app, check=True)
+        (app / "Cargo.toml").write_text(header + deps, encoding="utf-8")
+        (app / "src/main.rs").write_text(source, encoding="utf-8")
+        subprocess.run(["cargo", "check"], cwd=app, check=True)
 
 
 if __name__ == "__main__":

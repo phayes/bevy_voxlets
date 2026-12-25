@@ -1,26 +1,36 @@
-# Field memory and streaming
+# Voxel memory
 
-**Use one GPU copy for indexed and ordinary traversal.** It eliminates the
-duplicate index payload and preserves the existing images. Keep the original
-record layout as the default. Try `Compact` first when memory limits force
-coarser fields. Leave the sparse directory off unless the smaller footprint
-is worth an extra traversal lookup. These choices use the same assets,
-including directional cards, and leave the traversal and opaque clipping
-policies independent.
+Voxels load from files as cameras need them, within a limit that you can set. See
+[limit the memory for voxels](models.md#limit-the-memory-for-voxels). There are two ways to make
+them need less memory:
 
-```rust
-app.insert_resource(VoxletSettings {
-    encoding: VoxletEncoding::Compact,
-    sparse_directory: false,
-    ..Default::default()
-});
-```
+- [Solid voxels](models.md#2-write-the-settings), with `solid: true` for a tag. They are also faster
+  to draw.
+- The compact format, with `compact: true` for a tag.
 
-`tree`, `ridge`, `forest` and `grove` accept `--encoding original`,
-`lossless`, `half-rate`, `normals8` or `compact` and `--sparse-directory`.
-Changing encoding invalidates the GPU fields. Use a stable setting during
-play. Traversal can change without re-encoding the fields. The offline
-hierarchy study uses the original words.
+## The compact format
+
+A voxel normally takes 20 bytes, or 24 with a directional fit. The compact format saves space where
+the voxels of a part allow it:
+
+| What | Normally | Compact | When |
+| --- | ---: | ---: | --- |
+| Colour | 4 bytes | None | The whole part has one colour |
+| Shading | 12 bytes | 6 bytes | No value is too large or too small for a byte |
+| Density | 4 bytes | 2 bytes | One density for all directions, and it fits in half precision |
+
+Three directional densities take 6 bytes either way. Each voxel is then rounded up to whole 4-byte
+words, and each block of 4 × 4 × 4 needs another 12 bytes in both formats.
+
+The leaves of a linden went from 3.5 MB to 1.7 MB, and seven test models from 6.2 MB to 3.5 MB.
+Densities changed by at most 0.05%, and shading values by at most 0.004. In the original renderer,
+drawing took 3 to 9% longer.
+
+## Results from the original renderer
+
+**The rest of this page is a record.** It describes the [original renderer](old-path.md), which has
+been removed, along with its tile lists, `Lossless`, `HalfRate`, `Normals8` and sparse directory. To
+run the commands, check out commit `05f78fc`.
 
 ## One allocation per field
 

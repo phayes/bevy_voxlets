@@ -353,6 +353,8 @@ band choice. The fine pine had the largest change in one score, 0.00691.
 Keep a tolerance when comparing backends near silhouettes and alpha
 cutoffs. A repeat on the same backend and device should remain exact.
 
+### Agreement with the CPU
+
 Independently compare the revised GPU path to the CPU reference with
 `--compare`. The mean includes the three axis transmittances over cells
 present on either backend. The last two columns give the worst level in

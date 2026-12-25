@@ -5,8 +5,7 @@ public struct Instance {
     // Two numbers of the app's choice come last.
     seed:u32, phase:u32, words:vec2u,
 }
-// Show a combined model's voxels in `VOXEL_PAINT`. Standalone voxels use this bit
-// for blending between voxel sizes.
+// Set in an instance's flags to show its voxels in `VOXEL_PAINT`.
 public const PAINTED_VOXELS:u32=2u;
 // Give each part a distinct pattern during the switch to voxels.
 public fn part_seed(seed:u32,part:u32)->u32 { return seed^(part*0x9e3779b9u); }

@@ -9,8 +9,7 @@ pub enum HandoffMode {
     Auto,
     /// Always draw triangles.
     Mesh,
-    /// Prefer voxels at every distance. Triangles can still appear while voxels load,
-    /// when they don't fit in memory or when a handoff camera lacks voxel support.
+    /// Always draw voxels.
     Voxels,
 }
 

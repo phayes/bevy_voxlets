@@ -1,5 +1,8 @@
 # Voxlets performance review
 
+> **A record of the [original renderer](old-path.md),** which has been removed. To run its commands,
+> check out commit `05f78fc`.
+
 **Profile the camera, shadow cascades and depth copy first.** Of the
 proposals in `docs/further-ideas.md`, local level selection by measured error
 is the most promising experiment for visible trees. Test occlusion on a separate

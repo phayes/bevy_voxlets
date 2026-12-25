@@ -1,5 +1,8 @@
 # Comparing cuts at the same quality target
 
+> **A record of an experiment.** Its code was removed with the [original renderer](old-path.md). To
+> run its commands, check out commit `05f78fc`.
+
 **Keep whole-mip selection in Auto. Ship the faster two-level walk behind
 `VoxletTraversal::Cuts`.** The independent hierarchy remains available for
 measurement under `cut-study`. It can save many steps. A step in that

@@ -115,7 +115,7 @@ fn inputs(d: &w::Device) -> Result<([w::Buffer; 3], u32)> {
                 ))
             }),
         )?;
-        data = vec![Voxels::exact([0u8; 16], vec![level])?];
+        data = vec![Voxels::new([0u8; 16], vec![level])?];
         vec![(
             0,
             Mat4::from_scale_rotation_translation(

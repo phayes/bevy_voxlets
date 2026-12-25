@@ -24,10 +24,8 @@ jobs:
           sudo apt-get install -y libudev-dev libxkbcommon-dev libx11-dev
           rustup default stable
           rustup component add clippy rustfmt
-      - name: Check the plugin without example or bake features
-        run: cargo check --locked -p bevy_lodlets --lib --no-default-features
-      - name: Check the documented demo without downloaded assets
-        run: cargo check --locked --features bake --example handoff
+      - name: Check the plugin without the examples' dependencies
+        run: cargo check --locked -p bevy_lodlets --lib
       - name: Check that the libraries don't depend on Bevy
         run: python3 tools/ci/libraries.py
       - name: Check formatting and lint all targets
