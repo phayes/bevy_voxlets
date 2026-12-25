@@ -18,7 +18,11 @@ use crate::ViewQuality;
 use anyhow::Result;
 use glam::{DMat4, Mat4};
 use lodlets_core::rules::HandoffMode;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use wgpu as w;
 
 /// How to draw a camera's models.
@@ -96,6 +100,30 @@ pub struct Counts {
     pub far_draws: usize,
     /// Rounds of choosing meshlets.
     pub rounds: usize,
+    /// Bytes copied to the GPU to prepare the frame.
+    pub uploaded: u64,
+}
+
+/// Times the steps of [`Renderer::prepare`].
+struct Clock {
+    last: Instant,
+    stages: Vec<(&'static str, Duration)>,
+}
+
+impl Clock {
+    fn start() -> Self {
+        Self {
+            last: Instant::now(),
+            stages: vec![],
+        }
+    }
+
+    /// Notes the time since the last step ended.
+    fn lap(&mut self, done: &'static str) {
+        let now = Instant::now();
+        self.stages.push((done, now - self.last));
+        self.last = now;
+    }
 }
 
 /// One camera's buffers and stored shadows, kept from frame to frame.
@@ -139,6 +167,7 @@ pub struct Frame {
     /// Voxels that the camera will want soon, until the frame is recorded.
     soon: Vec<Want>,
     counts: Counts,
+    stages: Vec<(&'static str, Duration)>,
 }
 
 impl Renderer {
@@ -211,6 +240,7 @@ impl Renderer {
         (looks, objects): (Vec<Look>, &[Object]),
         targets: Targets,
     ) -> Result<Frame> {
+        let mut clock = Clock::start();
         let quality = &settings.quality;
         let error = |object: &Object| (object.error_scale * quality.triangle_error).max(0.);
         let voxel_size = |object: &Object| (object.voxel_scale * quality.voxel_size).max(0.);
@@ -251,6 +281,7 @@ impl Renderer {
         last.fit(device, &pipelines.meshlets.hidden, checked);
         all[0].last = last.view;
         let seen = (all[0].view_from_world, all[0].clip_from_view);
+        clock.lap("prepare: poses");
 
         // Assign pixels first so parts drawn entirely as voxels can skip meshlet selection.
         let placed = objects.iter().map(|object| handoff::Object {
@@ -261,6 +292,7 @@ impl Renderer {
         });
         let placed: Vec<_> = placed.collect();
         let mut shares = handoff::shares(&placed, &eyes[0]);
+        clock.lap("prepare: shares");
 
         // Ask for voxels a little early for objects in view that will soon turn into them.
         let lens = Lens::new(&all[0]);
@@ -270,6 +302,7 @@ impl Renderer {
         });
         let soon = near.flat_map(|(object, own)| own.soon(&eyes[0], voxel_size(object)));
         let soon = soon.collect();
+        clock.lap("prepare: wanted soon");
 
         // Objects that had no strength in the last frame start with this one.
         let last_strengths = std::mem::take(&mut uploads.strengths);
@@ -287,6 +320,7 @@ impl Renderer {
             }
         });
         let movements: Vec<_> = movements.collect();
+        clock.lap("prepare: movement");
 
         // Only switch to a far mesh after voxels have fully replaced the triangles.
         let members = objects
@@ -298,6 +332,7 @@ impl Renderer {
         for mesh in &choice.meshes {
             shares.push([mesh.left_out]);
         }
+        clock.lap("prepare: far meshes");
 
         let placed = objects.iter().map(|object| voxels::Object {
             model: object.look,
@@ -322,6 +357,7 @@ impl Renderer {
             fields.clone(),
             targets,
         )?;
+        clock.lap("prepare: voxels");
         let far_model = models.len();
         let meshes = models.iter().map(|model| &model.meshes);
         let meshes: Vec<_> = meshes.chain(&choice.shared).cloned().collect();
@@ -365,6 +401,7 @@ impl Renderer {
             }
         });
         let mut placed: Vec<_> = placed.collect();
+        clock.lap("prepare: fades");
 
         // Skip redraws for shadow views with a reusable layer.
         if !settings.store_shadows || voxels.forgot() {
@@ -399,6 +436,7 @@ impl Renderer {
         } else {
             vec![None; all.len()]
         };
+        clock.lap("prepare: stored shadows");
         let drawn = |view: usize| !layers[view].as_ref().is_some_and(|l| l.ready);
 
         // Draw far meshes only for the camera. Their members still cast the shadows.
@@ -416,6 +454,7 @@ impl Renderer {
         // Process the camera last so its lists survive until the voxel pass.
         views.rotate_left(1);
         let plan = Plan::new(views, &placed, most);
+        clock.lap("prepare: plan meshlets");
         let meshlets = draw::Frame::new(
             (device, queue),
             &pipelines.meshlets,
@@ -425,6 +464,7 @@ impl Renderer {
             &poses,
             (voxels.state(), settings.sharpness, phase, settings.paint),
         )?;
+        clock.lap("prepare: upload meshlets");
         voxels.draw_only(drawn);
 
         let far = plan.pairs.iter().map(|pair| pair.object as usize);
@@ -432,6 +472,7 @@ impl Renderer {
             draws: (0..all.len()).map(|v| voxels.draws(v)).sum(),
             far_draws: far.filter(|&o| o >= first_far).count(),
             rounds: plan.rounds.len(),
+            uploaded: voxels.uploaded() + meshlets.as_ref().map_or(0, draw::Frame::uploaded),
             ..Default::default()
         };
         let calls = meshlets.iter().flat_map(draw::Frame::draw_calls);
@@ -452,6 +493,7 @@ impl Renderer {
             seen,
             soon,
             counts,
+            stages: clock.stages,
         })
     }
 
@@ -473,6 +515,7 @@ impl Renderer {
         let uploads = self.uploads.entry(frame.camera).or_default();
         let choosing = (&pipelines.voxels, Some(&pipelines.share));
         frame.voxels.choose(choosing, encoder, &mut uploads.voxels);
+        canvas.mark(encoder, "choose voxels");
         for layer in frame.layers.iter().flatten().filter(|l| !l.ready) {
             drop(layer.begin(encoder, w::LoadOp::Clear(0.)));
         }
@@ -511,6 +554,7 @@ impl Renderer {
             if frame.has_meshlets {
                 canvas.copy_depth(encoder);
             }
+            canvas.mark(encoder, "choose and draw meshlets");
         }
 
         // Draw meshlets first so voxel rays can stop at their depth.
@@ -528,6 +572,8 @@ impl Renderer {
             if view == 0 {
                 canvas.copy_depth(encoder);
             }
+            let names = ["draw camera voxels", "draw shadow voxels"];
+            canvas.mark(encoder, names[usize::from(view > 0)]);
         }
 
         // Recheck hidden meshlets against this frame's depth after drawing everything else.
@@ -539,6 +585,7 @@ impl Renderer {
                 begin(target, e, view, moves)
             });
             canvas.copy_depth(encoder);
+            canvas.mark(encoder, "draw meshlets that were hidden");
         }
         // Without fresh depth the previous view is no longer valid for visibility checks.
         uploads.meshlets.last.view = skips.map(|_| frame.seen);
@@ -572,6 +619,11 @@ fn begin<'e>(
 impl Frame {
     pub fn counts(&self) -> Counts {
         self.counts
+    }
+
+    /// The CPU time that [`Renderer::prepare`] took for each of its steps, in order.
+    pub fn stages(&self) -> &[(&'static str, Duration)] {
+        &self.stages
     }
 
     /// Shadows kept apart from their shadow map. Combine their depths after

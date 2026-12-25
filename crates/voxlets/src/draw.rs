@@ -916,6 +916,7 @@ pub struct Frame {
     base: u32,
     forgot: bool,
     history: History,
+    uploaded: u64,
 }
 
 impl Frame {
@@ -1034,7 +1035,9 @@ impl Frame {
         });
         let starts: Vec<_> = starts.collect();
 
-        let upload = |buffer: &mut Growing, bytes: &[u8], usage| -> Result<_> {
+        let mut uploaded = values.len() as u64;
+        let mut upload = |buffer: &mut Growing, bytes: &[u8], usage| -> Result<_> {
+            uploaded += bytes.len() as u64;
             let buffer = buffer.fit(device, bytes.len() as u64, usage | U::COPY_DST)?;
             queue.write_buffer(&buffer, 0, bytes);
             Ok(buffer)
@@ -1118,7 +1121,13 @@ impl Frame {
             shares,
             base,
             forgot,
+            uploaded,
         })
+    }
+
+    /// Bytes copied to the GPU for this frame.
+    pub fn uploaded(&self) -> u64 {
+        self.uploaded
     }
 
     /// True if the previous level choices were lost. Voxel size can then change even

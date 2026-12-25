@@ -82,6 +82,10 @@ pub trait Canvas {
 
     /// Copies the camera's depth to [`Targets::depth`].
     fn copy_depth(&self, encoder: &mut w::CommandEncoder);
+
+    /// Called after each step of a frame with the step's name. Write a timestamp here to see how
+    /// long the GPU takes for each one.
+    fn mark(&self, _encoder: &mut w::CommandEncoder, _done: &'static str) {}
 }
 
 /// Describes a buffer binding. Pass the bound size as `offset` for one with a dynamic offset.

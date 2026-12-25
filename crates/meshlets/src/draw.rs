@@ -709,6 +709,7 @@ pub struct Frame {
     empty: w::BindGroup,
     /// Whether the camera defers potentially hidden meshlets for a second check.
     skip: bool,
+    uploaded: u64,
 }
 
 impl Frame {
@@ -823,7 +824,9 @@ impl Frame {
 
         let (runs, rounds) = split(plan, models, most_triangles);
 
-        let upload = |buffer: &mut Growing, bytes: &[u8], usage| -> Result<_> {
+        let mut uploaded = 0;
+        let mut upload = |buffer: &mut Growing, bytes: &[u8], usage| -> Result<_> {
+            uploaded += bytes.len() as u64;
             let buffer = buffer.fit(device, bytes.len() as u64, usage | U::COPY_DST)?;
             queue.write_buffer(&buffer, 0, bytes);
             Ok(buffer)
@@ -961,6 +964,7 @@ impl Frame {
             runs,
             rounds,
             skip: skip && plan.batches.iter().any(|b| b.view == 0),
+            uploaded,
             counts,
             calls,
             steps,
@@ -1006,6 +1010,11 @@ impl Frame {
                 self.draw_hidden((device, pipelines), encoder, round, views, &target);
             }
         }
+    }
+
+    /// Bytes copied to the GPU for this frame.
+    pub fn uploaded(&self) -> u64 {
+        self.uploaded
     }
 
     /// Whether to call [`Self::record_hidden`] after the first draw.

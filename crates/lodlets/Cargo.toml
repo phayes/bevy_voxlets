@@ -58,3 +58,7 @@ wesl = { version = "=0.6.0", features = ["naga-ext"] }
 [[example]]
 name = "lodlets_renderer"
 required-features = ["gpu"]
+
+[[example]]
+name = "still_objects"
+required-features = ["gpu"]
