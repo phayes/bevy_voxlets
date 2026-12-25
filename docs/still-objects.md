@@ -3,6 +3,120 @@
 Measurements for [issue 25](https://github.com/phayes/lodlets/issues/25), which plans how to draw
 100,000 or more still objects without listing them in every frame.
 
+## Now: tiles
+
+**100,000 still trees cost the library 3.3 to 3.6 ms of CPU time per frame while the camera stands
+still, and 4.3 to 6.7 ms while it moves.** Before any change it was 224 to 292 ms. In Bevy, the whole
+frame takes 8.1 ms instead of 279 ms.
+
+**The GPU pays a little for this.** Its whole frame takes up to 25% longer with crowds than without,
+see below.
+
+LODlets sorts objects into tiles of 32 × 32 × 32 units. If all objects of a tile are certain to be
+drawn in the same way, the CPU handles the tile as one "crowd", and the GPU lists its objects.
+Otherwise the CPU visits each of them. With 7,000 to 250,000 trees, it visits 588 to 631 from the
+middle and 76 to 114 from the edge.
+
+These use the same scenes and computer as step 0 below, at commit `0557826`. Each time is the median
+of four runs, after one that doesn't count, and each run gives the median of 15 frames. All times are
+in milliseconds. `crowds` is the setting in `FrameSettings`: when it's off, the CPU visits every
+object in view.
+
+### CPU time of the library
+
+| Trees | Crowds | Middle, still | Middle, moving | Edge, still | Edge, moving |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 7,000 | On | 2.2 | 5.2 | 1.0 | 2.0 |
+| | Off | 10.5 | 21.9 | 13.3 | 21.9 |
+| 25,000 | On | 2.8 | 6.0 | 1.6 | 2.6 |
+| | Off | 30.3 | 58.1 | 41.3 | 59.9 |
+| 100,000 | On | 3.6 | 6.7 | 3.3 | 4.3 |
+| | Off | 72.1 | 120.4 | 136.5 | 134.4 |
+| 250,000 | On | 3.8 | 7.1 | 6.0 | 7.0 |
+| | Off | 117.9 | 120.2 | 231.2 | 244.0 |
+
+These totals include `prepare`, `record` and the submission. Most runs were within 15% of each other.
+Three cases varied more: 27% for 7,000 trees and 61% for 250,000 with crowds, both from the middle with
+a still camera, and up to 24% for the moving camera at the edge without crowds.
+
+### Steps of `prepare`
+
+With 100,000 trees:
+
+| Step | Crowds: middle, still | Middle, moving | Edge, still | Edge, moving | No crowds: middle, still | Middle, moving |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Poses | 0.01 | 0.01 | 0.01 | 0.01 | 0.01 | 0.01 |
+| Tiles in view | 0.49 | 0.46 | 0.55 | 0.58 | 2.84 | 2.81 |
+| Shares | 0.05 | 0.05 | 0.02 | 0.02 | 3.69 | 3.61 |
+| Voxels wanted soon | 0.06 | 0.05 | 0.01 | 0.01 | 3.74 | 3.75 |
+| Movement | 0.00 | 0.00 | 0.00 | 0.00 | 0.09 | 0.09 |
+| Far meshes (there are none) | 0.01 | 0.01 | 0.01 | 0.01 | 0.85 | 0.84 |
+| **Voxel lists** | **0.74** | **0.75** | **0.59** | **0.59** | 15.95 | 15.98 |
+| Fades | 0.35 | 0.33 | 0.35 | 0.35 | 11.50 | 11.48 |
+| Comparing stored shadows | 0.55 | 0.53 | 0.26 | 0.24 | 13.23 | 12.36 |
+| Planning meshlets | 0.19 | 1.17 | 0.33 | 0.55 | 6.92 | 23.89 |
+| Uploading meshlets | 0.22 | 1.74 | 0.27 | 0.58 | 10.85 | 41.85 |
+| All of `prepare` | 2.85 | 5.34 | 2.58 | 3.13 | 71.28 | 118.98 |
+
+**Voxels now cost the CPU at most about 1 ms.** Their lists, shares and "wanted soon" together take 0.6
+to 0.9 ms with 100,000 trees, and 1.1 ms with 250,000 from the edge. Moving this work to the GPU can't
+save more than that. What is left while the camera moves is mostly planning and uploading meshlets.
+
+### Uploads
+
+| Trees | Middle, still | Middle, moving | Edge, still | Edge, moving |
+| ---: | ---: | ---: | ---: | ---: |
+| 7,000 | 0.18 MB | 0.98 MB | 0.06 MB | 0.17 MB |
+| 25,000 | 0.23 MB | 1.10 MB | 0.12 MB | 0.28 MB |
+| 100,000 | 0.31 MB | 1.23 MB | 0.31 MB | 0.50 MB |
+| 250,000 | 0.40 MB | 1.29 MB | 0.66 MB | 0.86 MB |
+
+### GPU time
+
+The whole frame, with the step that chooses voxels in brackets:
+
+| Trees | Crowds | Middle, still | Middle, moving | Edge, still | Edge, moving |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 7,000 | On | 18.0 (0.6) | 70.4 (0.6) | 12.7 (0.6) | 53.8 (0.6) |
+| | Off | 16.4 (0.5) | 66.1 (0.5) | 11.1 (0.5) | 48.9 (0.5) |
+| 25,000 | On | 23.2 (1.3) | 83.5 (1.3) | 20.0 (1.4) | 63.3 (1.4) |
+| | Off | 18.8 (1.0) | 78.4 (0.9) | 16.0 (1.0) | 55.5 (1.0) |
+| 100,000 | On | 31.2 (2.8) | 103.6 (2.7) | 37.8 (3.6) | 85.3 (3.5) |
+| | Off | 26.0 (2.0) | 97.0 (2.0) | 55.6 (4.6) | 80.0 (2.8) |
+| 250,000 | On | 40.9 (3.9) | 112.5 (3.4) | 66.3 (7.0) | 121.5 (6.9) |
+| | Off | 49.0 (4.3) | 106.6 (2.7) | 72.0 (7.1) | 121.0 (5.2) |
+
+- **Crowds make the GPU slower in most cases**, by 6 to 14% for 7,000 trees and 6 to 25% for 25,000. Choosing
+  voxels explains only 0.1 to 0.9 ms of that. Drawing the camera's voxels and the meshlets takes longer
+  too, although the images and the numbers of meshlets are the same. The reason isn't known yet.
+- **Don't compare the still cameras with 100,000 trees or more.** Without crowds, the GPU waits for
+  the CPU for most of the frame and may run at a lower clock. Those runs varied by up to 21%.
+- **The lists need 280 MB** with 100,000 trees and up to 352 MB with 250,000. Crowds barely change
+  that.
+
+### Bevy
+
+| Entities | Main world | Extraction | Rendering | Whole frame | Without models |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 7,000 | 0.9 | 0.2 | 3.3 | 4.5 | 2.5 |
+| 25,000 | 1.5 | 0.3 | 3.4 | 5.2 | 2.7 |
+| 100,000 | 3.7 | 0.5 | 3.9 | 8.1 | 3.1 |
+| 250,000 | 7.7 | 0.9 | 4.6 | 13.2 | 3.7 |
+
+The plugin keeps the objects in the render world and looks only at entities that changed. The largest
+part left is Bevy's own work in the main world.
+
+### What still depends on the scene
+
+- **Trunks never turn into voxels in this model.** The CPU still plans triangles for a crowd whose
+  leaves are voxels, until its trunks fade out.
+- **Objects that differ in scale settings don't form crowds,** as `docs/renderer.md` explains. The CPU
+  handles them one by one.
+- **Apps still list all members of far meshes in every frame.** That happens before `prepare`, isn't
+  part of these times and hasn't been measured.
+- **The GPU redraws stored shadows for two frames after a single tree moves,** and for three if the
+  tree is in a crowd.
+
 ## Step 0: before any change
 
 **100,000 still trees cost 224 to 268 ms of CPU time per frame while the camera stands still, and
@@ -113,5 +227,6 @@ started, but that includes baking the tree and compiling shaders.
 ```sh
 cargo run --release -p lodlets --example still_objects -- --frames 15
 cargo run --release -p lodlets --example still_objects -- --frames 15 --view overlook
+cargo run --release -p lodlets --example still_objects -- --frames 15 --crowds off
 cargo run --release --example still -- --frames 15
 ```

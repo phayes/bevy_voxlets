@@ -119,6 +119,27 @@ impl Shot {
         self.shadow.iter().filter(|&&d| d > 0.).count()
     }
 
+    /// Counts the pixels with another colour, normal, motion vector, depth and shadow depth,
+    /// apart from rounding.
+    fn differences(&self, other: &Self) -> [usize; 5] {
+        fn count<T>(a: &[T], b: &[T], differ: impl Fn(&T, &T) -> bool) -> usize {
+            assert_eq!(a.len(), b.len());
+            a.iter().zip(b).filter(|(a, b)| differ(a, b)).count()
+        }
+        let differ = |a: &[u8; 4], b: &[u8; 4]| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 4);
+        let apart = |a: &f32, b: &f32| (a - b).abs() > 1e-3 * a.max(*b);
+        [
+            count(&self.color, &other.color, differ),
+            count(&self.normal, &other.normal, differ),
+            count(&self.motion, &other.motion, |a, b| {
+                let [a, b] = [a, b].map(|own| own.map(|n| half::f16::from_bits(n).to_f32()));
+                (Vec2::from(a) - Vec2::from(b)).length() > 0.05 / SIZE.x as f32
+            }),
+            count(&self.depth, &other.depth, apart),
+            count(&self.shadow, &other.shadow, apart),
+        ]
+    }
+
     /// Finds the place in the world that each leaf pixel shows, and checks its motion vector
     /// against where the last camera saw that place.
     fn check_motion(&self, now: &Camera, last: &Camera) {
@@ -637,45 +658,7 @@ fn trees_look_the_same_in_a_crowd() {
         crowds += counts.crowds;
         objects += counts.objects;
         assert_eq!(others.crowds, 0);
-        let differ = |a: &[u8; 4], b: &[u8; 4]| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 4);
-        let count = |own: &mut dyn Iterator<Item = bool>| own.filter(|&own| own).count();
-        let apart = |a: &f32, b: &f32| (a - b).abs() > 1e-3 * a.max(*b);
-        let found = [
-            count(
-                &mut together
-                    .color
-                    .iter()
-                    .zip(&alone.color)
-                    .map(|(a, b)| differ(a, b)),
-            ),
-            count(
-                &mut together
-                    .normal
-                    .iter()
-                    .zip(&alone.normal)
-                    .map(|(a, b)| differ(a, b)),
-            ),
-            count(
-                &mut together.motion.iter().zip(&alone.motion).map(|(a, b)| {
-                    let [a, b] = [a, b].map(|own| own.map(|n| half::f16::from_bits(n).to_f32()));
-                    (Vec2::from(a) - Vec2::from(b)).length() > 0.05 / SIZE.x as f32
-                }),
-            ),
-            count(
-                &mut together
-                    .depth
-                    .iter()
-                    .zip(&alone.depth)
-                    .map(|(a, b)| apart(a, b)),
-            ),
-            count(
-                &mut together
-                    .shadow
-                    .iter()
-                    .zip(&alone.shadow)
-                    .map(|(a, b)| apart(a, b)),
-            ),
-        ];
+        let found = together.differences(alone);
         eprintln!("{i}: {counts:?}, {drawn:?} instead of {expected:?}, {found:?} pixels differ");
         wrong += usize::from(drawn != expected);
         for (worst, found) in worst.iter_mut().zip(found) {
@@ -686,6 +669,95 @@ fn trees_look_the_same_in_a_crowd() {
     assert!(crowds > 100 && objects > 1000);
     // Rounding may move single pixels, but never a whole tree or a meshlet.
     assert!(worst.iter().all(|&own| own < 30) && wrong == 0);
+}
+
+/// Rows of trees around the origin.
+fn forest(side: i32) -> Vec<Mat4> {
+    let place = |i: i32| {
+        Vec3::new(
+            (i % side - side / 2) as f32,
+            0.,
+            (i / side - side / 2) as f32,
+        )
+    };
+    let trees = (0..side * side).map(|i| {
+        let turn = Quat::from_rotation_y(2.4 * i as f32);
+        Mat4::from_rotation_translation(turn, 7. * place(i))
+    });
+    trees.collect()
+}
+
+/// Cameras share the objects' data in one submission, so none may change it for another.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn cameras_do_not_disturb_each_other() {
+    let (device, queue) = open();
+    // Without another camera, with one that is prepared first, and with one that comes last.
+    let mut apps = [None, Some(true), Some(false)].map(|first| (first, start(&device, &queue)));
+    let mut trees = forest(16);
+    for i in 0..10 {
+        trees[100].w_axis.x += 0.3;
+        // One of the cameras is close when the other is far away.
+        let (near, far) = (camera_at(9., 0.2 * f64::from(i)), camera(400.));
+        for (own, other) in [(near, far), (far, near)] {
+            let shots = apps.each_mut().map(|(first, app)| {
+                app.other = first.map(|first| (other, first));
+                let scene = Scene {
+                    shadow_reach: 60.,
+                    trees: &trees,
+                    ..scene(own, HandoffMode::Auto, 1.)
+                };
+                draw(app, &scene);
+                assert!(app.counts.crowds > 0);
+                Shot::new(&device, &queue, &app.screen)
+            });
+            assert!(shots[0].shadowed() > 1000);
+            assert!(shots[1] == shots[0], "prepared before, frame {i}");
+            assert!(shots[2] == shots[0], "prepared after, frame {i}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn shadows_that_stay_the_same_are_stored() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let mut trees = forest(30);
+    // How many frames draw the shadows again.
+    let mut redrawn = |trees: &[Mat4], frames: u32, turn: f64| {
+        let mut count = 0;
+        for i in 0..frames {
+            let angle = turn * f64::from(i);
+            let eye = DVec3::new(0., 30., 60.);
+            let ahead = DVec3::new(angle.sin(), -0.5, -angle.cos());
+            let mut camera = camera(60.);
+            let place = look_at_mat4(eye, eye + ahead, DVec3::Y);
+            camera = Camera::new(place, camera.clip_from_view, SIZE);
+            let mut scene = Scene {
+                shadow_reach: 60.,
+                trees,
+                ..scene(camera, HandoffMode::Auto, 1.)
+            };
+            scene.settings.store_shadows = true;
+            app.draw(&scene).unwrap();
+            count += u32::from(!app.stored);
+        }
+        assert!(app.counts.crowds > 0 && app.counts.objects > 0);
+        count
+    };
+    // Voxels may still load in the first frames.
+    redrawn(&trees, 10, 0.);
+    assert_eq!(redrawn(&trees, 100, 0.), 0, "a still camera");
+    assert_eq!(redrawn(&trees, 60, 0.1), 0, "a camera that turns");
+
+    // A layer needs two frames that match. For trees that are handled together, the frame after a
+    // move counts as a change too. The first tree here is handled on its own, and the last one
+    // stands far outside of the shadow map.
+    for (i, count) in [(675, 2), (315, 3), (585, 3), (0, 0)] {
+        trees[i].w_axis.x += 0.5;
+        assert_eq!(redrawn(&trees, 10, 0.), count, "tree {i} moves");
+    }
 }
 
 #[test]
@@ -983,4 +1055,55 @@ fn far_meshes_look_like_the_trees() {
     app.draw(&scene).unwrap();
     let own = Shot::new(&device, &queue, &app.screen);
     own.check_motion(&scene.camera, &last);
+
+    // The mesh fades in with distance. It makes no difference whether the CPU handles the trees
+    // one by one.
+    let (mut partly, mut meshes) = (0, 0);
+    for i in 0..30 {
+        let mut shoot = |crowds: bool| {
+            scene.camera = camera(45. + 3. * f64::from(i));
+            scene.settings.crowds = crowds;
+            // The first frame is only for the voxel sizes that the next one starts from.
+            draw(&mut app, &scene);
+            let totals = draw(&mut app, &scene);
+            let shot = Shot::new(&device, &queue, &app.screen);
+            (shot, app.counts, totals.voxels[0])
+        };
+        let (alone, others, expected) = shoot(false);
+        let (together, counts, voxels) = shoot(true);
+        assert_eq!((others.crowds, others.objects), (0, 36));
+        assert_eq!((counts.far_draws, voxels), (others.far_draws, expected));
+        let found = together.differences(&alone);
+        assert!(found.iter().all(|&own| own < 30), "{i}: {found:?}");
+        meshes += counts.far_draws;
+        let crowd = (counts.objects, counts.crowds) == (0, 1);
+        partly += usize::from(crowd && counts.far_draws == 1 && voxels > 0);
+        // Once the mesh stands for them, the trees have to be a crowd.
+        assert!(crowd || counts.far_draws == 0);
+    }
+    eprintln!("{meshes} of 30 frames have the far mesh, and {partly} have voxels too");
+    assert!(meshes < 30 && partly > 0);
+
+    // Trees out of view count too. From far away they are voxels as well, so the mesh stays.
+    let lens = scene.camera.clip_from_view;
+    let looks_at = |eye: DVec3, target: DVec3| {
+        let place = look_at_mat4(eye, target, DVec3::Y);
+        Camera::new(place, lens, SIZE)
+    };
+    let mut draws = |scene: &Scene| {
+        let totals = draw(&mut app, scene);
+        (app.counts.far_draws, totals.voxels[0])
+    };
+    // The edge of the image goes through the middle of the trees.
+    let beside = looks_at(DVec3::new(15., 15., 130.), DVec3::new(-72., 0., 15.));
+    scene.camera = beside;
+    assert_eq!(draws(&scene), (1, 0));
+    // From between the trees, those behind the camera are too close to be voxels.
+    scene.camera = looks_at(DVec3::new(14.5, 3., 14.5), DVec3::new(60., 3., 14.5));
+    assert_eq!(draws(&scene).0, 0);
+    // Some trees really were out of view.
+    (scene.camera, scene.far) = (beside, None);
+    let (drawn, voxels) = draws(&scene);
+    assert_eq!(drawn, 0);
+    assert!(voxels > 0 && voxels < alone.voxels[0]);
 }

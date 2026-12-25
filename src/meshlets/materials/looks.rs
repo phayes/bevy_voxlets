@@ -3,7 +3,7 @@
 //! This relies on details of Bevy's renderer: its pipelines for the prepass, the order of its
 //! bind groups and the layout of its table of drawn objects. Recheck them after each update.
 use super::{FADING, FadingMaterials, MaterialSet, Own, Picture, VERTEX, title};
-use crate::meshlets::{Models, Scene, State};
+use crate::meshlets::{Models, Scene, State, scene::Ready};
 use anyhow::{Result, anyhow, ensure};
 use bevy::{
     asset::{RenderAssetUsages, UntypedAssetId},
@@ -222,7 +222,7 @@ fn prepare(
     (device, server): (Res<RenderDevice>, Res<AssetServer>),
 ) {
     let (materials, models, scene) = (&mut *materials, &mut *models, &mut *scene);
-    models.looks = vec![Status::Waiting; scene.sets.len()];
+    models.looks = vec![Status::Waiting; scene.sets.end()];
     materials.share(models, scene, &mut images, device.wgpu_device());
     let shared = models.shared.clone();
     let (Some(pipelines), Some(prepass)) = (shared.loader.pipelines(), prepass) else {
@@ -247,47 +247,18 @@ fn prepare(
         prepass: &prepass,
         pipelines: &pipelines.meshlets,
     };
-    for (i, set) in scene.sets.iter().enumerate() {
+    for (i, set) in scene.sets.iter() {
         models.looks[i] = materials.status(&world, models, set, scene.lacks[i].as_deref());
     }
 
     // After a change of model or materials, keep the old ones until the new ones are ready.
-    for object in &mut scene.objects {
-        let Some(new) = object.set else {
-            continue;
-        };
-        let set = &scene.sets[new];
-        if object.worn.as_ref() == Some(set) {
-            continue;
-        }
-        match models.looks[new] {
-            Status::Ready(_) => {
-                object.worn = Some(set.clone());
-                if let Some(worn) = scene.last.get_mut(&(object.entity, object.id)) {
-                    *worn = object.worn.clone();
-                }
-            }
-            Status::Waiting => {
-                let Some(old) = &object.worn else {
-                    continue;
-                };
-                let place = scene.sets.iter().position(|set| set == old);
-                let place = place.unwrap_or_else(|| {
-                    models
-                        .looks
-                        .push(materials.status(&world, models, old, None));
-                    scene.sets.push(old.clone());
-                    scene.sets.len() - 1
-                });
-                if let Status::Ready(_) = models.looks[place] {
-                    object.set = Some(place);
-                }
-            }
-            Status::Failed => {}
-        }
-    }
+    scene.settle(|number| match models.looks[number] {
+        Status::Ready(_) => Ready::Yes,
+        Status::Waiting => Ready::Later,
+        Status::Failed => Ready::Never,
+    });
 
-    let used: HashSet<_> = scene.sets.iter().collect();
+    let used: HashSet<_> = scene.sets.iter().map(|(_, set)| set).collect();
     materials.last.retain(|set, _| used.contains(set));
     materials.logged.retain(|set, _| used.contains(set));
 }
@@ -345,7 +316,7 @@ impl Materials {
             }
             used
         });
-        for set in &scene.sets {
+        for (_, set) in scene.sets.iter() {
             let place = Arc::as_ptr(&set.own).addr();
             if self.shared.contains_key(&place) {
                 continue;

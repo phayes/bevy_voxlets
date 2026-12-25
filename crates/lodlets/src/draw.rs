@@ -9,6 +9,7 @@ use voxlets::{draw as voxels, streamer};
 
 mod atlas;
 mod bounds;
+mod covers;
 mod frame;
 mod groups;
 mod handoff;

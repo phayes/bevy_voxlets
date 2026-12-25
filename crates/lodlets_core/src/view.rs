@@ -247,16 +247,20 @@ impl Stretch {
     }
 
     /// Pass the bounds from world to view coordinates. Returns those from object to view
-    /// coordinates for any object whose own transform has these properties: `stretch` limits the
-    /// scale of a vector in any direction, and `uneven` is at least the result of [`uneven`].
+    /// coordinates for any object whose own transform `m` has these properties: the limits in
+    /// `stretch` contain `1 / stretch(m⁻ᵀ)` and [`stretch(m)`](stretch), and `uneven` is at least
+    /// [`uneven(m)`](uneven).
     pub fn over(self, stretch: [f32; 2], uneven: f32) -> Self {
         let even = self.even && uneven < 1.0001;
-        // The estimates can be too high by the square root of 3 for each transform, and the ratio
-        // by twice that.
-        let [low, high, ratio] = if even {
-            [0.999, 1.001, 1.]
-        } else {
-            [1. / 27f32.sqrt(), 3., 3.]
+        let wide = 3f32.sqrt();
+        let [low, high, ratio] = match (even, self.even) {
+            (true, _) => [0.999, 1.001, 1.],
+            // Turning an object or scaling it evenly afterwards doesn't change how far off the
+            // estimates are, so allow for as much as `new` does.
+            (false, true) => [0.999 / wide, 1.001 * wide, 1.001],
+            // The estimates can be too high by the square root of 3 for each transform, and the
+            // ratio by twice that.
+            (false, false) => [1. / 27f32.sqrt(), 3., 3.],
         };
         Self {
             least: low * self.least * stretch[0],
@@ -429,7 +433,7 @@ impl Lens {
 mod tests {
     use super::*;
     use glam::{
-        DQuat, camera::rh::proj::directx::perspective_infinite_reverse,
+        DQuat, Quat, camera::rh::proj::directx::perspective_infinite_reverse,
         dcamera::rh::view::look_at_mat4,
     };
 
@@ -468,6 +472,41 @@ mod tests {
                             extra += u32::from(all && !own);
                         }
                         assert!(seen > 20 && extra < 1000, "{seen} seen, {extra} extra");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_for_many_objects_contain_those_of_each_one() {
+        let mut state = 5;
+        for odd in [0., 0.5] {
+            for squash in [1., 0.7] {
+                let look = DMat4::from_scale(DVec3::new(1.5, 1.5 * squash, 1.5))
+                    * DMat4::from_quat(DQuat::from_rotation_z(0.8));
+                let lens = Mat4::from_scale(Vec3::splat(0.1));
+                let lens = Lens::new(&Camera::shadow(look, lens, UVec2::splat(100)).view(1.));
+                for _ in 0..1000 {
+                    let mut point =
+                        || Vec3::new(random(&mut state), random(&mut state), random(&mut state));
+                    let turn = Quat::from_scaled_axis(6. * point());
+                    let scale = 3. * (Vec3::ONE - odd * point());
+                    let world = Mat4::from_scale_rotation_translation(scale, turn, point());
+                    let linear = Mat3A::from_mat4(world);
+                    let ends = [
+                        stretch(linear.inverse().transpose()).recip(),
+                        stretch(linear),
+                    ];
+                    let many = Stretch::new(&lens, look).over(ends, uneven(linear));
+                    let own = Stretch::new(&lens, look * world.as_dmat4());
+                    let slack = 1.0001;
+                    assert!(many.least <= slack * own.least && own.most <= slack * many.most);
+                    assert!(own.ratio <= slack * many.ratio && many.even <= own.even);
+                    // Loose bounds would make the GPU test far more meshlets than it needs to.
+                    if squash == 1. {
+                        assert!(many.most < 1.01 * own.most && many.ratio < 1.01 * own.ratio);
+                        assert!(many.least > 0.99 * own.least);
                     }
                 }
             }

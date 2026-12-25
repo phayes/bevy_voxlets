@@ -9,7 +9,7 @@
 //! how much each frame uploads. The camera has four shadow maps. Every case runs twice: with a
 //! camera that stands still, which can keep its stored shadows, and with one that moves. All four
 //! shadow maps follow the moving camera exactly, so none can be kept. That is the worst case.
-//! There are no far meshes.
+//! There are no far meshes. Add `--crowds off` to let the CPU handle every tree on its own.
 #[allow(dead_code)]
 #[path = "../lodlets_renderer/app.rs"]
 mod app;
@@ -58,6 +58,8 @@ struct Args {
     frames: usize,
     /// Look across the whole landscape from its edge, instead of standing in the middle.
     overlook: bool,
+    /// See [`FrameSettings::crowds`].
+    crowds: bool,
 }
 
 impl Args {
@@ -66,6 +68,7 @@ impl Args {
             counts: vec![7_000, 25_000, 100_000, 250_000],
             frames: 40,
             overlook: false,
+            crowds: true,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -83,6 +86,13 @@ impl Args {
                         "inside" => false,
                         "overlook" => true,
                         _ => bail!("--view must be inside or overlook"),
+                    }
+                }
+                "--crowds" => {
+                    own.crowds = match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => bail!("--crowds must be on or off"),
                     }
                 }
                 _ => bail!("unknown option {arg}"),
@@ -265,7 +275,7 @@ fn run(
     let half = 0.5 * f64::from(side) * f64::from(SPACING);
     let frame_settings = FrameSettings {
         store_shadows: true,
-        crowds: true,
+        crowds: args.crowds,
         ..settings(ViewQuality::HIGH)
     };
 
@@ -273,6 +283,7 @@ fn run(
     let (mut cpu, mut gpu) = (Times::default(), Times::default());
     let mut last = None;
     let (mut uploaded, mut drawn, mut stored) = (Times::default(), None, 0);
+    let mut handled = [0; 2];
     for number in 0..WARMUP + args.frames {
         // A slow walk, at about 3 units a second.
         let step = if moves { 0.05 * number as f64 } else { 0. };
@@ -410,6 +421,7 @@ fn run(
         gpu.add("waiting for the GPU", 1e3 * finished.as_secs_f64());
         uploaded.add("uploaded", 1e-6 * frame.counts().uploaded as f64);
         stored = frame.layers().filter(|(_, layer)| layer.ready).count();
+        handled = [frame.counts().objects, frame.counts().crowds];
     }
 
     let place = if args.overlook { "overlook" } else { "inside" };
@@ -419,6 +431,8 @@ fn run(
     gpu.print("GPU, ms");
     uploaded.print("Uploads per frame, MB");
     println!("  stored shadow maps: {stored} of {}", CASCADES.len());
+    let [objects, crowds] = handled;
+    println!("  the CPU handled {objects} trees one by one and {crowds} crowds");
     println!("  lists: {:.1} MB", renderer.list_bytes() as f64 / 1e6);
     println!("  drawn: {:?}", drawn.context("the GPU reported nothing")?);
     Ok(())

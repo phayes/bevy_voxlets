@@ -1,8 +1,11 @@
 //! Sorts the objects of a scene into tiles, so that distant ones can be handled together.
-use super::{frame::Object, scene::Scene, view::stretch};
+use super::{frame::Object, ids::ObjectId, scene::Scene, view::stretch};
 use glam::{IVec3, Mat3A, Vec3, Vec4};
 use lodlets_core::gpu::Crowd;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use voxlets::places::{Place, Places};
 
 /// No tile has this number.
@@ -88,8 +91,17 @@ pub struct Tiles {
     numbers: HashMap<Key, u32>,
     /// By slot, the number of the object's tile and its position in the tile.
     homes: Vec<(u32, u32)>,
+    /// By slot, the object that was there in the last update.
+    ids: Vec<Option<ObjectId>>,
     places: Places,
-    version: u64,
+    /// See [`Self::lists`].
+    lists: u64,
+}
+
+/// Returns a number that no other call returns.
+fn new_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Tiles {
@@ -102,9 +114,15 @@ impl Tiles {
             free: vec![],
             numbers: HashMap::new(),
             homes: vec![],
+            ids: vec![],
             places: Places::default(),
-            version: 0,
+            lists: new_version(),
         }
+    }
+
+    /// Changes whenever an object enters or leaves a tile. No other tiles ever have this number.
+    pub fn lists(&self) -> u64 {
+        self.lists
     }
 
     /// Follows the objects in the slots of `changed`. Those in `redrawn` get a new
@@ -119,8 +137,13 @@ impl Tiles {
         about: impl Fn(u32) -> Option<(Vec4, u64)>,
     ) -> Vec<u32> {
         self.homes.resize(scene.slots(), (NONE, 0));
+        self.ids.resize(scene.slots(), None);
         let (mut dirty, mut listed) = (vec![], vec![]);
+        let mut replaced = false;
         for &slot in changed.iter().chain(redrawn) {
+            // A new object can get the slot of an old one and stay in its tile.
+            let id = scene.get(slot).map(|own| own.object.id);
+            replaced |= std::mem::replace(&mut self.ids[slot as usize], id) != id;
             let object = scene.get(slot).map(|own| &own.object);
             let object = object.filter(|_| about(slot).is_some());
             let key = object.and_then(|own| Some(Key::new(own, own.look?, self.size)));
@@ -152,9 +175,11 @@ impl Tiles {
         }
         for number in renewed {
             if let Some(tile) = &mut self.tiles[number as usize] {
-                self.version += 1;
-                tile.version = self.version;
+                tile.version = new_version();
             }
+        }
+        if replaced || !listed.is_empty() {
+            self.lists = new_version();
         }
         // Lists that outgrow their place move to another one.
         listed.retain(|&number| {
@@ -284,7 +309,6 @@ impl Tiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::draw::ObjectId;
     use glam::Mat4;
     use lodlets_core::rules::HandoffMode;
 

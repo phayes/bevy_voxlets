@@ -1,9 +1,10 @@
 //! Draws every model for one camera and its shadow maps.
 use super::{
     bounds::Shape,
+    covers,
     draw::{self, ENTRIES, Lists, Material},
     gpu::{Bindings, Canvas, Targets, binding_limit},
-    groups::Groups,
+    groups::{Away, Groups, Subject},
     handoff,
     hidden::Pyramid,
     ids::{Key, ObjectId, ViewId},
@@ -16,14 +17,14 @@ use super::{
     table::{Parts, Tables},
     tiles::Tile,
     view::{FrameView, Frustum, Lens, Seen},
-    voxels::{self, Eye, NONE, Want},
+    voxels::{self, Eye, Want},
 };
 use crate::ViewQuality;
 use anyhow::{Result, ensure};
 use glam::{DMat4, Mat4};
-use lodlets_core::rules::HandoffMode;
+use lodlets_core::rules::{ALL, HandoffMode};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ops::Deref,
     sync::Arc,
     time::{Duration, Instant},
@@ -122,6 +123,8 @@ impl Deref for Shown<'_> {
 
 /// Objects of a tile that a camera and its shadow maps draw in the same way.
 struct Crowd<'a> {
+    /// The number of its tile.
+    number: u32,
     tile: &'a Tile,
     /// Index of their look among those that are ready.
     look: usize,
@@ -385,15 +388,11 @@ impl Renderer {
             let still = materials[look].is_empty();
             if still { 0. } else { object.reach }
         };
-        // Far meshes decide about each of their members.
-        let members = self.groups.shown();
-        let members = members.filter_map(|(id, _)| table.tiles.tile_of(scene.slot(id)?));
-        let grouped: HashSet<u32> = members.collect();
-        let alike = |number: u32, tile: &'_ Tile, seen: Seen| {
-            if !settings.crowds || tile.slots.len() < FEWEST || grouped.contains(&number) {
-                return None;
-            }
-            let object = &scene.get(tile.slots[0])?.object;
+        let known_models = rows.iter().map(|&row| Some(models[row?].id)).collect();
+        self.groups.cover((scene, table.tiles), known_models);
+        // What the objects of a tile have in common, and one of them.
+        let whole = |tile: &Tile| {
+            let object = &scene.get(*tile.slots.first()?)?.object;
             let look = look(object)?;
             let stretches = tile.stretches?;
             let own = handoff::Tile {
@@ -402,6 +401,15 @@ impl Renderer {
                 sphere: tile.sphere,
                 stretch: [stretches.least, stretches.most],
             };
+            Some((own, object, look))
+        };
+        let groups = &self.groups;
+        let alike = |number: u32, tile: &'_ Tile, seen: Seen| {
+            // A far mesh replaces a whole crowd or none of it.
+            if !settings.crowds || tile.slots.len() < FEWEST || groups.splits(number) {
+                return None;
+            }
+            let (own, object, look) = whole(tile)?;
             let (shares, now) = own.alike(&eyes[0])?;
             let known = tile.since.map(|since| uploads.voxels.knows(places, since));
             let reach = reach(look, object);
@@ -434,6 +442,7 @@ impl Renderer {
             if let Some((look, shares, movement, known, object, seen)) = alike(number, tile, seen) {
                 let stretches = tile.stretches.expect("checked above");
                 crowds.push(Crowd {
+                    number,
                     tile,
                     look,
                     many: Many {
@@ -516,11 +525,18 @@ impl Renderer {
         // Only switch to a far mesh after voxels have fully replaced the triangles.
         let members = objects
             .iter()
-            .map(|own| (key(own), own.mode, &models[own.look]));
-        let members: Vec<_> = members.collect();
+            .map(|own| (Subject::Object(key(own)), own.mode, &models[own.look]));
+        let tiles = crowds.iter().map(|own| {
+            (
+                Subject::Tile(own.number),
+                own.object.mode,
+                &models[own.look],
+            )
+        });
+        let members: Vec<_> = members.chain(tiles).collect();
         let seer = (&all[0], &eyes[0], quality);
-        // Members that no view sees must have turned into voxels too.
-        let away = |(id, model): Key| {
+        // Whether an object draws every part that can be in far meshes as voxels.
+        let far = |(id, model): Key| {
             let Some(own) = scene.slot(id).and_then(|slot| scene.get(slot)) else {
                 return false;
             };
@@ -535,8 +551,33 @@ impl Renderer {
             }
             .far(&eyes[0])
         };
-        let mut choice = self.groups.choose(seer, &members, &shares, away);
-        choice.tags.resize(objects.len() + crowds.len(), NONE);
+        // Members that no view sees must have turned into voxels too. Tiles that aren't crowds can
+        // be in view, so don't answer for their objects unless no view sees the tile.
+        let away = |subject: Subject| {
+            let number = match subject {
+                Subject::Object(key) if far(key) => return Away::Voxels,
+                Subject::Object(_) => return Away::Other,
+                Subject::Tile(number) => number,
+            };
+            let Some(tile) = table.tiles.get(number) else {
+                return Away::Other;
+            };
+            let Some(look) = scene.get(tile.slots[0]).and_then(|own| look(&own.object)) else {
+                return Away::Other;
+            };
+            let model = &models[look];
+            let certain = whole(tile).is_some_and(|(own, object, _)| {
+                let mut parts = model.far_parts(object.mode);
+                let hidden = Seen::new(&frusta, tile.sphere).is_empty();
+                let shares = own.alike(&eyes[0]).filter(|_| hidden);
+                shares.is_some_and(|(shares, _)| parts.all(|part| shares[part.number] == ALL))
+            });
+            if certain {
+                return Away::Voxels;
+            }
+            Away::Members(covers::keys(scene, &tile.slots, model.id).collect())
+        };
+        let choice = self.groups.choose(seer, &members, &shares, away);
         for mesh in &choice.meshes {
             shares.push([mesh.left_out]);
         }
