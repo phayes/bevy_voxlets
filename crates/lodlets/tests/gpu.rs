@@ -355,10 +355,13 @@ tags: { Wood: {}, Leaf: { use: both, split: 1 } }",
     .unwrap();
     let plan = ModelPlan::new(&source.scene, &config).unwrap();
     assert_eq!(plan, ModelPlan::new(&model.scene, &config).unwrap());
-    // Both trees share one wood part, but each has its own foliage part.
-    let mut parts: Vec<_> = plan.parts.iter().map(|p| p.placements.clone()).collect();
+    // Both trees share one wood part, but each has its own foliage part. One more merges the
+    // foliage.
+    let parts = plan.parts.iter().map(|p| (p.placements.clone(), p.merges));
+    let mut parts: Vec<_> = parts.collect();
     parts.sort();
-    assert_eq!(parts, [vec![0, 2], vec![1], vec![3]]);
+    let expected = [(vec![0, 2], 0), (vec![1], 0), (vec![1, 3], 2), (vec![3], 0)];
+    assert_eq!(parts, expected);
 
     // Preserve triangle order and store each distinct vertex once.
     let mut total = 0;
@@ -911,7 +914,8 @@ tags:
     )
     .unwrap();
     let plan = ModelPlan::new(&source.scene, &config).unwrap();
-    assert_eq!(plan.parts.len(), 3);
+    // The wood, the foliage of each tree, and both foliage parts together.
+    assert_eq!(plan.parts.len(), 4);
     for part in &plan.parts {
         bake_both(&importer, &baker, &config, part, &model, &source);
     }

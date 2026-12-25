@@ -76,11 +76,19 @@ impl DrawModel {
         (model, voxels): (&GpuModel, &[Option<Voxels>]),
     ) -> Result<Self> {
         let layout = &model.layout;
-        let parts = layout.parts.iter().zip(voxels);
-        let sources = parts.map(|(part, &voxels)| VoxelSource {
-            voxels,
-            switch: part.policy.switch,
-            grouped: part.policy.far,
+        // Far meshes use the merged part instead of those that it merges.
+        let mut merged = 0;
+        let parts = layout.parts.iter().zip(voxels).enumerate();
+        let sources = parts.map(|(p, (part, &voxels))| {
+            if part.merges > 0 {
+                merged = p + 1 + part.merges;
+            }
+            VoxelSource {
+                voxels,
+                switch: part.policy.switch,
+                grouped: part.policy.far && (part.merges > 0 || p >= merged),
+                merges: part.merges,
+            }
         });
         let voxels = streamer.add(device, &pipelines.voxels, sources)?;
         let coarse = voxels.current();

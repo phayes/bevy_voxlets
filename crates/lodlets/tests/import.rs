@@ -411,6 +411,14 @@ tags: { Bark: { use: meshlets }, Leaf: { use: both, split: 64 } }",
     }
     covered.sort_unstable();
     assert_eq!(covered, (0..300).collect::<Vec<_>>());
+
+    // One more part has the voxels of all of them.
+    let merged = plan.parts.iter().position(|p| p.merges > 0).unwrap();
+    let (merged, pieces) = plan.parts[merged..].split_first().unwrap();
+    assert_eq!((merged.policy.uses, merged.merges), (Use::Voxlets, 5));
+    assert!(pieces[..5].iter().all(|p| p.policy.uses == Use::Both));
+    let places = &merged.source(&model, &settings).unwrap().placements;
+    assert_eq!((places.len(), plan.parts.len()), (300, 7));
 }
 
 #[test]
@@ -733,7 +741,8 @@ tags:
         .collect();
     assert_eq!(foliage.len(), 10);
     let text = plan.describe(&pine.scene);
-    assert_eq!(text.lines().count(), 11);
+    // The wood, the foliage parts and the one that merges them.
+    assert_eq!(text.lines().count(), 12);
     let wood = text.lines().find(|l| l.contains("Wood")).unwrap();
     assert!(
         wood.contains("material name") && wood.contains("Meshlets"),

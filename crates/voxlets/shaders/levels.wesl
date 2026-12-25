@@ -36,6 +36,8 @@ public struct Part {
     switch_size: f32,
     // This level and all coarser ones are in memory.
     loaded: u32,
+    // How many of the next parts are left out while this one is drawn.
+    merges: u32,
 }
 
 const DIRECTIONAL: u32 = 1u;
@@ -94,6 +96,10 @@ public struct Sight {
     // Tag for `volume_pixel` identifying camera samples left to voxels during the change
     // to a far mesh. NONE when no far mesh participates.
     far: u32,
+    // The most boxes that the object can draw. It has room for this many in `items`.
+    boxes: u32,
+    // Whether to ask for the voxels of parts that a merged one leaves out.
+    divides: u32,
 }
 
 @group(0) @binding(0) public var<uniform> eye: Eye;
@@ -171,10 +177,22 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
     let object = objects[sight.object];
     let m = eye.clip_from_world * object.world;
     let previous = transpose(object.previous);
-    for (var p = 0u; p < sight.parts; p++) {
+    var boxes = 0u;
+    var next = 0u;
+    // An earlier part shows all parts before this one.
+    var merged = 0u;
+    for (var p = 0u; p < sight.parts; p = next) {
+        next = p + 1u;
         let part = parts[sight.first_part + p];
         var own = state[sight.first_share + p];
         if own == 0u || part.levels == 0u { continue; }
+
+        // Skip the parts that this one shows, or go through them only to ask for their voxels.
+        let hidden = p < merged;
+        if part.merges != 0u && !hidden {
+            merged = next + part.merges;
+            if sight.divides == 0u { next = merged; }
+        }
 
         // A far mesh may take over only after the part has switched fully to voxels.
         // Shadow maps keep using the individual parts.
@@ -213,7 +231,9 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         state[eye.choices + object.place + p] = k + 1u;
         if level.empty != 0u { continue; }
         atomicMax(&counts[eye.wants + sight.first_part + p], part.levels - k);
-        let item = sight.first_item + p;
+        if hidden { continue; }
+        let item = sight.first_item + boxes;
+        boxes += 1u;
         items[item] = Instance(
             object.world, object.inverse, mat3x4f(previous[0], previous[1], previous[2]),
             select(0u, anchor(m, finest.lower), eye.anchored != 0u), bounds.nearest, object.custom,

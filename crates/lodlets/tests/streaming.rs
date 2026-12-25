@@ -51,14 +51,17 @@ struct Output { @location(0) color: vec4f, @location(1) normal: vec4f, @location
 /// The tree in a `.lodlets` file.
 fn saved(device: &w::Device, queue: &w::Queue) -> Vec<u8> {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    let bytes = BYTES.get_or_init(|| {
-        let Source::Gpu(model) = tree::bake((device, queue)).unwrap() else {
-            panic!("the bake should stay on the GPU");
-        };
-        let baker = ModelBaker::new(device, queue).unwrap();
-        baker.read(&model, [9; 16]).unwrap().to_bytes().unwrap()
-    });
+    let bytes = BYTES.get_or_init(|| save(device, queue, None));
     bytes.clone()
+}
+
+/// Bakes the tree with up to `twigs` twigs in each part.
+fn save(device: &w::Device, queue: &w::Queue, twigs: Option<u32>) -> Vec<u8> {
+    let Source::Gpu(model) = tree::bake_split((device, queue), twigs).unwrap() else {
+        panic!("the bake should stay on the GPU");
+    };
+    let baker = ModelBaker::new(device, queue).unwrap();
+    baker.read(&model, [9; 16]).unwrap().to_bytes().unwrap()
 }
 
 struct Bed {
@@ -77,7 +80,16 @@ impl Bed {
     /// without changing anything else.
     fn new(voxels: bool) -> (Self, Arc<File>) {
         let (device, queue) = open();
-        let file = File::new(saved(&device, &queue));
+        let bytes = saved(&device, &queue);
+        Self::with((device, queue), bytes, voxels)
+    }
+
+    fn with(
+        (device, queue): (w::Device, w::Queue),
+        bytes: Vec<u8>,
+        voxels: bool,
+    ) -> (Self, Arc<File>) {
+        let file = File::new(bytes);
         let source = ModelFile::open(file.clone());
         let source = Source::File(pollster::block_on(source).unwrap());
         let mut shaders = programs(&device).unwrap();
@@ -249,6 +261,40 @@ fn voxels_are_ready_before_they_are_needed() {
         bed.frame();
         assert_eq!(bed.app.streamed.coarse_parts, 0);
     }
+}
+
+/// When a divided tree changes between separate and merged voxels, the new ones must be there.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn merged_voxels_are_ready_before_they_are_needed() {
+    let (device, queue) = open();
+    let bytes = save(&device, &queue, Some(16));
+    let (mut bed, file) = Bed::with((device, queue), bytes, true);
+    let mut changes = [0; 2];
+    // Move away until the whole tree is voxels, and come back.
+    for (direction, (from, to)) in [(14f64, 24f64), (24., 14.)].into_iter().enumerate() {
+        bed.distance = from;
+        bed.settle();
+        let mut last = bed.frame().voxels[0];
+        for i in 1..=40 {
+            bed.settle();
+            file.set(Mode::Hold);
+            bed.distance = from * (to / from).powf(f64::from(i) / 40.);
+            bed.frame();
+            let drawn = bed.frame().voxels[0];
+            if (last == 1) != (drawn == 1) {
+                changes[direction] += 1;
+                for _ in 0..3 {
+                    bed.frame();
+                    let coarse = bed.app.streamed.coarse_parts;
+                    assert_eq!(coarse, 0, "at a distance of {}", bed.distance);
+                }
+            }
+            last = drawn;
+            file.set(Mode::Open);
+        }
+    }
+    assert_eq!(changes, [1, 1]);
 }
 
 /// Nothing draws the voxels of a stored shadow map. They must count as wanted anyway, or they are

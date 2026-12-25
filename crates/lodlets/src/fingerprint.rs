@@ -6,7 +6,7 @@ use std::{fs, path::Path};
 use twox_hash::XxHash3_128;
 
 /// Bump this whenever a baker change can alter the output for unchanged inputs.
-const REVISION: u32 = 6;
+const REVISION: u32 = 7;
 
 impl ModelConfig {
     /// Identifies a bake by its source and settings. Pass [`file_identity`] for a glTF

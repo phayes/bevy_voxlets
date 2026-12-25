@@ -676,20 +676,25 @@ impl Renderer {
         shares.room = u64::from(places.end) + (more + choice.meshes.len()) as u64;
         clock.lap("prepare: far meshes");
 
-        let placed = objects.iter().map(|object| voxels::Object {
-            row: object.slot,
-            crowd: None,
-            model: object.look,
-            voxels: &fields[object.look],
-            world: object.world,
-            voxel_size: voxel_size(object),
-            shadows: object.shadows,
-            seen: object.seen,
-            known: {
-                let place = table.homes.of(object.slot).expect("has a model");
-                uploads.voxels.knows(places, place.since)
-            },
-        });
+        let divides = placed.iter().map(|own| own.divides(&eyes[0]));
+        let placed = objects
+            .iter()
+            .zip(divides)
+            .map(|(object, divides)| voxels::Object {
+                row: object.slot,
+                crowd: None,
+                model: object.look,
+                voxels: &fields[object.look],
+                world: object.world,
+                voxel_size: voxel_size(object),
+                shadows: object.shadows,
+                seen: object.seen,
+                known: {
+                    let place = table.homes.of(object.slot).expect("has a model");
+                    uploads.voxels.knows(places, place.since)
+                },
+                divides,
+            });
         let more = crowds.iter().map(|own| voxels::Object {
             row: 0,
             crowd: Some(voxels::Many {
@@ -704,6 +709,7 @@ impl Renderer {
             shadows: own.object.shadows,
             seen: own.seen,
             known: own.known,
+            divides: whole(own.tile).is_some_and(|(tile, ..)| tile.divides(&eyes[0])),
         });
         let placed: Vec<_> = placed.chain(more).collect();
         let own_views =

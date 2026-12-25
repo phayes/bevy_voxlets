@@ -83,6 +83,7 @@ impl App {
             voxels: Some(Voxels::Loaded(&voxels)),
             switch: 1.,
             grouped: false,
+            merges: 0,
         };
         let voxels = ModelVoxels::new(device, &pipelines, [part])?;
 

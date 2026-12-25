@@ -27,6 +27,6 @@ fn spread(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thr
     if i >= spreads[0].rows || thread >= spreads[i].count { return; }
     var sight = spreads[i].sight;
     sight.object = members[spreads[i].first_member + thread];
-    sight.first_item += thread * sight.parts;
+    sight.first_item += thread * sight.boxes;
     sights[spreads[i].first_sight + thread] = sight;
 }

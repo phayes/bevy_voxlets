@@ -138,7 +138,9 @@ pub struct Policy {
     /// Must be nonnegative. Defaults to 1.
     pub fade_out: f32,
     /// Maximum placements per part, at least 1. Larger groups split by position so
-    /// nearby placements change detail together. Defaults to `None` (no splitting).
+    /// nearby placements change detail together. Parts that turn into voxels are also saved
+    /// as one merged set of voxels, which replaces the pieces once all of them have turned. This
+    /// takes about as much memory again. Defaults to `None` (no splitting).
     pub split: Option<u32>,
     /// How much of a voxel looks solid. The default, scalar, uses one value for all
     /// views. Use directional for flat sheets that look thin edge-on.

@@ -156,6 +156,7 @@ impl Renderer {
             shadows: object.shadows,
             seen: Seen::ALL,
             known: self.uploads.knows(self.places.stamp(), place(object).since),
+            divides: false,
         });
         let placed: Vec<_> = placed.collect();
         let voxels = draw::Frame::new(

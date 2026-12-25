@@ -15,7 +15,9 @@ use glam::{
 };
 use lodlets::{
     Vertex, ViewQuality,
-    draw::{Camera, FrameSettings, HandoffMode, Object, ObjectId, Program, Totals, VoxelProgram},
+    draw::{
+        Camera, FrameSettings, HandoffMode, Object, ObjectId, Program, Source, Totals, VoxelProgram,
+    },
 };
 use screen::{COLORS, Screen, depth};
 use wesl::{Compiler, resolver::StandardResolver};
@@ -564,6 +566,63 @@ fn leaves_keep_their_look_when_they_turn_into_voxels() {
         assert!((area - 1.).abs() < 0.08 && color < 8. && normal < 15.);
         assert!((shadow - 1.).abs() < 0.08);
     }
+}
+
+/// Compares a divided tree with one that never merges the voxels of its parts.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn divided_trees_are_drawn_as_one_from_afar() {
+    let (device, queue) = open();
+    let Source::Gpu(model) = tree::bake_split((&device, &queue), Some(16)).unwrap() else {
+        panic!("the bake should stay on the GPU");
+    };
+    let merged = model.layout.parts.iter().position(|part| part.merges > 0);
+    let merged = merged.unwrap();
+    let pieces = model.layout.parts[merged].merges as u64;
+    assert!(pieces > 20);
+    let mut apart = model.clone();
+    apart.layout.parts.remove(merged);
+    apart.layout.part_meshes.remove(merged);
+    apart.voxels.remove(merged);
+    let mut apps = [model, apart].map(|model| {
+        let programs = programs(&device).unwrap();
+        App::new((&device, &queue), programs, &Source::Gpu(model), SIZE).unwrap()
+    });
+
+    let mut turned = None;
+    for i in 0..40 {
+        let distance = 12. * 1.04f64.powi(i);
+        let camera = camera(distance);
+        let shots = apps.each_mut().map(|app| {
+            let totals = tree_at(app, camera, HandoffMode::Auto, 1.);
+            let shot = Shot::new(&device, &queue, &app.screen);
+            (totals, app.counts.draws, shot)
+        });
+        let [(together, draws, own), (alone, other_draws, expected)] = &shots;
+        // Neither the number of parts nor how they are drawn changes the number of draw calls.
+        assert_eq!(draws, other_draws);
+        // The triangles never change.
+        assert_eq!(together.meshlets, alone.meshlets);
+        if together.voxels != [1, 1] {
+            assert!(turned.is_none(), "the parts came back");
+            assert_eq!(together.voxels, alone.voxels);
+            continue;
+        }
+
+        turned.get_or_insert(distance);
+        assert_eq!(alone.voxels, [pieces; 2]);
+        let [area, color, normal] = own.compare(expected);
+        let shadow = own.shadowed() as f32 / expected.shadowed() as f32;
+        eprintln!(
+            "{distance}: {area} of the area, {color} colour, {normal} normal, {shadow} of the \
+             shadow"
+        );
+        assert!((area - 1.).abs() < 0.03 && color < 4. && normal < 8.);
+        assert!((shadow - 1.).abs() < 0.03);
+    }
+    // The last leaves turn at about 19 units.
+    let turned = turned.unwrap();
+    assert!((17. ..24.).contains(&turned), "drawn as one from {turned}");
 }
 
 /// Trees in the same slot use the same memory for their voxel sizes. Cameras must forget those

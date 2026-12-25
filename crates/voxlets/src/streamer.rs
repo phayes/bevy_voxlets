@@ -80,7 +80,8 @@ impl Default for Settings {
 /// What a [`Streamer`] is doing, and what it has done since it was made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// Parts drawn with coarser voxels than the views want.
+    /// Parts with only coarser voxels than the views want. This includes parts that aren't drawn
+    /// yet but will be soon.
     pub coarse_parts: usize,
     /// Loads running now, including those waiting for their upload.
     pub jobs: usize,

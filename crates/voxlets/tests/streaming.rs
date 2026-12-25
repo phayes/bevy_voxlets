@@ -89,6 +89,7 @@ impl Bed {
             voxels: Some(Voxels::Stored(stored)),
             switch: 1.,
             grouped: false,
+            merges: 0,
         };
         let model = self.streamer.add(&self.device, &self.app.pipelines, [part]);
         model.unwrap()

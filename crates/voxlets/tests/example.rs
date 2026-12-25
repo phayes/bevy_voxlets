@@ -159,6 +159,7 @@ fn jumps_over_empty_blocks_change_nothing() {
             voxels: Some(Voxels::Loaded(&voxels)),
             switch: 1.,
             grouped: false,
+            merges: 0,
         };
         let model = ModelVoxels::new(&device, &app.pipelines, [part]).unwrap();
         app.models = vec![model.into()];
@@ -201,6 +202,7 @@ fn new_voxels_leave_recorded_frames_alone() {
             voxels: Some(Voxels::Loaded(voxels)),
             switch: 1.,
             grouped: false,
+            merges: 0,
         };
         vec![
             ModelVoxels::new(&device, &app.pipelines, [part])
@@ -226,7 +228,7 @@ fn new_voxels_leave_recorded_frames_alone() {
     queue.submit([commands]);
     assert!(read(&device, &queue, &app.screen.color) == expected);
 
-    // Its space is free again after that, so another model fits without moving anything.
+    // Its space can be used again after that.
     app.models = model(&app, &green);
     let _old = std::mem::take(&mut app.renderer);
     app.draw(camera, &places, &settings).unwrap();

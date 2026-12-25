@@ -252,6 +252,7 @@ impl ModelFile {
             tag: None,
             policy,
             placements: vec![],
+            merges: 0,
         };
         let layout = ModelLayout::new(Scene::default(), vec![part])?;
         Self::new(

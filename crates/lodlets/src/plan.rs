@@ -1,5 +1,5 @@
 //! Matches tags to settings and divides a model into parts.
-use crate::{Material, Model, ModelConfig, Policy, Scene, VOXEL_ROUGHNESS, import::label};
+use crate::{Material, Model, ModelConfig, Policy, Scene, Use, VOXEL_ROUGHNESS, import::label};
 use anyhow::{Result, ensure};
 use glam::{Vec3, Vec3A};
 use std::{
@@ -53,9 +53,15 @@ pub struct Part {
     pub policy: Policy,
     /// Positions in [`Scene::placements`], in increasing order.
     pub placements: Vec<usize>,
+    /// How many of the parts right after this one it merges. Zero for ordinary parts.
+    ///
+    /// A merged part repeats the placements of those parts and has only voxels. It replaces them
+    /// once they have all turned into voxels, because a single set of voxels is faster to draw.
+    pub merges: usize,
 }
 
-/// Groups the model's placements into parts. Each placement belongs to exactly one part.
+/// Groups the model's placements into parts. Each placement belongs to exactly one part, and also
+/// to a merged one if its group was split.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelPlan {
     pub parts: Vec<Part>,
@@ -90,21 +96,31 @@ impl ModelPlan {
                 let (low, high) = scene.surfaces[p.surface].bounds;
                 p.transform.transform_point3(0.5 * (low + high))
             };
-            let sets = match policy.split {
-                Some(limit) if placements.len() > limit as usize => {
-                    let centers: Vec<_> = placements.iter().map(centers).collect();
-                    divide(&centers, limit as usize)
-                        .into_iter()
-                        .map(|set| set.into_iter().map(|i| placements[i]).collect())
-                        .collect()
-                }
-                _ => vec![placements],
-            };
-            parts.extend(sets.into_iter().map(|placements| Part {
+            let part = |policy, placements, merges| Part {
                 tag: tag.clone(),
                 policy,
                 placements,
-            }));
+                merges,
+            };
+            let limit = policy.split.map(|limit| limit as usize);
+            let Some(limit) = limit.filter(|&limit| placements.len() > limit) else {
+                parts.push(part(policy, placements, 0));
+                continue;
+            };
+            let centers: Vec<_> = placements.iter().map(centers).collect();
+            let sets: Vec<Vec<_>> = divide(&centers, limit)
+                .into_iter()
+                .map(|set| set.into_iter().map(|i| placements[i]).collect())
+                .collect();
+            // From far away, all of them can be drawn as one.
+            if policy.uses == Use::Both {
+                let voxels = Policy {
+                    uses: Use::Voxlets,
+                    ..policy
+                };
+                parts.push(part(voxels, placements, sets.len()));
+            }
+            parts.extend(sets.into_iter().map(|set| part(policy, set, 0)));
         }
 
         if let Some(part) = parts.iter().find(|p| p.policy.uses.voxlets()) {
@@ -131,8 +147,12 @@ impl ModelPlan {
             origins.sort_unstable();
             origins.dedup();
             let origins: Vec<_> = origins.iter().map(ToString::to_string).collect();
+            let merges = match part.merges {
+                0 => String::new(),
+                count => format!(", merges the next {count} parts"),
+            };
             text += &format!(
-                "{i:3}  {}  from {}  {} placements  {triangles} triangles  {:?}\n",
+                "{i:3}  {}  from {}  {} placements  {triangles} triangles  {:?}{merges}\n",
                 part.label(),
                 origins.join(" and "),
                 part.placements.len(),

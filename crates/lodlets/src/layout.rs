@@ -1,5 +1,5 @@
 //! Map model parts to placements and share meshlets between parts with compatible settings.
-use crate::{Part, Scene};
+use crate::{Part, Scene, Use};
 use anyhow::{Result, bail, ensure};
 use glam::{Mat4, Vec3};
 use std::collections::BTreeSet;
@@ -47,11 +47,13 @@ pub struct ModelLayout {
 }
 
 impl ModelLayout {
-    /// Assign every scene placement to exactly one part. Only parts that are always voxels can
-    /// have no placements, for example if the triangles that they were made from are unknown.
+    /// Assign every scene placement to exactly one part, not counting parts that merge others.
+    /// Only parts that are always voxels can have no placements, for example if the triangles that
+    /// they were made from are unknown.
     ///
-    /// Returns an error for missing or repeated placements, invalid materials, surfaces or
-    /// settings, or transforms that aren't finite, affine and invertible.
+    /// Returns an error for missing or repeated placements, a merged part that doesn't match the
+    /// parts after it, invalid materials, surfaces or settings, or transforms that aren't finite,
+    /// affine and invertible.
     pub fn new(scene: Scene, parts: Vec<Part>) -> Result<Self> {
         check(&scene, &parts)?;
         let mut lods = vec![];
@@ -232,8 +234,24 @@ fn check(scene: &Scene, parts: &[Part]) -> Result<()> {
         );
     }
 
+    // Merged parts repeat the placements of the parts after them.
+    for (i, part) in parts.iter().enumerate().filter(|(_, p)| p.merges > 0) {
+        let end = part.merges.checked_add(i + 1);
+        let merged = end.and_then(|end| parts.get(i + 1..end));
+        let suits = merged.is_some_and(|merged| {
+            let mut own: Vec<_> = merged.iter().flat_map(|p| &p.placements).collect();
+            own.sort_unstable();
+            part.policy.uses == Use::Voxlets
+                && own.into_iter().eq(&part.placements)
+                && merged.iter().all(|p| p.merges == 0)
+                && merged.iter().all(|p| p.policy.uses == Use::Both)
+        });
+        ensure!(suits, "part {i} doesn't match the parts it merges");
+    }
+
     let mut owned = vec![false; scene.placements.len()];
-    for &id in parts.iter().flat_map(|p| &p.placements) {
+    let single = parts.iter().filter(|part| part.merges == 0);
+    for &id in single.flat_map(|p| &p.placements) {
         let taken = owned.get_mut(id).map(|o| std::mem::replace(o, true));
         ensure!(
             taken == Some(false),
@@ -311,8 +329,10 @@ mod tests {
             "voxlets: { edges: [0.1] }
 tags: { Wood: {}, Leaf: { use: both, split: 1, uv_weight: 2 }, Rock: { use: voxlets } }",
         );
-        // The trees have separate leaf parts that share one set of meshlets.
-        assert_eq!(layout.parts.len(), 4);
+        // The trees have separate leaf parts that share one set of meshlets. Another part merges
+        // their voxels.
+        let merges: Vec<_> = layout.parts.iter().map(|part| part.merges).collect();
+        assert_eq!(merges, [2, 0, 0, 0, 0]);
         let lod = |surface, uv_weight| ModelLod {
             surface,
             normal_weight: 0.5,
@@ -327,6 +347,7 @@ tags: { Wood: {}, Leaf: { use: both, split: 1, uv_weight: 2 }, Rock: { use: voxl
         for (part, meshes) in layout.parts.iter().zip(&layout.part_meshes) {
             let expected = match part.tag.as_deref() {
                 Some("Rock") => 0,
+                _ if part.merges > 0 => 0,
                 _ => part.placements.len(),
             };
             assert_eq!(meshes.len(), expected);
@@ -403,6 +424,32 @@ tags: { Wood: {}, Leaf: { use: voxlets }, Rock: { use: voxlets } }",
         };
         // Only the leaves have vertex colours to preserve.
         assert_eq!([0, 1, 2].map(weights), [0., 3., 0.]);
+    }
+
+    #[test]
+    fn merged_parts_must_match_the_parts_after_them() {
+        let good = layout(
+            "voxlets: { edges: [0.1] }
+tags: { Wood: {}, Leaf: { use: both, split: 1 }, Rock: { use: voxlets } }",
+        );
+        ModelLayout::new(good.scene.clone(), good.parts.clone()).unwrap();
+        assert_eq!((good.parts[0].merges, good.parts.len()), (2, 5));
+        let breaks: [fn(&mut Vec<Part>); 8] = [
+            |parts| parts[0].merges = 1,
+            |parts| parts[0].merges = 3,
+            |parts| parts[0].merges = 5,
+            |parts| parts[0].merges = usize::MAX,
+            |parts| parts[0].placements.truncate(1),
+            |parts| parts[0].placements.reverse(),
+            |parts| parts[0].policy.uses = Use::Both,
+            |parts| parts[1].policy.uses = Use::Voxlets,
+        ];
+        for (i, change) in breaks.into_iter().enumerate() {
+            let mut parts = good.parts.clone();
+            change(&mut parts);
+            let error = ModelLayout::new(good.scene.clone(), parts).unwrap_err();
+            assert!(error.to_string().contains("merges"), "{i}: {error}");
+        }
     }
 
     #[test]

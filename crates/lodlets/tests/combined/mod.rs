@@ -542,9 +542,10 @@ fn both_workflows_give_the_same_model() {
     let loaded = importer.upload(&loaded).unwrap().finish().unwrap();
 
     let models = [&grown, &loaded].map(|source| bake(&baker, source, &config));
-    // Both trees share one wood part and each has its own leaf part.
-    assert_eq!(models[0].layout.parts.len(), 3);
-    assert_eq!(models[0].voxels.iter().flatten().count(), 2);
+    // Both trees share one wood part and each has its own leaf part. One more merges the leaves.
+    let merges: Vec<_> = models[0].layout.parts.iter().map(|p| p.merges).collect();
+    assert_eq!(merges, [2, 0, 0, 0]);
+    assert_eq!(models[0].voxels.iter().flatten().count(), 3);
     let [a, b] = models.each_ref().map(|m| baker.read(m, [7; 16]).unwrap());
     assert!(a == b, "the workflows differ");
 

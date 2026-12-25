@@ -64,6 +64,7 @@ struct PartRow {
     flags: u32,
     switch_size: f32,
     loaded: u32,
+    merges: u32,
 }
 /// Bit 1 of [`PartRow::flags`] marks parts eligible for far meshes. Bit 0 stores the fit mode.
 const FAR: u32 = 2;
@@ -172,8 +173,10 @@ struct Sight {
     known: u32,
     voxel_size: f32,
     far: u32,
+    boxes: u32,
+    divides: u32,
 }
-const _: () = assert!(size_of::<Sight>() == 48);
+const _: () = assert!(size_of::<Sight>() == 56);
 
 /// Part of a crowd in one view. Layout must match `Spread` in `spread.wesl`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -228,11 +231,16 @@ pub struct VoxelSource<'a> {
     pub switch: f32,
     /// Whether a mesh shared by a group of models may replace the coarsest voxels.
     pub grouped: bool,
+    /// How many of the parts right after this one are left out while this one is drawn. Use this
+    /// for voxels that show several parts at once, which are faster to draw than separate ones.
+    pub merges: usize,
 }
 
 struct Part {
     flags: u32,
     switch: f32,
+    /// The [`VoxelSource::merges`].
+    merges: usize,
     /// All levels, loaded or not, with the finest first.
     levels: Vec<LevelRow>,
     /// `None` if the part opts out of far meshes or its coarsest level is missing or empty.
@@ -329,11 +337,17 @@ impl ModelVoxels {
                 // Keep drawing those parts individually during the far mesh transition.
                 flags: fit | if coarsest.is_some() { FAR } else { 0 },
                 switch: part.switch,
+                merges: part.merges,
                 levels,
                 coarsest,
             });
             fields.push(loaded);
         }
+        let mut ends = own.iter().enumerate().map(|(p, part)| p + part.merges);
+        ensure!(
+            ends.all(|last| last < own.len()),
+            "a part merges more parts than there are"
+        );
 
         // Include every level, because any of them can be drawn later.
         let rows = own.iter().flat_map(|part| &part.levels);
@@ -522,6 +536,9 @@ pub struct Object<'a> {
     /// Whether the camera drew the last frame with the object in the same place. See
     /// [`Uploads::knows`].
     pub known: bool,
+    /// Whether to also ask for the voxels of parts that a merged one leaves out. Set this if they
+    /// could be drawn soon. See [`VoxelSource::merges`].
+    pub divides: bool,
 }
 
 impl Object<'_> {
@@ -919,27 +936,41 @@ impl Lists {
         (shares, far): (&Shares, &[u32]),
         seen: impl Fn(usize, usize) -> bool,
     ) -> Result<Self> {
-        // Only view zero (the camera) can omit voxels replaced by a far mesh.
-        // Shadow maps still need the individual parts.
-        let used = |view: usize, o: usize, p: usize| {
-            let part = &objects[o].voxels.parts[p];
-            let gone = view == 0 && far[o] >> 16 == 0 && part.flags & FAR != 0;
-            shares.of(o)[p] != 0 && !part.levels.is_empty() && !gone
+        // Count the parts that each object could draw. Only view zero (the camera) can omit voxels
+        // replaced by a far mesh. Shadow maps still need the individual parts. This must not find
+        // fewer than `fill` in `levels.wesl`.
+        let count = |o: usize, camera: bool| {
+            let (parts, shares) = (&objects[o].voxels.parts, shares.of(o));
+            let (mut found, mut p) = (0, 0);
+            while p < parts.len() {
+                let part = &parts[p];
+                p += 1;
+                if shares[p - 1] == 0 || part.levels.is_empty() {
+                    continue;
+                }
+                p += part.merges;
+                let gone = camera && far[o] >> 16 == 0 && part.flags & FAR != 0;
+                found += usize::from(!gone);
+            }
+            found
         };
-        let any = |view, o: usize| (0..objects[o].voxels.parts.len()).any(|p| used(view, o, p));
+        let counts = (0..objects.len()).map(|o| [count(o, true), count(o, false)]);
+        let counts: Vec<_> = counts.collect();
 
         let mut lists = Self::default();
         let mut spread = 0;
         for (view, cuts) in cuts.iter().enumerate() {
             let slices = slices::count(cuts);
             let (start, start_spread) = (lists.sights.len(), spread);
-            let own = (0..objects.len()).filter(|&o| seen(view, o) && any(view, o));
+            let boxes = |o: usize| counts[o][view.min(1)];
+            let own = (0..objects.len()).filter(|&o| boxes(o) > 0 && seen(view, o));
             let own: Vec<_> = own.collect();
 
-            // Any list could end up with every part of every object.
-            let boxes = |o: usize| objects[o].voxels.parts.len() * objects[o].count();
-            let room = own.iter().map(|&o| boxes(o)).sum::<usize>();
+            // Any list could end up with every box of every object.
+            let all = |o: usize| boxes(o) * objects[o].count();
+            let room = own.iter().map(|&o| all(o)).sum::<usize>();
             for &object in &own {
+                let boxes = boxes(object) as u32;
                 let sight = Sight {
                     object: object as u32,
                     first_item: lists.items as u32,
@@ -947,19 +978,19 @@ impl Lists {
                     room: room as u32,
                     first_count: lists.counts as u32,
                     lists: kinds as u32,
+                    boxes,
                     ..Default::default()
                 };
-                lists.items += boxes(object) as u64;
+                lists.items += all(object) as u64;
                 let Some(Many { crowd, .. }) = objects[object].crowd else {
                     lists.sights.push(sight);
                     continue;
                 };
-                let count = objects[object].voxels.parts.len() as u32;
                 lists
                     .spreads
                     .extend(crowd.split().map(|(before, own)| Spread {
                         sight: Sight {
-                            first_item: sight.first_item + before * count,
+                            first_item: sight.first_item + before * boxes,
                             ..sight
                         },
                         first_member: own.first,
@@ -1126,6 +1157,7 @@ impl Frame {
                     flags: part.flags,
                     switch_size: part.switch,
                     loaded: model.loaded_level(p) as u32,
+                    merges: part.merges as u32,
                 });
                 for (level, field) in part.levels.iter().zip(&model.fields[p]) {
                     let mut level = *level;
@@ -1192,6 +1224,7 @@ impl Frame {
                 parts: object.voxels.parts.len() as u32,
                 first_share: base + shares.first[o],
                 known: (object.known && old.stamp.is_some()).into(),
+                divides: object.divides.into(),
                 voxel_size: object.voxel_size,
                 far: far[o],
                 ..*sight
@@ -1543,6 +1576,7 @@ mod tests {
         let part = |levels| Part {
             flags: 0,
             switch: 1.,
+            merges: 0,
             levels: vec![LevelRow::zeroed(); levels],
             coarsest: None,
         };
