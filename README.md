@@ -5,22 +5,20 @@
   <img src="assets/logo/wordmarks/leafy.png" width="293" alt="LODlets">
 </p>
 
-LODlets is a hybrid level of detail (LOD) system. As a model gets smaller on screen,
-LODlets draws it with less detail. That way you can see individual leaves up close
-and still see gaps in the canopy across a valley.
+LODlets is a hybrid level of detail (LOD) system that combines the best of both meshlets and voxlets.  
 
-- Up close, LODlets draws the full mesh (all the triangles in the model).
-- At middle distances, you can choose how LODlets draws each part of a model.
-  - Solid parts like a tree trunk use **meshlets**, small groups of triangles that
-    LODlets can simplify independently.
-  - Sparse parts like leaves use **voxlets**, a hierarchy of voxels at different
-    sizes. A voxel is like a pixel in 3D.
-- Far away, LODlets can turn the voxlets of many models back into meshlets at
-  runtime, drawing a whole group as one **far mesh**.
+ - Close up, all geometry is rendered using full meshes 
+ - At middle distances, it splits:
+    - solid objects are rendered using meshlets
+    - sparse objects are rendered using voxlets (hierarchical voxels mips)
+ - At very far distances, voxlets are baked back into meshlets at runtime.
 
-LODlets provides Rust libraries and [WESL](https://wesl-lang.dev/) shaders for building
-your own LOD system with meshlets, voxlets or both. It also comes with `bevy_lodlets`,
-a ready-to-use plugin for [Bevy](https://bevy.org/).
+LODlets has four levels of APIs:
+
+1. A [WESL](https://wesl-lang.dev/) shader toolkit for building your own LOD system with meshlets, voxlets and lodlets.
+2. A general purpose Rust toolkit. 
+3. A more specialized wgpu crate, but still pretty general.
+4. `bevy_lodlets`, a ready-to-use plugin for [Bevy](https://bevy.org/).
 
 **LODlets is pre-alpha.** It needs a [fork of wgpu](docs/renderer.md#add-it-to-your-app), and the
 plugin also needs a [fork of Bevy](docs/implementation.md#add-to-a-bevy-app).
