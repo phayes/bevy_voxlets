@@ -248,6 +248,11 @@ impl Shadows {
         layers.map(|layer| bytes(layer.size)).sum()
     }
 
+    /// Drops all stored shadows, so that every map is drawn again.
+    pub fn clear(&mut self) {
+        self.views.clear();
+    }
+
     /// Returns the reference camera and the shadow maps that can use it to select tiles.
     /// Use the current camera for all other views, or for every view if this returns `None`.
     /// Call once per frame before [`Self::update`] with the same `ids`.

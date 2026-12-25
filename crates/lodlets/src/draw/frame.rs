@@ -801,7 +801,7 @@ impl Renderer {
 
         // Skip redraws for shadow views with a reusable layer.
         if !settings.store_shadows || voxels.forgot() {
-            uploads.shadows = Default::default();
+            uploads.shadows.clear();
         }
         let layers = if settings.store_shadows {
             let one = |own: &Shown| shadow::Who::One {

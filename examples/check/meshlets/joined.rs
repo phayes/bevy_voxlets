@@ -536,7 +536,8 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             world.get_mut::<Camera>(camera).unwrap().viewport = None;
         }),
         ("nearer camera", true, |world, [.., camera]| {
-            world.get_mut::<Transform>(camera).unwrap().translation *= 0.97;
+            // Smaller steps can keep the shadows.
+            world.get_mut::<Transform>(camera).unwrap().translation *= 0.9;
         }),
         ("no shadow", true, |world, [a, ..]| {
             model(world, a).cast_shadows = false;
@@ -600,33 +601,31 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut last = settle(check)?;
     let shadow = last.iter().filter(|p| p[4] != 0).count();
     ensure!(shadow > 300, "the shadows cover {shadow} pixels");
-    // `again` expects a redraw, `visible` expects changed shadow pixels and `drawn` counts
-    // frames already rendered since the change.
-    let mut try_change =
-        |check: &mut Check, name, again: bool, visible: bool, drawn| -> Result<()> {
-            // Draw on the first frame, store on the second and reuse on the third.
-            let mut images = vec![];
-            for frame in 0..3 {
-                check.app.update();
-                let stored = usize::from(!again || drawn + frame >= 2);
-                ensure!(views(check) == stored, "{name}, frame {frame}: {stored}");
-                images.push(check.read()?);
-            }
-            cache(check, ShadowCache::Off);
+    // `redraws` is how many frames need new shadows, and `visible` expects changed shadow pixels.
+    let mut try_change = |check: &mut Check, name, redraws: usize, visible: bool| -> Result<()> {
+        let mut images = vec![];
+        for frame in 0..3 {
             check.app.update();
-            let fresh = check.read()?;
-            ensure!(views(check) == 0 && check.stats().shadow_cache_bytes == 0);
-            for (frame, image) in images.iter().enumerate() {
-                ensure!(same(image, &fresh), "{name}: frame {frame} is out of date");
-            }
-            ensure!(same_shadow(&fresh, &last) != visible, "{name}: {visible}");
-            cache(check, ShadowCache::Auto);
-            last = settle(check)?;
-            Ok(())
-        };
+            let stored = usize::from(frame >= redraws);
+            ensure!(views(check) == stored, "{name}, frame {frame}: {stored}");
+            images.push(check.read()?);
+        }
+        cache(check, ShadowCache::Off);
+        check.app.update();
+        let fresh = check.read()?;
+        ensure!(views(check) == 0 && check.stats().shadow_cache_bytes == 0);
+        for (frame, image) in images.iter().enumerate() {
+            ensure!(same(image, &fresh), "{name}: frame {frame} is out of date");
+        }
+        ensure!(same_shadow(&fresh, &last) != visible, "{name}: {visible}");
+        cache(check, ShadowCache::Auto);
+        last = settle(check)?;
+        Ok(())
+    };
     for (name, visible, change) in changes {
         change(check.app.world_mut(), entities);
-        try_change(check, name, visible, visible, 0)?;
+        // Shadows that were in use are replaced in one frame.
+        try_change(check, name, usize::from(visible), visible)?;
     }
     // New objects lack a previous voxel size. Exceeding the history capacity resets all
     // objects. In either case, redraw shadows to avoid reusing the previous size.
@@ -637,14 +636,15 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     );
     world.despawn(a);
     let a = world.spawn(parts).id();
-    try_change(check, "same again", true, false, 0)?;
+    try_change(check, "same again", 1, false)?;
     let far = (
         LodModel::new(asset.clone()),
         Transform::from_xyz(500., 0., 0.),
     );
     let world = check.app.world_mut();
     let crowd: Vec<_> = world.spawn_batch(vec![far; 300]).collect();
-    try_change(check, "many more", true, false, 0)?;
+    // All stored shadows are gone then, and storing new ones takes two frames.
+    try_change(check, "many more", 2, false)?;
     for entity in crowd {
         check.app.world_mut().despawn(entity);
     }
@@ -654,7 +654,8 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let other = assets.remove(other.id()).unwrap();
     assets.insert(asset.id(), other)?;
     check.wait()?;
-    try_change(check, "replaced", true, true, 1)?;
+    // Waiting for the model has already drawn the frame with new shadows.
+    try_change(check, "replaced", 0, true)?;
 
     // Move a rock towards the first light so only its shadow map needs a redraw.
     let world = check.app.world_mut();
@@ -676,7 +677,8 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let towards = 9. * Vec3::new(0.5, 0.5, 1.).normalize();
     let mut place = check.app.world_mut().get_mut::<Transform>(c).unwrap();
     place.translation = towards;
-    for stored in [1, 1, 2] {
+    // Shadows that were in use are replaced in one frame.
+    for stored in [1, 2, 2] {
         check.app.update();
         ensure!(views(check) == stored, "seen by one light: {stored}");
     }
