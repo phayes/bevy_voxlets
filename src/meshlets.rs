@@ -18,6 +18,7 @@ use bevy::{
         },
     },
     diagnostic::FrameCount,
+    ecs::entity_disabling::Disabled,
     pbr::{
         LATE_SHADOW_PASS, PrepassViewBindGroup, ShadowView, ViewLightEntities, per_view_shadow_pass,
     },
@@ -427,7 +428,8 @@ type Instances<'w, 's> = Query<
     ),
 >;
 
-/// Finds entities where any component in [`Instances`] is new or different.
+/// Finds entities where any component in [`Instances`] is new or different, or that were disabled.
+/// Naming [`Disabled`] here also makes the query look at disabled entities.
 type Changes<'w, 's> = Query<
     'w,
     's,
@@ -441,11 +443,12 @@ type Changes<'w, 's> = Query<
             Changed<LodFarMember>,
             Changed<LodModelMaterials>,
             Changed<LodMovement>,
+            Added<Disabled>,
         )>,
     ),
 >;
 
-/// Finds entities that lost any of these components, or are gone.
+/// Finds entities that lost any of these components, were enabled again, or are gone.
 type Losses<'w, 's> = (
     RemovedComponents<'w, 's, LodModel>,
     RemovedComponents<'w, 's, GlobalTransform>,
@@ -453,6 +456,7 @@ type Losses<'w, 's> = (
     RemovedComponents<'w, 's, LodFarMember>,
     RemovedComponents<'w, 's, LodModelMaterials>,
     RemovedComponents<'w, 's, LodMovement>,
+    RemovedComponents<'w, 's, Disabled>,
 );
 
 type Sources<'w> = (
@@ -501,16 +505,18 @@ fn extract(
     });
 
     // An entity can lose a component and get it back in the same frame, so look at it again.
-    let (model, place, visible, member, names, movement) = &mut *losses;
+    let (model, place, visible, member, names, movement, disabled) = &mut *losses;
     let mut lost: Vec<_> = model.read().collect();
     lost.extend(place.read());
     lost.extend(visible.read());
     lost.extend(member.read());
     lost.extend(names.read());
     lost.extend(movement.read());
+    lost.extend(disabled.read());
     // Assets decide which models and materials an entity gets.
     let mut again: Vec<_> = if assets.is_changed() || made.is_changed() {
-        items.iter().map(|item| item.0).collect()
+        let gone = scene.entities().filter(|&entity| !items.contains(entity));
+        items.iter().map(|item| item.0).chain(gone).collect()
     } else {
         changes.iter().collect()
     };
@@ -882,11 +888,13 @@ fn draw_models(
     // Leave gaps for sets of materials that aren't ready.
     let looks = |number: usize, set: &MaterialSet| {
         let (model, own) = models.ready(number, set)?;
+        // All cameras need the same models in a frame, so wait for the materials in any case.
+        let materials = own.materials(&groups)?;
         // Debug colours need the built-in shader.
         let (materials, version) = if paint || matte {
             (vec![], 0)
         } else {
-            (own.materials(&groups)?, own.version)
+            (materials, own.version)
         };
         Some(Look {
             model: model.clone(),

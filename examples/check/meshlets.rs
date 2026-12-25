@@ -3,6 +3,7 @@ use super::*;
 use bevy::{
     asset::RenderAssetUsages,
     camera::{CameraProjection, SubCameraView, visibility::NoFrustumCulling},
+    ecs::entity_disabling::Disabled,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
     light::{CascadeShadowConfig, VolumetricLight},
     mesh::{Indices, PrimitiveTopology},
@@ -1048,6 +1049,38 @@ fn lifecycle(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let image = check.read()?;
         ensure!(image.iter().any(|p| p[0] != 0) && image.iter().any(|p| p[4] != 0));
         ensure!(*first.get_or_insert_with(|| image.clone()) == image);
+
+        // Each of these takes the entity away and brings it back. None changes its model.
+        for name in ["disabled", "hidden", "without a transform"] {
+            let mut own = check.app.world_mut().entity_mut(entity);
+            match name {
+                "disabled" => own.insert(Disabled),
+                "hidden" => own.insert(Visibility::Hidden),
+                _ => own.remove::<GlobalTransform>(),
+            };
+            check.app.update();
+            let empty = check.read()?.iter().all(|p| p[0] == 0 && p[4] == 0);
+            ensure!(empty, "a model that is {name} was drawn");
+            let mut own = check.app.world_mut().entity_mut(entity);
+            match name {
+                "disabled" => own.remove::<Disabled>(),
+                "hidden" => own.insert(Visibility::Inherited),
+                _ => own.insert(GlobalTransform::IDENTITY),
+            };
+            // New objects choose their voxels again.
+            check.wait()?;
+            check.app.update();
+            ensure!(
+                check.read()? == image,
+                "a model that was {name} is different"
+            );
+        }
+        // Losing the model and getting it back in the same frame changes nothing.
+        let mut own = check.app.world_mut().entity_mut(entity);
+        let model = own.take::<LodModel>().expect("the entity has a model");
+        own.insert(model);
+        check.app.update();
+        ensure!(check.read()? == image);
 
         // Replace it under the same handle.
         let world = check.app.world_mut();

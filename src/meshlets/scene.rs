@@ -4,7 +4,10 @@ use super::{
     HandoffMode, Id, LodDrawSettings, LodFarGroup, LodModelSettings, LodQuality,
     materials::MaterialSet,
 };
-use bevy::{ecs::entity::EntityHashMap, prelude::*};
+use bevy::{
+    ecs::entity::{EntityHashMap, EntityIndexSet},
+    prelude::*,
+};
 use lodlets::draw::{self, Object, ObjectId};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -53,8 +56,8 @@ pub(super) struct Scene {
     bare: HashMap<Id, usize>,
     /// Entities that belong to a far group.
     members: BTreeSet<Entity>,
-    /// Entities that changed since [`Kept::update`]. They can appear more than once.
-    touched: Vec<Entity>,
+    /// Entities that changed since [`Kept::update`], in order.
+    touched: EntityIndexSet,
     pub groups: HashMap<Entity, LodFarGroup>,
     pub settings: LodModelSettings,
     pub quality: LodQuality,
@@ -99,7 +102,7 @@ impl Scene {
             drawn: None,
         };
         self.sets.redraw(&mut dress.drawn, wanted);
-        self.touched.push(entity);
+        self.touched.insert(entity);
         self.objects.insert(entity, (placed, dress));
     }
 
@@ -108,7 +111,7 @@ impl Scene {
         let Some((placed, mut dress)) = self.objects.remove(&entity) else {
             return;
         };
-        self.touched.push(entity);
+        self.touched.insert(entity);
         self.unsettled.remove(&entity);
         self.members.remove(&entity);
         self.sets.redraw(&mut dress.drawn, None);
@@ -144,7 +147,7 @@ impl Scene {
             };
             if dress.drawn != Some(drawn) {
                 sets.redraw(&mut dress.drawn, Some(drawn));
-                self.touched.push(*entity);
+                self.touched.insert(*entity);
             }
             if !stays && dress.worn != Some(wanted) {
                 sets.hold(wanted);
@@ -162,6 +165,10 @@ impl Scene {
 
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
+    }
+
+    pub fn entities(&self) -> impl Iterator<Item = Entity> {
+        self.objects.keys().copied()
     }
 
     /// Assets with models that have no materials yet.

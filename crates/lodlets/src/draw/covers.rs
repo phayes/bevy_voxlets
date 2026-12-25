@@ -201,6 +201,13 @@ mod tests {
         // Members that are gone, moved elsewhere or have another model still count.
         let meshes: &[(u64, u64, &[u64])] = &[(1, 5, &[0, 1, 2, 3])];
         assert_eq!(update(&mut scene, 7, meshes).0, some(&[0, 1, 2, 3], &[]));
+        // Another object takes the slot of a member and stays in its tile.
+        scene.remove(ObjectId(0));
+        scene.insert(object(6, 1.));
+        assert_eq!(update(&mut scene, 7, meshes).0, some(&[2, 3], &[0, 1]));
+        scene.remove(ObjectId(6));
+        scene.insert(object(0, 1.));
+        assert_eq!(update(&mut scene, 7, meshes).0, some(&[0, 1, 2, 3], &[]));
         scene.edit(ObjectId(5), |own| own.world.w_axis.x = 3.);
         assert_eq!(update(&mut scene, 7, meshes).0, some(&[2, 3], &[0, 1]));
         scene.remove(ObjectId(3));

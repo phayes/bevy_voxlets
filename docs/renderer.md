@@ -251,7 +251,13 @@ impl Canvas for Screen {
   remembers where objects were in the last frame, and motion vectors are wrong without this.
 - **Prepare each camera once per submission.** Its next frame overwrites the same buffers.
 - **Group far meshes by place.** A group turns into one mesh only when all of it is far away.
-  The example puts trees on the same 32 by 32 units of ground in one group.
+  The example puts trees on the same 32 by 32 units of ground in one group. LODlets sorts objects
+  into tiles of that size too, from the origin. Where a tile has members of several groups, the CPU
+  handles its objects one by one.
+- **Give objects the same settings where you can.** The GPU lists distant objects of a tile
+  together, but only if they have the same look, `mode`, `shadows`, `error_scale`, `voxel_scale` and
+  `reach`. If each object has its own scale there, the CPU handles all of them one by one. Different
+  transforms, seeds and custom values don't matter.
 - **Use `Pattern::Frame`** if you have temporal anti-aliasing. Fading pixels then change in every
   frame and average out. Otherwise keep the default, which stays still.
 
@@ -260,6 +266,7 @@ impl Canvas for Screen {
 | Setting | Effect |
 | --- | --- |
 | `quality` | How soon to use simpler triangles and voxels. Start with a preset of `ViewQuality`. |
+| `crowds` | Lets the GPU list distant objects that are all drawn alike. Leave it on. The image stays the same, apart from rounding in single pixels. |
 | `skip_hidden` | Leaves out triangles that are hidden behind others. Helps most in dense scenes. |
 | `store_shadows` | Keeps the shadows of objects that stand still. Combine each of `Frame::layers` with its shadow map after `record`. Shadows of moving triangles go straight to the shadow map. The example doesn't use this. |
 

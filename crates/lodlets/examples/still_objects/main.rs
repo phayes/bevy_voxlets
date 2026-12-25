@@ -9,7 +9,7 @@
 //! how much each frame uploads. The camera has four shadow maps. Every case runs twice: with a
 //! camera that stands still, which can keep its stored shadows, and with one that moves. All four
 //! shadow maps follow the moving camera exactly, so none can be kept. That is the worst case.
-//! There are no far meshes.
+//! There are no far meshes. Add `--crowds off` to let the CPU handle every tree on its own.
 #[allow(dead_code)]
 #[path = "../lodlets_renderer/app.rs"]
 mod app;
