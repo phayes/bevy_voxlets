@@ -1,7 +1,7 @@
 //! Matches tags to settings and divides a model into parts.
 use crate::{Material, Model, ModelConfig, Policy, Scene, Use, VOXEL_ROUGHNESS, import::label};
 use anyhow::{Result, ensure};
-use glam::{Vec3, Vec3A};
+use glam::{BVec3, Vec3, Vec3A};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -113,7 +113,8 @@ impl ModelPlan {
                 .map(|set| set.into_iter().map(|i| placements[i]).collect())
                 .collect();
             // From far away, all of them can be drawn as one.
-            if policy.uses == Use::Both {
+            let merge = policy.merge && policy.uses == Use::Both;
+            if merge && compact(scene, &placements, &policy, config) {
                 let voxels = Policy {
                     uses: Use::Voxlets,
                     ..policy
@@ -184,6 +185,34 @@ impl ModelPlan {
         }
         found.into_iter().collect()
     }
+}
+
+/// Whether a divided group is small enough to share one set of voxels from afar. Larger groups can
+/// be much further from the camera at one end than at the other, so one voxel size wouldn't suit
+/// them. Returns false if there are no voxel sizes.
+fn compact(scene: &Scene, placements: &[usize], policy: &Policy, config: &ModelConfig) -> bool {
+    // The longest side, in the finest voxels, for a part that changes at the usual distance.
+    // About this far away, one of those voxels covers a pixel.
+    const LONGEST: f32 = 1024.;
+    let Some(&edge) = config.voxlets.edges.first() else {
+        return false;
+    };
+
+    // Enclose the corners of every placement's box.
+    let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    for &id in placements {
+        let placement = &scene.placements[id];
+        let (from, to) = scene.surfaces[placement.surface].bounds;
+        for corner in 0..8 {
+            let upper = BVec3::new(corner & 1 != 0, corner & 2 != 0, corner & 4 != 0);
+            let point = Vec3::select(upper, to, from);
+            let point = placement.transform.transform_point3(point);
+            (low, high) = (low.min(point), high.max(point));
+        }
+    }
+
+    (high - low).max_element() * policy.switch <= LONGEST * edge
+        && voxlets::Grid::covering(low, high, edge).is_ok()
 }
 
 /// Describes what stands out about a material that voxels don't store.

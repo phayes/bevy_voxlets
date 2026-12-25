@@ -284,7 +284,10 @@ fn main() -> Result<()> {
     let (device, queue) = pollster::block_on(open())?;
     let gpu = (&device, &queue);
     let source = tree::bake_split(gpu, args.split)?;
-    println!("{} parts in each tree", source.layout().parts.len());
+    let parts = source.layout().parts.iter();
+    let (own, merged): (Vec<_>, Vec<_>) = parts.partition(|part| part.merges == 0);
+    let (own, merged) = (own.len(), merged.len());
+    println!("{own} parts in each tree, and {merged} that merge some of them");
     for &count in &args.counts {
         for moves in [false, true] {
             // Start again each time, so that no case profits from the one before.

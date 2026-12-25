@@ -100,7 +100,9 @@ fn memory(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let voxels = file.voxels()[0].as_ref().unwrap();
         4 * voxels.levels()[2].words().unwrap().len() as u64
     };
-    let least = check.stats().voxel_bytes + all + 2 * coarsest;
+    // Far meshes read the coarsest voxels of each model from a copy.
+    let copies = field.levels[2].buffer.size() + 2 * coarsest;
+    let least = check.stats().voxel_bytes + all + 2 * coarsest + copies;
     let file = save(baker, &model)?;
     let full = check.add(model);
     let both = add(check, &file)?;

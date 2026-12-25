@@ -297,6 +297,48 @@ fn merged_voxels_are_ready_before_they_are_needed() {
     assert_eq!(changes, [1, 1]);
 }
 
+/// After a jump, a divided tree must not trade the fine voxels that it has for coarse merged ones.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn merged_voxels_wait_until_they_are_fine_enough() {
+    let (device, queue) = open();
+    let bytes = save(&device, &queue, Some(16));
+    let (mut bed, file) = Bed::with((device, queue), bytes, true);
+    // Load the voxels of the pieces, but not the merged ones.
+    bed.distance = 11.;
+    assert!(bed.settle().loaded > 0);
+
+    for crowd in [false, true] {
+        if crowd {
+            bed.trees = vec![Mat4::IDENTITY; 9];
+        }
+        let trees = bed.trees.len() as u64;
+        // The pieces stay while nothing arrives.
+        file.set(Mode::Hold);
+        bed.distance = FAR;
+        for _ in 0..5 {
+            bed.frame();
+            assert!(bed.frame().voxels[0] > trees);
+        }
+        assert_eq!(bed.app.counts.crowds > 0, crowd);
+        // From far away, the coarsest merged voxels will do.
+        bed.distance = 2000.;
+        bed.frame();
+        assert_eq!(bed.frame().voxels[0], trees);
+        bed.distance = FAR;
+        bed.frame();
+        assert!(bed.frame().voxels[0] > trees);
+        if !crowd {
+            continue;
+        }
+
+        // The merged voxels take over once they are there.
+        file.set(Mode::Open);
+        bed.settle();
+        assert_eq!(bed.frame().voxels[0], trees);
+    }
+}
+
 /// Nothing draws the voxels of a stored shadow map. They must count as wanted anyway, or they are
 /// dropped, and then the shadows change and have to be drawn again.
 #[test]

@@ -366,15 +366,15 @@ fn parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         transform: Mat4::from_translation(Vec3::new(0., -0.3, -2.5)),
         ..pole.scene.placements[0].clone()
     });
+    // Always draw the cards on their own, to tell which of them are voxels.
     let config = format!(
-        "{EDGES}\ndefaults: {{ use: both, split: 1, switch: 1.5, fit: directional }}\n\
+        "{EDGES}\n\
+         defaults: {{ use: both, split: 1, merge: false, switch: 1.5, fit: directional }}\n\
          tags: {{ Pole: {{ use: meshlets }} }}"
     );
     let config = ModelConfig::from_yaml(&config)?;
     let source = baker.importer().upload(&model)?.finish()?;
-    let mut plan = ModelPlan::new(&source.scene, &config)?;
-    // Always draw the cards on their own, to tell which of them are voxels.
-    plan.parts.retain(|part| part.merges == 0);
+    let plan = ModelPlan::new(&source.scene, &config)?;
     ensure!(plan.parts.len() == 13, "{} parts", plan.parts.len());
     let asset = check.add(baker.bake(&source, &plan, &config)?);
 
@@ -429,17 +429,13 @@ fn many_parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         Mat4::from_scale_rotation_translation(Vec3::splat(0.06), Quat::IDENTITY, place)
     };
     subject.placements = (0..ACROSS * ACROSS).map(place).collect();
-    // In a one-unit view, a voxel spans 0.025 times the image width at this midpoint.
+    // In a one-unit view, a voxel spans 0.025 times the image width at this midpoint. Always draw
+    // the rocks on their own, so that the images can be compared pixel by pixel.
     let config = format!(
-        "{EDGES}\ndefaults: {{ use: both, split: 1, switch: {} }}",
+        "{EDGES}\ndefaults: {{ use: both, split: 1, merge: false, switch: {} }}",
         0.025 * SIDE as f32
     );
-    let mut model = subject.bake_with(baker, &config)?;
-    // Always draw the rocks on their own, so that the images can be compared pixel by pixel.
-    ensure!(model.layout.parts[0].merges == ACROSS * ACROSS);
-    model.layout.parts.remove(0);
-    model.layout.part_meshes.remove(0);
-    model.voxels.remove(0);
+    let model = subject.bake_with(baker, &config)?;
     ensure!(model.voxels.len() == ACROSS * ACROSS);
     let asset = check.add(model);
 

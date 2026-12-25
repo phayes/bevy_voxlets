@@ -68,6 +68,8 @@ struct PartRow {
 }
 /// Bit 1 of [`PartRow::flags`] marks parts eligible for far meshes. Bit 0 stores the fit mode.
 const FAR: u32 = 2;
+/// Bit 2 of [`PartRow::flags`] marks parts for which [`ModelVoxels::lags`] is true.
+const LAGS: u32 = 4;
 
 /// Camera or shadow map parameters. Layout must match `Eye` in `levels.wesl` with trailing
 /// padding to fill one uniform row. [`Frame::new`] sets the offsets and `count`.
@@ -134,6 +136,12 @@ impl Eye {
         self.voxel_switch
     }
 
+    /// Multiplies the projected voxel size when choosing which voxels to draw. Higher values give
+    /// finer ones.
+    pub fn bias(&self) -> f32 {
+        self.bias
+    }
+
     /// Highlight voxels so they stand out from meshlets and far meshes.
     pub fn paint(&mut self) {
         self.paint = PAINTED_VOXELS;
@@ -174,7 +182,7 @@ struct Sight {
     voxel_size: f32,
     far: u32,
     boxes: u32,
-    divides: u32,
+    pieces: u32,
 }
 const _: () = assert!(size_of::<Sight>() == 56);
 
@@ -268,6 +276,7 @@ pub struct Coarsest {
     pub buffer: w::Buffer,
     /// Number of 32-bit words to read from the buffer.
     pub words: u32,
+    _memory: Reserved,
 }
 
 /// A part's levels in GPU memory, finest first. `None` where a level isn't loaded.
@@ -399,6 +408,7 @@ impl ModelVoxels {
                 bounds: voxels.profile.occupied_bounds(rows.len() - 1)?,
                 buffer: level.buffer.clone(),
                 words: level.words,
+                _memory: memory.reserve(level.buffer.size()),
             })
         });
         Ok((voxels.fit as u32, rows, fields, coarsest))
@@ -435,8 +445,8 @@ impl ModelVoxels {
             "the coarsest voxels are too large for this device"
         );
 
-        // Far meshes copy these voxels.
-        let memory = memory.reserve(bytes.len() as u64);
+        // Far meshes copy these voxels, so a part that can join one keeps this buffer too.
+        let [memory, second] = [0; 2].map(|_| memory.reserve(bytes.len() as u64));
         let buffer = device.create_buffer(&w::BufferDescriptor {
             label: Some("Voxlets model voxels"),
             size: bytes.len() as u64,
@@ -454,6 +464,7 @@ impl ModelVoxels {
             bounds,
             buffer,
             words: words.len() as u32,
+            _memory: second,
         });
         Ok((fit as u32, rows, fields, coarsest))
     }
@@ -475,6 +486,14 @@ impl ModelVoxels {
         let levels = levels.enumerate().rev();
         let mut ready = levels.take_while(|(_, (row, field))| row.empty != 0 || field.is_some());
         ready.by_ref().last().map_or(0, |(k, _)| k)
+    }
+
+    /// Whether all parts that this one merges have finer voxels loaded than it has. False for parts
+    /// that merge nothing. Panics if there is no such part.
+    pub fn lags(&self, part: usize) -> bool {
+        let merges = self.parts[part].merges;
+        let own = self.loaded_level(part);
+        merges > 0 && (part + 1..=part + merges).all(|p| self.loaded_level(p) < own)
     }
 
     /// Replaces the voxels of one size. `None` drops them.
@@ -536,9 +555,23 @@ pub struct Object<'a> {
     /// Whether the camera drew the last frame with the object in the same place. See
     /// [`Uploads::knows`].
     pub known: bool,
-    /// Whether to also ask for the voxels of parts that a merged one leaves out. Set this if they
-    /// could be drawn soon. See [`VoxelSource::merges`].
-    pub divides: bool,
+    /// What to do with the parts that a merged one shows.
+    pub pieces: Pieces,
+}
+
+/// What an object does with the parts that a merged one shows, while the merged one has a share.
+/// See [`VoxelSource::merges`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Pieces {
+    /// Leave them out.
+    #[default]
+    Skip,
+    /// Leave them out, but ask for their voxels. Use this if they could be drawn soon.
+    Load,
+    /// Draw them instead of the merged part wherever [`ModelVoxels::lags`] is true for it, and ask
+    /// for the voxels of both. Use this until the merged part has voxels that are fine enough.
+    Draw,
 }
 
 impl Object<'_> {
@@ -940,12 +973,17 @@ impl Lists {
         // replaced by a far mesh. Shadow maps still need the individual parts. This must not find
         // fewer than `fill` in `levels.wesl`.
         let count = |o: usize, camera: bool| {
-            let (parts, shares) = (&objects[o].voxels.parts, shares.of(o));
+            let (voxels, shares) = (objects[o].voxels, shares.of(o));
+            let parts = &voxels.parts;
+            let divided = objects[o].pieces == Pieces::Draw && far[o] == NONE;
             let (mut found, mut p) = (0, 0);
             while p < parts.len() {
                 let part = &parts[p];
                 p += 1;
                 if shares[p - 1] == 0 || part.levels.is_empty() {
+                    continue;
+                }
+                if divided && voxels.lags(p - 1) {
                     continue;
                 }
                 p += part.merges;
@@ -1154,7 +1192,7 @@ impl Frame {
                 parts.push(PartRow {
                     first_level: levels.len() as u32,
                     levels: part.levels.len() as u32,
-                    flags: part.flags,
+                    flags: part.flags | if model.lags(p) { LAGS } else { 0 },
                     switch_size: part.switch,
                     loaded: model.loaded_level(p) as u32,
                     merges: part.merges as u32,
@@ -1224,7 +1262,7 @@ impl Frame {
                 parts: object.voxels.parts.len() as u32,
                 first_share: base + shares.first[o],
                 known: (object.known && old.stamp.is_some()).into(),
-                divides: object.divides.into(),
+                pieces: object.pieces as u32,
                 voxel_size: object.voxel_size,
                 far: far[o],
                 ..*sight

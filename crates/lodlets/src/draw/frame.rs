@@ -317,6 +317,9 @@ impl Renderer {
     /// For each camera and shadow map, the device needs 8 bytes per part of every object in the
     /// scene, all in one binding, to remember voxel sizes.
     ///
+    /// If a model or finer voxels were loaded since the last frame, this submits their copies to
+    /// the queue at once. The rest waits for your submission.
+    ///
     /// The device must be able to bind 208 bytes for every slot of the scene, even for objects
     /// out of view. With wgpu's default limits, that is enough for about 640,000.
     ///
@@ -676,11 +679,10 @@ impl Renderer {
         shares.room = u64::from(places.end) + (more + choice.meshes.len()) as u64;
         clock.lap("prepare: far meshes");
 
-        let divides = placed.iter().map(|own| own.divides(&eyes[0]));
         let placed = objects
             .iter()
-            .zip(divides)
-            .map(|(object, divides)| voxels::Object {
+            .zip(&placed)
+            .map(|(object, own)| voxels::Object {
                 row: object.slot,
                 crowd: None,
                 model: object.look,
@@ -693,7 +695,7 @@ impl Renderer {
                     let place = table.homes.of(object.slot).expect("has a model");
                     uploads.voxels.knows(places, place.since)
                 },
-                divides,
+                pieces: own.pieces(&eyes[0], &fields[object.look], voxel_size(object)),
             });
         let more = crowds.iter().map(|own| voxels::Object {
             row: 0,
@@ -709,7 +711,9 @@ impl Renderer {
             shadows: own.object.shadows,
             seen: own.seen,
             known: own.known,
-            divides: whole(own.tile).is_some_and(|(tile, ..)| tile.divides(&eyes[0])),
+            pieces: whole(own.tile).map_or(voxels::Pieces::Skip, |(tile, object, look)| {
+                tile.pieces(&eyes[0], &fields[look], voxel_size(object))
+            }),
         });
         let placed: Vec<_> = placed.chain(more).collect();
         let own_views =
@@ -855,6 +859,7 @@ impl Renderer {
                     spheres: shape.expect("has a model").spheres,
                     values,
                     shares: own.shares,
+                    merges: models[own.model].handoff.merges(),
                     fades: own.fades,
                     earlier,
                     shadows: object.shadows,

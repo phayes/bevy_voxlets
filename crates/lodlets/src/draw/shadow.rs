@@ -24,6 +24,8 @@ pub struct Object<'a> {
     pub values: Values,
     /// Fraction of each part drawn as voxels, or `UNDECIDED` during a transition.
     pub shares: &'a [u32],
+    /// The [`Part::merges`](crate::Part::merges) of each part.
+    pub merges: &'a [usize],
     /// Fade state for each chunk of placements as seen by the camera.
     pub fades: &'a [Fade],
     /// Set when only the earlier camera from [`Shadows::hold`] lets us draw the tile as a group.
@@ -447,7 +449,11 @@ impl Scene {
                     });
                 }
                 scene.objects.push(object.values);
-                scene.shares.extend(object.shares);
+                // Leave out merged parts. Their shares follow from the others, but jump from zero
+                // to everything when the last of those finishes its change.
+                let shares = object.shares.iter().zip(object.merges);
+                let shares = shares.filter(|(_, merges)| **merges == 0);
+                scene.shares.extend(shares.map(|(share, _)| share));
                 scene.fades.extend(fades);
             }
         }
@@ -597,6 +603,46 @@ mod tests {
         // After a larger move, objects outside a transition can still reuse their shadows.
         assert!(still().matches(&still(), false));
         assert!(voxels().matches(&voxels(), false));
+    }
+
+    /// A merged part appears at once when the last of its pieces finishes its change.
+    #[test]
+    fn merged_parts_do_not_need_new_shadows() {
+        let (view, eye) = seer(
+            perspective_infinite_reverse(0.8, 1.5, 0.1),
+            look_at_mat4(DVec3::ZERO, -DVec3::Z, DVec3::Y),
+            1.,
+        );
+        let scene = |shares: [u32; 3]| {
+            let object = Object {
+                spheres: [(Vec3::ZERO, 1.); 2],
+                values: Values {
+                    who: Who::Tile {
+                        scene: 0,
+                        version: 0,
+                    },
+                    world: Mat4::from_translation(-20. * Vec3::Z),
+                    mode: HandoffMode::Auto,
+                    error: 1.,
+                    voxel_size: 1.,
+                    fade_out: 1.,
+                    look: 0,
+                    voxels: 0,
+                    moves: false,
+                },
+                shares: &shares,
+                merges: &[2, 0, 0],
+                fades: &[],
+                earlier: false,
+                shadows: true,
+                seen: Seen::ALL,
+            };
+            let size = UVec2::new(1500, 1000);
+            Scene::new((&view, &eye), &eye, [&object].into_iter(), size).0
+        };
+        let (switching, voxels) = (scene([0, ALL, UNDECIDED]), scene([ALL; 3]));
+        assert!(switching.matches(&voxels, true) && voxels.matches(&switching, true));
+        assert!(!scene([0, 0, ALL]).matches(&voxels, true));
     }
 
     #[test]

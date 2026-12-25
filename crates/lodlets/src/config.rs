@@ -101,6 +101,7 @@ pub struct TagPolicy {
     pub grow: Option<f32>,
     pub fade_out: Option<f32>,
     pub split: Option<u32>,
+    pub merge: Option<bool>,
     pub fit: Option<Fit>,
     pub solid: Option<bool>,
     pub compact: Option<bool>,
@@ -138,10 +139,16 @@ pub struct Policy {
     /// Must be nonnegative. Defaults to 1.
     pub fade_out: f32,
     /// Maximum placements per part, at least 1. Larger groups split by position so
-    /// nearby placements change detail together. Parts that turn into voxels are also saved
-    /// as one merged set of voxels, which replaces the pieces once all of them have turned. This
-    /// takes about as much memory again. Defaults to `None` (no splitting).
+    /// nearby placements change detail together. Defaults to `None` (no splitting).
     pub split: Option<u32>,
+    /// Whether a split group that turns into voxels is also saved as one merged set of voxels,
+    /// which replaces the pieces once all of them have turned. It draws much faster from afar,
+    /// but takes about as much memory again. Defaults to true.
+    ///
+    /// Groups that are too spread out are never merged: those longer than 1024 of the finest
+    /// voxels, divided by [`Self::switch`], or too large for one voxel grid. Turn this off if
+    /// you split a model because it's too large for the GPU to bake at once.
+    pub merge: bool,
     /// How much of a voxel looks solid. The default, scalar, uses one value for all
     /// views. Use directional for flat sheets that look thin edge-on.
     pub fit: Fit,
@@ -232,6 +239,7 @@ impl ModelConfig {
             grow: own.grow.or(base.grow).unwrap_or(0.),
             fade_out: own.fade_out.or(base.fade_out).unwrap_or(1.),
             split: own.split.or(base.split),
+            merge: own.merge.or(base.merge).unwrap_or(true),
             fit: own.fit.or(base.fit).unwrap_or(Fit::Scalar),
             solid: own.solid.or(base.solid).unwrap_or(false),
             compact: own.compact.or(base.compact).unwrap_or(false),
@@ -294,6 +302,7 @@ impl Policy {
             grow: Some(self.grow),
             fade_out: Some(self.fade_out),
             split: self.split,
+            merge: Some(self.merge),
             fit: Some(self.fit),
             solid: Some(self.solid),
             compact: Some(self.compact),

@@ -419,6 +419,51 @@ tags: { Bark: { use: meshlets }, Leaf: { use: both, split: 64 } }",
     assert!(pieces[..5].iter().all(|p| p.policy.uses == Use::Both));
     let places = &merged.source(&model, &settings).unwrap().placements;
     assert_eq!((places.len(), plan.parts.len()), (300, 7));
+
+    // The row is about 300 units long, so smaller voxels or an earlier change leave it divided.
+    let merges = |edge: f32, switch: f32| {
+        let settings = config(&format!(
+            "voxlets: {{ edges: [{edge}] }}
+tags: {{ Bark: {{ use: meshlets }}, Leaf: {{ use: both, split: 64, switch: {switch} }} }}"
+        ));
+        let plan = ModelPlan::new(&model.scene, &settings).unwrap();
+        plan.parts.iter().map(|p| p.merges).sum::<usize>()
+    };
+    assert_eq!([merges(0.32, 1.), merges(0.27, 1.)], [5, 0]);
+    assert_eq!([merges(0.5, 1.5), merges(0.5, 1.9)], [5, 0]);
+
+    // The settings can also turn it off.
+    let settings = config(
+        "voxlets: { edges: [0.5] }
+defaults: { merge: false }
+tags: { Bark: { use: meshlets }, Leaf: { use: both, split: 64 } }",
+    );
+    let plan = ModelPlan::new(&model.scene, &settings).unwrap();
+    assert_eq!((plan.parts.len(), plan.parts[0].merges), (6, 0));
+    assert!(plan.parts.iter().all(|part| part.merges == 0));
+}
+
+#[test]
+fn groups_too_large_for_one_grid_stay_divided() {
+    // Copies of a leaf on the corners of a cube, 900 of the finest voxels apart.
+    let bytes = square(|scene| {
+        let corner = |i: usize| json!([(i & 1) * 90, (i >> 1 & 1) * 90, (i >> 2) * 90]);
+        scene["scenes"][0]["nodes"] = (0..8).collect();
+        scene["nodes"] = (0..8)
+            .map(|i| json!({"mesh": 0, "translation": corner(i)}))
+            .collect();
+    });
+    let model = import(&bytes).unwrap();
+    let merges = |edge: f32| {
+        let settings = config(&format!(
+            "voxlets: {{ edges: [{edge}] }}
+defaults: {{ use: both, split: 4 }}"
+        ));
+        let plan = ModelPlan::new(&model.scene, &settings).unwrap();
+        plan.parts.iter().map(|p| p.merges).sum::<usize>()
+    };
+    assert_eq!(merges(0.1), 0);
+    assert!(merges(0.5) > 0);
 }
 
 #[test]

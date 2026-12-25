@@ -1,7 +1,7 @@
 //! Splits each part's samples between meshlets and voxels, so every sample has one owner.
-use super::voxels::{self, Coarsest, Eye, Finest, ModelVoxels, Shares, Want};
+use super::voxels::{self, Coarsest, Eye, Finest, ModelVoxels, Pieces, Shares, Want};
 use crate::{Part, SHARE, Use};
-use glam::{Mat4, Vec2, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use lodlets_core::rules::{ALL, HandoffMode, UNDECIDED, pixel_scale};
 use wgpu as w;
 
@@ -17,6 +17,10 @@ const _: () = assert!(STILL > 1. + 0.5 * WIDTH);
 /// The size at which a merged part starts to load the voxels of its pieces again. They take over
 /// from it at `1 - WIDTH / 2`.
 const BACK: f32 = 0.5;
+/// How much wider than asked for a merged part's voxels can be when it takes over. `fill` in
+/// `levels.wesl` can keep voxels 10% wider than that, and those must be fine enough, or objects
+/// could change back and forth.
+const ENOUGH: f32 = 1.2;
 
 /// Compiles the shader that calculates [`UNDECIDED`] shares, for
 /// [`Frame::choose`](voxels::Frame::choose).
@@ -127,12 +131,26 @@ impl Handoff {
         shares
     }
 
-    /// See [`Object::divides`].
+    /// Whether merged parts could soon change back into the parts that they merge.
     fn divides(&self, world: Mat4, mode: HandoffMode, camera: &Eye) -> bool {
         self.merges.iter().any(|&count| count > 0) && {
             let mut sizes = self.sizes(world, mode, camera).flatten();
             sizes.any(|size| size.is_finite() && size > BACK)
         }
+    }
+
+    /// Whether a merged part's voxels would be too coarse for a while, although the parts that it
+    /// merges have finer ones. `loaded` has the voxels that are there now. `scale` gives the pixels
+    /// that one unit of the model covers at a point.
+    fn waits(&self, loaded: &ModelVoxels, voxel_size: f32, scale: impl Fn(Vec3) -> f32) -> bool {
+        (0..self.merges.len()).any(|part| {
+            let finest = self.finest[part].filter(|_| loaded.lags(part));
+            finest.is_some_and(|own| {
+                let level = loaded.loaded_level(part) as i32;
+                let pixels = own.edge * scale(0.5 * (own.low + own.high));
+                pixels * 2f32.powi(level) > ENOUGH * voxel_size
+            })
+        })
     }
 
     /// See [`Object::strength`].
@@ -141,6 +159,11 @@ impl Handoff {
         let smallest = sizes.fold(f32::INFINITY, f32::min);
         let t = ((smallest - STILL) / (FREE - STILL)).clamp(0., 1.);
         t * t * (3. - 2. * t)
+    }
+
+    /// For each part, how many of the next ones it merges. Zero for ordinary parts.
+    pub fn merges(&self) -> &[usize] {
+        &self.merges
     }
 
     /// True when both meshlets and voxels are available for this part's transition.
@@ -214,9 +237,21 @@ impl Object<'_> {
         self.handoff.strength(self.world, self.mode, camera)
     }
 
-    /// Whether merged parts could soon change back into the parts that they merge.
-    pub fn divides(&self, camera: &Eye) -> bool {
-        self.handoff.divides(self.world, self.mode, camera)
+    /// What to do with the parts that merged ones show. Pass the voxels that are loaded now and the
+    /// `voxel_size` in [`voxels::Object`].
+    pub fn pieces(&self, camera: &Eye, loaded: &ModelVoxels, voxel_size: f32) -> Pieces {
+        let (clip_from_world, viewport, _) = camera.place();
+        let clip = clip_from_world * self.world;
+        let image = Vec2::new(viewport.z, viewport.w);
+        let depth = |at: Vec3| (clip * at.extend(1.)).w;
+        let scale = |at| camera.bias() * pixel_scale(clip, image, depth(at));
+        if self.handoff.waits(loaded, voxel_size, scale) {
+            Pieces::Draw
+        } else if self.handoff.divides(self.world, self.mode, camera) {
+            Pieces::Load
+        } else {
+            Pieces::Skip
+        }
     }
 
     /// The voxels that parts need once they start to turn into them, for parts that are close to
@@ -245,7 +280,7 @@ impl Object<'_> {
             Some(Want {
                 model: self.voxels.id(),
                 part,
-                level: (voxel_size / pixels).log2().max(0.) as usize,
+                level: (voxel_size / (camera.bias() * pixels)).log2().max(0.) as usize,
             })
         })
     }
@@ -278,9 +313,23 @@ impl Tile<'_> {
         [least, most]
     }
 
-    /// Whether [`Object::divides`] is true for any of the objects. It can also be true if it's
+    /// Like [`Object::pieces`], for all of the objects at once. They only wait for voxels that
+    /// even the farthest of them needs.
+    pub fn pieces(&self, camera: &Eye, loaded: &ModelVoxels, voxel_size: f32) -> Pieces {
+        let [least, _] = self.scales(camera);
+        let least = camera.bias() * least;
+        if self.handoff.waits(loaded, voxel_size, |_| least) {
+            Pieces::Draw
+        } else if self.divides(camera) {
+            Pieces::Load
+        } else {
+            Pieces::Skip
+        }
+    }
+
+    /// Whether [`Handoff::divides`] is true for any of the objects. It can also be true if it's
     /// close.
-    pub fn divides(&self, camera: &Eye) -> bool {
+    fn divides(&self, camera: &Eye) -> bool {
         let handoff = self.handoff;
         self.mode == HandoffMode::Auto && handoff.merges.iter().any(|&count| count > 0) && {
             let [_, most] = self.scales(camera);

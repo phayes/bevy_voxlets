@@ -61,7 +61,8 @@ impl Loader {
         self.pipelines.get()
     }
 
-    /// GPU memory for the voxels of all models, including those being loaded.
+    /// GPU memory for the voxels of all models, including those being loaded. Leaves out free space
+    /// in the buffers that they share.
     pub fn voxel_bytes(&self) -> u64 {
         self.streamer.bytes()
     }

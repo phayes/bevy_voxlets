@@ -29,7 +29,8 @@ public struct Part {
     // Finest first.
     first_level: u32,
     levels: u32,
-    // DIRECTIONAL selects per-axis coverage. FAR includes this part in far meshes.
+    // DIRECTIONAL selects per-axis coverage. FAR includes this part in far meshes. LAGS means that
+    // all parts that this one merges have finer voxels in memory.
     flags: u32,
     // The size in pixels of the finest voxel halfway through the change to voxels. Only
     // shaders that calculate shares read this.
@@ -42,6 +43,14 @@ public struct Part {
 
 const DIRECTIONAL: u32 = 1u;
 const FAR: u32 = 2u;
+const LAGS: u32 = 4u;
+
+// Leave them out.
+const SKIP_PIECES: u32 = 0u;
+// Leave them out, but ask for their voxels.
+const LOAD_PIECES: u32 = 1u;
+// Draw them instead of a merged part with LAGS, and ask for the voxels of both.
+const DRAW_PIECES: u32 = 2u;
 
 public struct Eye {
     clip_from_world: mat4x4f,
@@ -98,8 +107,8 @@ public struct Sight {
     far: u32,
     // The most boxes that the object can draw. It has room for this many in `items`.
     boxes: u32,
-    // Whether to ask for the voxels of parts that a merged one leaves out.
-    divides: u32,
+    // What to do with the parts that a merged one shows: SKIP_PIECES, LOAD_PIECES or DRAW_PIECES.
+    pieces: u32,
 }
 
 @group(0) @binding(0) public var<uniform> eye: Eye;
@@ -188,10 +197,15 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         if own == 0u || part.levels == 0u { continue; }
 
         // Skip the parts that this one shows, or go through them only to ask for their voxels.
-        let hidden = p < merged;
-        if part.merges != 0u && !hidden {
-            merged = next + part.merges;
-            if sight.divides == 0u { next = merged; }
+        // While they are finer, it can be the other way around. Far meshes never leave them out.
+        var hidden = p < merged;
+        if part.merges != 0u {
+            if sight.pieces == DRAW_PIECES && (part.flags & LAGS) != 0u && sight.far == NONE {
+                hidden = true;
+            } else {
+                merged = next + part.merges;
+                if sight.pieces == SKIP_PIECES { next = merged; }
+            }
         }
 
         // A far mesh may take over only after the part has switched fully to voxels.
