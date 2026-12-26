@@ -38,6 +38,9 @@ pub struct BakeOptions {
     pub seed: u32,
     /// Make every voxel opaque and leave out some of the thin ones. See [`Settings::solid`].
     pub solid: bool,
+    /// Sets how much of a voxel must be covered to guarantee the baker keeps it.
+    /// Applies only when [`Self::solid`] is true. See [`Settings::keep_filled`].
+    pub keep_filled: KeepFilled,
     pub defaults: TagOptions,
     pub tags: BTreeMap<String, TagOptions>,
 }
@@ -50,6 +53,7 @@ impl Default for BakeOptions {
             samples_per_axis: settings.samples,
             seed: settings.seed,
             solid: settings.solid,
+            keep_filled: settings.keep_filled,
             defaults: TagOptions::default(),
             tags: BTreeMap::new(),
         }
@@ -136,6 +140,7 @@ impl BakeOptions {
             samples: self.samples_per_axis,
             seed: self.seed,
             solid: self.solid,
+            keep_filled: self.keep_filled,
         };
         let prepared = Prepared::build(source, Some((&fits, settings.fit)))?;
         let plan = BakePlan {

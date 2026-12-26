@@ -20,6 +20,8 @@ struct Params {
     colors: u32,
     // Whether any placement has a tint.
     tinted: u32,
+    // Shares from `Settings::keep_filled`: the one-sided minimum, then the two-sided one.
+    keep_filled: vec2f, pad: vec2u,
 }
 struct Instance { inv: mat4x4f, base: u32, count: u32, color: u32, force_scalar: u32 }
 struct Vertex { p: vec3f, u: f32, v_n: vec4f, t: vec4f }
@@ -29,11 +31,9 @@ struct Cell { rgb: u32, ab: u32, ce: u32, fg: u32, k: u32, z: u32 }
 // Set this bit in `Cell.z` even when tracing finds an empty cell.
 // Keep its value in sync with `TRACED` in `field.wesl`.
 const TRACED: u32 = 0x80000000u;
-// Marks a filled cell in `Cell.z`. Must match `FILLED` in `field.wesl`.
+// This bit in `Cell.z` protects the voxel from random removal.
+// Its value must match `FILLED` in `field.wesl`.
 const FILLED: u32 = 0x40000000u;
-// Minimum percentage of rays that surfaces must block in one direction.
-// Must match `FILLS` in `cpu.rs`.
-const FILLS: u32 = 50u;
 @group(0) @binding(0) var<uniform> cfg: Params;
 @group(0) @binding(1) var<storage,read> nodes: array<BvhNode>;
 @group(0) @binding(2) var<storage,read> instances: array<Instance>;
@@ -385,12 +385,23 @@ fn encode(s:Accum,trials:u32)->Cell {
     }
     return result;
 }
-// Checks whether surfaces block at least half the rays along any axis.
-// Check forward and backward separately because rays pass through the back
-// of one-sided surfaces. Must match `fills` in `cpu.rs`.
-fn fills(hits:vec3u,trials:u32)->bool {
-    let most=max(hits.x,max(hits.y,hits.z));
-    return most>0u && 100u*most>=FILLS*trials;
+// Checks whether the voxel meets either minimum coverage along any axis.
+// `trials` counts all rays per axis. This must match `KeepFilled::keeps` in `keep.rs`.
+fn fills(s:Accum,trials:u32)->bool {
+    if all(s.hits==vec3u(0u)) { return false; }
+    // An odd number of rays gives one direction an extra ray, so compare both counts on the
+    // same scale.
+    let front=(trials+1u)/2u;
+    let back=max(trials/2u,1u);
+    let ahead=vec3f((s.hits-s.back)*back);
+    let behind=vec3f(s.back*front);
+    let total=f32(front*back);
+    // One-sided surfaces block rays only from the front, so look for a difference between
+    // opposite directions. Two-sided surfaces block rays from both sides, so use their average.
+    let one=abs(ahead-behind);
+    let two=ahead+behind;
+    return max(one.x,max(one.y,one.z))>=cfg.keep_filled.x*total
+        || max(two.x,max(two.y,two.z))>=cfg.keep_filled.y*2.*total;
 }
 @compute @workgroup_size(64)
 fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
@@ -444,7 +455,7 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
     if lane==0u && !traced {
         var result=encode(sums[0],trials);
         result.z|=TRACED;
-        if fills(sums[0].hits-sums[0].back,(trials+1u)/2u)||fills(sums[0].back,trials/2u) { result.z|=FILLED; }
+        if fills(sums[0],trials) { result.z|=FILLED; }
         cells[cfg.start+group.x]=result;
     }
 }

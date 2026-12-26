@@ -653,8 +653,10 @@ fn opened_files_leave_the_finer_voxels_for_later() {
     let source = sheet(16, |x, _| usize::from(x > 7));
     let source = baker.importer().upload(&source).unwrap();
     let source = source.finish().unwrap();
-    let settings =
-        "voxlets: { edges: [0.25, 0.5, 1.0] }\ndefaults: { lod: [meshlets, voxlets], compact: ";
+    // Use see-through voxels so the file sizes show the benefit of the compact format.
+    // On this flat sheet, identical opaque voxels compress equally well in either format.
+    let settings = "voxlets: { edges: [0.25, 0.5, 1.0] }
+defaults: { lod: [meshlets, voxlets], solid: false, compact: ";
     let files = [false, true].map(|compact| {
         let config = ModelConfig::from_yaml(&format!("{settings}{compact} }}")).unwrap();
         baker

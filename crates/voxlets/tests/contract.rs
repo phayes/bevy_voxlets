@@ -209,17 +209,21 @@ fn ball(double_sided: bool) -> Source {
 
 #[test]
 fn closed_shapes_keep_nearly_all_light_out() {
-    for (double_sided, fit) in [
-        (false, Fit::Scalar),
-        (false, Fit::Directional),
-        (true, Fit::Scalar),
-        (true, Fit::Directional),
+    // Lower the two-sided share from 0.9 to 0.5 to close gaps in the ball.
+    // The higher default helps prevent foliage from looking too dense.
+    let (usual, low) = (KeepFilled::default(), KeepFilled::from(0.5));
+    for (double_sided, keep_filled, fit) in [
+        (false, usual, Fit::Scalar),
+        (false, usual, Fit::Directional),
+        (true, low, Fit::Scalar),
+        (true, low, Fit::Directional),
     ] {
         let source = ball(double_sided).prepare().unwrap();
         let grid = source.grid(1. / 12.).unwrap();
         let settings = Settings {
             fit,
             solid: true,
+            keep_filled,
             ..settings()
         };
         let level = source.cpu_level(grid, settings).unwrap();
@@ -239,6 +243,48 @@ fn closed_shapes_keep_nearly_all_light_out() {
         let open = open.count() as f32 / count as f32;
         eprintln!("double sided {double_sided}, {fit:?}: {open} of the light gets out");
         assert!(open < 0.01);
+    }
+}
+
+#[test]
+fn lower_shares_keep_more_voxels() {
+    for double_sided in [false, true] {
+        let source = ball(double_sided).prepare().unwrap();
+        let grid = source.grid(1. / 12.).unwrap();
+        let bake = |solid, keep_filled| {
+            let settings = Settings {
+                solid,
+                keep_filled,
+                ..settings()
+            };
+            source.cpu_level(grid, settings).unwrap()
+        };
+        let shares = [
+            KeepFilled::Off,
+            KeepFilled::from(0.9),
+            KeepFilled::from(0.5),
+            KeepFilled::from(0.),
+        ];
+        let levels = shares.map(|share| bake(true, share));
+        for pair in levels.windows(2) {
+            assert!(pair[0].occupied() < pair[1].occupied());
+            let cells = pair[0].occupied_cells();
+            assert!(cells.iter().all(|&cell| pair[1].record(cell).is_some()));
+        }
+
+        // With solid mode off, the baker keeps every voxel regardless of the shares.
+        let clear = shares.map(|share| bake(false, share));
+        assert!(clear.iter().all(|level| level == &clear[0]));
+        assert_eq!(levels[3].occupied(), clear[0].occupied());
+    }
+
+    let source = ball(false).prepare().unwrap();
+    for share in [-0.1, 1.1, f32::NAN] {
+        let settings = Settings {
+            keep_filled: share.into(),
+            ..settings()
+        };
+        assert!(source.cpu_level(grid(), settings).is_err(), "{share}");
     }
 }
 
@@ -684,15 +730,19 @@ fn matches_cpu(gpu: &GpuBaker) {
     ];
     for src in sources {
         let p = src.prepare().unwrap();
-        for (fit, solid) in [
-            (Fit::Scalar, false),
-            (Fit::Scalar, true),
-            (Fit::Directional, false),
-            (Fit::Directional, true),
+        let usual = KeepFilled::default();
+        for (fit, solid, keep_filled) in [
+            (Fit::Scalar, false, usual),
+            (Fit::Scalar, true, usual),
+            (Fit::Scalar, true, KeepFilled::Off),
+            (Fit::Directional, false, usual),
+            (Fit::Directional, true, usual),
+            (Fit::Directional, true, KeepFilled::from(0.5)),
         ] {
             let s = Settings {
                 fit,
                 solid,
+                keep_filled,
                 ..settings()
             };
             for g in [grid(), p.grid(0.14).unwrap()] {

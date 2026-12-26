@@ -6,7 +6,7 @@ use std::{fs, path::Path};
 use twox_hash::XxHash3_128;
 
 /// Bump this whenever a baker change can alter the output for unchanged inputs.
-const REVISION: u32 = 8;
+const REVISION: u32 = 9;
 
 impl ModelConfig {
     /// Identifies a bake by its source and settings. Pass [`file_identity`] for a glTF
@@ -70,7 +70,7 @@ mod tests {
         assert_eq!(first, base.clone().fingerprint(b"tree 1").unwrap());
         assert_ne!(first, base.fingerprint(b"tree 2").unwrap());
 
-        let changes: [fn(&mut ModelConfig); 11] = [
+        let changes: [fn(&mut ModelConfig); 12] = [
             |c| {
                 c.shared
                     .extend([("tree".into(), crate::SharedVoxels::new(1.))])
@@ -81,6 +81,7 @@ mod tests {
             |c| c.voxlets.edges[0] = 2.,
             |c| c.voxlets.seed = 2,
             |c| c.defaults.solid = Some(false),
+            |c| c.defaults.keep_filled = Some(crate::KeepFilled::Off),
             |c| c.meshlets.group_size = 8,
             |c| c.defaults.keep_area = Some(0.5),
             |c| c.tags.get_mut("Leaf").unwrap().uv_weight = Some(0.),

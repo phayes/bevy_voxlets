@@ -2,7 +2,9 @@
 //! Both backends use the same input, candidate cells, sampling sequence and asset format.
 mod accel;
 mod cpu;
+mod keep;
 mod options;
+pub use keep::KeepFilled;
 pub use options::{BakeOptions, BakePlan, BakeTags, TagOptions};
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -177,6 +179,9 @@ pub struct Settings {
     /// This draws faster, takes less space and flickers less, but looks coarser up close.
     /// A thin object that is only a few voxels wide can disappear.
     pub solid: bool,
+    /// Protects voxels from random removal based on how much of each voxel is covered.
+    /// Lower shares keep more voxels. Has no effect when [`Self::solid`] is false.
+    pub keep_filled: KeepFilled,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -185,6 +190,7 @@ impl Default for Settings {
             samples: 8,
             seed: 1,
             solid: false,
+            keep_filled: KeepFilled::default(),
         }
     }
 }
@@ -194,6 +200,10 @@ impl Settings {
         ensure!(
             (1..=32).contains(&self.samples),
             "samples must be in 1..=32"
+        );
+        ensure!(
+            self.keep_filled.is_valid(),
+            "the shares of keep_filled must be from 0 to 1"
         );
         if self.fit == Fit::Directional {
             let peak = (2. * (self.samples * self.samples) as f32).ln() / grid.edge;
@@ -268,10 +278,11 @@ impl Prepared {
     }
     fn source_key(&self, edges: &[f32], s: Settings) -> [u8; 16] {
         let mut key = XxHash3_128::new();
-        key.write(b"bevy_voxlets/bake/3");
+        key.write(b"bevy_voxlets/bake/4");
         key.write(&self.hash);
         for word in [s.fit as u32, s.samples, s.seed, s.solid.into()]
             .into_iter()
+            .chain(s.keep_filled.limits().map(f32::to_bits))
             .chain(edges.iter().map(|e| e.to_bits()))
         {
             key.write(&word.to_le_bytes());

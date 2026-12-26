@@ -6,7 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use voxlets::{Fit, MAX_LEVELS};
+use voxlets::{Fit, MAX_LEVELS, bake::KeepFilled};
 
 /// Whether a part uses its own triangles, voxels or both before any shared set takes over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,6 +123,10 @@ pub struct SharedVoxels {
     /// disappear. See [`Policy::solid`] for the trade-offs.
     #[serde(default = "yes")]
     pub solid: bool,
+    /// Sets which opaque voxels the baker always keeps in this shared set.
+    /// Shared sets do not inherit this setting from tags or `defaults`. See [`Policy::keep_filled`].
+    #[serde(default)]
+    pub keep_filled: KeepFilled,
     /// Save memory at the cost of some precision. Defaults to false. See [`Policy::compact`].
     #[serde(default)]
     pub compact: bool,
@@ -152,6 +156,7 @@ impl SharedVoxels {
             switch: 1.,
             fit: Fit::Scalar,
             solid: true,
+            keep_filled: KeepFilled::default(),
             compact: false,
             far: true,
         }
@@ -164,6 +169,7 @@ impl SharedVoxels {
             switch: self.switch,
             fit: self.fit,
             solid: self.solid,
+            keep_filled: self.keep_filled,
             compact: self.compact,
             far: self.far,
             ..ModelConfig::default().policy(None)
@@ -242,6 +248,7 @@ pub struct TagPolicy {
     pub merge: Option<bool>,
     pub fit: Option<Fit>,
     pub solid: Option<bool>,
+    pub keep_filled: Option<KeepFilled>,
     pub compact: Option<bool>,
     pub normal_weight: Option<f32>,
     pub uv_weight: Option<f32>,
@@ -291,14 +298,23 @@ pub struct Policy {
     /// How much of a voxel looks solid. The default, scalar, uses one value for all
     /// views. Use directional for flat sheets that look thin edge-on.
     pub fit: Fit,
-    /// Makes voxels opaque. Defaults to `true`. This saves memory, speeds up drawing,
-    /// and reduces flicker, but distant models can look coarser.
-    ///
-    /// The baker keeps a voxel if surfaces block at least half the rays in any
-    /// of six directions (forward and backward along each axis). It drops some
-    /// other voxels at random, especially where surfaces are thin.
-    /// Set to `false` if details smaller than a voxel disappear.
+    /// Makes voxels opaque by default to save memory, speed up drawing and reduce flicker.
+    /// Distant models may look coarser because the baker randomly drops some voxels, especially
+    /// on thin surfaces. It always keeps voxels protected by [`Self::keep_filled`].
+    /// Set this to `false` if details smaller than a voxel disappear.
     pub solid: bool,
+    /// Protects opaque voxels from random removal to reduce gaps in solid objects.
+    /// When [`Self::solid`] is `false`, the baker keeps all voxels and ignores this setting.
+    ///
+    /// A share tells the baker how much of a voxel must look covered from one side to guarantee
+    /// it stays. Shares range from 0 to 1, inclusive. Lower shares keep more voxels but can make
+    /// leaves look too dense.
+    ///
+    /// In YAML, use `off` to let the baker drop any voxel at random, one number such as `0.5`
+    /// for both shares, or both named shares. The default is `{ one_sided: 0.5, two_sided: 0.9 }`.
+    /// One-sided surfaces are visible only from the front, like most rocks and trunks.
+    /// Two-sided surfaces are visible from both sides, like most leaves.
+    pub keep_filled: KeepFilled,
     /// Whether to save the voxels in a smaller format. They then usually need half to two
     /// thirds of the memory, but their shading and density are rounded a little. Models that
     /// go straight from the GPU to the screen ignore this. Defaults to false.
@@ -385,6 +401,7 @@ impl ModelConfig {
             merge: own.merge.or(base.merge).unwrap_or(true),
             fit: own.fit.or(base.fit).unwrap_or(Fit::Scalar),
             solid: own.solid.or(base.solid).unwrap_or(true),
+            keep_filled: own.keep_filled.or(base.keep_filled).unwrap_or_default(),
             compact: own.compact.or(base.compact).unwrap_or(false),
             normal_weight: own.normal_weight.or(base.normal_weight).unwrap_or(0.5),
             uv_weight: own.uv_weight.or(base.uv_weight).unwrap_or(1.),
@@ -495,6 +512,7 @@ impl Policy {
             merge: Some(self.merge),
             fit: Some(self.fit),
             solid: Some(self.solid),
+            keep_filled: Some(self.keep_filled),
             compact: Some(self.compact),
             normal_weight: Some(self.normal_weight),
             uv_weight: Some(self.uv_weight),
@@ -517,6 +535,10 @@ impl TagPolicy {
                 "{place}.{name} must be 0 to 1"
             );
         }
+        ensure!(
+            self.keep_filled.is_none_or(KeepFilled::is_valid),
+            "{place}.keep_filled must be off or 0 to 1"
+        );
         ensure!(self.split != Some(0), "{place}.split must be at least 1");
         for (name, value) in [
             ("fade_out", self.fade_out),
@@ -616,6 +638,40 @@ tags: {{ Leaf: {{ lod: [{own}, tree], switch: {part} }} }}"
     }
 
     #[test]
+    fn filled_voxels_can_be_kept_in_three_ways() {
+        let config = ModelConfig::from_yaml(
+            "
+voxlets: { edges: [1] }
+shared:
+  tree: { finest: 1, keep_filled: off }
+  bush: { finest: 1 }
+defaults: { keep_filled: 0.5 }
+tags:
+  Wood: {}
+  Leaf: { keep_filled: { one_sided: 0.25, two_sided: 1 } }
+  Moss: { keep_filled: off }
+",
+        )
+        .unwrap();
+        let shares = |one_sided, two_sided| KeepFilled::Shares {
+            one_sided,
+            two_sided,
+        };
+        let tag = |name| config.policy(Some(name)).keep_filled;
+        assert_eq!(tag("Wood"), shares(0.5, 0.5));
+        assert_eq!(tag("Leaf"), shares(0.25, 1.));
+        assert_eq!(tag("Moss"), KeepFilled::Off);
+
+        // The tree uses its own setting. The bush uses the built-in shares even though
+        // `defaults` sets both shares to 0.5.
+        assert_eq!(config.shared["tree"].policy().keep_filled, KeepFilled::Off);
+        assert_eq!(config.shared["bush"].policy().keep_filled, shares(0.5, 0.9));
+
+        let text = yaml_serde::to_string(&config).unwrap();
+        assert_eq!(ModelConfig::from_yaml(&text).unwrap(), config);
+    }
+
+    #[test]
     fn mistakes_are_errors() {
         for (text, expected) in [
             ("voxlet: {}", "voxlet"),
@@ -640,6 +696,18 @@ tags: {{ Leaf: {{ lod: [{own}, tree], switch: {part} }} }}"
             ("tags: { Wood: { split: 0 } }", "tags.Wood.split"),
             ("tags: { Wood: { keep_area: 1.1 } }", "tags.Wood.keep_area"),
             ("tags: { Leaf: { grow: -0.1 } }", "tags.Leaf.grow"),
+            (
+                "tags: { Leaf: { keep_filled: 1.1 } }",
+                "tags.Leaf.keep_filled",
+            ),
+            (
+                "defaults: { keep_filled: never }",
+                "keep_filled must be off",
+            ),
+            (
+                "defaults: { keep_filled: { one_sided: 0.5 } }",
+                "keep_filled must be off",
+            ),
             ("defaults: { color_weight: -1 }", "defaults.color_weight"),
             ("tags: { '': {} }", "empty name"),
             ("voxlets: { edges: [0.1, 0.3] }", "voxlets.edges"),

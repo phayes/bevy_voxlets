@@ -116,6 +116,7 @@ impl ModelBaker {
                 samples: config.voxlets.samples_per_axis,
                 seed: config.voxlets.seed,
                 solid: part.policy.solid,
+                keep_filled: part.policy.keep_filled,
             };
             let edges = config.edges(part.set.as_deref());
             let job = self.voxels.start(&scene, edges, settings)?;

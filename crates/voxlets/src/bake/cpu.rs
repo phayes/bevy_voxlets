@@ -13,25 +13,12 @@ fn jitter(mut x: u32) -> f32 {
     ((x & 0xffff) as f32 + 0.5) / 65536.
 }
 
-/// One grid cell before solid mode decides whether to keep it.
+/// Stores a voxel before the baker decides whether to keep it in solid mode.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Cell {
     pub record: [u32; 6],
-    /// True if surfaces block at least half the rays in any of six directions
-    /// (forward and backward along each of the three axes).
+    /// True if the voxel meets the coverage required by [`Settings::keep_filled`].
     filled: bool,
-}
-
-/// Checks whether surfaces block at least half the rays along any axis.
-/// Check forward and backward separately because rays pass through the back
-/// of one-sided surfaces. Must match `fills` in `bake.wesl`.
-fn fills(hits: UVec3, trials: u32) -> bool {
-    /// Minimum percentage of rays that surfaces must block in one direction.
-    /// Must match `FILLS` in `bake.wesl`.
-    const FILLS: u32 = 50;
-
-    let most = hits.max_element();
-    most > 0 && 100 * most >= FILLS * trials
 }
 
 /// Makes kept cells opaque and clears the density of dropped cells.
@@ -344,10 +331,9 @@ impl Prepared {
             }
         }
         let [all, back] = [hits, back].map(UVec3::from);
-        let filled = fills(all - back, count.div_ceil(2)) || fills(back, count / 2);
         Cell {
             record: out,
-            filled,
+            filled: s.keep_filled.keeps(all - back, back, count),
         }
     }
 }

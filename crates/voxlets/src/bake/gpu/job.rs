@@ -25,6 +25,8 @@ struct Params {
     batch: u32,
     colors: u32,
     tinted: u32,
+    keep_filled: [f32; 2],
+    pad: [u32; 2],
 }
 
 /// Limit each submission to avoid long pauses in drawing. The compute shader search gets a lower
@@ -464,6 +466,8 @@ impl GpuBake {
             batch: range.len() as u32,
             colors: self.scene.0.colors,
             tinted: self.scene.0.tinted.into(),
+            keep_filled: self.settings.keep_filled.limits(),
+            pad: [0; 2],
         }
     }
 

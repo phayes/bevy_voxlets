@@ -60,7 +60,7 @@ pub use quality::{FarQuality, Quality, ViewQuality};
 pub use shaders::SPLIT;
 #[cfg(any(feature = "gpu", test))]
 use shaders::{GATHER, SHARE, SHRINK, TEXELS, UNPACKED};
-pub use voxlets::bake::{Fit, Mesh, Vertex, Wrap};
+pub use voxlets::bake::{Fit, KeepFilled, Mesh, Vertex, Wrap};
 
 wesl_core::wesl_pkg!(pub lodlets);
 
