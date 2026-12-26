@@ -137,7 +137,8 @@ the `tree` voxels. Stones stay triangles.
 - **Don't change too close to the camera.** Voxels are a slow way to draw a trunk that covers many
   pixels.
 - **`switch`, `fit`, `solid`, `compact` and `far`** work as they do for a tag, and are set
-  separately for each shared set. Leave `solid` off if thin branches have to stay visible.
+  separately for each shared set. Set `solid: false` if trunks get holes or thin branches have to
+  stay visible.
 - **The set needs memory of its own,** on top of the voxels that the leaves already have. Baking also
   takes more GPU memory, because all of the set's parts are baked at once, even with `split`.
 

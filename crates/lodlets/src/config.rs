@@ -119,9 +119,9 @@ pub struct SharedVoxels {
     /// How to estimate how much of each voxel is covered. Defaults to scalar. See [`Policy::fit`].
     #[serde(default = "scalar")]
     pub fit: Fit,
-    /// Make voxels opaque as in [`Policy::solid`]. Leave this off (the default) to keep thin
-    /// branches visible.
-    #[serde(default)]
+    /// Shared voxels are opaque by default. Set this to `false` if you see holes in trunks
+    /// or lose thin branches. See [`Policy::solid`] for the trade-offs.
+    #[serde(default = "yes")]
     pub solid: bool,
     /// Save memory at the cost of some precision. Defaults to false. See [`Policy::compact`].
     #[serde(default)]
@@ -151,7 +151,7 @@ impl SharedVoxels {
             finest,
             switch: 1.,
             fit: Fit::Scalar,
-            solid: false,
+            solid: true,
             compact: false,
             far: true,
         }
@@ -586,7 +586,7 @@ tags:
         assert_eq!(moss.switch, 1.);
 
         let tree = config.shared["tree"];
-        assert_eq!((tree.switch, tree.solid, tree.far), (0.8, false, true));
+        assert_eq!((tree.switch, tree.solid, tree.far), (0.8, true, true));
         assert_eq!(config.edges(Some("tree")), [0.1, 0.2]);
         assert_eq!(config.edges(None), [0.05, 0.1, 0.2]);
     }
