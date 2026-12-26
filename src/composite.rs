@@ -1,8 +1,9 @@
 //! Adds stored shadows to Bevy's shadow maps.
 use crate::shaders::COMPOSITE;
-use bevy::prelude::{UVec2, default};
+use bevy::prelude::default;
+use lodlets::draw::Layer;
 use std::sync::OnceLock;
-use wgpu as w;
+use wgpu::{self as w, util::DeviceExt};
 
 /// Adds a stored shadow layer to a shadow map.
 #[derive(Default)]
@@ -46,25 +47,33 @@ impl Composite {
         })
     }
 
-    /// Pass a layer the same size as the shadow map and give its dimensions in pixels.
-    /// Empty texels leave the existing shadow depth unchanged.
-    pub fn draw(
-        &self,
-        dev: &w::Device,
-        pass: &mut w::RenderPass,
-        layer: &w::TextureView,
-        size: UVec2,
-    ) {
+    /// Merges stored shadows into the map targeted by `pass`, adjusting for the layer's offset
+    /// and depth range. Empty texels preserve the existing depth.
+    pub fn draw(&self, dev: &w::Device, pass: &mut w::RenderPass, layer: &Layer) {
         let pipeline = self.warm(dev);
+        let shift = dev.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("LODlets shadow composition"),
+            contents: bytemuck::bytes_of(&layer.shift),
+            usage: w::BufferUsages::UNIFORM,
+        });
         let group = dev.create_bind_group(&w::BindGroupDescriptor {
             label: Some("LODlets shadow composition"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[w::BindGroupEntry {
-                binding: 0,
-                resource: w::BindingResource::TextureView(layer),
-            }],
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: w::BindingResource::TextureView(&layer.depth),
+                },
+                w::BindGroupEntry {
+                    binding: 1,
+                    resource: shift.as_entire_binding(),
+                },
+            ],
         });
-        pass.set_viewport(0., 0., size.x as f32, size.y as f32, 0., 1.);
+        let [x, y, width, height] = layer.scissor;
+        pass.set_scissor_rect(x, y, width, height);
+        let size = layer.size.as_vec2();
+        pass.set_viewport(0., 0., size.x, size.y, 0., 1.);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);

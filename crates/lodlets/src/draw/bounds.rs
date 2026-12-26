@@ -4,7 +4,7 @@ use super::{
     scene::Scene,
     view::{Frustum, Seen, stretch},
 };
-use glam::{Mat3A, Vec3, Vec4};
+use glam::{Mat3A, Mat4, Vec3, Vec4};
 
 /// What [`Bounds`] needs to know about a model.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,6 +72,15 @@ impl Bounds {
     /// Which of these views might see the object in a slot.
     pub fn seen(&self, views: &[Frustum], slot: u32) -> Seen {
         Seen::new(views, self.of(slot).unwrap_or(NOTHING))
+    }
+
+    /// Returns views that could see `object` at the given world transform. If its current shape
+    /// is unavailable, include all views because the object may have been visible last frame.
+    pub fn seen_at(&self, views: &[Frustum], object: &Object, world: Mat4) -> Seen {
+        let shape = object.look.and_then(|look| self.looks[look]);
+        shape.map_or(Seen::ALL, |shape| {
+            Seen::new(views, around(&Object { world, ..*object }, &shape))
+        })
     }
 }
 

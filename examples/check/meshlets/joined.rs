@@ -117,6 +117,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     parts(check, baker)?;
     many_parts(check, baker)?;
     stored_shadows(check, baker)?;
+    moving_shadows(check, baker)?;
     set(check, LodSampling::Temporal);
     temporal(check, baker)?;
     check.app.insert_resource(settings);
@@ -710,6 +711,102 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     check.app.update();
     ensure!(check.stats().shadow_cache_bytes == 0);
     println!("Stored shadows are only used while they are up to date.");
+    Ok(())
+}
+
+/// Checks that Bevy reuses most shadow maps as the camera moves and turns. Compare each
+/// distance range (cascade) with shadows drawn from scratch.
+fn moving_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
+    const FRAMES: usize = 40;
+    const CASCADES: usize = 3;
+    /// Count a pixel as different only if its depth changes by more than this amount.
+    const NEAR: f32 = 1e-3;
+
+    let cascades = CascadeShadowConfigBuilder {
+        num_cascades: CASCADES,
+        minimum_distance: 0.01,
+        first_cascade_far_bound: 2.,
+        maximum_distance: 8.,
+        ..default()
+    };
+    let world = check.app.world_mut();
+    let mut config = world
+        .query::<&mut CascadeShadowConfig>()
+        .single_mut(world)?;
+    let old_config = std::mem::replace(&mut *config, cascades.build());
+    let old_cache = world.resource::<LodDrawSettings>().shadow_cache;
+
+    // Place rocks at several distances so every cascade contains shadows.
+    let asset = check.add(rock(12, false).bake_with(baker, &settings("both"))?);
+    let shot = shots().remove(1);
+    let ahead = Vec3::from(shot.camera.forward());
+    let world = check.app.world_mut();
+    let rocks = [1.2f32, 2.2, 3.6, 5., 7.].map(|distance| {
+        let place = shot.camera.translation + distance * ahead;
+        let place = Transform::from_translation(place).with_scale(Vec3::splat(0.25 * distance));
+        world.spawn((LodModel::new(asset.clone()), place)).id()
+    });
+    check.look(&shot);
+    check.wait()?;
+
+    for mode in [HandoffMode::Mesh, HandoffMode::Voxels] {
+        for rock in rocks {
+            let world = check.app.world_mut();
+            world.get_mut::<LodModel>(rock).unwrap().mode = mode;
+        }
+        for cascade in 0..CASCADES {
+            let render = check.app.sub_app_mut(RenderApp);
+            render.insert_resource(ReadShadow(cascade));
+
+            // Replay the same camera path with caching disabled and enabled.
+            let mut kept = 0;
+            let mut walk = |cache| -> Result<Vec<Vec<f32>>> {
+                hooks::set_cache(check, cache);
+                let mut maps = vec![];
+                for i in 0..FRAMES {
+                    let mut shot = shot.clone();
+                    shot.camera.translation += 0.004 * i as f32 * Vec3::new(1., 0.2, -0.5);
+                    shot.camera.rotate_y(0.002 * i as f32);
+                    check.look(&shot);
+                    check.app.update();
+                    let map = check.read()?;
+                    maps.push(map.iter().map(|p| f32::from_bits(p[4])).collect());
+                    kept += check.stats().cached_shadow_views;
+                }
+                Ok(maps)
+            };
+            let fresh = walk(ShadowCache::Off)?;
+            let stored = walk(ShadowCache::Auto)?;
+
+            // Compare the worst error with the effect of shifting a fresh map by one pixel.
+            let apart = |a: &[f32], b: &[f32]| {
+                let pairs = a.iter().zip(b);
+                pairs.filter(|(a, b)| (*a - *b).abs() > NEAR).count()
+            };
+            let pairs = fresh.iter().zip(&stored);
+            let worst = pairs.map(|(a, b)| apart(a, b)).max().unwrap();
+            let shifted = fresh.iter().map(|own| apart(&own[1..], own)).min().unwrap();
+            let name = format!("{mode:?}, cascade {cascade}");
+            println!("  {name}: {worst} pixels differ, or {shifted} if off by one; kept {kept}");
+            ensure!(shifted > 100, "{name}: too few shadows");
+            ensure!(10 * worst < shifted, "{name}: {worst} pixels differ");
+            let all = FRAMES * CASCADES;
+            ensure!(kept > all * 3 / 4, "{name}: kept only {kept} of {all}");
+        }
+    }
+
+    for rock in rocks {
+        check.app.world_mut().despawn(rock);
+    }
+    let render = check.app.sub_app_mut(RenderApp);
+    render.insert_resource(ReadShadow(0));
+    hooks::set_cache(check, old_cache);
+    let world = check.app.world_mut();
+    *world
+        .query::<&mut CascadeShadowConfig>()
+        .single_mut(world)? = old_config;
+    check.app.update();
+    println!("Shadows are reused while the camera moves.");
     Ok(())
 }
 

@@ -50,7 +50,7 @@ fn wind(check: &mut Check, source: &str) -> Handle<Shader> {
     shaders.add(LodMovement::shader_from_wgsl(source))
 }
 
-fn set_cache(check: &mut Check, cache: ShadowCache) {
+pub(super) fn set_cache(check: &mut Check, cache: ShadowCache) {
     let mut settings = check.app.world_mut().resource_mut::<LodDrawSettings>();
     settings.shadow_cache = cache;
 }

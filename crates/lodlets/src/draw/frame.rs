@@ -3,20 +3,20 @@ use super::{
     bounds::Shape,
     covers,
     draw::{self, ENTRIES, Lists, Material},
-    gpu::{Bindings, Canvas, Targets, binding_limit},
+    gpu::{Bindings, Canvas, Growing, Targets, binding_limit},
     groups::{Away, Groups, Subject},
     handoff,
     hidden::Pyramid,
     ids::{Key, ObjectId, ViewId},
     model::{DrawModel, Pipelines},
-    plan::{Fader, Fades, Many, Movement, Object as MeshObject, Plan},
+    plan::{Fader, Fades, Many, Movement, Object as MeshObject, Plan, Subset},
     report::{Report, Totals},
     scene::{Entry, Scene},
     shadow::{self, Layer, Shadows},
     streamer::Wants,
     table::{Parts, Tables},
     tiles::Tile,
-    view::{FrameView, Frustum, Lens, Seen},
+    view::{FrameView, Frustum, Lens, Seen, ViewUniform},
     voxels::{self, Eye, Want},
     walk::{self, Scale, Views},
 };
@@ -210,6 +210,8 @@ struct Uploads {
     meshlets: draw::Uploads,
     voxels: voxels::Uploads,
     shadows: Shadows,
+    /// GPU buffer with the cameras used to draw shadow layers, including widened views.
+    views: Growing,
     /// The camera in the last frame, which decides how much things moved then.
     last_eye: Option<Eye>,
     /// Set when this camera has drawn models since the previous check.
@@ -357,13 +359,28 @@ impl Renderer {
         let fields: Vec<_> = models.iter().map(|model| model.voxels.current()).collect();
 
         let phase = views[0].pattern.phase();
-        let (mut all, mut eyes, mut ids, mut viewports) = (vec![], vec![], vec![], vec![]);
-        for view in views {
+        let ids: Vec<_> = views.iter().map(|view| view.id).collect();
+        let (camera, viewport) = (ids[0], views[0].camera.viewport);
+        let others = self.uploads.iter().filter(|(other, _)| **other != camera);
+        let stored = others.map(|(_, uploads)| uploads.shadows.bytes()).sum();
+        let uploads = self.uploads.entry(camera).or_default();
+
+        // Choose the coverage of stored layers before testing which objects they can see.
+        let maps = settings.store_shadows.then(|| {
+            let widest = device.limits().max_texture_dimension_2d;
+            uploads.shadows.place(views, widest, stored)
+        });
+        let drawn_views: Vec<_> = match &maps {
+            Some(maps) => maps.iter().map(|own| own.view).collect(),
+            None => views.to_vec(),
+        };
+        let app_views = views.iter().map(|view| view.view(quality.shadow_scale));
+        let app_views: Vec<_> = app_views.collect();
+        let (mut all, mut eyes) = (vec![], vec![]);
+        for view in &drawn_views {
             let sizes = (quality.shadow_scale, quality.voxel_switch);
             all.push(view.view(quality.shadow_scale));
             eyes.push(Eye::new(view, sizes, pipelines.meshlets.formats.words));
-            ids.push(view.id);
-            viewports.push(view.camera.viewport);
         }
         if settings.paint {
             eyes[0].paint();
@@ -391,11 +408,7 @@ impl Renderer {
         let table = self.tables.update((device, queue), own, &far)?;
         let places = table.homes.stamp();
         let key = |own: &Shown| -> Key { (own.id, models[own.look].id) };
-        let (camera, viewport) = (ids[0], viewports[0]);
         let most = settings.list_bytes.min(binding_limit(device));
-        let others = self.uploads.iter().filter(|(other, _)| **other != camera);
-        let stored = others.map(|(_, uploads)| uploads.shadows.bytes()).sum();
-        let uploads = self.uploads.entry(camera).or_default();
 
         let last = &mut uploads.meshlets.last;
         let checked = settings.skip_hidden.then_some(viewport);
@@ -723,6 +736,19 @@ impl Renderer {
         let own_views =
             draw::bind_views(device, &pipelines.meshlets, targets.view, targets.previous);
         let depth = targets.depth.clone();
+        // Trace voxel rays with the same widened views used to draw triangles.
+        let widened = |own: &shadow::Placed| own.shift.is_some();
+        let wide_views = if maps.iter().flatten().any(widened) {
+            let rows = drawn_views.iter().map(|own| ViewUniform::new(&own.camera));
+            let rows: Vec<_> = rows.collect();
+            let rows: &[u8] = bytemuck::cast_slice(&rows);
+            let usage = w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST;
+            let buffer = uploads.views.fit(device, rows.len() as u64, usage)?;
+            queue.write_buffer(&buffer, 0, rows);
+            Some(buffer)
+        } else {
+            None
+        };
         let mut voxels = voxels::Frame::new(
             (device, queue),
             &pipelines.voxels,
@@ -730,7 +756,7 @@ impl Renderer {
             (&all, &eyes, &ids),
             (&table.buffer, Some(&table.members), places),
             (fields.clone(), &placed, shares, &choice.tags),
-            (targets, settings.voxel_passes),
+            (targets, wide_views.as_ref(), settings.voxel_passes),
         )?;
         clock.lap("prepare: voxels");
         let far_model = models.len();
@@ -823,7 +849,25 @@ impl Renderer {
         if !settings.store_shadows || voxels.forgot() {
             uploads.shadows.clear();
         }
-        let layers = if settings.store_shadows {
+        let layers = if let Some(maps) = &maps {
+            // Identify maps that could show a scene change so their redraws won't wait.
+            let looks = rows.iter().map(|&row| {
+                let row = row?;
+                Some((models[row].id, versions[row]))
+            });
+            let stamp = shadow::Stamp {
+                scene: scene.id(),
+                frame: scene.frame(),
+                looks: looks.collect(),
+                quality: *quality,
+            };
+            let see = |object: &Object, world| table.bounds.seen_at(&frusta, object, world);
+            let touched = if uploads.shadows.follows(stamp) {
+                scene.touched(see)
+            } else {
+                Seen::ALL
+            };
+
             let one = |own: &Shown| shadow::Who::One {
                 key: key(own),
                 born: own.entry.born,
@@ -873,8 +917,8 @@ impl Renderer {
             uploads.shadows.update(
                 (device, pipelines.meshlets.formats.depth),
                 (&all, &eyes, &ids),
-                viewports[1..].iter().copied(),
-                &casters.collect::<Vec<_>>(),
+                maps,
+                (&casters.collect::<Vec<_>>(), touched),
                 stored,
             )
         } else {
@@ -889,12 +933,23 @@ impl Renderer {
         }
 
         let most = ENTRIES.map(|bytes| (most / bytes).max(1));
-        // Moving objects need new shadows even where the others are stored.
-        let views = all.iter().enumerate();
-        let mut views: Vec<_> = views.map(|(v, view)| (v, view, !drawn(v))).collect();
+        // Draw moving triangles directly into the current shadow map every frame.
+        // Use the app's camera for that map, even if the stored layer covers a larger area.
+        let mut plan_views = vec![];
+        for v in 1..all.len() {
+            match &layers[v] {
+                None => plan_views.push((v, &all[v], Subset::All)),
+                Some(layer) => {
+                    if !layer.ready {
+                        plan_views.push((v, &all[v], Subset::Still));
+                    }
+                    plan_views.push((v, &app_views[v], Subset::Moving));
+                }
+            }
+        }
         // Process the camera last so its lists survive until the voxel pass.
-        views.rotate_left(1);
-        let plan = Plan::new(views, &placed, most);
+        plan_views.push((0, &all[0], Subset::All));
+        let plan = Plan::new(plan_views, &placed, most);
         clock.lap("prepare: plan meshlets");
         let meshlets = draw::Frame::new(
             (device, queue),
@@ -1007,9 +1062,11 @@ impl Renderer {
             if voxels.draws(view) == 0 {
                 continue;
             }
+            let wide = layers[view].as_ref().is_some_and(Layer::is_wide);
             let offsets = match view.checked_sub(1) {
-                Some(light) => [bindings.lights[light], 0],
-                None => bindings.offsets,
+                Some(_) if wide => None,
+                Some(light) => Some([bindings.lights[light], 0]),
+                None => Some(bindings.offsets),
             };
             for number in 0..voxels.passes(view, clip) {
                 let mut pass = begin(target, encoder, view, false);
@@ -1057,10 +1114,7 @@ fn begin<'e>(
     let Some(layer) = layers[view].as_ref().filter(|_| !moves) else {
         return canvas.begin(encoder, view);
     };
-    let mut pass = layer.begin(encoder, w::LoadOp::Load);
-    let [width, height] = layer.size.as_vec2().to_array();
-    pass.set_viewport(0., 0., width, height, 0., 1.);
-    pass
+    layer.begin(encoder, w::LoadOp::Load)
 }
 
 impl Frame {
@@ -1073,9 +1127,18 @@ impl Frame {
         &self.stages
     }
 
-    /// Shadows kept apart from their shadow map. Combine their depths after
-    /// [`Renderer::record`]. The index counts shadow maps only, so 0 is the first one after
-    /// the camera.
+    /// Returns each stored layer with its shadow map index. Index 0 is the first shadow map
+    /// after the main camera. After [`Renderer::record`], merge each layer into its map.
+    ///
+    /// A layer can cover more than the map. Use [`Layer::shift`] to find the stored texel and
+    /// convert its depth to the map's range, as in this WGSL fragment.
+    ///
+    /// ```wgsl
+    /// let stored = textureLoad(layer, vec2i(pixel.xy) + shift.texels, 0);
+    /// // Leave existing shadows untouched where the layer is empty.
+    /// if stored == 0. { discard; }
+    /// return clamp(stored * shift.scale + shift.add, 0., 1.);
+    /// ```
     pub fn layers(&self) -> impl Iterator<Item = (usize, &Layer)> {
         let layers = self.layers[1..].iter().enumerate();
         layers.filter_map(|(i, layer)| Some((i, layer.as_ref()?)))

@@ -482,6 +482,21 @@ pub struct Batch {
     pub most: Lengths,
 }
 
+/// Selects objects for a view according to [`Movement::moves`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Subset {
+    All,
+    /// Draw only objects marked as stationary.
+    Still,
+    Moving,
+}
+
+impl Subset {
+    fn has(self, moves: bool) -> bool {
+        self == Self::All || (self == Self::Moving) == moves
+    }
+}
+
 /// Projection settings passed to the GPU for one view.
 #[derive(Clone, Copy, Debug)]
 pub struct Projection {
@@ -496,8 +511,8 @@ pub struct Projection {
 /// Everything to upload and draw for one frame.
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
-    /// Projection settings keyed by view number within the frame.
-    pub views: BTreeMap<usize, Projection>,
+    /// Projection for each `(view number, moving)` pair. The flag is true for moving objects.
+    pub views: BTreeMap<(usize, bool), Projection>,
     pub pairs: Vec<Pair>,
     pub items: Vec<Item>,
     /// These write further pairs and items for crowds, after the others.
@@ -521,12 +536,15 @@ impl Plan {
     /// and the camera (view zero) last. Pass list capacities in entries as `most`.
     /// A single placement can exceed these limits because it must fit in one batch.
     ///
-    /// Set the last value of a view to leave out objects that stay still, for example because
-    /// their shadows are already stored. Batches with moving objects come last in each view.
+    /// Use [`Subset::Moving`] when stationary objects already have stored shadows. Moving objects
+    /// draw last in each view.
+    ///
+    /// To use different cameras for the two groups, supply the same view number twice, first
+    /// with [`Subset::Still`] and then with [`Subset::Moving`].
     ///
     /// Panics if there are crowds, but no view zero.
     pub fn new<'v>(
-        views: impl IntoIterator<Item = (usize, &'v View, bool)>,
+        views: impl IntoIterator<Item = (usize, &'v View, Subset)>,
         objects: &[Object],
         most: Lengths,
     ) -> Self {
@@ -535,7 +553,7 @@ impl Plan {
         let views: Vec<_> = views.into_iter().collect();
         let camera = views.iter().find(|(v, ..)| *v == 0);
         let camera = camera.map(|(_, view, _)| (*view, Lens::new(view)));
-        for (v, view, only_moving) in views {
+        for (v, view, subset) in views {
             let lens = Lens::new(view);
             let projection = Projection {
                 clip_from_view: view.clip_from_view,
@@ -543,7 +561,9 @@ impl Plan {
                 near: lens.near,
                 shadow: view.shadow,
             };
-            plan.views.insert(v, projection);
+            for moves in [false, true].into_iter().filter(|&moves| subset.has(moves)) {
+                plan.views.insert((v, moves), projection);
+            }
             let view_scale = Stretch::new(&lens, view.view_from_world).most;
 
             // Collect visible chunks by model, mesh and whether they can fade.
@@ -554,7 +574,7 @@ impl Plan {
                     continue;
                 }
                 let moves = object.movement.moves();
-                if only_moving && !moves {
+                if !subset.has(moves) {
                     continue;
                 }
                 let view_from_object = view.view_from_world * object.world;
@@ -921,7 +941,7 @@ mod tests {
 
     fn plan(views: &[View], objects: &[Object], most: Lengths) -> Plan {
         let views = views.iter().enumerate();
-        Plan::new(views.map(|(v, view)| (v, view, false)), objects, most)
+        Plan::new(views.map(|(v, view)| (v, view, Subset::All)), objects, most)
     }
 
     fn view(shadow: bool) -> View {
@@ -1010,7 +1030,8 @@ mod tests {
             ..object(&sections, &limits)
         };
         // The camera comes last, but keeps its number.
-        let views = [(1, &behind, false), (2, &behind, false), (0, &ahead, false)];
+        let views = [(1, &behind), (2, &behind), (0, &ahead)];
+        let views = views.map(|(v, view)| (v, view, Subset::All));
         let plan = Plan::new(views, &[one, all], [1000; 3]);
         let mut found: Vec<_> = plan
             .batches
@@ -1371,7 +1392,11 @@ mod tests {
             object(3, 1., 0.5),
         ];
         let views = [view(true), view(true)];
-        let views = [(0, &views[0], false), (1, &views[1], true)];
+        let views = [
+            (0, &views[0], Subset::All),
+            (1, &views[1], Subset::Moving),
+            (2, &views[1], Subset::Still),
+        ];
         let plan = Plan::new(views, &objects, [1000; 3]);
         let batches = plan.batches.iter().map(|b| {
             let items = &plan.items[b.items.start as usize..b.items.end as usize];
@@ -1382,6 +1407,7 @@ mod tests {
             (0, false, vec![1, 2]),
             (0, true, vec![0, 3]),
             (1, true, vec![0, 3]),
+            (2, false, vec![1, 2]),
         ];
         assert_eq!(batches.collect::<Vec<_>>(), expected);
     }

@@ -329,6 +329,8 @@ pub struct Seen(u64);
 
 impl Seen {
     pub const ALL: Self = Self(u64::MAX);
+    /// An empty selection of views.
+    pub const NONE: Self = Self(0);
 
     /// Tests a sphere against every view, as in [`Frustum::sees`].
     pub fn new(views: &[Frustum], sphere: Vec4) -> Self {
@@ -345,6 +347,11 @@ impl Seen {
     /// Keeps only views selected by both sets.
     pub fn and(self, other: Self) -> Self {
         Self(self.0 & other.0)
+    }
+
+    /// Selects every view that appears in either set.
+    pub fn or(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 
     /// Removes all views selected by `other` from this set.

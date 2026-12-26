@@ -61,16 +61,18 @@ impl Screen {
 
     /// Clears the shadow map and the G-buffer, and returns a pass that draws to the G-buffer.
     pub fn clear<'e>(&self, encoder: &'e mut w::CommandEncoder) -> w::RenderPass<'e> {
-        drop(self.pass(encoder, 1, true));
-        self.pass(encoder, 0, true)
+        drop(self.pass(encoder, 1, true, None));
+        self.pass(encoder, 0, true, None)
     }
 
     /// Starts a pass for the G-buffer, which is view 0, or for the shadow map, which is view 1.
-    fn pass<'e>(
+    /// Supply `times` to record GPU timestamps at the start and end of the pass.
+    pub fn pass<'e>(
         &self,
         encoder: &'e mut w::CommandEncoder,
         view: usize,
         clear: bool,
+        times: Option<w::RenderPassTimestampWrites>,
     ) -> w::RenderPass<'e> {
         let (colors, target) = match view {
             0 => (&self.colors[..], &self.depth),
@@ -94,6 +96,7 @@ impl Screen {
                 }),
                 stencil_ops: None,
             }),
+            timestamp_writes: times,
             ..Default::default()
         })
     }
@@ -102,7 +105,7 @@ impl Screen {
 impl Canvas for Screen {
     fn begin<'e>(&self, encoder: &'e mut w::CommandEncoder, view: usize) -> w::RenderPass<'e> {
         // A new pass covers the whole texture, as the camera and the shadow map do here.
-        self.pass(encoder, view, false)
+        self.pass(encoder, view, false, None)
     }
 
     fn copy_depth(&self, encoder: &mut w::CommandEncoder) {

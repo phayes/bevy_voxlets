@@ -166,7 +166,7 @@ impl Renderer {
             (&all, &eyes, &ids),
             (&rows, None, self.places.stamp()),
             (models.to_vec(), &placed, shares, &vec![NONE; objects.len()]),
-            (targets, settings.passes),
+            (targets, None, settings.passes),
         )?;
         Ok(Frame {
             voxels,
@@ -222,7 +222,7 @@ impl Renderer {
                     canvas.copy_depth(encoder);
                 }
                 let mut pass = canvas.begin(encoder, view);
-                voxels.draw(pipelines, &mut pass, (view, number), offsets, clip);
+                voxels.draw(pipelines, &mut pass, (view, number), Some(offsets), clip);
             }
         }
 

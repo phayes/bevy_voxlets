@@ -22,12 +22,20 @@ pub enum LodSampling {
 /// Whether to reuse the shadows of models across frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShadowCache {
-    /// Save a shadow map after two matching frames so later frames can skip redrawing it.
-    /// All cameras share a limit of 64 MiB of GPU memory for stored shadows.
+    /// Reuse model shadows across frames. After two matching frames, the renderer can save
+    /// a map for later use. All cameras share 128 MiB of GPU memory for stored shadows.
     ///
-    /// Small camera movements can briefly leave shadows out of sync with models that fade out
-    /// or switch from triangles to voxels (3D pixels). If the shadow map moves with the camera,
-    /// the renderer redraws it each time it moves.
+    /// For shadow maps that follow the camera, the renderer can store extra space around the
+    /// edges. As the camera moves, most frames can read a different part of the stored map.
+    /// A frame that redraws a map takes longer than others. Turning the light, changing its coverage or changing
+    /// the map resolution requires a redraw.
+    ///
+    /// During camera movement, shadows may briefly lag behind models that fade out or switch
+    /// from triangles to voxels (3D pixels).
+    ///
+    /// Choose [`Self::Off`] if your custom [material](crate::LodModelMaterials) uses Bevy's
+    /// `view` in a shadow shader to turn pixel coordinates into world positions. It describes
+    /// the current shadow map, which can cover less ground than the stored layer.
     #[default]
     Auto,
     /// Draw all shadows in every frame.

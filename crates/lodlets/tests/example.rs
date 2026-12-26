@@ -384,7 +384,7 @@ fn plain(
         (corners.len() as u32, buffer(bytes, w::BufferUsages::VERTEX))
     });
 
-    let light = shadow_camera(sun(), REACH, screen.shadow_size());
+    let light = shadow_camera(sun(), (DVec3::ZERO, REACH), screen.shadow_size());
     let mut encoder = device.create_command_encoder(&Default::default());
     drop(screen.clear(&mut encoder));
     for (view, camera) in [camera, &light].into_iter().enumerate() {
@@ -439,6 +439,7 @@ fn scene(camera: Camera, mode: HandoffMode, triangle_error: f32) -> Scene<'stati
         camera,
         sun: sun(),
         shadow_reach: REACH,
+        shadow_center: DVec3::ZERO,
         trees: &[Mat4::IDENTITY],
         sway: 0.,
         wind: 1.,
@@ -1510,6 +1511,7 @@ fn far_meshes_look_like_the_trees() {
         camera: camera(130.),
         sun: sun(),
         shadow_reach: 24.,
+        shadow_center: DVec3::ZERO,
         trees: &trees,
         sway: 0.,
         wind: 0.,
@@ -1748,6 +1750,79 @@ fn stored_shadows_stay_close_to_fresh_ones() {
         // Allow a small fraction of the baseline pixel changes when reusing shadows.
         assert!(worst[0] < 30 && worst[1] < all / 400);
         assert!(worst[1] > 0, "no tree was switching");
+    }
+}
+
+/// Checks that a shadow map following the camera through a forest reuses stored shadows
+/// and stays close to a fresh rendering.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn shadow_maps_that_follow_the_camera_are_reused() {
+    let (device, queue) = open();
+    let mut apps = [start(&device, &queue), start(&device, &queue)];
+    let trees = forest(30);
+    let reach = 40.;
+    let size = apps[0].screen.shadow_size().x;
+    let texel = 2. * f64::from(reach) / f64::from(size);
+    // World directions for moving right and up across the shadow map.
+    let across = DVec3::Y.cross(sun().as_dvec3()).normalize();
+    let up = sun().as_dvec3().cross(across);
+
+    let mut shoot = |step: DVec3, (mode, sway): (HandoffMode, f32), store: bool| {
+        // Move in whole texels to keep the two pixel grids aligned. Movement along the light
+        // also tests the depth conversion.
+        let moved = step.x * texel * across + step.y * texel * up + step.z * sun().as_dvec3();
+        let eye = DVec3::new(1.3, 9., 2.1) + DVec3::new(moved.x, 0., moved.z);
+        let lens = perspective_infinite_reverse(0.8, SIZE.x as f32 / SIZE.y as f32, 0.1);
+        let place = look_at_mat4(eye, eye + DVec3::new(0., -0.3, -1.), DVec3::Y);
+        let mut own = Scene {
+            shadow_reach: reach,
+            shadow_center: moved,
+            trees: &trees,
+            sway,
+            time: step.x as f32,
+            ..scene(Camera::new(place, lens, SIZE), mode, 1.)
+        };
+        let shots = [0, 1].map(|i| {
+            own.settings.store_shadows = i == 1 && store;
+            apps[i].draw(&own).unwrap();
+            Shot::new(&device, &queue, &apps[i].screen).shadow
+        });
+        (shots, apps[1].stored)
+    };
+    let apart = |a: &[f32], b: &[f32]| {
+        let differ = |(a, b): &(&f32, &f32)| (*a - *b).abs() > 1e-3 * a.max(**b);
+        a.iter().zip(b).filter(differ).count()
+    };
+
+    // Allow for rounding. During a switch between triangles and voxels, pixel coordinates
+    // affect which representation draws each pixel, so a shifted map can differ more.
+    for (mode, sway, most, least) in [
+        (HandoffMode::Mesh, 0., 5000, 50),
+        (HandoffMode::Voxels, 0., 5000, 50),
+        (HandoffMode::Auto, 0., 100, 40),
+        (HandoffMode::Auto, SWAY, 100, 30),
+    ] {
+        let own = (mode, sway);
+        for _ in 0..10 {
+            shoot(DVec3::ZERO, own, false);
+        }
+        let first = shoot(DVec3::ZERO, own, false).0[0].clone();
+        let (mut kept, mut worst, mut last) = (0, [0; 2], vec![]);
+        for i in 0..60 {
+            let step = f64::from(i) * DVec3::new(3., -1., 0.02);
+            let ([fresh, own], stored) = shoot(step, own, true);
+            let found = apart(&fresh, &own);
+            kept += u32::from(stored);
+            worst[usize::from(stored)] = found.max(worst[usize::from(stored)]);
+            last = fresh;
+        }
+        // Measure the error relative to the change between the first and last fresh maps.
+        let all = apart(&first, &last);
+        eprintln!("{mode:?} {sway}: kept in {kept} of 60 frames, {worst:?} of {all} pixels");
+        assert!(worst.iter().all(|&own| own < all / most), "{mode:?} {sway}");
+        // Expect some redraws at startup and as the map approaches the stored layer's edge.
+        assert!((least..60).contains(&kept), "{kept} for {mode:?} {sway}");
     }
 }
 

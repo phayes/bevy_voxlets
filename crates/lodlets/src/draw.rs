@@ -18,6 +18,7 @@ mod model;
 mod report;
 mod scene;
 mod shadow;
+mod shift;
 mod table;
 mod tiles;
 mod walk;
@@ -38,6 +39,7 @@ pub use model::{DrawModel, Pipelines, Programs, sampler};
 pub use report::Totals;
 pub use scene::{Entry, Scene};
 pub use shadow::Layer;
+pub use shift::Shift;
 pub use voxlets::{
     draw::Program as VoxelProgram,
     streamer::{Job, Settings as Streaming, Spawn, Stats as StreamStats, StreamedVoxels, Wants},

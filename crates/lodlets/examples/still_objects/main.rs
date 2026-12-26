@@ -5,10 +5,19 @@
 //! cargo run --release -p lodlets --example still_objects -- --counts 100000 --view overlook
 //! ```
 //!
-//! For each number of trees, it prints the median time of every step on the CPU and on the GPU, and
-//! how much each frame uploads. The camera has four shadow maps. Every case runs twice: with a
-//! camera that stands still, which can keep its stored shadows, and with one that moves. All four
-//! shadow maps follow the moving camera exactly, so none can be kept. That is the worst case.
+//! For each tree count, the benchmark reports median CPU and GPU times and bytes uploaded per
+//! frame. By default it runs twice, once with a stationary camera and once with a camera moving
+//! sideways. Four shadow maps follow the camera in whole pixels.
+//!
+//! Use `--motion still,moving,turning` to run all three motions or list just the ones you want.
+//! Turning in place keeps the shadow maps fixed. Use `--lights 0` to disable shadows or
+//! `--lights 2` to draw only the two maps covering the smallest areas. With `--shadow-size 1024`,
+//! each map is 1024 pixels wide and tall.
+//!
+//! Use `--lists 8` to budget 8 MiB per meshlet list. Smaller lists can require more rounds.
+//!
+//! GPU pass times exclude overlap with earlier passes and can include preparation between passes.
+//!
 //! There are no far meshes. Use `--crowds off` to let the CPU handle each tree individually.
 //! Use `--passes 1` to time a single pass that draws voxels from near to far.
 //! Use `--split 16` to divide the leaves of each tree into parts of up to 16 twigs.
@@ -36,7 +45,7 @@ mod tree;
 use anyhow::{Context, Result, bail, ensure};
 use app::{programs, settings};
 use glam::{
-    DVec3, Mat4, UVec2, Vec3,
+    DQuat, DVec3, Mat4, UVec2, Vec3,
     camera::rh::proj::directx::{orthographic, perspective_infinite_reverse},
     dcamera::rh::view::look_at_mat4,
 };
@@ -59,13 +68,15 @@ const VIEW: u32 = 512;
 const CASCADES: [f32; 4] = [12., 40., 130., 420.];
 /// Half-width of each overhead shadow map as a fraction of the landscape width.
 const WIDE_CASCADES: [f32; 4] = [0.05, 0.12, 0.3, 0.7];
-const SHADOW: UVec2 = UVec2::splat(2048);
 /// Distance between neighbouring trees.
 const SPACING: f32 = 4.5;
 /// Frames before timing starts.
 const WARMUP: usize = 12;
 const MOST_MARKS: u32 = 64;
-/// What a device needs to time single steps. Apple's GPUs don't have all of it.
+/// Maximum number of GPU passes timed per frame.
+const MOST_PASSES: u32 = 256;
+/// Timing individual steps requires both features. Devices with only `TIMESTAMP_QUERY`
+/// can still time whole passes.
 const TIMESTAMPS: w::Features =
     w::Features::TIMESTAMP_QUERY.union(w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
 
@@ -87,6 +98,23 @@ struct Args {
     split: Option<u32>,
     /// True for `--shadows follow` (the default). With `stay`, the maps cover their starting area.
     shadows_follow: bool,
+    /// Number of shadow maps to draw, starting with the smallest area.
+    lights: usize,
+    /// Side length of each square shadow map in pixels.
+    shadow_size: u32,
+    /// Memory budget per meshlet list in MiB. See [`FrameSettings::list_bytes`].
+    lists: u64,
+    motions: Vec<Motion>,
+}
+
+/// Camera movement selected by `--motion`.
+#[derive(Clone, Copy, PartialEq)]
+enum Motion {
+    Still,
+    /// Move sideways by 0.05 world units per frame (3 units per second at 60 fps).
+    Moving,
+    /// Rotate in place by 0.01 radians per frame.
+    Turning,
 }
 
 /// Camera positions available through `--view`.
@@ -112,6 +140,10 @@ impl Args {
             passes: settings(ViewQuality::HIGH).voxel_passes,
             split: None,
             shadows_follow: true,
+            lights: CASCADES.len(),
+            shadow_size: 2048,
+            lists: settings(ViewQuality::HIGH).list_bytes >> 20,
+            motions: vec![Motion::Still, Motion::Moving],
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -127,6 +159,18 @@ impl Args {
                 "--models" => own.models = value.parse()?,
                 "--passes" => own.passes = value.parse()?,
                 "--split" => own.split = Some(value.parse()?),
+                "--lights" => own.lights = value.parse()?,
+                "--shadow-size" => own.shadow_size = value.parse()?,
+                "--lists" => own.lists = value.parse()?,
+                "--motion" => {
+                    let motions = value.split(',').map(|name| match name {
+                        "still" => Ok(Motion::Still),
+                        "moving" => Ok(Motion::Moving),
+                        "turning" => Ok(Motion::Turning),
+                        _ => bail!("--motion must list still, moving or turning"),
+                    });
+                    own.motions = motions.collect::<Result<_>>()?;
+                }
                 "--width" => own.width = Some(value.parse()?),
                 "--view" => {
                     own.view = match value.as_str() {
@@ -155,6 +199,12 @@ impl Args {
         }
         ensure!(own.frames > 0, "--frames must be at least 1");
         ensure!(own.models > 0, "--models must be at least 1");
+        ensure!(own.lights <= CASCADES.len(), "--lights must be 0 to 4");
+        ensure!(
+            (1..=8192).contains(&own.shadow_size),
+            "--shadow-size must be 1 to 8192"
+        );
+        ensure!((1..=1024).contains(&own.lists), "--lists must be 1 to 1024");
         let width = own.width.unwrap_or(1.);
         ensure!(
             width.is_finite() && width > 0.,
@@ -167,13 +217,13 @@ impl Args {
 /// Named values, one list per name, in the order in which they first appeared. Most are times in
 /// milliseconds.
 #[derive(Default)]
-struct Times(Vec<(&'static str, Vec<f64>)>);
+struct Times(Vec<(String, Vec<f64>)>);
 
 impl Times {
-    fn add(&mut self, name: &'static str, value: f64) {
-        match self.0.iter_mut().find(|(own, _)| *own == name) {
+    fn add(&mut self, name: &str, value: f64) {
+        match self.0.iter_mut().find(|(own, _)| own == name) {
             Some((_, values)) => values.push(value),
-            None => self.0.push((name, vec![value])),
+            None => self.0.push((name.to_owned(), vec![value])),
         }
     }
 
@@ -184,7 +234,7 @@ impl Times {
             let at = |t: f64| times[((times.len() - 1) as f64 * t).round() as usize];
             let mean = times.iter().sum::<f64>() / times.len() as f64;
             println!(
-                "    {name:<28}{:>9.3}  (95%: {:.3}, mean: {mean:.3})",
+                "    {name:<40}{:>9.3}  (95%: {:.3}, mean: {mean:.3})",
                 at(0.5),
                 at(0.95)
             );
@@ -192,23 +242,28 @@ impl Times {
     }
 }
 
-/// The images that the frame draws to, and a GPU timestamp after each step.
+/// Render targets and GPU timing data for a frame.
 struct Stage {
     screen: Screen,
     shadows: Vec<w::TextureView>,
-    /// `None` if the device can't time single steps.
+    /// Slots for up to [`MOST_MARKS`] step timestamps, then two timestamps per pass.
+    /// Absent when the device lacks timestamp queries.
     queries: Option<w::QuerySet>,
+    /// Whether the GPU can record timestamps between passes.
+    steps: bool,
     marks: RefCell<Vec<&'static str>>,
+    /// View index for each pass, paired with the step name when the step finishes.
+    passes: RefCell<Vec<(usize, &'static str)>>,
 }
 
 impl Stage {
-    fn new(device: &w::Device) -> Self {
+    fn new(device: &w::Device, shadow_size: u32) -> Self {
         let shadow = |_| {
             let texture = device.create_texture(&w::TextureDescriptor {
                 label: None,
                 size: w::Extent3d {
-                    width: SHADOW.x,
-                    height: SHADOW.y,
+                    width: shadow_size,
+                    height: shadow_size,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -221,19 +276,36 @@ impl Stage {
             });
             texture.create_view(&Default::default())
         };
-        let queries = device.features().contains(TIMESTAMPS).then(|| {
+        let features = device.features();
+        let queries = features.contains(w::Features::TIMESTAMP_QUERY).then(|| {
             device.create_query_set(&w::QuerySetDescriptor {
                 label: None,
                 ty: w::QueryType::Timestamp,
-                count: MOST_MARKS,
+                count: MOST_MARKS + 2 * MOST_PASSES,
             })
         });
         Self {
             screen: Screen::new(device, SIZE),
             shadows: (0..CASCADES.len()).map(shadow).collect(),
             queries,
+            steps: features.contains(TIMESTAMPS),
             marks: Default::default(),
+            passes: Default::default(),
         }
+    }
+
+    /// Reserves start and end timestamps for this pass if supported and slots remain.
+    fn time(&self, view: usize) -> Option<w::RenderPassTimestampWrites<'_>> {
+        let mut passes = self.passes.borrow_mut();
+        let row = passes.len() as u32;
+        let query_set = self.queries.as_ref().filter(|_| row < MOST_PASSES)?;
+        passes.push((view, ""));
+        let first = MOST_MARKS + 2 * row;
+        Some(w::RenderPassTimestampWrites {
+            query_set,
+            beginning_of_pass_write_index: Some(first),
+            end_of_pass_write_index: Some(first + 1),
+        })
     }
 
     fn shadow<'e>(
@@ -241,6 +313,7 @@ impl Stage {
         encoder: &'e mut w::CommandEncoder,
         light: usize,
         load: w::LoadOp<f32>,
+        times: Option<w::RenderPassTimestampWrites>,
     ) -> w::RenderPass<'e> {
         encoder.begin_render_pass(&w::RenderPassDescriptor {
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
@@ -251,6 +324,7 @@ impl Stage {
                 }),
                 stencil_ops: None,
             }),
+            timestamp_writes: times,
             ..Default::default()
         })
     }
@@ -258,9 +332,10 @@ impl Stage {
 
 impl Canvas for Stage {
     fn begin<'e>(&self, encoder: &'e mut w::CommandEncoder, view: usize) -> w::RenderPass<'e> {
+        let times = self.time(view);
         match view.checked_sub(1) {
-            None => self.screen.begin(encoder, view),
-            Some(light) => self.shadow(encoder, light, w::LoadOp::Load),
+            None => self.screen.pass(encoder, view, false, times),
+            Some(light) => self.shadow(encoder, light, w::LoadOp::Load, times),
         }
     }
 
@@ -269,7 +344,13 @@ impl Canvas for Stage {
     }
 
     fn mark(&self, encoder: &mut w::CommandEncoder, done: &'static str) {
-        let Some(queries) = &self.queries else { return };
+        let mut passes = self.passes.borrow_mut();
+        for (_, name) in passes.iter_mut().filter(|(_, name)| name.is_empty()) {
+            *name = done;
+        }
+        let Some(queries) = self.queries.as_ref().filter(|_| self.steps) else {
+            return;
+        };
         let mut marks = self.marks.borrow_mut();
         let row = marks.len() as u32;
         if row < MOST_MARKS {
@@ -289,9 +370,9 @@ fn main() -> Result<()> {
     let (own, merged) = (own.len(), merged.len());
     println!("{own} parts in each tree, and {merged} that merge some of them");
     for &count in &args.counts {
-        for moves in [false, true] {
+        for &motion in &args.motions {
             // Start again each time, so that no case profits from the one before.
-            run(gpu, &source, &args, count, moves)?;
+            run(gpu, &source, &args, count, motion)?;
         }
     }
     Ok(())
@@ -302,7 +383,7 @@ fn run(
     source: &lodlets::draw::Source,
     args: &Args,
     count: u32,
-    moves: bool,
+    motion: Motion,
 ) -> Result<()> {
     let shaders = programs(device)?;
     let leaf = Arc::new(Shader::new(device, shaders.leaf));
@@ -320,7 +401,7 @@ fn run(
     });
     let leaves: Vec<_> = leaves.collect();
 
-    let stage = Stage::new(device);
+    let stage = Stage::new(device, args.shadow_size);
     let buffer = |size: u64, usage| {
         device.create_buffer(&w::BufferDescriptor {
             label: None,
@@ -332,7 +413,7 @@ fn run(
     let uniform = w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST;
     let view_rows = buffer(u64::from(VIEW) * (1 + CASCADES.len() as u64), uniform);
     let previous = buffer(size_of::<PreviousUniform>() as u64, uniform);
-    let bytes = 8 * u64::from(MOST_MARKS);
+    let bytes = 8 * u64::from(MOST_MARKS + 2 * MOST_PASSES);
     let usage = w::BufferUsages::QUERY_RESOLVE | w::BufferUsages::COPY_SRC;
     let resolved = buffer(bytes, usage);
     let usage = w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST;
@@ -354,6 +435,7 @@ fn run(
         store_shadows: true,
         crowds: args.crowds,
         voxel_passes: args.passes,
+        list_bytes: args.lists << 20,
         ..settings(ViewQuality::HIGH)
     };
 
@@ -361,10 +443,13 @@ fn run(
     let (mut cpu, mut gpu) = (Times::default(), Times::default());
     let mut last = None;
     let (mut uploaded, mut drawn, mut stored) = (Times::default(), None, 0);
-    let mut handled = [0; 3];
+    let (mut handled, mut most_rounds) = ([0; 3], 0);
     for number in 0..WARMUP + args.frames {
-        // A slow walk, at about 3 units a second.
-        let step = if moves { 0.05 * number as f64 } else { 0. };
+        let (step, turn) = match motion {
+            Motion::Still => (0., 0.),
+            Motion::Moving => (0.05 * number as f64, 0.),
+            Motion::Turning => (0., 0.01 * number as f64),
+        };
         let (eye, ahead) = match args.view {
             Place::Inside => (DVec3::new(step, ground + 9., 0.), DVec3::new(0., -7., -22.)),
             Place::Overlook => (DVec3::new(step, 40., half), DVec3::new(0., -30., -300.)),
@@ -373,7 +458,7 @@ fn run(
                 (eye, DVec3::new(step, 0., 0.) - eye)
             }
         };
-        let view = look_at_mat4(eye, eye + ahead, DVec3::Y);
+        let view = look_at_mat4(eye, eye + DQuat::from_rotation_y(turn) * ahead, DVec3::Y);
         let lens = perspective_infinite_reverse(0.8, SIZE.x as f32 / SIZE.y as f32, 0.1);
         let camera = Camera::new(view, lens, SIZE);
         let mut cameras = vec![camera];
@@ -385,11 +470,19 @@ fn run(
         let walked = if args.shadows_follow { 0. } else { step };
         let middle = middle - walked * DVec3::X;
         let depth = 600f32.max(width);
-        cameras.extend(cascades.map(|reach| {
+        cameras.extend(cascades[..args.lights].iter().map(|&reach| {
             let sun = DVec3::new(0.5, 0.7, 0.35).normalize();
+            // Align the map to its pixel grid so sideways movement takes whole pixel steps.
+            let pixel = 2. * f64::from(reach) / f64::from(args.shadow_size);
+            let across = DVec3::Y.cross(sun).normalize();
+            let snap = |axis: DVec3| {
+                let at = middle.dot(axis);
+                axis * ((at / pixel).round() * pixel - at)
+            };
+            let middle = middle + snap(across) + snap(sun.cross(across));
             let view = look_at_mat4(middle + f64::from(depth) * sun, middle, DVec3::Y);
             let lens = orthographic(-reach, reach, -reach, reach, 2. * depth, 0.);
-            Camera::shadow(view, lens, SHADOW)
+            Camera::shadow(view, lens, UVec2::splat(args.shadow_size))
         }));
         for (i, camera) in (0..).zip(&cameras) {
             let row = ViewUniform::new(camera);
@@ -444,15 +537,16 @@ fn run(
         let mut encoder = device.create_command_encoder(&Default::default());
         drop(stage.screen.clear(&mut encoder));
         for light in 0..CASCADES.len() {
-            drop(stage.shadow(&mut encoder, light, w::LoadOp::Clear(0.)));
+            drop(stage.shadow(&mut encoder, light, w::LoadOp::Clear(0.), None));
         }
         stage.screen.copy_depth(&mut encoder);
         stage.marks.take();
+        stage.passes.take();
         stage.mark(&mut encoder, "start");
         let lights = [VIEW, 2 * VIEW, 3 * VIEW, 4 * VIEW];
         let bindings = Bindings {
             offsets: [0, 0],
-            lights: &lights,
+            lights: &lights[..args.lights],
             materials: None,
         };
         renderer.record(
@@ -463,10 +557,12 @@ fn run(
             &stage,
         );
         lap("record");
-        let marks = stage.marks.take();
-        let used = 0..marks.len() as u32;
-        if let Some(queries) = &stage.queries {
-            encoder.resolve_query_set(queries, used, &resolved, 0);
+        let (marks, passes) = (stage.marks.take(), stage.passes.take());
+        let ranges = [(0, marks.len()), (MOST_MARKS, 2 * passes.len())];
+        for (first, used) in ranges.into_iter().filter(|(_, used)| *used > 0) {
+            let queries = stage.queries.as_ref().expect("something was timed");
+            let rows = first..first + used as u32;
+            encoder.resolve_query_set(queries, rows, &resolved, 8 * u64::from(first));
         }
         encoder.copy_buffer_to_buffer(&resolved, 0, &read, 0, bytes);
         queue.submit([encoder.finish()]);
@@ -509,12 +605,33 @@ fn run(
             let all = stamps[last].saturating_sub(stamps[0]);
             gpu.add("TOTAL", all as f64 * period);
         }
+
+        // Count only time beyond the latest previous end to avoid counting overlap twice.
+        let ends = &stamps[MOST_MARKS as usize..][..2 * passes.len()];
+        let mut done = ends.first().copied().unwrap_or(0);
+        let mut own: Vec<(String, f64)> = vec![];
+        for (pair, (view, step)) in ends.chunks(2).zip(passes) {
+            let name = match view {
+                0 => format!("camera pass: {step}"),
+                _ => format!("shadow map {view}: {step}"),
+            };
+            let time = pair[1].saturating_sub(done) as f64 * period;
+            done = done.max(pair[1]);
+            match own.iter_mut().find(|(other, _)| *other == name) {
+                Some((_, sum)) => *sum += time,
+                None => own.push((name, time)),
+            }
+        }
+        for (name, time) in own {
+            gpu.add(&name, time);
+        }
         // This also counts time in which the GPU waits for work.
         gpu.add("waiting for the GPU", 1e3 * finished.as_secs_f64());
         uploaded.add("uploaded", 1e-6 * frame.counts().uploaded as f64);
         stored += frame.layers().filter(|(_, layer)| layer.ready).count();
         let counts = frame.counts();
         handled = [counts.objects, counts.crowds, counts.draws];
+        most_rounds = most_rounds.max(counts.rounds);
     }
 
     let place = match args.view {
@@ -522,16 +639,20 @@ fn run(
         Place::Overlook => "overlook",
         Place::Above => "above",
     };
-    let motion = if moves { "moving" } else { "still" };
+    let motion = match motion {
+        Motion::Still => "still",
+        Motion::Moving => "moving",
+        Motion::Turning => "turning",
+    };
     println!("{count} trees, {place}, {motion} camera");
     cpu.print("CPU, ms");
     gpu.print("GPU, ms");
     uploaded.print("Uploads per frame, MB");
-    let maps = args.frames * CASCADES.len();
+    let maps = args.frames * args.lights;
     println!("  shadow maps kept: {stored} of {maps} in all frames");
     let [objects, crowds, draws] = handled;
     println!("  the CPU handled {objects} trees one by one and {crowds} crowds");
-    println!("  draw calls: {draws}");
+    println!("  draw calls: {draws}, in up to {most_rounds} rounds of choosing meshlets");
     println!("  lists: {:.1} MB", renderer.list_bytes() as f64 / 1e6);
     println!("  drawn: {:?}", drawn.context("the GPU reported nothing")?);
     Ok(())

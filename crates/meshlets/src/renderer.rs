@@ -2,7 +2,7 @@
 use crate::{
     draw::{self, ENTRIES, Lists, Material, Pipelines, Totals, Uploads, Views},
     meshes::Meshes,
-    plan::{self, Fades, Movement, Plan},
+    plan::{self, Fades, Movement, Plan, Subset},
 };
 use anyhow::Result;
 use glam::{DMat4, Mat4};
@@ -183,7 +183,7 @@ impl Renderer {
 
         // Shadow maps come first, as the plan requires.
         let order = all.iter().enumerate();
-        let mut order: Vec<_> = order.map(|(v, view)| (v, view, false)).collect();
+        let mut order: Vec<_> = order.map(|(v, view)| (v, view, Subset::All)).collect();
         order.rotate_left(1);
         let most = settings
             .list_bytes

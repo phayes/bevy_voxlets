@@ -1098,6 +1098,8 @@ pub struct Frame {
     tables: w::BindGroup,
     /// Camera bindings first, shadow bindings second.
     views: [w::BindGroup; 2],
+    /// Optional bindings for shadow cameras supplied separately in [`Self::new`].
+    own_views: Option<w::BindGroup>,
     shares: Shares,
     /// Word offset of this frame's first share in `state`.
     base: u32,
@@ -1119,6 +1121,10 @@ impl Frame {
     /// no further effect. Multiple passes require `clip`. Use 1 to draw from near to far in one
     /// pass. Use 0 to draw each view, including shadow maps, in one pass in no particular order.
     ///
+    /// Supply `own_views` when a shadow layer needs a different camera from [`Targets::view`].
+    /// Include one [`ViewUniform`](lodlets_core::view::ViewUniform) per view in `views` order.
+    /// Pass `None` for the offsets in [`Self::draw`] to select this buffer for a shadow map.
+    ///
     /// Immediately submits pending voxel copies to the GPU.
     ///
     /// Returns an error if buffers exceed device limits or a model uses different `pipelines`.
@@ -1130,7 +1136,7 @@ impl Frame {
         (views, eyes, ids): (&[View], &[Eye], &[ViewId]),
         (rows, members, places): (&w::Buffer, Option<&w::Buffer>, Stamp),
         (models, objects, shares, far): (Vec<Arc<ModelVoxels>>, &[Object], Shares, &[u32]),
-        (targets, passes): (Targets, usize),
+        (targets, own_views, passes): (Targets, Option<&w::Buffer>, usize),
     ) -> Result<Self> {
         // Check the state buffer size before allocating per-view lists.
         let count = shares.values.len() as u64;
@@ -1367,6 +1373,11 @@ impl Frame {
             whole(&(18, &entries)),
             part_of(19, &starts, 16),
         ];
+        let stored = own_views.map(|views| {
+            let mut entries = shadow.clone();
+            entries[0] = part_of(0, views, VIEW);
+            bind(&pipelines.views[1], &entries)
+        });
         let mut camera = shadow.clone();
         camera.push(part_of(1, targets.previous, PREVIOUS));
         camera.push(w::BindGroupEntry {
@@ -1389,6 +1400,7 @@ impl Frame {
                 bind(&pipelines.views[0], &camera),
                 bind(&pipelines.views[1], &shadow),
             ],
+            own_views: stored,
             undecided,
             sights: counted.map(|r| r.len() as u32).collect(),
             draws: lists.draws,
@@ -1494,6 +1506,9 @@ impl Frame {
     /// [`ViewUniform`] and of the camera's [`PreviousUniform`]. Only the camera uses the second
     /// one and `clip`, which stops rays at surfaces already in the depth buffer.
     ///
+    /// For a shadow map, pass `None` for `offsets` to read entry `view` from `own_views`.
+    /// This panics if you didn't supply that buffer to [`Self::new`].
+    ///
     /// [`ViewUniform`]: lodlets_core::view::ViewUniform
     /// [`PreviousUniform`]: lodlets_core::view::PreviousUniform
     pub fn draw(
@@ -1501,10 +1516,17 @@ impl Frame {
         pipelines: &Pipelines,
         pass: &mut w::RenderPass,
         (view, number): (usize, usize),
-        offsets: [u32; 2],
+        offsets: Option<[u32; 2]>,
         clip: bool,
     ) {
         let camera = view == 0;
+        let (shadow, offsets) = match offsets {
+            Some(offsets) => (&self.views[1], offsets),
+            None => {
+                let own = self.own_views.as_ref().expect("needs `own_views`");
+                (own, [(view as u64 * VIEW) as u32, 0])
+            }
+        };
         let kind = match (camera, clip) {
             (true, true) => 0,
             (true, false) => 1,
@@ -1526,7 +1548,7 @@ impl Frame {
             if camera {
                 pass.set_bind_group(0, &self.views[0], &[offsets[0], offsets[1], start]);
             } else {
-                pass.set_bind_group(0, &self.views[1], &[offsets[0], start]);
+                pass.set_bind_group(0, shadow, &[offsets[0], start]);
             }
             pass.set_bind_group(1, &own.field, &[]);
             pass.draw_indirect(&self.counts, COUNTS * draw.row as u64);

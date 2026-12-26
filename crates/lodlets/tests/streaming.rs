@@ -124,6 +124,7 @@ impl Bed {
             camera: Camera::new(look_at_mat4(eye, target, DVec3::Y), lens, SIZE),
             sun: Vec3::new(0.5, 0.7, 0.35).normalize(),
             shadow_reach: self.shadow_reach,
+            shadow_center: DVec3::ZERO,
             trees: &self.trees,
             sway: 0.,
             wind: 0.,

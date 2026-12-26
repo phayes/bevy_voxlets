@@ -51,6 +51,7 @@ fn main() -> Result<()> {
         camera: Camera::new(view, lens, SIZE),
         sun: Vec3::new(0.5, 0.7, 0.35).normalize(),
         shadow_reach: 24.,
+        shadow_center: DVec3::ZERO,
         trees: &trees,
         sway: SWAY,
         wind: 1.,

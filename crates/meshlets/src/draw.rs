@@ -784,7 +784,7 @@ impl Frame {
                 let [most_placed, _, most_visible] = most.map(|n| n as u32);
                 let batch = models[own.model].list[own.mesh].batch;
                 let skip = skip && own.view == 0;
-                let view = &plan.views[&own.view];
+                let view = &plan.views[&(own.view, own.moves)];
                 let material = materials[own.model].get(own.mesh);
                 let mut flags = batch.flags | if skip { hides } else { 0 } | paint;
                 let material = match material {

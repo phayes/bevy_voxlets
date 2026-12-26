@@ -45,11 +45,42 @@ that doesn't count. The 400,000 trees had two runs. GPU time is how long the app
 - **The lists on the GPU grow by up to 4%,** to 499 MB from above and 292 MB with 400,000 trees.
 - **RTX 3050 timings are still to do.**
 
+## Shadow maps that follow the camera
+
+**A walking camera now costs the GPU 47 to 74% less time on average, and most frames take as long as
+with a still camera.** Shadow maps of the sun usually move with the camera, and used to be drawn again
+in every frame. Now 95 to 100% of them are reused.
+
+| Trees | Camera | Maps kept | Average before | Now | Slow frames before | Now | CPU before | CPU now |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,000, dense | Middle | 95% | 103.6 | **39.4** | 105.6 | 59.3 | 3.2 | 1.9 |
+| 100,000, dense | Edge | 99.6% | 91.6 | **48.3** | 93.9 | 50.6 | 1.7 | 1.3 |
+| 112,000, scattered | Middle | 98% | 123.8 | **32.6** | 125.6 | 53.5 | 7.4 | 4.8 |
+| 112,000, scattered | Above | 100% | 199.1 | **54.6** | 200.8 | 54.9 | 9.2 | 6.2 |
+
+All times are in milliseconds, for a walk at about 3 units per second with one voxel pass. Averages and
+slow frames are GPU times. 95% of frames are faster than the slow one. The CPU time is the median.
+"Before" is commit `b880d39` on the same M1 Max. Each number is the median of three runs of 60 frames
+that took turns with the other version, after one pair that doesn't count. A still camera takes the
+same time as before.
+
+- **A map that keeps moving is stored with a margin** of 1/16 of its width on each side. It is drawn
+  again when the camera gets close to the edge, or when changing trees could look different.
+- **Redraws are spread out.** If several maps are only slightly out of date, one is drawn per frame.
+- **Each map needs 27% more memory while it moves.** The limit for all of them is now 128 MiB. Maps that
+  don't fit are drawn as before.
+- **The map must move by whole pixels,** as Bevy's do. Turning the light or zooming draws it again.
+- **Fast cameras gain less,** because they reach the edge sooner.
+
+The test `shadow_maps_that_follow_the_camera_are_reused` compares them with fresh ones, and the
+`joined` part of Bevy's checks does so for three cascades.
+
 ## Stored shadows while the camera moves
 
-**If the shadow maps stay in place, a camera that walks now redraws them in 0 to 5% of frames instead
-of all.** That cuts the GPU time by 58 to 73%. It helps lamps, and a sun whose map covers the whole
-landscape. Maps that follow the camera are drawn again whenever they move, as before.
+This was the step before, for shadow maps that stay in place.
+
+**A camera that walks redraws them in 0 to 5% of frames instead of all.** That cuts the GPU time by 58
+to 73%. It helps lamps, and a sun whose map covers the whole landscape.
 
 | Trees | Camera | Maps kept | GPU before | GPU now | CPU before | CPU now |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |

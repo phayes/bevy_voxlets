@@ -1,5 +1,5 @@
 //! Keeps objects from frame to frame, so that those that stay the same cost no uploads.
-use super::{frame::Object, ids::ObjectId};
+use super::{frame::Object, ids::ObjectId, view::Seen};
 use glam::Mat4;
 use lodlets_core::rules::HandoffMode;
 use std::{
@@ -165,6 +165,23 @@ impl Scene {
                 self.redrawn.push(slot);
             }
         }
+    }
+
+    /// Returns views that might see a change since the last frame. Calls `see` with each changed
+    /// object's current and previous transforms. Adding or removing an object selects all views.
+    pub(super) fn touched(&self, see: impl Fn(&Object, Mat4) -> Seen) -> Seen {
+        let mut all = Seen::NONE;
+        for &slot in &self.changed {
+            let own = self.get(slot).filter(|own| own.born != self.frame);
+            let Some(own) = own.filter(|_| all != Seen::ALL) else {
+                return Seen::ALL;
+            };
+            all = all.or(see(&own.object, own.object.world));
+            if own.previous != own.object.world {
+                all = all.or(see(&own.object, own.previous));
+            }
+        }
+        all
     }
 
     /// Tells scenes apart. No two scenes have the same number.

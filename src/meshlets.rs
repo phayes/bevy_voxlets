@@ -1029,10 +1029,7 @@ fn draw_models(
             depth_stencil_attachment: Some(depth),
             ..default()
         });
-        let [x, y, width, height] = layer.scissor;
-        pass.set_scissor_rect(x, y, width, height);
-        let composite = &shared.composite;
-        composite.draw(device, &mut pass, &layer.depth, layer.size);
+        shared.composite.draw(device, &mut pass, layer);
         stats.cached_shadow_views += usize::from(layer.ready);
     }
     stats.shadow_cache_bytes = renderer.shadow_bytes();

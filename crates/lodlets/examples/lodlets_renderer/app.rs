@@ -45,8 +45,9 @@ pub struct Scene<'a> {
     pub camera: Camera,
     /// Unit vector towards the sun.
     pub sun: Vec3,
-    /// How far from the origin there are shadows.
+    /// Half the width and height of the area around [`Self::shadow_center`], in world units.
     pub shadow_reach: f32,
+    pub shadow_center: DVec3,
     pub trees: &'a [Mat4],
     /// The furthest that wind may move any part of a tree. Use [`SWAY`], or zero for no wind.
     pub sway: f32,
@@ -197,7 +198,8 @@ impl App {
         self.streamed = self.loader.update(device, wants, &self.streaming);
         let pipelines = self.loader.pipelines().context("no model is loaded")?;
         let camera = &scene.camera;
-        let shadow = shadow_camera(scene.sun, scene.shadow_reach, self.screen.shadow_size());
+        let area = (scene.shadow_center, scene.shadow_reach);
+        let shadow = shadow_camera(scene.sun, area, self.screen.shadow_size());
 
         // Describe the camera and the shadow map to the shaders.
         let own = (*camera, scene.time);
@@ -333,13 +335,24 @@ impl App {
 
         // Combine stored model shadows with the shadows drawn this frame.
         for (_, layer) in frame.layers() {
+            let shift = device.create_buffer_init(&w::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::bytes_of(&layer.shift),
+                usage: w::BufferUsages::UNIFORM,
+            });
             let group = device.create_bind_group(&w::BindGroupDescriptor {
                 label: None,
                 layout: &self.own.join.get_bind_group_layout(0),
-                entries: &[w::BindGroupEntry {
-                    binding: 0,
-                    resource: w::BindingResource::TextureView(&layer.depth),
-                }],
+                entries: &[
+                    w::BindGroupEntry {
+                        binding: 0,
+                        resource: w::BindingResource::TextureView(&layer.depth),
+                    },
+                    w::BindGroupEntry {
+                        binding: 1,
+                        resource: shift.as_entire_binding(),
+                    },
+                ],
             });
             let mut pass = lodlets::draw::Canvas::begin(&self.screen, &mut encoder, 1);
             pass.set_pipeline(&self.own.join);
@@ -463,10 +476,10 @@ pub fn programs(device: &w::Device) -> Result<Shaders> {
     })
 }
 
-/// A shadow map for sunlight that shows everything within `reach` of the origin.
-pub fn shadow_camera(sun: Vec3, reach: f32, size: UVec2) -> Camera {
-    let eye = 60. * sun.as_dvec3();
-    let view = look_at_mat4(eye, DVec3::ZERO, DVec3::Y);
+/// Creates a sunlight shadow map centered on `center`, covering a square of side `2 * reach`.
+pub fn shadow_camera(sun: Vec3, (center, reach): (DVec3, f32), size: UVec2) -> Camera {
+    let eye = center + 60. * sun.as_dvec3();
+    let view = look_at_mat4(eye, center, DVec3::Y);
     // Swap the near and far distances to reverse the depth.
     let lens = orthographic(-reach, reach, -reach, reach, 120., 0.);
     Camera::shadow(view, lens, size)

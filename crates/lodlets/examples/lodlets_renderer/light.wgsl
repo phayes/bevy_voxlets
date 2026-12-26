@@ -40,14 +40,19 @@ fn whole_image(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return vec4f(vec2f(f32(index & 1u), f32(index >> 1u)) * 4. - 1., 0., 1.);
 }
 
-// Depth of stored models as seen from the sun.
+// The stored layer can extend beyond the current shadow map. Add the texel offset to find
+// the stored depth, then scale and offset that depth to match the current map.
+struct Shift { texels: vec2i, scale: f32, add: f32 }
 @group(0) @binding(0) var layer: texture_depth_2d;
+@group(0) @binding(1) var<uniform> shift: Shift;
 
 // Merge stored shadows with this frame's shadows. At each pixel, the depth test keeps
 // the surface closest to the sun.
 @fragment
 fn join(@builtin(position) at: vec4f) -> @builtin(frag_depth) f32 {
-    return textureLoad(layer, vec2i(at.xy), 0);
+    let stored = textureLoad(layer, vec2i(at.xy) + shift.texels, 0);
+    if stored == 0. { discard; }
+    return clamp(stored * shift.scale + shift.add, 0., 1.);
 }
 
 @fragment

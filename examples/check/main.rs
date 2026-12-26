@@ -89,11 +89,16 @@ fn read_words(d: &w::Device, buffer: &w::Buffer) -> Result<Vec<[u32; 16]>> {
     buffer.unmap();
     Ok(frame)
 }
+
+/// Index of the shadow map to read. Zero selects the one covering the nearest distance range.
+#[derive(Resource, Default)]
+struct ReadShadow(usize);
+
 fn capture(
     camera: ViewQuery<(&ViewLightEntities, &ViewPrepassTextures)>,
     shadows: Query<&ShadowView>,
     d: Res<RenderDevice>,
-    probe: Res<Probe>,
+    (probe, pick): (Res<Probe>, Res<ReadShadow>),
     mut ctx: RenderContext,
 ) {
     let (lights, pre) = camera.into_inner();
@@ -101,7 +106,8 @@ fn capture(
     let Some(normal) = pre.normal_view() else {
         return;
     };
-    let Some(shadow) = lights.lights.iter().find_map(|&e| shadows.get(e).ok()) else {
+    let mut shadows = lights.lights.iter().filter_map(|&e| shadows.get(e).ok());
+    let Some(shadow) = shadows.nth(pick.0) else {
         return;
     };
     let textures: [&w::TextureView; 5] = [
@@ -222,6 +228,7 @@ fn main() -> Result<()> {
     let probe = Probe::new(d.wgpu_device());
     app.sub_app_mut(RenderApp)
         .insert_resource(probe.clone())
+        .init_resource::<ReadShadow>()
         .add_systems(
             Core3d,
             capture
