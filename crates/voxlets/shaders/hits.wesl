@@ -1,11 +1,11 @@
 // Draw voxels with a shader of your own. Every part of a model is drawn as one box. Call
 // `box_corner` in the vertex shader and `camera_hit` in the pixel shader, which traces a ray
 // through the voxels inside. Shadow maps use `shadow_hit`.
-import lodlets_core::scene::{Instance, PAINTED_VOXELS};
+import lodlets_core::scene::{CASTS, Instance, PAINTED_VOXELS};
 import lodlets_core::surface::{Surface, VOXEL_PAINT, matte, painted};
-import package::voxel_view::{full_bounds, local_ray, motion, trace, view, world};
+import package::voxel_view::{Line, line, motion, trace, view};
 import package::voxels::{
-    EMPTY, Events, PACKED, Ray, items, owns, sample_key, sample_normal, shadow_key, walk, word,
+    EMPTY, PACKED, items, owns, sample_key, sample_normal, shadow_key, word,
 };
 
 @group(0) @binding(4) var depth_before: texture_depth_2d;
@@ -18,6 +18,9 @@ public struct Box {
     @builtin(position) at: vec4f,
     // Index into `items`.
     @location(0) @interpolate(flat) item: u32,
+    // The pixel's ray. See `Line` in `voxel_view.wesl`.
+    @location(1) @interpolate(linear) start: vec4f,
+    @location(2) @interpolate(linear) along: vec4f,
 }
 
 public fn box_corner(instance: u32, index: u32) -> Box {
@@ -28,7 +31,11 @@ public fn box_corner(instance: u32, index: u32) -> Box {
     let rect = items[item].rect;
     // No voxel is nearer than this.
     let depth = clamp(items[item].nearest, 0., 1.);
-    return Box(vec4f(mix(rect.xy, rect.zw, corners[index]), depth, 1.), item);
+    let xy = mix(rect.xy, rect.zw, corners[index]);
+    // Shadow maps include voxels between the light and its near plane.
+    let casts = (items[item].flags & CASTS) != 0u;
+    let ray = line(items[item], xy, select(1., max(1., items[item].nearest), casts));
+    return Box(vec4f(xy, depth, 1.), item, ray.start, ray.along);
 }
 
 public struct VoxelHit {
@@ -50,7 +57,7 @@ public fn camera_hit(in: Box, stop: f32) -> VoxelHit {
     let phase = list_start.y;
     if !owns(item, in.at.xy, phase) { discard; }
     let seed = sample_key(item, in.at.xy, phase);
-    let hit = trace(item, in.at.xy, seed, stop, item.field);
+    let hit = trace(item, Line(in.start, in.along), seed, stop, item.field);
     if hit.offset == EMPTY { discard; }
     let place = item.model * vec4f(hit.pos, 1.);
     let clip = view.clip * place;
@@ -73,12 +80,7 @@ public fn shadow_hit(in: Box) -> f32 {
     let item = items[in.item];
     let pixel = in.at.xy;
     if !owns(item, pixel, 0u) { discard; }
-    let start = world(pixel, max(1., item.nearest));
-    let along = world(pixel, 0.25) - start;
-    let ray = Ray((item.inv * vec4f(start, 1.)).xyz, normalize((item.inv * vec4f(along, 0.)).xyz));
-    var unused: Events;
-    let bounds = full_bounds(item, pixel, ray, 0.);
-    let hit = walk(item, ray, bounds, shadow_key(item, pixel), item.field, false, &unused);
+    let hit = trace(item, Line(in.start, in.along), shadow_key(item, pixel), 0., item.field);
     if hit.offset == EMPTY { discard; }
     let clip = view.clip * item.model * vec4f(hit.pos, 1.);
     if clip.z < 0. { discard; }
