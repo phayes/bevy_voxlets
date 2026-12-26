@@ -58,18 +58,14 @@ fn face_corner(item: Instance, axis: u32, corner: vec2f) -> vec4f {
     let widest = max(pixels.x, pixels.y);
     if widest < FACES || (item.flags & CASTS) != 0u { return vec4f(0.); }
 
-    // Extend the box by a fraction of a pixel to allow for rounding. Thin sides need more, because
-    // a unit along them covers fewer pixels, but at most a quarter of the box.
+    // Extend the box by a fraction of a pixel to allow for rounding. The object may be scaled more
+    // along some axes than along others.
     let size = item.edge * vec3f(item.dims);
     let middle = item.lower + 0.5 * size;
-    let clip = view.clip * item.model;
-    let center = clip * vec4f(middle, 1.);
-    var half = 0.5 * size + 0.25 * length(size) / widest;
-    for (var i = 0u; i < 3u; i++) {
-        let moved = clip[i].xy * center.w - center.xy * clip[i].w;
-        let pixels_per_unit = 0.5 * length(moved * view.viewport.zw) / (center.w * center.w);
-        half[i] += min(0.25 / max(pixels_per_unit, 1e-20), 0.25 * size[i]);
-    }
+    let model = item.model;
+    let scale = vec3f(length(model[0].xyz), length(model[1].xyz), length(model[2].xyz));
+    let half = 0.5 * size + 0.25 * length(size * scale) / (widest * max(scale, vec3f(1e-20)));
+    let clip = view.clip * model;
     let rows = transpose(clip);
     let near = rows[3] - rows[2];
     if dot(near, vec4f(middle, 1.)) <= dot(abs(near.xyz), half) { return vec4f(0.); }

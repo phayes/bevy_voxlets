@@ -300,18 +300,23 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
             drawn += 1u;
         }
         let level = levels[part.first_level + drawn];
-        let bounds = project(m, level.low, level.high);
-        let drawable = level.empty == 0u && bounds.seen;
-        // Finer voxels can reach into view where the coarser ones have none.
-        let wanted = levels[part.first_level + k];
-        let seen = drawable
-            || (drawn != k && wanted.empty == 0u && project(m, wanted.low, wanted.high).seen);
-        if level.empty == 0u && !seen { continue; }
+        var low = level.low;
+        var high = level.high;
+        var empty = level.empty != 0u;
+        // Include the wanted voxels, which can reach into view where the coarser ones have none.
+        if drawn != k && levels[part.first_level + k].empty == 0u {
+            let wanted = levels[part.first_level + k];
+            low = select(min(low, wanted.low), wanted.low, empty);
+            high = select(max(high, wanted.high), wanted.high, empty);
+            empty = false;
+        }
+        let bounds = project(m, low, high);
+        if !empty && !bounds.seen { continue; }
         // Remember nothing about parts out of view, because the CPU leaves out some of them.
         state[eye.choices + object.place + p] = k + 1u;
-        if !seen { continue; }
+        if empty { continue; }
         atomicMax(&counts[eye.wants + sight.first_part + p], part.levels - k);
-        if hidden || !drawable { continue; }
+        if hidden || level.empty != 0u { continue; }
         let item = sight.first_item + boxes;
         boxes += 1u;
         items[item] = Instance(

@@ -385,7 +385,9 @@ fn voxels_load_where_the_coarser_ones_have_none() {
         bed.app.models = vec![model.current()];
         let settings = Settings::default();
         let drawn = bed.app.draw(camera, &[Mat4::IDENTITY], &settings);
-        if drawn.unwrap() == 1 {
+        drawn.unwrap();
+        let image = bed.image();
+        if image.iter().any(|&pixel| pixel != image[0]) {
             return;
         }
         assert!(Instant::now() < end, "the right end never loads");
