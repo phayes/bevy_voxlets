@@ -32,6 +32,8 @@
 //! Use `--shared 0.16` to draw each distant tree's trunk and leaves together as voxels. The number
 //! is the smallest shared voxel width. Choose a size from `tree.rs` or add larger sizes with
 //! `--coarser 3` (0.64, 1.28 and 2.56 units).
+//! Use `--solid on` to make every voxel opaque, which draws faster.
+//! Use `--quality medium` or `--quality low` to time the other presets.
 //!
 //! Use `--shadows stay` to keep the shadow maps over the same ground as the camera moves.
 //! Most frames can then reuse stored shadows. Use `--store off` to redraw them every frame.
@@ -143,9 +145,12 @@ struct Args {
     far: Option<f32>,
     /// Side length in world units of the ground square covered by one far mesh.
     group: f32,
-    /// Cell width in pixels midway through the switch to a far mesh. See
+    /// Cell width in pixels midway through the switch to a far mesh. `None` uses the preset's
     /// [`ViewQuality::far_switch`].
-    far_switch: f32,
+    far_switch: Option<f32>,
+    /// Whether all voxels are opaque.
+    solid: bool,
+    quality: ViewQuality,
 }
 
 /// Camera movement selected by `--motion`.
@@ -192,7 +197,9 @@ impl Args {
             motions: vec![Motion::Still, Motion::Moving],
             far: None,
             group: 32.,
-            far_switch: ViewQuality::HIGH.far_switch,
+            far_switch: None,
+            solid: false,
+            quality: ViewQuality::HIGH,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -234,7 +241,22 @@ impl Args {
                 }
                 "--far" => own.far = Some(value.parse()?),
                 "--group" => own.group = value.parse()?,
-                "--far-switch" => own.far_switch = value.parse()?,
+                "--far-switch" => own.far_switch = Some(value.parse()?),
+                "--solid" => {
+                    own.solid = match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => bail!("--solid must be on or off"),
+                    }
+                }
+                "--quality" => {
+                    own.quality = match value.as_str() {
+                        "high" => ViewQuality::HIGH,
+                        "medium" => ViewQuality::MEDIUM,
+                        "low" => ViewQuality::LOW,
+                        _ => bail!("--quality must be high, medium or low"),
+                    }
+                }
                 "--shadow-size" => own.shadow_size = value.parse()?,
                 "--lists" => own.lists = value.parse()?,
                 "--motion" => {
@@ -456,9 +478,13 @@ fn main() -> Result<()> {
     }
     let more = (1..=args.coarser).map(|i| format!(", {}", 0.32 * f64::from(i).exp2()));
     config = config.replace("0.32", &format!("0.32{}", more.collect::<String>()));
+    if args.solid {
+        config = config.replace("keep_area", "solid: true, keep_area");
+    }
     if let Some(finest) = args.shared {
+        let solid = args.solid;
         config = config.replace("lets]", "lets, tree]");
-        config += &format!("shared: {{ tree: {{ finest: {finest} }} }}\n");
+        config += &format!("shared: {{ tree: {{ finest: {finest}, solid: {solid} }} }}\n");
     }
     let source = tree::bake_with(gpu, &config)?;
     let parts = source.layout().parts.iter();
@@ -558,8 +584,8 @@ fn run(
         voxel_passes: args.passes,
         list_bytes: args.lists << 20,
         ..settings(ViewQuality {
-            far_switch: args.far_switch,
-            ..ViewQuality::HIGH
+            far_switch: args.far_switch.unwrap_or(args.quality.far_switch),
+            ..args.quality
         })
     };
 
