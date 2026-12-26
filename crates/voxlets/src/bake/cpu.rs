@@ -1,6 +1,6 @@
 use super::*;
 use accel::{Instance, Surface};
-use glam::IVec2;
+use glam::{IVec2, UVec3};
 use half::f16;
 use rayon::prelude::*;
 
@@ -13,15 +13,37 @@ fn jitter(mut x: u32) -> f32 {
     ((x & 0xffff) as f32 + 0.5) / 65536.
 }
 
-/// Makes a baked cell opaque, or sets its densities to zero to leave it out. Denser cells stay
-/// more often. Pass the grid's [`Settings::solid_seed`] and the cell's index in the grid. Must
-/// match `stays` and `finished` in `field.wesl`.
-pub(super) fn solid(grid: Grid, fit: Fit, seed: u32, id: u32, mut record: [u32; 6]) -> [u32; 6] {
+/// One grid cell before solid mode decides whether to keep it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Cell {
+    pub record: [u32; 6],
+    /// True if surfaces block at least half the rays in any of six directions
+    /// (forward and backward along each of the three axes).
+    filled: bool,
+}
+
+/// Checks whether surfaces block at least half the rays along any axis.
+/// Check forward and backward separately because rays pass through the back
+/// of one-sided surfaces. Must match `fills` in `bake.wesl`.
+fn fills(hits: UVec3, trials: u32) -> bool {
+    /// Minimum percentage of rays that surfaces must block in one direction.
+    /// Must match `FILLS` in `bake.wesl`.
+    const FILLS: u32 = 50;
+
+    let most = hits.max_element();
+    most > 0 && 100 * most >= FILLS * trials
+}
+
+/// Makes kept cells opaque and clears the density of dropped cells.
+/// Filled cells always stay. Other cells are dropped at random, more often
+/// where surfaces are thin. Must match `stays` and `finished` in `field.wesl`.
+pub(super) fn solid(grid: Grid, fit: Fit, seed: u32, id: u32, cell: Cell) -> [u32; 6] {
     /// Scales the density that decides how many cells to keep.
     const SHARE: f32 = 0.55;
     /// Optical depth across an opaque cell.
     const OPAQUE: f32 = 1000.;
 
+    let mut record = cell.record;
     let half = |word: u32| f16::from_bits(word as u16).to_f32();
     let density = match fit {
         Fit::Scalar => f32::from_bits(record[4]),
@@ -33,7 +55,7 @@ pub(super) fn solid(grid: Grid, fit: Fit, seed: u32, id: u32, mut record: [u32; 
 
     let chance = 1. - (-SHARE * density * grid.edge).exp();
     let opaque = (OPAQUE / grid.edge).min(65504.);
-    let stays = jitter(seed ^ id.wrapping_mul(0x9e3779b9)) < chance;
+    let stays = cell.filled || jitter(seed ^ id.wrapping_mul(0x9e3779b9)) < chance;
     let [first, second] = match (stays, fit) {
         (false, _) => [0; 2],
         (true, Fit::Scalar) => [opaque.to_bits(), 0],
@@ -231,8 +253,11 @@ impl Prepared {
         let cells: Vec<_> = ids.par_iter().map(|&id| self.cell(grid, s, id)).collect();
         Self::pack(grid, s, &ids, &cells)
     }
-    fn cell(&self, grid: Grid, s: Settings, id: u32) -> [u32; 6] {
+    fn cell(&self, grid: Grid, s: Settings, id: u32) -> Cell {
+        // For each axis, `hits` counts blocked rays in both directions.
+        // `back` counts just the blocked rays traveling backward.
         let mut hits = [0u32; 3];
+        let mut back = [0u32; 3];
         let mut directional = false;
         let mut color = Vec3::ZERO;
         let mut diag = Vec3::ZERO;
@@ -263,6 +288,7 @@ impl Prepared {
                 continue;
             }
             hits[axis] += 1;
+            back[axis] += u32::from(reversed);
             directional |= hit.directional;
             let n = hit.normal;
             weight += hit.weight;
@@ -271,7 +297,7 @@ impl Prepared {
             off += Vec3::new(n.x * n.y, n.x * n.z, n.y * n.z) * hit.weight;
         }
         if weight == 0. {
-            return [0; 6];
+            return Cell::default();
         }
         let d = diag / weight + Vec3::splat(0.005);
         let [xy, xz, yz] = (off / weight).to_array();
@@ -317,6 +343,11 @@ impl Prepared {
                 out[5] = pair(z, 0.);
             }
         }
-        out
+        let [all, back] = [hits, back].map(UVec3::from);
+        let filled = fills(all - back, count.div_ceil(2)) || fills(back, count / 2);
+        Cell {
+            record: out,
+            filled,
+        }
     }
 }

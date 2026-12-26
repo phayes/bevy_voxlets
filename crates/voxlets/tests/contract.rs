@@ -178,6 +178,70 @@ fn solid_voxels_block_about_as_much_light() {
     }
 }
 
+/// Builds a closed sphere of radius 1 centered at the origin.
+fn ball(double_sided: bool) -> Source {
+    let (rows, columns) = (48, 96);
+    let at = |row: u32, column: u32| {
+        let up = std::f32::consts::PI * row as f32 / rows as f32;
+        let around = std::f32::consts::TAU * column as f32 / columns as f32;
+        Vec3::new(up.sin() * around.cos(), up.cos(), up.sin() * around.sin())
+    };
+    let points = (0..=rows).flat_map(|row| (0..columns).map(move |column| at(row, column)));
+    let vertices = points.map(|p| Vertex {
+        position: p,
+        normal: p,
+        uv: Vec2::ZERO,
+        tangent: Vec4::ZERO,
+    });
+    let faces = (0..rows).flat_map(|row| {
+        (0..columns).flat_map(move |column| {
+            let next = (column + 1) % columns;
+            let [a, b] = [row * columns + column, row * columns + next];
+            [[a, b, a + columns], [b, b + columns, a + columns]]
+        })
+    });
+    let material = Material {
+        double_sided,
+        ..Material::opaque(Vec3::ONE)
+    };
+    Source::single(vertices.collect(), faces.collect(), material)
+}
+
+#[test]
+fn closed_shapes_keep_nearly_all_light_out() {
+    for (double_sided, fit) in [
+        (false, Fit::Scalar),
+        (false, Fit::Directional),
+        (true, Fit::Scalar),
+        (true, Fit::Directional),
+    ] {
+        let source = ball(double_sided).prepare().unwrap();
+        let grid = source.grid(1. / 12.).unwrap();
+        let settings = Settings {
+            fit,
+            solid: true,
+            ..settings()
+        };
+        let level = source.cpu_level(grid, settings).unwrap();
+
+        // Count rays that cross the shell without hitting a voxel.
+        let mut next = random();
+        let count = 5000;
+        let open = (0..count).filter(|_| {
+            let along = (Vec3::from_array(std::array::from_fn(|_| next())) - 0.5).normalize();
+            (0..160).all(|i| {
+                let at = along * (0.8 + i as f32 * 0.0025);
+                let cell = ((at - grid.lower) / grid.edge).floor();
+                let inside = cell.cmpge(Vec3::ZERO).all() && cell.cmplt(grid.dims.as_vec3()).all();
+                !inside || level.rate(cell.as_uvec3(), along) == 0.
+            })
+        });
+        let open = open.count() as f32 / count as f32;
+        eprintln!("double sided {double_sided}, {fit:?}: {open} of the light gets out");
+        assert!(open < 0.01);
+    }
+}
+
 #[test]
 fn masked_holes_pass_through_to_a_second_surface() {
     let mut s = cards(false, false);
@@ -610,7 +674,14 @@ fn matches_cpu(gpu: &GpuBaker) {
         transform: Mat4::from_translation(Vec3::new(1.3, 0.2, -0.3)),
         color: Some(Vec3::new(0.3, 0.7, 4.)),
     });
-    let sources = [cards(false, false), cards(true, false), rotated, colored];
+    let sources = [
+        cards(false, false),
+        cards(true, false),
+        rotated,
+        colored,
+        ball(false),
+        ball(true),
+    ];
     for src in sources {
         let p = src.prepare().unwrap();
         for (fit, solid) in [

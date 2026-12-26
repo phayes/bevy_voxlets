@@ -29,6 +29,11 @@ struct Cell { rgb: u32, ab: u32, ce: u32, fg: u32, k: u32, z: u32 }
 // Set this bit in `Cell.z` even when tracing finds an empty cell.
 // Keep its value in sync with `TRACED` in `field.wesl`.
 const TRACED: u32 = 0x80000000u;
+// Marks a filled cell in `Cell.z`. Must match `FILLED` in `field.wesl`.
+const FILLED: u32 = 0x40000000u;
+// Minimum percentage of rays that surfaces must block in one direction.
+// Must match `FILLS` in `cpu.rs`.
+const FILLS: u32 = 50u;
 @group(0) @binding(0) var<uniform> cfg: Params;
 @group(0) @binding(1) var<storage,read> nodes: array<BvhNode>;
 @group(0) @binding(2) var<storage,read> instances: array<Instance>;
@@ -343,7 +348,9 @@ fn closest(o:vec3f,d:vec3f,reversed:bool,len:f32)->Closest {
     return best;
 }
 
-struct Accum { hits:vec3u, weight:f32, color:vec3f, diag:vec3f, off:vec3f, directional:u32 }
+// For each axis, `hits` counts blocked rays in both directions.
+// `back` counts just the blocked rays traveling backward.
+struct Accum { hits:vec3u, back:vec3u, weight:f32, color:vec3f, diag:vec3f, off:vec3f, directional:u32 }
 var<workgroup> sums: array<Accum,64>;
 fn rate(n:u32,total:u32)->f32 {
     if n==0u {return 0.;}
@@ -378,6 +385,13 @@ fn encode(s:Accum,trials:u32)->Cell {
     }
     return result;
 }
+// Checks whether surfaces block at least half the rays along any axis.
+// Check forward and backward separately because rays pass through the back
+// of one-sided surfaces. Must match `fills` in `cpu.rs`.
+fn fills(hits:vec3u,trials:u32)->bool {
+    let most=max(hits.x,max(hits.y,hits.z));
+    return most>0u && 100u*most>=FILLS*trials;
+}
 @compute @workgroup_size(64)
 fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
     let id=active_cells[group.x*bin_width()];
@@ -404,6 +418,7 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
         let hit=trace(lower+p*cfg.edge,d,reversed,group.x*bin_width());
         if hit.weight>0. {
             sum.hits+=vec3u(along);
+            sum.back+=select(vec3u(0u),vec3u(along),reversed);
             sum.directional|=hit.directional;
             sum.weight+=hit.weight;
             sum.color+=hit.color*hit.weight;
@@ -418,6 +433,7 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
         if lane<width {
             let other=sums[lane+width];
             sums[lane].hits+=other.hits;
+            sums[lane].back+=other.back;
             sums[lane].directional|=other.directional;
             sums[lane].weight+=other.weight;
             sums[lane].color+=other.color;
@@ -428,6 +444,7 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
     if lane==0u && !traced {
         var result=encode(sums[0],trials);
         result.z|=TRACED;
+        if fills(sums[0].hits-sums[0].back,(trials+1u)/2u)||fills(sums[0].back,trials/2u) { result.z|=FILLED; }
         cells[cfg.start+group.x]=result;
     }
 }

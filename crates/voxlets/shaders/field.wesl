@@ -76,11 +76,13 @@ struct Cell { rgb: u32, ab: u32, ce: u32, fg: u32, k: u32, z: u32 }
 @group(0) @binding(5) var<storage, read> records: array<Cell>;
 // `bake.wesl` sets this bit in `Cell.z` to distinguish empty cells from untraced ones.
 const TRACED: u32 = 0x80000000u;
+// Marks a filled cell in `Cell.z`. Must match `FILLED` in `bake.wesl`.
+const FILLED: u32 = 0x40000000u;
 
-// Clear the tracing flag in the copy so it doesn't count as density.
+// Returns a copy without the flags so only density values remain in `Cell.z`.
 fn record(index: u32) -> Cell {
     var cell = records[index];
-    cell.z &= ~TRACED;
+    cell.z &= ~(TRACED | FILLED);
     return cell;
 }
 
@@ -91,10 +93,11 @@ const SHARE: f32 = 0.55;
 // Optical depth across an opaque cell.
 const OPAQUE: f32 = 1000.;
 
-// Whether the field keeps a baked cell. Pass the cell's index in the grid.
-fn stays(cell: Cell, id: u32) -> bool {
+// Solid mode always keeps filled cells. It drops other cells at random,
+// more often where surfaces are thin.
+fn stays(cell: Cell, filled: bool, id: u32) -> bool {
     if (cell.k | cell.z) == 0u { return false; }
-    if params.solid == 0u { return true; }
+    if params.solid == 0u || filled { return true; }
     var density = bitcast<f32>(cell.k);
     if params.stride == 6u {
         let k = vec3f(unpack2x16float(cell.k), unpack2x16float(cell.z).x);
@@ -162,9 +165,10 @@ fn keep(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     }
     workgroupBarrier();
     if at.filled {
-        if (records[at.index].z & TRACED) == 0u { atomicOr(&problems, UNTRACED); }
+        let flags = records[at.index].z;
+        if (flags & TRACED) == 0u { atomicOr(&problems, UNTRACED); }
         let baked = record(at.index);
-        if stays(baked, 64u * block + lane) {
+        if stays(baked, (flags & FILLED) != 0u, 64u * block + lane) {
             let cell = finished(baked);
             atomicOr(&bits[lane / 32u], 1u << (lane % 32u));
             atomicOr(&problems, check(cell));

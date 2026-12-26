@@ -268,7 +268,7 @@ impl Prepared {
     }
     fn source_key(&self, edges: &[f32], s: Settings) -> [u8; 16] {
         let mut key = XxHash3_128::new();
-        key.write(b"bevy_voxlets/bake/2");
+        key.write(b"bevy_voxlets/bake/3");
         key.write(&self.hash);
         for word in [s.fit as u32, s.samples, s.seed, s.solid.into()]
             .into_iter()
@@ -278,13 +278,13 @@ impl Prepared {
         }
         key.finish_128().to_be_bytes()
     }
-    fn pack(grid: Grid, s: Settings, ids: &[u32], records: &[[u32; 6]]) -> Result<Level> {
-        ensure!(ids.len() == records.len(), "incomplete bake result");
+    fn pack(grid: Grid, s: Settings, ids: &[u32], cells: &[cpu::Cell]) -> Result<Level> {
+        ensure!(ids.len() == cells.len(), "incomplete bake result");
         let seed = s.solid_seed(grid);
-        let cells = ids.iter().zip(records).map(|(&id, &record)| {
+        let cells = ids.iter().zip(cells).map(|(&id, &cell)| {
             let record = match s.solid {
-                true => cpu::solid(grid, s.fit, seed, id, record),
-                false => record,
+                true => cpu::solid(grid, s.fit, seed, id, cell),
+                false => cell.record,
             };
             (id, record)
         });

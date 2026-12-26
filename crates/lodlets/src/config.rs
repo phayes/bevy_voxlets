@@ -119,8 +119,8 @@ pub struct SharedVoxels {
     /// How to estimate how much of each voxel is covered. Defaults to scalar. See [`Policy::fit`].
     #[serde(default = "scalar")]
     pub fit: Fit,
-    /// Shared voxels are opaque by default. Set this to `false` if you see holes in trunks
-    /// or lose thin branches. See [`Policy::solid`] for the trade-offs.
+    /// Makes shared voxels opaque by default. Set to `false` if thin branches
+    /// disappear. See [`Policy::solid`] for the trade-offs.
     #[serde(default = "yes")]
     pub solid: bool,
     /// Save memory at the cost of some precision. Defaults to false. See [`Policy::compact`].
@@ -291,12 +291,13 @@ pub struct Policy {
     /// How much of a voxel looks solid. The default, scalar, uses one value for all
     /// views. Use directional for flat sheets that look thin edge-on.
     pub fit: Fit,
-    /// Whether to make voxels opaque. Defaults to `true`. The baker randomly drops some voxels,
-    /// especially those with little coverage, and makes the rest opaque. This saves memory, speeds
-    /// up drawing and reduces flicker, but far meshes can look slightly coarser.
+    /// Makes voxels opaque. Defaults to `true`. This saves memory, speeds up drawing,
+    /// and reduces flicker, but distant models can look coarser.
     ///
-    /// Set this to `false` if you see holes in solid objects such as rocks or if details only
-    /// a few voxels wide disappear.
+    /// The baker keeps a voxel if surfaces block at least half the rays in any
+    /// of six directions (forward and backward along each axis). It drops some
+    /// other voxels at random, especially where surfaces are thin.
+    /// Set to `false` if details smaller than a voxel disappear.
     pub solid: bool,
     /// Whether to save the voxels in a smaller format. They then usually need half to two
     /// thirds of the memory, but their shading and density are rounded a little. Models that

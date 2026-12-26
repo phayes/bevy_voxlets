@@ -137,8 +137,7 @@ the `tree` voxels. Stones stay triangles.
 - **Don't change too close to the camera.** Voxels are a slow way to draw a trunk that covers many
   pixels.
 - **`switch`, `fit`, `solid`, `compact` and `far`** work as they do for a tag, and are set
-  separately for each shared set. Set `solid: false` if trunks get holes or thin branches have to
-  stay visible.
+  separately for each shared set. Set `solid: false` if thin branches have to stay visible.
 - **The set needs memory of its own,** on top of the voxels that the leaves already have. Baking also
   takes more GPU memory, because all of the set's parts are baked at once, even with `split`.
 
@@ -153,7 +152,7 @@ The other settings have defaults that suit most models:
 | `split` | The most mesh placements in one part, such as twigs on a tree. Larger parts are divided by position so that the pieces switch separately, which draws fewer triangles close to large trees. Every piece takes CPU time in each frame, so start with about `1024`. | not divided |
 | `merge` | Whether to also save the voxels of a divided part as one set, used once all of its pieces have changed to voxels. This draws much faster from afar, but takes about as much memory again. A part that is very spread out, such as shrubs across a field, is never merged. Set it to `false` if you divide a model because it's too large for the GPU to bake at once. | `true` |
 | `fit` | `scalar`, or `directional` for flat cards that look different from each side. | `scalar` |
-| `solid` | Whether to make every voxel opaque, and leave out some of the thin ones so that light still gets through. They draw faster, take less space and flicker less, which suits leaves, needles and grass. Set it to `false` for closed surfaces such as rocks if they get holes, and for thin things only a few voxels wide if they disappear. | `true` |
+| `solid` | Whether to make every voxel opaque, and leave out some of the thin ones so that light still gets through. They draw faster, take less space and flicker less. Voxels that a surface mostly fills always stay, so rocks and thick trunks have no holes. Set it to `false` if things thinner than a voxel disappear. | `true` |
 | `compact` | Whether to save the voxels in a smaller format. They then usually need half to two thirds of the memory, but their shading and density are rounded a little. | `false` |
 | `normal_weight`, `uv_weight` | How strongly to protect shading and textures while simplifying. | `0.5`, `1` |
 | `color_weight` | The same for vertex colours. With `0`, a pattern painted on a flat surface disappears. It makes no difference to leaves that each have a single colour. | `0.5` |
