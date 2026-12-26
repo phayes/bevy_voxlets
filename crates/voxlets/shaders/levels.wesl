@@ -160,7 +160,8 @@ fn project(m: mat4x4f, low: vec3f, high: vec3f) -> Bounds {
         nearest = max(nearest, p.z / p.w);
     }
     if crosses { return Bounds(vec4f(-1., -1., 1., 1.), 1., !behind && !beyond); }
-    let pad = 4. / eye.viewport.zw;
+    // Allow a pixel for jitter, which moves the image by up to half of that, and for rounding.
+    let pad = 2. / eye.viewport.zw;
     least = max(least - pad, vec2f(-1.));
     most = min(most + pad, vec2f(1.));
     // Bias the nearest depth towards the viewer to allow for rounding at a face. With perspective,
