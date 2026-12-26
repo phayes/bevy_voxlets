@@ -99,8 +99,9 @@ struct Draw {
 @group(1) @binding(7) var<storage, read> triangles: array<u32>;
 
 const THREADS: u32 = 64u;
-// Threads that share a group's meshlets in `meshlets_in_view`.
-const MESHLET_THREADS: u32 = 32u;
+// Threads that share a group's meshlets in `meshlets_in_view`. Each workgroup checks several
+// groups, because most have only a few meshlets.
+const LANES: u32 = 4u;
 // Maximum workgroups per row.
 const ROW: u32 = 32768u;
 
@@ -140,7 +141,9 @@ fn plan_groups(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index
 @compute @workgroup_size(1)
 fn plan_meshlets(@builtin(workgroup_id) id: vec3u) {
     let row = run.row + id.x;
-    steps[row].meshlets = rows(min(atomicLoad(&counts[runs[row].first_batch].found), runs[row].most_found));
+    let n = min(atomicLoad(&counts[runs[row].first_batch].found), runs[row].most_found);
+    const EACH = THREADS / LANES;
+    steps[row].meshlets = rows((n + EACH - 1u) / EACH);
 }
 
 // The smallest number of visible meshlets for which a run uses the index buffer.
@@ -234,7 +237,6 @@ fn write_indices(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_ind
     let own = visible[draws[row].first_visible + select(0u, slot, exists)];
     var meshlet = meshlets[placed[own.x].mesh_meshlets + own.y];
     meshlet.first_triangle += draws[row].mesh_triangles;
-
     if thread == 0u {
         var place = NO_ROOM;
         if exists {
@@ -429,10 +431,10 @@ fn meshlet_at(mesh_groups: u32, m: u32) -> Meshlet {
     return own;
 }
 
-// One workgroup checks each surviving group's meshlets for detail and visibility.
-@compute @workgroup_size(MESHLET_THREADS)
+// Checks each surviving group's meshlets for detail and visibility.
+@compute @workgroup_size(THREADS)
 fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
-    let i = id.y * ROW + id.x;
+    let i = (id.y * ROW + id.x) * (THREADS / LANES) + thread / LANES;
     if i >= min(atomicLoad(&counts[run.first_batch].found), run.most_found) { return; }
     let own = found[run.first_found + i];
     let grow = placed[own.x].grow;
@@ -444,7 +446,7 @@ fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_
     var seen = placed[own.x].last_clip_from_mesh;
     if (flags & NEW_DEPTH) != 0u { seen = placed[own.x].clip_from_mesh; }
     let first = groups[own.y].first_meshlet;
-    for (var k = thread; k < groups[own.y].meshlet_count; k += MESHLET_THREADS) {
+    for (var k = thread % LANES; k < groups[own.y].meshlet_count; k += LANES) {
         let m = placed[own.x].mesh_meshlets + first + k;
         let meshlet = meshlet_at(placed[own.x].mesh_groups, m);
         if !picks_meshlet(placed[own.x].view, &groups, meshlet) { continue; }
