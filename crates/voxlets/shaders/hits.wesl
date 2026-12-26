@@ -18,9 +18,10 @@ public struct Box {
     @builtin(position) at: vec4f,
     // Index into `items`.
     @location(0) @interpolate(flat) item: u32,
-    // The pixel's ray. See `Line` in `voxel_view.wesl`.
-    @location(1) @interpolate(linear) start: vec4f,
-    @location(2) @interpolate(linear) along: vec4f,
+    // The pixel's ray. See `Line` in `voxel_view.wesl`. The corners have the same w, so these
+    // change evenly across the image.
+    @location(1) start: vec4f,
+    @location(2) along: vec4f,
 }
 
 public fn box_corner(instance: u32, index: u32) -> Box {
