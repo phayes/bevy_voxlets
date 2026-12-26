@@ -224,6 +224,33 @@ fn marking_voxels_as_solid_changes_nothing() {
     assert!(covered[0] != covered[1] && covered.iter().all(|&own| own > 50_000));
 }
 
+/// Checks bushes that start behind the camera, one partly in view and one just outside it.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn boxes_around_the_camera_only_cover_what_is_in_view() {
+    let (device, queue) = open();
+    let mut app = App::new(&device, &queue, SIZE).unwrap();
+    let draw = |app: &mut App, eye: DVec3| {
+        let view = look_at_mat4(eye, eye - DVec3::Z, DVec3::Y);
+        let shape = SIZE.x as f32 / SIZE.y as f32;
+        let camera = Camera::new(view, perspective_infinite_reverse(0.8, shape, 0.1), SIZE);
+        let drawn = app
+            .draw(camera.clone(), &[Mat4::IDENTITY], &Settings::default())
+            .unwrap();
+        let own = average(&read(&device, &queue, &app.screen.color)).1;
+        plain(&device, &queue, app, &camera, eye.as_vec3());
+        let expected = average(&read(&device, &queue, &app.screen.color)).1;
+        eprintln!("{eye}: {drawn} boxes cover {own} pixels instead of {expected}");
+        (drawn, own as f32, expected as f32)
+    };
+
+    let (drawn, own, expected) = draw(&mut app, DVec3::new(-1.3, 0., 0.9));
+    assert!(drawn == 1 && expected > 50_000.);
+    assert!((own / expected - 1.).abs() < 0.05);
+    let (drawn, own, expected) = draw(&mut app, DVec3::new(-2.5, 0., 0.5));
+    assert_eq!((drawn, own, expected), (0, 0., 0.));
+}
+
 /// A recorded frame must keep its voxels even if another model uses the same shared buffer.
 #[test]
 #[ignore = "uses a native wgpu adapter"]

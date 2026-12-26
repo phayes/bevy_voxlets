@@ -135,6 +135,33 @@ public fn pixel_scale(m: mat4x4f, w: f32) -> f32 {
     return most / (2. * max(w, 1e-5));
 }
 
+// The projected rectangle of the part of a box beyond the near plane. It's empty, with its lower
+// corner past its upper one, if no part is in view.
+fn clipped(m: mat4x4f, low: vec3f, high: vec3f) -> vec4f {
+    var least = vec2f(1e30);
+    var most = vec2f(-1e30);
+    // Go over the ends of the 12 edges, and where they pass through the plane.
+    for (var i = 0u; i < 12u; i++) {
+        let along = vec3u(0u, 1u, 2u) == vec3u(i / 4u);
+        let up = vec3u(0u, 1u, 2u) == vec3u((i / 4u + 1u) % 3u);
+        let other = select(vec3u((i >> 1u) & 1u), vec3u(i & 1u), up) != vec3u(0u);
+        let start = select(low, high, other & !along);
+        let end = select(low, high, other | along);
+        let a = m * vec4f(start, 1.);
+        let b = m * vec4f(end, 1.);
+        // How far they are past the plane.
+        let past = vec2f(a.w - a.z, b.w - b.z);
+        if past.x < 0. && past.y < 0. { continue; }
+        let middle = mix(a, b, clamp(past.x / (past.x - past.y), 0., 1.));
+        let p = select(a, middle, past.x < 0.);
+        let q = select(b, middle, past.y < 0.);
+        least = min(least, min(p.xy / p.w, q.xy / q.w));
+        most = max(most, max(p.xy / p.w, q.xy / q.w));
+    }
+    let pad = 2. / eye.viewport.zw;
+    return vec4f(max(least - pad, vec2f(-1.)), min(most + pad, vec2f(1.)));
+}
+
 // Projected rectangle, nearest depth and visibility of a box.
 struct Bounds { rect: vec4f, nearest: f32, seen: bool }
 
@@ -159,7 +186,10 @@ fn project(m: mat4x4f, low: vec3f, high: vec3f) -> Bounds {
         most = max(most, p.xy / p.w);
         nearest = max(nearest, p.z / p.w);
     }
-    if crosses { return Bounds(vec4f(-1., -1., 1., 1.), 1., !behind && !beyond); }
+    if crosses {
+        let rect = select(clipped(m, low, high), vec4f(-1., -1., 1., 1.), eye.shadow != 0u);
+        return Bounds(rect, 1., !behind && !beyond && all(rect.xy < rect.zw));
+    }
     // Allow a pixel for jitter, which moves the image by up to half of that, and for rounding.
     let pad = 2. / eye.viewport.zw;
     least = max(least - pad, vec2f(-1.));
