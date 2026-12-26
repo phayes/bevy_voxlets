@@ -1,9 +1,9 @@
 //! Import checks for generated glTF models and optional local tree files.
 use glam::{Vec2, Vec3};
-use lodlets::{Model, ModelConfig, ModelPlan, TagOrigin, Use};
+use lodlets::voxels::bake::{Fit, Settings, Wrap};
+use lodlets::{ModelConfig, ModelPlan, SourceModel, TagOrigin, Use};
 use serde_json::{Value, json};
 use std::path::Path;
-use voxlets::bake::{Fit, Settings, Wrap};
 
 mod glb;
 use glb::Glb;
@@ -33,8 +33,8 @@ fn config(text: &str) -> ModelConfig {
 }
 
 /// Imports a self-contained file with default settings.
-fn import(bytes: &[u8]) -> anyhow::Result<Model> {
-    Model::from_gltf(bytes, None, &ModelConfig::default())
+fn import(bytes: &[u8]) -> anyhow::Result<SourceModel> {
+    SourceModel::from_gltf(bytes, None, &ModelConfig::default())
 }
 
 fn failure(bytes: &[u8]) -> String {
@@ -245,7 +245,7 @@ tags: { card: { lod: [meshlets, voxlets], fit: directional } }",
     let plan = ModelPlan::new(&model.scene, &settings).unwrap();
     assert_eq!(plan.parts[0].policy.fit, Fit::Directional);
     let source = plan.parts[0].source(&model, &settings).unwrap();
-    let grid = voxlets::bake::Grid {
+    let grid = lodlets::voxels::bake::Grid {
         lower: Vec3::new(0., 0., -0.1),
         edge: 0.25,
         dims: glam::UVec3::splat(4),
@@ -737,7 +737,7 @@ fn plain_materials_can_keep_their_texture_positions() {
     let plain = |s: &mut Value| s["materials"][1] = json!({"name": "Used"});
     let bytes = textured(|_, s| plain(s));
     let vertex = |config: &str| {
-        let model = Model::from_gltf(&bytes, None, &self::config(config)).unwrap();
+        let model = SourceModel::from_gltf(&bytes, None, &self::config(config)).unwrap();
         let material = &model.scene.materials[0];
         assert_eq!(material.has_uvs(), material.has_tangents());
         let vertex = model.meshes[0].vertices[2];
@@ -753,13 +753,13 @@ fn plain_materials_can_keep_their_texture_positions() {
         let attributes = &mut s["meshes"][0]["primitives"][0]["attributes"];
         attributes.as_object_mut().unwrap().remove("TEXCOORD_0");
     });
-    let error = Model::from_gltf(&bytes, None, &config("keep_uvs: [Used]")).err();
+    let error = SourceModel::from_gltf(&bytes, None, &config("keep_uvs: [Used]")).err();
     let error = format!("{:#}", error.unwrap());
     assert!(error.contains("needs texture positions 0"), "{error}");
 }
 
 /// Loads a local tree or prints a skip message and returns `None` if the file is missing.
-fn tree(name: &str) -> Option<Model> {
+fn tree(name: &str) -> Option<SourceModel> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../assets/local/rami")
         .join(name);
@@ -767,7 +767,7 @@ fn tree(name: &str) -> Option<Model> {
         eprintln!("skipping {}, which isn't here", path.display());
         return None;
     }
-    Some(Model::load(&path, &ModelConfig::default()).unwrap())
+    Some(SourceModel::load(&path, &ModelConfig::default()).unwrap())
 }
 
 #[test]

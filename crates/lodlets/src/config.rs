@@ -1,12 +1,14 @@
 //! Bake settings shared by model files and geometry already on the GPU.
-use anyhow::{Context, Result, ensure};
+use crate::voxels::{Fit, MAX_LEVELS, bake::KeepFilled};
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "import")]
 use std::{
-    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
-use voxlets::{Fit, MAX_LEVELS, bake::KeepFilled};
 
 /// Whether a part uses its own triangles, voxels or both before any shared set takes over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -354,6 +356,7 @@ pub struct ModelConfig {
 
 impl ModelConfig {
     /// Parses YAML and rejects unknown settings, invalid values and blank tag names.
+    #[cfg(feature = "import")]
     pub fn from_yaml(text: &str) -> Result<Self> {
         let config: Self = yaml_serde::from_str(text)?;
         config.validate()?;
@@ -362,6 +365,7 @@ impl ModelConfig {
 
     /// For `pine.glb`, looks beside the model for `pine.bake.yaml`, then `bake.yaml`.
     /// Returns `None` if neither file is found.
+    #[cfg(feature = "import")]
     pub fn find(model: &Path) -> Option<PathBuf> {
         [
             model.with_extension("bake.yaml"),
@@ -373,6 +377,7 @@ impl ModelConfig {
 
     /// Returns the settings and their path, or the defaults and `None` if no file is found.
     /// Returns an error if the selected file is unreadable or invalid.
+    #[cfg(feature = "import")]
     pub fn for_model(model: &Path) -> Result<(Self, Option<PathBuf>)> {
         let Some(path) = Self::find(model) else {
             return Ok((Self::default(), None));
@@ -490,8 +495,7 @@ impl ModelConfig {
 
     /// Lists voxel widths from smallest to largest, starting at the set's `finest` width. Returns
     /// all widths for a missing or unknown set.
-    #[cfg(any(feature = "gpu", test))]
-    pub(crate) fn edges(&self, set: Option<&str>) -> &[f32] {
+    pub fn edges(&self, set: Option<&str>) -> &[f32] {
         let edges = &self.voxlets.edges;
         let finest = set.and_then(|name| self.shared.get(name));
         let first = finest.map_or(0, |set| edges.partition_point(|&edge| edge < set.finest));
@@ -501,7 +505,7 @@ impl ModelConfig {
 
 impl Policy {
     /// Returns an error if any value is out of range.
-    pub(crate) fn validate(&self, place: &str) -> Result<()> {
+    pub fn validate(&self, place: &str) -> Result<()> {
         TagPolicy {
             lod: Some(self.lod.clone()),
             switch: Some(self.switch),
@@ -555,7 +559,7 @@ impl TagPolicy {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "import"))]
 mod tests {
     use super::*;
 

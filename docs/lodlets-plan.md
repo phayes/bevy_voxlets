@@ -1,5 +1,9 @@
 # LODlets: reorganization plan
 
+**Historical plan.** The [four-API reorganization](api-plan.md) supersedes
+this design. Use the [current guides](../README.md#choose-an-api) for the
+shared renderer and the `.lodlets` format.
+
 Based on `docs/lodlets-plan.md` (2026-12-23), checked against the code at `v0.0.1` (`3badc23`) and reviewed by Codex. The design is unchanged. [What changed from the draft](#what-changed-from-the-draft) lists the additions.
 
 ## Context

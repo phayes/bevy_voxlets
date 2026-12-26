@@ -1,6 +1,7 @@
 //! Reads glTF files, both `.glb` and `.gltf`.
+use crate::voxels::bake::{MAX_COLOR, Mesh, Vertex, Wrap, valid_color};
 use crate::{
-    Image, Material, Model, ModelConfig, Placement, Surface,
+    Image, Material, ModelConfig, Placement, SourceModel, Surface,
     model::bounds,
     tangents::{self, TexturePlacement},
 };
@@ -21,7 +22,6 @@ use std::{
     fs,
     path::Path,
 };
-use voxlets::bake::{MAX_COLOR, Mesh, Vertex, Wrap, valid_color};
 
 /// Custom property on a node, primitive, mesh or material.
 const TAG: &str = "bake_tag";
@@ -143,18 +143,18 @@ impl RawTexture {
     }
 }
 
-impl Model {
+impl SourceModel {
     /// Reads a `.glb` or `.gltf` file, and any files it refers to. Pass the settings that
     /// you will bake it with.
     ///
     /// Reads the default scene, or the first scene if no default is set. Missing data,
-    /// skinning, shape keys and blended transparency return errors. Check [`Model::warnings`]
+    /// skinning, shape keys and blended transparency return errors. Check [`SourceModel::warnings`]
     /// for ignored features such as animations.
     ///
     /// The material colour is multiplied by the first vertex colour set (`COLOR_0`) and
     /// the node's optional `bake_color` property, an array of linear red, green and blue
     /// values. Children inherit neither `bake_color` nor `bake_tag`. RGB values outside
-    /// 0 to [`MAX_COLOR`](voxlets::bake::MAX_COLOR) cause an error. Values above 1 brighten
+    /// 0 to [`MAX_COLOR`] cause an error. Values above 1 brighten
     /// the material. All-white vertex colours are omitted.
     ///
     /// Extra colour sets and vertex opacity below 1 produce warnings and are ignored.
@@ -444,7 +444,7 @@ fn reflectance(ior: f32, strength: f32) -> f32 {
 
 /// Where an imported material went, and how its meshes find their texture coordinates.
 struct Placed {
-    /// Position in [`Scene::materials`](crate::Scene::materials).
+    /// Position in [`ModelScene::materials`](crate::ModelScene::materials).
     material: usize,
     /// `None` if the material needs no texture coordinates.
     texture: Option<TexturePlacement>,
@@ -851,13 +851,7 @@ fn color(extras: &gltf::json::Extras, owner: &str) -> Result<Option<Vec3>> {
     }
 }
 
-/// Describes part of a file for messages, such as `object "Pine" (3)`.
-pub(crate) fn label(kind: &str, index: usize, name: Option<&str>) -> String {
-    match name {
-        Some(name) => format!("{kind} \"{name}\" ({index})"),
-        None => format!("{kind} {index}"),
-    }
-}
+use crate::model::label;
 
 /// Returns the magnification filter's smoothing choice and the horizontal and vertical wrap modes.
 fn sampler(sampler: &gltf::texture::Sampler) -> (bool, [Wrap; 2]) {

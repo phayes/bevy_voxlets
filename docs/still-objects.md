@@ -368,10 +368,10 @@ started, but that includes baking the tree and compiling shaders.
 ## Run it again
 
 ```sh
-cargo run --release -p lodlets --example still_objects -- --frames 15
-cargo run --release -p lodlets --example still_objects -- --frames 15 --view overlook
-cargo run --release -p lodlets --example still_objects -- --frames 15 --crowds off
-cargo run --release -p lodlets --example still_objects -- --frames 15 --counts 112000 \
+cargo run --release -p lodlets_wgpu --example still_objects -- --frames 15
+cargo run --release -p lodlets_wgpu --example still_objects -- --frames 15 --view overlook
+cargo run --release -p lodlets_wgpu --example still_objects -- --frames 15 --crowds off
+cargo run --release -p lodlets_wgpu --example still_objects -- --frames 15 --counts 112000 \
   --models 12 --width 2900 --view above
 cargo run --release --example still -- --frames 15
 ```

@@ -29,7 +29,7 @@ def check_power(folder):
 
 def command_line(asset, args, folder):
     source, edges, *flags = FIXTURES[asset]
-    return [args.assets / source, folder / (asset + ".voxlets"), "--edges", edges, "--gpu", *flags]
+    return [args.assets / source, folder / (asset + ".lodlets"), "--edges", edges, "--gpu", *flags]
 
 
 def measure_batch(args):
@@ -54,7 +54,7 @@ def measure_batch(args):
             if len(re.findall("^GPU ", result.stdout, re.M)) != 1:
                 raise RuntimeError("expected one GPU initialization")
             for asset in args.cases:
-                output = folder / (asset + ".voxlets")
+                output = folder / (asset + ".lodlets")
                 single = args.output / "candidate" / output.name
                 if output.read_bytes() != single.read_bytes():
                     raise RuntimeError(f"different batched output for {asset}")
@@ -69,7 +69,7 @@ def launch(binary, label, asset, args, iteration):
     folder = args.output / label
     folder.mkdir(exist_ok=True)
     command = [binary, *command_line(asset, args, folder)]
-    target = folder / (asset + ".voxlets")
+    target = folder / (asset + ".lodlets")
     check_power(args.output)
     start = time.perf_counter()
     run = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True)

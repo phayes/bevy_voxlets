@@ -4,61 +4,36 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 publish = false
-description = "Bakes models into meshlets and voxels, and draws them together with any wgpu renderer"
+description = "Device-independent model planning, voxel baking, .lodlets file I/O and LOD selection"
 
 [features]
-default = ["gpu"]
-# Bake and draw on the GPU.
-gpu = [
-    "dep:bytemuck", "dep:half", "dep:image", "dep:tracing", "dep:wgpu", "lodlets_core/gpu",
-    "meshlets/gpu", "pecania/workgroup-gpu", "voxlets/gpu", "voxlets/zstd"
-]
+default = []
+import = ["dep:gltf", "dep:bevy_mikktspace", "dep:yaml_serde"]
+parallel = ["dep:rayon"]
 
 [dependencies]
-lodlets_core.workspace = true
-meshlets.workspace = true
-voxlets = { workspace = true, features = ["bake", "serde"] }
-nibe_gpu.workspace = true
 pecania.workspace = true
-workgroup = "0.1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+zstd = { version = "0.13", default-features = false }
 anyhow.workspace = true
-bytemuck = { workspace = true, optional = true }
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 glam = { workspace = true, features = ["serde"] }
-half = { workspace = true, optional = true }
-wesl-core = "0.1.0"
-wgpu = { workspace = true, optional = true }
-bevy_mikktspace = "1"
-gltf = { version = "1.4", default-features = false, features = [
+half.workspace = true
+thiserror = "2"
+twox-hash.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+bevy_mikktspace = { version = "1", optional = true }
+yaml_serde = { version = "0.10.7", optional = true }
+rayon = { version = "1", optional = true }
+gltf = { optional = true, version = "1.4", default-features = false, features = [
     "import", "names", "utils", "extras", "KHR_texture_transform",
     "KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_specular"
 ] }
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
-tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
-twox-hash.workspace = true
-yaml_serde = "0.10.7"
 
-[build-dependencies]
-lodlets_core.workspace = true
-meshlets.workspace = true
-nibe_gpu.workspace = true
-pecania.workspace = true
-voxlets.workspace = true
-workgroup = "0.1"
-wesl = { version = "=0.6.0", features = ["naga-ext", "package"] }
+[[test]]
+name = "import"
+required-features = ["import"]
 
 [dev-dependencies]
-half.workspace = true
-image = { version = "0.25", default-features = false, features = ["png"] }
-naga = { version = "=31.0.0", features = ["wgsl-in"] }
 pollster.workspace = true
-wesl = { version = "=0.6.0", features = ["naga-ext"] }
-
-[[example]]
-name = "lodlets_renderer"
-required-features = ["gpu"]
-
-[[example]]
-name = "still_objects"
-required-features = ["gpu"]

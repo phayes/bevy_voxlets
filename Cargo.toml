@@ -6,58 +6,18 @@ resolver = "3"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-lodlets = { path = "crates/lodlets", default-features = false }
-lodlets_core = { path = "crates/lodlets_core", default-features = false }
-meshlets = { path = "crates/meshlets", default-features = false }
-voxlets = { path = "crates/voxlets", default-features = false }
+lodlets_wesl = { path = "crates/lodlets_wesl" }
+lodlets = { path = "crates/lodlets" }
+lodlets_wgpu = { path = "crates/lodlets_wgpu" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.34", features = ["bytemuck"] }
 half = "2"
-nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "802c7739b13ce2f43057d4ffd3e6c5177d372cbf" }
+nibe_gpu = { git = "https://github.com/phayes/nibe", rev = "009b065f9f10c391352f0e7509dd65437d15e072" }
 twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_128"] }
 wgpu = { version = "=31.0.0", default-features = false, features = ["std", "metal", "dx12", "vulkan", "wgsl"] }
-pecania = { git = "https://github.com/phayes/pecania", rev = "df934d6e18769ad20c68754550561d7cc7f2d220" }
+pecania = { git = "https://github.com/phayes/pecania", branch = "master", default-features = false }
 pollster = "0.4"
-
-[package]
-name = "bevy_lodlets"
-version = "0.1.0"
-edition = "2024"
-repository = "https://github.com/phayes/lodlets"
-description = "Draw detailed models at any distance in Bevy, with meshlets, voxels and far meshes"
-license.workspace = true
-publish = false
-
-[dependencies]
-lodlets = { workspace = true, features = ["gpu"] }
-lodlets_core = { workspace = true, features = ["gpu"] }
-meshlets = { workspace = true, features = ["gpu"] }
-voxlets = { workspace = true, features = ["gpu"] }
-anyhow.workspace = true
-bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
-    "std", "multi_threaded", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light"
-] }
-bytemuck.workspace = true
-wgpu.workspace = true
-tracing = { version = "0.1", default-features = false, features = ["std"] }
-
-[build-dependencies]
-lodlets.workspace = true
-lodlets_core.workspace = true
-meshlets.workspace = true
-voxlets.workspace = true
-pecania.workspace = true
-wesl = { version = "=0.6.0", features = ["naga-ext"] }
-
-[dev-dependencies]
-naga = { version = "=31.0.0", features = ["wgsl-in"] }
-bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
-    "default_app", "multi_threaded", "bevy_winit", "x11", "bevy_anti_alias", "bevy_post_process",
-    "png", "tonemapping_luts", "zstd_rust", "bevy_ui_render", "default_font", "bevy_log"
-] }
-serde_json = "1"
-image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.dev]
 debug = 0
@@ -67,21 +27,11 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 2
 
-[profile.dev.package.voxlets]
+[profile.dev.package.lodlets]
 opt-level = 2
 
 [profile.dev.package.voxlets_reference]
 opt-level = 2
-
-[dev-dependencies.png]
-version = "0.18"
-
-[dev-dependencies.clap]
-version = "4"
-features = ["derive"]
-
-[dev-dependencies.twox-hash]
-workspace = true
 
 # Bevy, Pecania and LODlets must share one copy of this wgpu fork. Cargo ignores
 # this section in dependencies, so applications need the same lines.

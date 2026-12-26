@@ -1,12 +1,14 @@
 //! Matches tags to settings and divides a model into parts.
-use crate::{Material, Model, ModelConfig, Policy, Scene, Use, VOXEL_ROUGHNESS, import::label};
+use crate::voxels::bake::Source;
+use crate::{
+    Material, ModelConfig, ModelScene, Policy, SourceModel, Use, VOXEL_ROUGHNESS, model::label,
+};
 use anyhow::{Result, ensure};
 use glam::{BVec3, Vec3, Vec3A};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
-use voxlets::bake::Source;
 
 /// Where a placement's tag came from, in order of priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -51,7 +53,7 @@ pub struct Part {
     /// `None` for placements without a tag.
     pub tag: Option<String>,
     pub policy: Policy,
-    /// Positions in [`Scene::placements`], in increasing order.
+    /// Positions in [`ModelScene::placements`], in increasing order.
     pub placements: Vec<usize>,
     /// Number of following parts this part replaces, or zero for ordinary parts.
     ///
@@ -68,7 +70,7 @@ pub struct Part {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelPlan {
     pub parts: Vec<Part>,
-    /// Where each placement's tag came from, matching [`Scene::placements`].
+    /// Where each placement's tag came from, matching [`ModelScene::placements`].
     pub origins: Vec<TagOrigin>,
 }
 
@@ -78,7 +80,7 @@ impl ModelPlan {
     ///
     /// Returns an error for invalid settings, an unknown explicit tag or missing voxel
     /// sizes when a part needs voxels. Invalid surface or material indices panic.
-    pub fn new(scene: &Scene, config: &ModelConfig) -> Result<Self> {
+    pub fn new(scene: &ModelScene, config: &ModelConfig) -> Result<Self> {
         config.validate()?;
 
         // Group placements by tag. Untagged placements form a group of their own.
@@ -129,7 +131,7 @@ impl ModelPlan {
     /// Adds one tag's placements to `parts`. If they exceed the limit, split them into smaller
     /// groups of nearby placements.
     fn divide_group(
-        scene: &Scene,
+        scene: &ModelScene,
         config: &ModelConfig,
         (tag, policy, placements): (Option<String>, Policy, Vec<usize>),
         parts: &mut Vec<Part>,
@@ -169,7 +171,7 @@ impl ModelPlan {
 
     /// Lists each part's tag, its source, placement and triangle counts, and how it draws.
     /// Pass the scene used to make this plan. Mismatched indices can panic.
-    pub fn describe(&self, scene: &Scene) -> String {
+    pub fn describe(&self, scene: &ModelScene) -> String {
         let mut text = String::new();
         for (i, part) in self.parts.iter().enumerate() {
             let triangles: u64 = part
@@ -199,7 +201,7 @@ impl ModelPlan {
     /// Lists materials that will look different as voxels, because voxels are always matte,
     /// have no metal and don't glow. Pass the scene used to make this plan. Mismatched
     /// indices can panic.
-    pub fn warnings(&self, scene: &Scene) -> Vec<String> {
+    pub fn warnings(&self, scene: &ModelScene) -> Vec<String> {
         let mut found = BTreeSet::new();
         for part in self.parts.iter().filter(|p| p.policy.lod.own.voxlets()) {
             for id in part.contents(scene).materials {
@@ -222,7 +224,12 @@ impl ModelPlan {
 
 /// Whether one voxel grid suits the whole group. Widely separated pieces may need different
 /// levels of detail. Returns false without voxel sizes.
-fn compact(scene: &Scene, placements: &[usize], policy: &Policy, config: &ModelConfig) -> bool {
+fn compact(
+    scene: &ModelScene,
+    placements: &[usize],
+    policy: &Policy,
+    config: &ModelConfig,
+) -> bool {
     // Maximum span in finest voxels when `switch` is 1.
     const LONGEST: f32 = 1024.;
     let Some(&edge) = config.voxlets.edges.first() else {
@@ -243,7 +250,7 @@ fn compact(scene: &Scene, placements: &[usize], policy: &Policy, config: &ModelC
     }
 
     (high - low).max_element() * policy.switch <= LONGEST * edge
-        && voxlets::Grid::covering(low, high, edge).is_ok()
+        && crate::voxels::Grid::covering(low, high, edge).is_ok()
 }
 
 /// Describes what stands out about a material that voxels don't store.
@@ -281,7 +288,7 @@ impl Part {
 
     /// Copies this part for voxel baking, preserving placement order. Pass the original
     /// model and settings. Invalid indices can panic and material conversion can fail.
-    pub fn source(&self, model: &Model, config: &ModelConfig) -> Result<Source> {
+    pub fn source(&self, model: &SourceModel, config: &ModelConfig) -> Result<Source> {
         let contents = self.contents(&model.scene);
         let limit = config.voxlets.max_texture;
         let materials = contents.materials.iter();
@@ -291,7 +298,7 @@ impl Part {
                 .map(|&id| model.bake_material(id, limit))
                 .collect::<Result<_>>()?,
             meshes: meshes
-                .map(|&(id, material)| voxlets::bake::Mesh {
+                .map(|&(id, material)| crate::voxels::bake::Mesh {
                     vertices: model.meshes[id].vertices.clone(),
                     colors: model.meshes[id].colors.clone(),
                     faces: model.meshes[id].faces.clone(),
@@ -303,7 +310,7 @@ impl Part {
     }
 
     /// Numbers surfaces and materials in order of first use by this part.
-    pub(crate) fn contents(&self, scene: &Scene) -> Contents {
+    pub fn contents(&self, scene: &ModelScene) -> Contents {
         let mut contents = Contents::default();
         let mut surfaces = BTreeMap::new();
         let mut materials = BTreeMap::new();
@@ -318,7 +325,7 @@ impl Part {
                 contents.surfaces.push((placement.surface, material));
                 contents.surfaces.len() - 1
             });
-            contents.placements.push(voxlets::bake::Placement {
+            contents.placements.push(crate::voxels::bake::Placement {
                 mesh,
                 transform: placement.transform,
                 color: placement.color,
@@ -330,18 +337,18 @@ impl Part {
 
 /// The share of a scene that one part uses.
 #[derive(Default)]
-pub(crate) struct Contents {
-    /// Positions in [`Scene::materials`].
+pub struct Contents {
+    /// Positions in [`ModelScene::materials`].
     pub materials: Vec<usize>,
     /// Each pair gives the scene surface index and the part's local material index.
     pub surfaces: Vec<(usize, usize)>,
     /// Placements with mesh indices into this part's `surfaces`.
-    pub placements: Vec<voxlets::bake::Placement>,
+    pub placements: Vec<crate::voxels::bake::Placement>,
 }
 
 /// Returns the tag for one placement and where it was found.
 fn find_tag<'a>(
-    scene: &'a Scene,
+    scene: &'a ModelScene,
     config: &ModelConfig,
     id: usize,
 ) -> Result<(Option<&'a str>, TagOrigin)> {

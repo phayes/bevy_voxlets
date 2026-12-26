@@ -2,14 +2,13 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use glam::{Mat4, Vec2, Vec3, Vec4};
+use lodlets_wgpu::bake::*;
 use serde::Deserialize;
 use std::{
     fs,
-    io::{BufWriter, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
-use voxlets::bake::*;
 
 #[derive(Parser)]
 #[command(about = "Bake a RAMI foliage GLB or a Stage 4 Procgena card export")]
@@ -234,12 +233,12 @@ fn jobs(mut job: Args) -> Result<Vec<Args>> {
     let mut outputs = std::collections::HashSet::new();
     for a in &jobs {
         ensure!(
-            a.output.extension().is_some_and(|e| e == "voxlets")
+            a.output.extension().is_some_and(|e| e == "lodlets")
                 && outputs.insert(&a.output)
                 && jobs
                     .iter()
                     .all(|j| j.input != a.output && j.config.as_ref() != Some(&a.output)),
-            "choose a separate .voxlets output for each job"
+            "choose a separate .lodlets output for each job"
         );
     }
     Ok(jobs)
@@ -295,7 +294,7 @@ fn bake_job(a: &Args, shared: &mut Option<GpuBaker>, ray_tracing: bool) -> Resul
     let gpu = shared.as_ref().filter(|_| a.gpu);
     let now = Instant::now();
     let asset = match gpu {
-        Some(b) => plan.bake_gpu(b)?,
+        Some(b) => b.bake_plan(&plan)?,
         None => plan.bake()?,
     };
     println!(
@@ -342,13 +341,10 @@ fn bake_job(a: &Args, shared: &mut Option<GpuBaker>, ray_tracing: bool) -> Resul
     if let Some(dir) = a.output.parent() {
         fs::create_dir_all(dir)?;
     }
-    let mut file = BufWriter::new(fs::File::create(&a.output).context("creating .voxlets")?);
-    asset.write(&mut file)?;
-    file.flush()?;
-    ensure!(
-        Voxels::decode(&fs::read(&a.output)?)? == asset,
-        "asset round trip"
-    );
+    let model = lodlets::ModelFile::from_voxels(lodlets::StoredVoxels::new(&asset, false))?;
+    model.save(&a.output)?;
+    let read = lodlets::ModelFile::read(&a.output)?;
+    ensure!(read == model, "asset round trip");
     Ok(())
 }
 
@@ -362,7 +358,7 @@ mod tests {
             Args::try_parse_from([
                 "bake",
                 "a.glb",
-                "a.voxlets",
+                "a.lodlets",
                 "--gpu",
                 "--edges",
                 "0.1",
@@ -373,7 +369,7 @@ mod tests {
                 "0.2,0.4",
                 "--next",
                 "c.json",
-                "c.voxlets",
+                "c.lodlets",
                 "--gpu",
                 "--edges",
                 "0.05",
@@ -381,19 +377,19 @@ mod tests {
             ])
             .unwrap()
         };
-        let j = jobs(batch("b.voxlets")).unwrap();
+        let j = jobs(batch("b.lodlets")).unwrap();
         assert_eq!(j.len(), 3);
         assert!(j[0].gpu && !j[1].gpu && j[2].gpu);
         assert_eq!(j[1].edges.as_deref(), Some([0.2, 0.4].as_slice()));
         assert!(j[2].bilinear && !j[0].bilinear);
-        assert!(jobs(batch("a.voxlets")).is_err());
+        assert!(jobs(batch("a.lodlets")).is_err());
     }
 
     #[test]
     fn recipe_and_cli_precedence() {
         let args = |extra: &[&str]| {
             Args::try_parse_from(
-                ["bake", "x.glb", "x.voxlets", "--config", "config.yaml"]
+                ["bake", "x.glb", "x.lodlets", "--config", "config.yaml"]
                     .into_iter()
                     .chain(extra.iter().copied()),
             )

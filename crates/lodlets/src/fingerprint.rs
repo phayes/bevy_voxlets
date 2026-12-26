@@ -1,7 +1,13 @@
 //! Compare fingerprints to decide whether a saved model needs baking again.
-use crate::{ModelConfig, import::used_images};
-use anyhow::{Context, Result};
+use crate::ModelConfig;
+#[cfg(feature = "import")]
+use crate::import::used_images;
+#[cfg(feature = "import")]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(feature = "import")]
 use gltf::{Gltf, buffer, image};
+#[cfg(feature = "import")]
 use std::{fs, path::Path};
 use twox_hash::XxHash3_128;
 
@@ -9,7 +15,7 @@ use twox_hash::XxHash3_128;
 const REVISION: u32 = 9;
 
 impl ModelConfig {
-    /// Identifies a bake by its source and settings. Pass [`file_identity`] for a glTF
+    /// Identifies a bake by its source and settings. Pass `file_identity` for a glTF
     /// file. For a generated model, pass bytes that change with every input, including vertex
     /// and placement colours. Returns an error if the settings cannot be serialised.
     pub fn fingerprint(&self, identity: &[u8]) -> Result<[u8; 16]> {
@@ -24,6 +30,7 @@ impl ModelConfig {
 /// Identifies a glTF file by its contents, external buffers and images used for baking.
 /// Renaming the file or editing an unused external image leaves the identity unchanged.
 /// Returns an error if the model can't be parsed or a required file can't be read.
+#[cfg(feature = "import")]
 pub fn file_identity(path: &Path) -> Result<[u8; 16]> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let context = || format!("reading the files that {} uses", path.display());
@@ -58,7 +65,7 @@ fn add(hash: &mut XxHash3_128, bytes: &[u8]) {
     hash.write(bytes);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "import"))]
 mod tests {
     use super::*;
 

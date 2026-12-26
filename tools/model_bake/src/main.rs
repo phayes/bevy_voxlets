@@ -1,7 +1,9 @@
 //! Use `lodlets bake` to turn tagged glTF models into `.lodlets` files.
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use lodlets::{Model, ModelBaker, ModelConfig, ModelFile, ModelPlan, file_identity};
+use lodlets::{ModelConfig, ModelFile, ModelPlan, SourceModel, file_identity};
+use lodlets_wgpu::ModelBaker;
+use lodlets_wgpu::bake::GpuBaker;
 use std::{
     collections::HashMap,
     fs,
@@ -9,7 +11,6 @@ use std::{
     process::ExitCode,
     time::Instant,
 };
-use voxlets::bake::GpuBaker;
 
 #[derive(Parser)]
 #[command(name = "lodlets", about = "Prepare models for LODlets")]
@@ -170,7 +171,7 @@ fn bake(
         return Ok(());
     }
 
-    let model = Model::load(&job.model, &config)?;
+    let model = SourceModel::load(&job.model, &config)?;
     let plan = ModelPlan::new(&model.scene, &config)?;
     for warning in model.warnings.iter().chain(&plan.warnings(&model.scene)) {
         eprintln!("  warning: {warning}");
@@ -211,10 +212,7 @@ fn bake(
 
 /// Only a readable, valid model file with a matching fingerprint counts as current.
 fn is_current(output: &Path, fingerprint: [u8; 16]) -> bool {
-    let file = fs::read(output)
-        .context("it can't be read")
-        .and_then(|bytes| ModelFile::from_bytes(&bytes));
-    match file {
+    match ModelFile::read(output) {
         Ok(file) => file.fingerprint() == fingerprint,
         Err(error) => {
             eprintln!("  warning: ignoring {}: {error:#}", output.display());

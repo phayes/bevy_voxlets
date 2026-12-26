@@ -1,7 +1,7 @@
 //! A model in memory, independent of where it came from.
+use crate::voxels::bake::{Mesh, Wrap};
 use glam::{Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
-use voxlets::bake::{Mesh, Wrap};
 
 /// Decoded pixels, four bytes each, from the top row down.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,7 +128,7 @@ impl Material {
     }
 
     /// Returns an error if a number is out of range.
-    pub(crate) fn check(&self) -> anyhow::Result<()> {
+    pub fn check(&self) -> anyhow::Result<()> {
         let name = self.name.as_deref().unwrap_or("without a name");
         let color = Vec4::ZERO.cmple(self.color) & self.color.cmple(Vec4::ONE);
         anyhow::ensure!(
@@ -159,7 +159,7 @@ pub struct Surface {
     pub tag: Option<String>,
     /// `bake_tag` on the whole mesh.
     pub mesh_tag: Option<String>,
-    /// Position in [`Scene::materials`].
+    /// Position in [`ModelScene::materials`].
     pub material: usize,
     /// Whether each vertex supplies an RGB multiplier for the material colour.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -173,13 +173,13 @@ pub struct Surface {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
-    /// Position in [`Scene::surfaces`].
+    /// Position in [`ModelScene::surfaces`].
     pub surface: usize,
     pub transform: Mat4,
     /// Optional linear RGB tint for this copy of the surface. Each channel multiplies
     /// the corresponding material and vertex channels. Use 1 to leave a channel unchanged,
     /// less than 1 to darken it or more than 1 to brighten it. Values must be in the range
-    /// 0 to [`MAX_COLOR`](voxlets::bake::MAX_COLOR). The final colour is capped at 1 per channel.
+    /// 0 to [`MAX_COLOR`](crate::voxels::bake::MAX_COLOR). The final colour is capped at 1 per channel.
     ///
     /// Copies with different tints can share meshlets. Stored tints have a precision
     /// of roughly 1/500 of the brightest channel, so very small values can round to zero.
@@ -196,7 +196,7 @@ pub struct Placement {
 /// The triangle and image data live separately on the CPU or GPU.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Scene {
+pub struct ModelScene {
     pub materials: Vec<Material>,
     pub surfaces: Vec<Surface>,
     pub placements: Vec<Placement>,
@@ -204,9 +204,9 @@ pub struct Scene {
 
 /// A model with its triangles and images in ordinary memory.
 #[derive(Default)]
-pub struct Model {
-    pub scene: Scene,
-    /// Triangles for each surface, in the same order as [`Scene::surfaces`].
+pub struct SourceModel {
+    pub scene: ModelScene,
+    /// Triangles for each surface, in the same order as [`ModelScene::surfaces`].
     pub meshes: Vec<Mesh>,
     /// The textures that materials refer to.
     pub images: Vec<Image>,
@@ -215,7 +215,7 @@ pub struct Model {
 }
 
 /// Returns the smallest box around a mesh's triangles.
-pub(crate) fn bounds(mesh: &Mesh) -> (Vec3, Vec3) {
+pub fn bounds(mesh: &Mesh) -> (Vec3, Vec3) {
     mesh.faces.as_flattened().iter().fold(
         (Vec3::INFINITY, Vec3::NEG_INFINITY),
         |(low, high), &i| {
@@ -223,4 +223,20 @@ pub(crate) fn bounds(mesh: &Mesh) -> (Vec3, Vec3) {
             (low.min(p), high.max(p))
         },
     )
+}
+
+/// Describes part of a file for messages, such as `object "Pine" (3)`.
+pub fn label(kind: &str, index: usize, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("{kind} \"{name}\" ({index})"),
+        None => format!("{kind} {index}"),
+    }
+}
+
+impl Image {
+    /// Sets every pixel's alpha to 255 (fully opaque).
+    pub fn make_opaque(&mut self) {
+        let opacity = self.rgba.iter_mut().skip(3).step_by(4);
+        opacity.for_each(|a| *a = 255);
+    }
 }

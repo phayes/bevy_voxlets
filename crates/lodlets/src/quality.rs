@@ -3,7 +3,6 @@
 /// Smallest positive value used to avoid division by zero.
 const LEAST: f32 = 1e-6;
 /// Caps the ratio of shadow to camera settings to limit overflow in scale calculations.
-#[cfg(feature = "gpu")]
 const MOST: f32 = 1e20;
 
 /// Quality of everything that is drawn.
@@ -147,8 +146,7 @@ impl ViewQuality {
     };
 
     /// Whether parts available as both triangles and voxels can switch automatically.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn switches(&self) -> bool {
+    pub fn switches(&self) -> bool {
         self.voxel_switch > LEAST
     }
 
@@ -180,8 +178,7 @@ impl ViewQuality {
 
     /// Multipliers that convert camera limits to shadow map limits, in order of triangle error and
     /// voxel width.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn shadow_scales(&self) -> [f32; 2] {
+    pub fn shadow_scales(&self) -> [f32; 2] {
         let times = |shadow: f32, own: f32| (shadow / own.max(LEAST)).min(MOST);
         [
             times(self.shadow_triangle_error, self.triangle_error),

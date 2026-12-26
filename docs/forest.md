@@ -127,7 +127,7 @@ now appends a `selections` counter as the eighth word of each view.
 
 ### Open control
 
-The [grove](../examples/grove/main.rs) has 64 moving crowns at 108 px
+The [grove](../crates/bevy_lodlets/examples/grove/main.rs) has 64 moving crowns at 108 px
 nominal extent, with a 10 cm linden and 5 cm pine. Both runs include pass
 markers over 300 paired poses. The decision column is one untimed camera
 frame. All three adaptive images matched exactly.

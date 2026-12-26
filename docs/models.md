@@ -161,7 +161,7 @@ The other settings have defaults that suit most models:
 
 A misspelled setting stops the bake with an error. So does a `bake_tag` that isn't listed. For the
 settings under `voxlets` and `meshlets`, see `VoxletSettings` and `MeshletSettings` in
-`bevy_lodlets::models`.
+the [`lodlets` crate](rust.md).
 
 ### 3. Choose the voxel sizes
 
@@ -361,7 +361,7 @@ fn main() {
 ## Bake a model already on the GPU
 
 Use this for geometry that a compute shader makes. The [tree in the
-example](../examples/model/grow.rs) is a complete version of the steps below.
+example](../crates/bevy_lodlets/examples/model/grow.rs) is a complete version of the steps below.
 
 **1. Write the triangles.** Each vertex takes 48 bytes, all of them `f32`: position (3),
 texture position (2), normal (3) and tangent (4). `Vertex` has the same layout in Rust. Every
@@ -384,10 +384,9 @@ use bevy::{
     prelude::*,
     render::renderer::{RenderDevice, RenderQueue},
 };
-use bevy_lodlets::{
-    LodModelAsset,
-    models::{GeneratedModel, ModelBaker, ModelConfig, ModelPlan},
-};
+use bevy_lodlets::LodModelAsset;
+use lodlets::{ModelConfig, ModelPlan};
+use lodlets_wgpu::{GeneratedModel, ModelBaker};
 
 /// Call this on a thread of its own.
 fn bake(
@@ -409,7 +408,7 @@ Keep the `ModelBaker` if you bake more than one model, because making it compile
 that handle.
 
 To keep a generated model, pass the result of `bake` to `ModelBaker::read` before you turn it
-into an asset, and `save` the `ModelFile` that it returns. `read` also takes a fingerprint,
+into an asset, and `save` the [`lodlets::ModelFile`](rust.md#read-and-write-lodlets-files) that it returns. `read` also takes a fingerprint,
 which tells whether a saved model is still up to date. Get one from `ModelConfig::fingerprint`
 with something that identifies the model, such as its recipe and seed.
 

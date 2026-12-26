@@ -12,8 +12,8 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-lodlets = { workspace = true, features = ["gpu"] }
-voxlets = { workspace = true, features = ["gpu"] }
+lodlets = { workspace = true, features = ["import","parallel"] }
+lodlets_wgpu.workspace = true
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
 pollster.workspace = true

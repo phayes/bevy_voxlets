@@ -24,9 +24,7 @@ jobs:
           sudo apt-get install -y libudev-dev libxkbcommon-dev libx11-dev
           rustup default stable
           rustup component add clippy rustfmt
-      - name: Check the plugin without the examples' dependencies
-        run: cargo check --locked -p bevy_lodlets --lib
-      - name: Check that the libraries don't depend on Bevy
+      - name: Verify all four API boundaries
         run: python3 tools/ci/libraries.py
       - name: Check formatting and lint all targets
         run: |
@@ -34,8 +32,11 @@ jobs:
           cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
       - name: Test without a GPU or downloaded assets
         run: |
+          cargo test --locked -p lodlets --no-default-features --lib --tests
           cargo test --locked --workspace --all-features --lib --bins --tests
           cargo test --locked -p bevy_lodlets --all-features --examples
+          cargo test --locked -p lodlets_wesl --example custom_pipeline
+          cargo run --locked -p lodlets --example plan
           cargo test --locked --workspace --all-features --doc
           cargo doc --locked --workspace --all-features --no-deps
 
@@ -54,5 +55,5 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libx11-dev
           rustup default stable
-      - name: Compile the documented app outside the workspace
+      - name: Compile all four guides outside the workspace
         run: python3 tools/ci/consumer.py

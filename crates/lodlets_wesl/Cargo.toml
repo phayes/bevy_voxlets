@@ -1,0 +1,33 @@
+[package]
+name = "lodlets_wesl"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Shader functions for selecting and drawing LODlets in custom pipelines"
+
+[dependencies]
+nibe_gpu.workspace = true
+pecania = { workspace = true, features = ["shaders"] }
+workgroup = "0.1"
+wesl-core = "0.1.0"
+
+[build-dependencies]
+nibe_gpu.workspace = true
+pecania = { workspace = true, features = ["shaders"] }
+workgroup = "0.1"
+wesl = { version = "=0.6.0", features = ["naga-ext", "package"] }
+
+[dev-dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+naga = { version = "=31.0.0", features = ["wgsl-in"] }
+pollster.workspace = true
+wesl = { version = "=0.6.0", features = ["naga-ext"] }
+wgpu.workspace = true
+
+[[example]]
+name = "custom_pipeline"
+test = true

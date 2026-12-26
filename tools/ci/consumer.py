@@ -1,28 +1,54 @@
-"""Check the installation guide in an independent Bevy application."""
+"""Build the four guides as standalone apps, including optional functions and shaders."""
 import argparse
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+GUIDES = {
+    "shaders": ("choose",),
+    "rust": (),
+    "renderer": ("meshlets", "moving"),
+    "implementation": (),
+}
+
+
+def snippets(page, language):
+    heads = re.findall(rf"^[ \t]*```{language}[^\n]*", page, re.M)
+    snippets = re.findall(rf"^```{language}\n(.*?)^```$", page, re.M | re.S)
+    if len(heads) != len(snippets):
+        raise ValueError(f"Use a bare {language} fence so CI can check every example")
+    return snippets
 
 
 def check(revision):
-    section = (ROOT / "docs/implementation.md").read_text(encoding="utf-8").split(
-        "## Add to a Bevy app\n", 1
-    )[1].split("\n## ", 1)[0]
-    deps = section.split("```toml\n", 1)[1].split("```", 1)[0]
-    source = section.split("```rust\n", 1)[1].split("```", 1)[0]
-    path = 'path = "../lodlets"'
-    if deps.count(path) != 1:
-        raise ValueError("Update the installation check for the changed manifest snippet")
-    location = f"path = {json.dumps(str(ROOT))}"
-    if revision:
-        location = f'git = "https://github.com/phayes/lodlets", rev = {json.dumps(revision)}'
-    deps = deps.replace(path, location)
-    header = """[package]
-name = "lodlets_consumer"
+    with tempfile.TemporaryDirectory(prefix="lodlets-consumer-") as tmp:
+        # Reuse build products but resolve each manifest outside the workspace.
+        target = Path(os.environ.get("CARGO_TARGET_DIR", Path(tmp) / "target")).resolve()
+        for guide, modules in GUIDES.items():
+            print(f"Checking docs/{guide}.md", flush=True)
+            app = Path(tmp) / guide
+            (app / "src").mkdir(parents=True)
+            (app / "shaders").mkdir()
+            page = (ROOT / f"docs/{guide}.md").read_text(encoding="utf-8")
+            manifests = snippets(page, "toml")
+            sources = snippets(page, "rust")
+            shaders = snippets(page, "wesl")
+            if not sources or not manifests:
+                raise ValueError(f"Missing or ignored snippets in {guide}")
+            for name, source in zip(modules, shaders, strict=True):
+                (app / f"shaders/{name}.wesl").write_text(source, encoding="utf-8")
+
+            def location(match):
+                if revision:
+                    return f'git = "https://github.com/phayes/lodlets", rev = {json.dumps(revision)}'
+                return f"path = {json.dumps(str(ROOT / 'crates' / match[1]))}"
+
+            header = f"""[package]
+name = "guide_{guide}"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -30,13 +56,27 @@ publish = false
 [workspace]
 
 """
-    # No parent workspace, repository lockfile, test fixtures or dev-dependencies.
-    with tempfile.TemporaryDirectory(prefix="lodlets-consumer-") as tmp:
-        app = Path(tmp)
-        (app / "src").mkdir()
-        (app / "Cargo.toml").write_text(header + deps, encoding="utf-8")
-        (app / "src/main.rs").write_text(source, encoding="utf-8")
-        subprocess.run(["cargo", "check"], cwd=app, check=True)
+
+            def build(deps, code, command="check"):
+                manifest, count = re.subn(
+                    r'path = "\.\./lodlets/crates/(\w+)"', location, deps
+                )
+                if count == 0:
+                    raise ValueError(f"Missing local crate in {guide}")
+                (app / "Cargo.toml").write_text(header + manifest, encoding="utf-8")
+                (app / "src/main.rs").write_text(code, encoding="utf-8")
+                subprocess.run(
+                    ["cargo", command, "--target-dir", target], cwd=app, check=True,
+                    stdout=subprocess.DEVNULL,
+                )
+
+            if len(manifests) > 1 or len(sources) > 1:
+                build(manifests[0], sources[0])
+            build(
+                "\n".join(manifests),
+                "\n".join(sources),
+                "check" if guide == "implementation" else "run",
+            )
 
 
 if __name__ == "__main__":

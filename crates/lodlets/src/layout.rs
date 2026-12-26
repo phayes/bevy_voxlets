@@ -1,14 +1,14 @@
 //! Map model parts to placements and share meshlets between parts with compatible settings.
-use crate::{Part, Scene, Use};
+use crate::voxels::bake::valid_color;
+use crate::{ModelScene, Part, Use};
 use anyhow::{Result, bail, ensure};
 use glam::{Mat4, Vec3};
 use std::collections::BTreeSet;
-use voxlets::bake::valid_color;
 
 /// Settings for building all levels of detail from one surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModelLod {
-    /// Position in [`Scene::surfaces`].
+    /// Position in [`ModelScene::surfaces`].
     pub surface: usize,
     /// Higher values preserve surface normals more closely during simplification.
     pub normal_weight: f32,
@@ -32,10 +32,10 @@ pub struct ModelMesh {
     pub keep_area: f32,
 }
 
-/// Scene, parts and mesh references for a combined model. Geometry and images live separately.
+/// ModelScene, parts and mesh references for a combined model. Geometry and images live separately.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelLayout {
-    pub scene: Scene,
+    pub scene: ModelScene,
     /// Parts in [`ModelPlan::parts`](crate::ModelPlan::parts) order. Saving and loading
     /// preserve their indices.
     pub parts: Vec<Part>,
@@ -52,7 +52,7 @@ impl ModelLayout {
     ///
     /// Returns an error for missing or duplicate assignments, mismatched merged parts, invalid
     /// materials, surfaces or settings, or transforms that aren't finite, affine and invertible.
-    pub fn new(scene: Scene, parts: Vec<Part>) -> Result<Self> {
+    pub fn new(scene: ModelScene, parts: Vec<Part>) -> Result<Self> {
         check(&scene, &parts)?;
         let mut lods = vec![];
         let mut meshes = vec![];
@@ -130,16 +130,14 @@ impl ModelLayout {
     }
 
     /// Returns whether any material uses this texture's alpha to cut holes in the surface.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn is_masked(&self, texture: usize) -> bool {
+    pub fn is_masked(&self, texture: usize) -> bool {
         let mut materials = self.scene.materials.iter();
         materials.any(|m| m.color_texture == Some(texture) && m.cutoff.is_some())
     }
 
     /// Groups meshlet surfaces connected by shared scene nodes, including indirect links.
     /// Each set has at least two surfaces and the sets do not overlap.
-    #[cfg(any(feature = "gpu", test))]
-    pub(crate) fn neighbours(&self) -> Vec<Vec<usize>> {
+    pub fn neighbours(&self) -> Vec<Vec<usize>> {
         // Give every surface a set of its own, then merge the sets that share an object.
         let mut sets: Vec<_> = (0..self.scene.surfaces.len()).collect();
         let find = |sets: &[usize], mut at: usize| {
@@ -188,7 +186,7 @@ fn transformed(transform: &Mat4, (low, high): (Vec3, Vec3)) -> (Vec3, Vec3) {
 /// Limit texture slot indices so a damaged file cannot force a huge allocation.
 const MAX_TEXTURES: usize = 1 << 16;
 
-fn check(scene: &Scene, parts: &[Part]) -> Result<()> {
+fn check(scene: &ModelScene, parts: &[Part]) -> Result<()> {
     for (i, material) in scene.materials.iter().enumerate() {
         material.check()?;
         ensure!(
@@ -293,13 +291,13 @@ fn check(scene: &Scene, parts: &[Part]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "import"))]
 mod tests {
     use super::*;
     use crate::{Material, ModelConfig, ModelPlan, Placement, Surface};
 
     /// Two objects made of wood and leaves, then a separate rock.
-    fn scene() -> Scene {
+    fn scene() -> ModelScene {
         let material = |tag: &str, texture| Material {
             tag: Some(tag.into()),
             color_texture: texture,
@@ -322,7 +320,7 @@ mod tests {
             node_name: None,
             node_tag: None,
         };
-        Scene {
+        ModelScene {
             materials: vec![
                 material("Wood", None),
                 material("Leaf", Some(1)),
@@ -433,7 +431,7 @@ tags: { Wood: {}, Leaf: { lod: [voxlets] }, Rock: { lod: [voxlets] } }",
         scene.placements[0].color = Some(Vec3::new(4., 0.5, 0.));
         scene.placements[3].color = Some(Vec3::X);
         let yaml = |leaf| format!("tags: {{ Wood: {{}}, Leaf: {{ {leaf} }}, Rock: {{}} }}");
-        let layout = |scene: &Scene, leaf| {
+        let layout = |scene: &ModelScene, leaf| {
             let config = ModelConfig::from_yaml(&yaml(leaf)).unwrap();
             let plan = ModelPlan::new(scene, &config).unwrap();
             ModelLayout::new(scene.clone(), plan.parts).unwrap()

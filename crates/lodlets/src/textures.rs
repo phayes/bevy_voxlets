@@ -1,8 +1,8 @@
 //! Combines a material's colour and normal maps for voxel baking.
-use crate::{Image, Material, Model};
+use crate::voxels::bake::{Texel, Wrap};
+use crate::{Image, Material, SourceModel};
 use anyhow::{Context, Result, ensure};
 use glam::{IVec2, UVec2, Vec2, Vec3, Vec4};
-use voxlets::bake::{Texel, Wrap};
 
 /// Linear pixel values in rows from top to bottom.
 struct Pixels {
@@ -120,13 +120,17 @@ impl Shares {
     }
 }
 
-impl Model {
+impl SourceModel {
     /// Converts the material at index `material` for voxel baking. Pass a positive limit
     /// in pixels per side. Each map is halved until it fits, then both maps are stretched
     /// as needed to match the greater width and height.
     ///
     /// Returns an error for a zero limit or a missing or invalid material or image.
-    pub fn bake_material(&self, material: usize, limit: u32) -> Result<voxlets::bake::Material> {
+    pub fn bake_material(
+        &self,
+        material: usize,
+        limit: u32,
+    ) -> Result<crate::voxels::bake::Material> {
         let materials = &self.scene.materials;
         let material = materials.get(material).context("missing material")?;
         let Material {
@@ -184,7 +188,7 @@ impl Model {
                 Texel::new(rgba.min(Vec4::ONE) * *color, normal.truncate())
             })
             .collect();
-        Ok(voxlets::bake::Material {
+        Ok(crate::voxels::bake::Material {
             width: size.x,
             height: size.y,
             texels,
@@ -210,8 +214,12 @@ mod tests {
     }
 
     /// Uses the first image for colour and the second, if present, for normals.
-    fn convert(images: Vec<Image>, material: Material, limit: u32) -> voxlets::bake::Material {
-        let mut model = Model {
+    fn convert(
+        images: Vec<Image>,
+        material: Material,
+        limit: u32,
+    ) -> crate::voxels::bake::Material {
+        let mut model = SourceModel {
             images,
             ..Default::default()
         };

@@ -11,8 +11,11 @@ checkout beside your application, add this to your app's manifest:
 
 ```toml
 [dependencies]
-bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27" }
-bevy_lodlets = { path = "../lodlets" }
+bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
+    "default_app", "multi_threaded", "bevy_winit", "x11", "bevy_anti_alias", "bevy_post_process",
+    "png", "tonemapping_luts", "zstd_rust", "bevy_log"
+] }
+bevy_lodlets = { path = "../lodlets/crates/bevy_lodlets" }
 
 [patch.crates-io]
 naga = { git = "https://github.com/phayes/wgpu", rev = "ba116ff27b49ae2f2a50069fc5096b26d9cca651" }
@@ -30,13 +33,10 @@ in your app's asset folder. This one is `assets/trees/linden.lodlets`.
 use bevy::{
     anti_alias::taa::TemporalAntiAliasing,
     camera::Hdr,
-    core_pipeline::prepass::{
-        DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass,
-    },
     pbr::DefaultOpaqueRendererMethod,
     prelude::*,
 };
-use bevy_lodlets::{LodModel, LodModelAsset, LodletsPlugin};
+use bevy_lodlets::{LodModel, LodModelAsset, LodletsPlugin, lodlets_camera};
 
 fn main() {
     App::new()
@@ -48,8 +48,7 @@ fn main() {
 
 fn setup(mut commands: Commands, assets: Res<AssetServer>) {
     commands.spawn((
-        Camera3d::default(), Hdr, Msaa::Off, DepthPrepass, DeferredPrepass,
-        NormalPrepass, MotionVectorPrepass, TemporalAntiAliasing::default(),
+        lodlets_camera(), Hdr, TemporalAntiAliasing::default(),
         Transform::from_xyz(0., 12., 65.).looking_at(Vec3::Y * 13., Vec3::Y),
     ));
     commands.spawn((
@@ -63,7 +62,8 @@ fn setup(mut commands: Commands, assets: Res<AssetServer>) {
 }
 ```
 
-- **The camera needs all four prepasses and no MSAA.** Temporal anti-aliasing (TAA) is optional.
+- **`lodlets_camera()` enables the depth, normal, motion vector and deferred prepasses and disables MSAA.**
+  An active 3D camera missing those settings logs a warning when models are present. Temporal anti-aliasing (TAA) is optional.
   It smooths the grain of voxels and of parts that are changing to voxels.
 - **Directional lights can cast shadows** of models. Point and spot lights can't yet
   ([issue 6](https://github.com/phayes/lodlets/issues/6)).
@@ -78,12 +78,9 @@ many passes the voxels of dense crowds take. The defaults suit most apps. On App
 
 ### Voxels without triangles
 
-`LodModel` also loads `.voxlets` files. These hold only voxels, for things that are never seen up
-close. The [voxel baker](#bake-only-voxels) makes them.
-
-```rust,ignore
-commands.spawn(LodModel::new(assets.load("trees/linden.voxlets")));
-```
+For things seen only at a distance, bake a `.lodlets` model with
+`defaults: { lod: [voxlets] }` and [voxel sizes](models.md#3-choose-the-voxel-sizes).
+The same loader and component draw it.
 
 ## Try the examples
 
@@ -96,8 +93,8 @@ commands.spawn(LodModel::new(assets.load("trees/linden.voxlets")));
 
 ## Bake only voxels
 
-Most apps should [bake a combined model](models.md#bake-a-tagged-model) instead. Use the `voxlets`
-library directly for voxels alone, or to add a baker to your own tools.
+Most apps should [bake a combined model](models.md#bake-a-tagged-model) instead. Use the [Rust toolkit](rust.md)
+for CPU baking, or the [wgpu baker](renderer.md) to run on the GPU.
 
 ### Bake the trees
 
@@ -106,11 +103,11 @@ trees](test-assets.md#rebuild-the-pair), then bake their leaves and draw them:
 
 ```sh
 cargo run --release --locked -p voxlets_cli -- assets/local/rami/TICO5.glb \
-  bakes/production/linden.voxlets --gpu --edges 0.1,0.2,0.4 \
+  bakes/production/linden.lodlets --gpu --edges 0.1,0.2,0.4 \
   --next assets/local/rami/PISY5.glb \
-  bakes/production/pine.voxlets --gpu --edges 0.05,0.1,0.2
+  bakes/production/pine.lodlets --gpu --edges 0.05,0.1,0.2
 cargo run --release --locked --example grove -- \
-  bakes/production/linden.voxlets bakes/production/pine.voxlets
+  bakes/production/linden.lodlets bakes/production/pine.lodlets
 ```
 
 - `--edges` lists the voxel sizes, finest first. Each must be twice the one before.
@@ -129,25 +126,36 @@ a texture. Set `--cutoff` to match the source material.
 
 ```sh
 cargo run --release --locked -p voxlets_cli -- assets/local/cards/single.json \
-  bakes/production/maple.voxlets --gpu --compare --edges 0.025,0.05,0.1 \
+  bakes/production/maple.lodlets --gpu --compare --edges 0.025,0.05,0.1 \
   --cutoff 0.5 --bilinear
 ```
 
 ### Bake from application data
 
-The baker takes a `Source`: triangle meshes, their materials and where to place them.
-`bevy_lodlets::bake` converts Bevy's meshes and images, whose data must still be in main memory.
+These optional functions can go alongside `setup`. Add the following tables
+to your app manifest for direct access to the baker.
+
+```toml
+[dependencies.lodlets_wgpu]
+path = "../lodlets/crates/lodlets_wgpu"
+
+[dependencies.anyhow]
+version = "1"
+```
+
+`bevy_lodlets::bake` converts Bevy meshes and images that are still in main memory.
+`lodlets_wgpu::bake` provides the CPU inputs and GPU baker.
 
 ```rust
-use bevy::prelude::*;
-use bevy_lodlets::{Voxels, bake};
+use bevy_lodlets::bake as convert;
+use lodlets_wgpu::bake::{self, Voxels};
 
 fn prepare(mesh: &Mesh, albedo: &Image, normal: &Image) -> anyhow::Result<bake::Prepared> {
-    let card = bake::card(albedo, Some(normal), 0, 0.5, true, true)?;
+    let card = convert::card(albedo, Some(normal), 0, 0.5, true, true)?;
     bake::Source {
         materials: vec![card],
-        meshes: vec![bake::mesh(mesh, 0)?],
-        placements: vec![bake::Placement { mesh: 0, transform: Mat4::IDENTITY }],
+        meshes: vec![convert::mesh(mesh, 0)?],
+        placements: vec![bake::Placement { mesh: 0, transform: Mat4::IDENTITY, color: None }],
     }
     .prepare()
 }
@@ -162,7 +170,8 @@ fn bake_card(source: &bake::Prepared, gpu: &bake::GpuBaker) -> anyhow::Result<Vo
   &render_queue)`. It uses ray tracing hardware if the device was created with
   `EXPERIMENTAL_RAY_QUERY` and its limits. `uses_ray_tracing` tells you.
 - **To bake on the CPU,** call `source.bake(edges, settings)`.
-- **To save the voxels,** call `Voxels::write` with a buffered writer.
+- **To save the voxels,** use the [one-part model writer](renderer.md#load-a-model).
+  Pass `true` for compact levels.
 - **`GpuBaker::bake` waits for the GPU,** so call it on a thread of its own.
 - **Textures are single-layer RGBA8.** Colour can be linear or sRGB, and normal maps must be
   linear. Meshes with a normal map need texture coordinates, normals and tangents.
@@ -170,43 +179,45 @@ fn bake_card(source: &bake::Prepared, gpu: &bake::GpuBaker) -> anyhow::Result<Vo
 To bake while drawing, or to keep the voxels on the GPU, use a job instead. `GpuBaker::upload`
 takes a `Prepared` model, and `GpuBaker::scene` takes triangles that are already in GPU buffers.
 
-```rust,ignore
-let scene = gpu.scene(&input)?;
-let mut job = gpu.start(&scene, &[0.025, 0.05, 0.1], settings)?;
-// Once per frame:
-if let Some(field) = job.advance()? {
-    // `field.levels` holds the voxels in GPU buffers.
+```rust
+fn start(gpu: &bake::GpuBaker, input: &bake::GpuInput<'_>) -> anyhow::Result<bake::GpuBake> {
+    let scene = gpu.scene(input)?;
+    gpu.start(&scene, &[0.025, 0.05, 0.1], bake::Settings::default())
 }
 ```
 
+Call `job.advance()?` once per frame until it returns `Some(field)`.
 `GpuVoxels::encode` converts them to the [smaller format](memory.md#the-compact-format) on the GPU,
-and `GpuVoxels::read` copies them to the CPU to save.
+and `GpuVoxels::read` copies them to the CPU. Save them with
+[`lodlets::ModelFile::from_voxels`](rust.md#read-and-write-lodlets-files).
 
 ### Tagged bake options
 
 `BakeOptions` can treat parts of a `Source` differently. Name them with tags. This leaves out
 material 0, except on mesh 3:
 
-```rust,ignore
-use bevy_lodlets::bake::{BakeOptions, BakeTags, Fit, TagOptions};
+```rust
+fn tagged(source: &bake::Source, gpu_baker: &bake::GpuBaker) -> anyhow::Result<(Voxels, Voxels)> {
+    use bake::{BakeOptions, BakeTags, Fit, TagOptions};
+    let mut tags = BakeTags::default();
+    tags.materials.insert(0, "frame".into());
+    tags.meshes.insert(3, "screen".into());
 
-let mut tags = BakeTags::default();
-tags.materials.insert(0, "frame".into());
-tags.meshes.insert(3, "screen".into());
-
-let mut options = BakeOptions {
-    edges: vec![0.025, 0.05, 0.1],
-    ..Default::default()
-};
-options.tags.insert("frame".into(), TagOptions {
-    include: Some(false), ..Default::default()
-});
-options.tags.insert("screen".into(), TagOptions {
-    fit: Some(Fit::Directional), ..Default::default()
-});
-let plan = options.prepare(&source, &tags)?;
-let cpu = plan.bake()?;
-let gpu = plan.bake_gpu(&gpu_baker)?;
+    let mut options = BakeOptions {
+        edges: vec![0.025, 0.05, 0.1],
+        ..Default::default()
+    };
+    options.tags.insert("frame".into(), TagOptions {
+        include: Some(false), ..Default::default()
+    });
+    options.tags.insert("screen".into(), TagOptions {
+        fit: Some(Fit::Directional), ..Default::default()
+    });
+    let plan = options.prepare(source, &tags)?;
+    let cpu = plan.bake()?;
+    let gpu = gpu_baker.bake_plan(&plan)?;
+    Ok((cpu, gpu))
+}
 ```
 
 - A mesh's tag replaces the tag of its material. Fields that a tag doesn't set come from
@@ -238,23 +249,27 @@ Run these from a checkout. None of them needs a GPU or downloaded models.
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+cargo test --locked -p lodlets --no-default-features --lib --tests
 cargo test --locked --workspace --all-features --lib --bins --tests
 cargo test --locked -p bevy_lodlets --all-features --examples
+cargo test --locked -p lodlets_wesl --example custom_pipeline
+cargo run --locked -p lodlets --example plan
 cargo test --locked --workspace --all-features --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 python3 tools/ci/libraries.py
 python3 tools/ci/consumer.py
 ```
 
-`libraries.py` checks that the libraries don't depend on Bevy. `consumer.py` builds the
-[app above](#add-to-a-bevy-app) in a temporary folder. Add `--rev` and a public commit to test that
+`libraries.py` checks normal and build dependencies for each API independently.
+`consumer.py` builds all four guides in temporary apps, including the optional snippets. Add `--rev` and a public commit to test that
 version from GitHub instead. It must contain the `bevy_lodlets` package, so `v0.0.1` and older ones
 don't work.
 
 These need a GPU, but open no window:
 
 ```sh
-cargo test --locked -p meshlets -p voxlets -p lodlets --all-features -- --ignored
+cargo test --locked -p lodlets_wgpu --all-features -- --ignored --test-threads=1
+cargo test --locked -p lodlets_wesl --example custom_pipeline -- --ignored
 cargo run --release --locked --example check
 ```
 

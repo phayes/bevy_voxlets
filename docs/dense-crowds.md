@@ -149,14 +149,14 @@ The goal is 10 ms for the deepest crowd on the RTX 3050. More passes alone won't
 `grove` prints the time of each step, if the GPU can measure them:
 
 ```sh
-cargo run --release --locked --example grove -- linden.voxlets \
+cargo run --release --locked --example grove -- linden.lodlets \
   --count 4096 --pixels 88 --spacing 0.22 --pairs 24 --passes 4
 ```
 
 `still_objects` times the landscapes:
 
 ```sh
-cargo run --release -p lodlets --example still_objects -- \
+cargo run --release -p lodlets_wgpu --example still_objects -- \
   --counts 100000 --view inside --passes 1
 ```
 

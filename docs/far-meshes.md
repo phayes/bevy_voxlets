@@ -69,7 +69,7 @@ in size with distance.
 ## Run it again
 
 ```sh
-cargo run --release -p lodlets --example still_objects -- --counts 100000 --view above \
+cargo run --release -p lodlets_wgpu --example still_objects -- --counts 100000 --view above \
   --lights 0 --passes 1 --motion still --shared 0.16 --coarser 3
 ```
 

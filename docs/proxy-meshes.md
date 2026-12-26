@@ -142,8 +142,8 @@ independently of client bake boundaries.
 ## Validation
 
 ```sh
-cargo test --locked -p lodlets --lib far::
-cargo test --locked -p lodlets --lib far:: -- --ignored --test-threads=1
+cargo test --locked -p lodlets_wgpu --lib far::
+cargo test --locked -p lodlets_wgpu --lib far:: -- --ignored --test-threads=1
 ```
 
 The native tests include coarsest-only selection, forced overflows,

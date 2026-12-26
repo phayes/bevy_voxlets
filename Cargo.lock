@@ -914,15 +914,13 @@ dependencies = [
  "clap",
  "image",
  "lodlets",
- "lodlets_core",
- "meshlets",
+ "lodlets_wesl",
+ "lodlets_wgpu",
  "naga",
- "pecania",
  "png",
  "serde_json",
  "tracing",
  "twox-hash",
- "voxlets",
  "wesl",
  "wgpu",
 ]
@@ -3037,22 +3035,15 @@ dependencies = [
  "gltf",
  "half",
  "image",
- "lodlets_core",
- "meshlets",
- "naga",
- "nibe_gpu",
  "pecania",
  "pollster",
+ "rayon",
  "serde",
  "serde_json",
- "tracing",
+ "thiserror 2.0.21",
  "twox-hash",
- "voxlets",
- "wesl",
- "wesl-core",
- "wgpu",
- "workgroup",
  "yaml_serde",
+ "zstd",
 ]
 
 [[package]]
@@ -3062,22 +3053,50 @@ dependencies = [
  "anyhow",
  "clap",
  "lodlets",
+ "lodlets_wgpu",
  "pollster",
- "voxlets",
  "wgpu",
 ]
 
 [[package]]
-name = "lodlets_core"
+name = "lodlets_wesl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
  "glam",
+ "image",
+ "naga",
+ "nibe_gpu",
+ "pecania",
  "pollster",
  "wesl",
  "wesl-core",
  "wgpu",
+ "workgroup",
+]
+
+[[package]]
+name = "lodlets_wgpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "half",
+ "image",
+ "lodlets",
+ "lodlets_wesl",
+ "naga",
+ "nibe_gpu",
+ "pecania",
+ "pollster",
+ "serde_json",
+ "tracing",
+ "twox-hash",
+ "wesl",
+ "wgpu",
+ "workgroup",
 ]
 
 [[package]]
@@ -3156,24 +3175,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "meshlets"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "glam",
- "image",
- "lodlets_core",
- "naga",
- "nibe_gpu",
- "pecania",
- "pollster",
- "wesl",
- "wesl-core",
- "wgpu",
 ]
 
 [[package]]
@@ -3282,7 +3283,7 @@ dependencies = [
 [[package]]
 name = "nibe_gpu"
 version = "0.2.0"
-source = "git+https://github.com/phayes/nibe?rev=802c7739b13ce2f43057d4ffd3e6c5177d372cbf#802c7739b13ce2f43057d4ffd3e6c5177d372cbf"
+source = "git+https://github.com/phayes/nibe?rev=009b065f9f10c391352f0e7509dd65437d15e072#009b065f9f10c391352f0e7509dd65437d15e072"
 dependencies = [
  "wesl",
  "wesl-core",
@@ -3767,7 +3768,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 [[package]]
 name = "pecania"
 version = "0.1.0"
-source = "git+https://github.com/phayes/pecania?rev=df934d6e18769ad20c68754550561d7cc7f2d220#df934d6e18769ad20c68754550561d7cc7f2d220"
+source = "git+https://github.com/phayes/pecania?branch=master#ba415a34b1bfed0e78be34a6948998702c39fcb2"
 dependencies = [
  "bytemuck",
  "futures-channel",
@@ -4793,31 +4794,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "voxlets"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "glam",
- "half",
- "image",
- "lodlets_core",
- "naga",
- "nibe_gpu",
- "pollster",
- "rayon",
- "serde",
- "thiserror 2.0.21",
- "tracing",
- "twox-hash",
- "wesl",
- "wesl-core",
- "wgpu",
- "workgroup",
- "zstd",
-]
-
-[[package]]
 name = "voxlets_cli"
 version = "0.1.0"
 dependencies = [
@@ -4825,10 +4801,11 @@ dependencies = [
  "clap",
  "glam",
  "image",
+ "lodlets",
+ "lodlets_wgpu",
  "pollster",
  "serde",
  "serde_json",
- "voxlets",
  "voxlets_reference",
  "wgpu",
  "yaml_serde",

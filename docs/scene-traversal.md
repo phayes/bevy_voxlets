@@ -259,7 +259,7 @@ count, pixels, spacing and number of pairs for the other cases.
 
 ```sh
 cargo run --release --locked --all-features --example grove -- \
-  bakes/production/linden.voxlets --count 4096 --pixels 88 --spacing 0.22 \
+  bakes/production/linden.lodlets --count 4096 --pixels 88 --spacing 0.22 \
   --pairs 24 --no-shadows --method lists --profile /tmp/voxlet-lists.csv
 ```
 
@@ -367,7 +367,7 @@ respectively. Treat these as separate runs. Neither local path won.
 
 ### Image checks
 
-The [native check](../examples/check/main.rs) compares nine layers with
+The [native check](../crates/bevy_lodlets/examples/check/main.rs) compares nine layers with
 shear and mirrors, mixed camera and light methods, and clipping both ways.
 Coverage, material and motion matched. Maximum absolute reverse depth
 differences were 1.20 × 10⁻⁷ for the camera and 2.99 × 10⁻⁸ for light.

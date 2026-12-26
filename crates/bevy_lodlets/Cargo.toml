@@ -1,0 +1,44 @@
+[package]
+name = "bevy_lodlets"
+version = "0.1.0"
+edition = "2024"
+repository = "https://github.com/phayes/lodlets"
+description = "Draw detailed models at any distance in Bevy, with meshlets, voxels and far meshes"
+license.workspace = true
+publish = false
+
+[dependencies]
+lodlets_wesl.workspace = true
+lodlets.workspace = true
+lodlets_wgpu.workspace = true
+anyhow.workspace = true
+bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
+    "std", "multi_threaded", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light"
+] }
+bytemuck.workspace = true
+wgpu.workspace = true
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[build-dependencies]
+lodlets_wesl.workspace = true
+wesl = { version = "=0.6.0", features = ["naga-ext"] }
+
+[dev-dependencies]
+lodlets = { workspace = true, features = ["import", "parallel"] }
+naga = { version = "=31.0.0", features = ["wgsl-in"] }
+bevy = { git = "https://github.com/phayes/bevy", rev = "61e62ea87cfcea4537450f8ba0a26e5814431a27", default-features = false, features = [
+    "default_app", "multi_threaded", "bevy_winit", "x11", "bevy_anti_alias", "bevy_post_process",
+    "png", "tonemapping_luts", "zstd_rust", "bevy_ui_render", "default_font", "bevy_log"
+] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies.png]
+version = "0.18"
+
+[dev-dependencies.clap]
+version = "4"
+features = ["derive"]
+
+[dev-dependencies.twox-hash]
+workspace = true

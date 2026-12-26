@@ -2,7 +2,7 @@
 
 **This is a record of the [original renderer](old-path.md),** which has been removed together with
 `.voxstream` files. To run its commands, check out commit `05f78fc`. Models now load their voxels
-piece by piece from `.lodlets` and `.voxlets` files without any setup. See
+piece by piece from `.lodlets` files without any setup. See
 [limit the memory for voxels](models.md#limit-the-memory-for-voxels).
 
 The `.voxstream` version, chunk policy and defaults may still change. For now,

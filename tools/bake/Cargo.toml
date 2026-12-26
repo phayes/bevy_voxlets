@@ -6,8 +6,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+lodlets = { workspace = true, features = ["import","parallel"] }
+lodlets_wgpu.workspace = true
 voxlets_reference = { path = "../reference" }
-voxlets = { workspace = true, features = ["gpu", "serde"] }
 glam.workspace = true
 clap = { version = "4", features = ["derive"] }
 anyhow.workspace = true

@@ -1,0 +1,34 @@
+[package]
+name = "lodlets_wgpu"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Bake, stream and draw LODlets with a wgpu renderer"
+
+[dependencies]
+lodlets.workspace = true
+lodlets_wesl.workspace = true
+nibe_gpu.workspace = true
+pecania = { workspace = true, features = ["workgroup-gpu"] }
+workgroup = "0.1"
+anyhow.workspace = true
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
+glam = { workspace = true, features = ["serde"] }
+half.workspace = true
+wgpu.workspace = true
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+pollster.workspace = true
+
+[build-dependencies]
+lodlets_wesl.workspace = true
+wesl = { version = "=0.6.0", features = ["naga-ext"] }
+workgroup = "0.1"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+twox-hash.workspace = true
+lodlets = { workspace = true, features = ["import", "parallel"] }
+naga = { version = "=31.0.0", features = ["wgsl-in"] }
+wesl = { version = "=0.6.0", features = ["naga-ext"] }
