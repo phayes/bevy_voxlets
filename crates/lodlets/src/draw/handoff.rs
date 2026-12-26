@@ -1082,7 +1082,11 @@ mod tests {
                 vec![true, false, false],
             );
             assert_eq!(handoff.full(Fill::Shared)[..2], [ALL, 0]);
-            let own = if leaves == both { [0, 0, ALL] } else { [ALL, 0, 0] };
+            let own = if leaves == both {
+                [0, 0, ALL]
+            } else {
+                [ALL, 0, 0]
+            };
             assert_eq!(handoff.full(Fill::Own), own);
             let auto = handoff.fills(HandoffMode::Auto, limits, [2.; 2]);
             assert_eq!(auto, Some(fills), "{leaves:?} {edges:?}");
