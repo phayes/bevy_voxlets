@@ -158,8 +158,18 @@ fn clipped(m: mat4x4f, low: vec3f, high: vec3f) -> vec4f {
         least = min(least, min(p.xy / p.w, q.xy / q.w));
         most = max(most, max(p.xy / p.w, q.xy / q.w));
     }
-    let pad = 2. / eye.viewport.zw;
-    return vec4f(max(least - pad, vec2f(-1.)), min(most + pad, vec2f(1.)));
+    return whole_pixels(least, most);
+}
+
+// Extends a rectangle in clip space to the borders of pixels in view. The GPU would round other
+// corners a little, which would shift the rays between them. Allows for jitter, which moves the
+// image by up to half a pixel, and for rounding.
+fn whole_pixels(least: vec2f, most: vec2f) -> vec4f {
+    let size = eye.viewport.zw;
+    let low = floor((0.5 * least + 0.5) * size - 0.6);
+    let high = ceil((0.5 * most + 0.5) * size + 0.6);
+    let pixels = clamp(vec4f(low, high), vec4f(0.), size.xyxy);
+    return 2. * pixels / size.xyxy - 1.;
 }
 
 // Projected rectangle, nearest depth and visibility of a box.
@@ -190,14 +200,11 @@ fn project(m: mat4x4f, low: vec3f, high: vec3f) -> Bounds {
         let rect = select(clipped(m, low, high), vec4f(-1., -1., 1., 1.), eye.shadow != 0u);
         return Bounds(rect, 1., !behind && !beyond && all(rect.xy < rect.zw));
     }
-    // Allow a pixel for jitter, which moves the image by up to half of that, and for rounding.
-    let pad = 2. / eye.viewport.zw;
-    least = max(least - pad, vec2f(-1.));
-    most = min(most + pad, vec2f(1.));
+    let rect = whole_pixels(least, most);
     // Bias the nearest depth towards the viewer to allow for rounding at a face. With perspective,
     // depth gets tiny far away, so there most of the bias has to shrink with it.
     let biased = select(nearest + 0.00002, nearest * 1.001 + 0.000001, eye.origin.w != 0.);
-    return Bounds(vec4f(least, most), biased, !behind && !beyond && all(least < most));
+    return Bounds(rect, biased, !behind && !beyond && all(rect.xy < rect.zw));
 }
 
 // Combine the projected corner's pixel coordinates into a wrapping sample offset.

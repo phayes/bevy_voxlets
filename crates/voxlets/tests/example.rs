@@ -235,7 +235,7 @@ fn boxes_around_the_camera_only_cover_what_is_in_view() {
         let shape = SIZE.x as f32 / SIZE.y as f32;
         let camera = Camera::new(view, perspective_infinite_reverse(0.8, shape, 0.1), SIZE);
         let drawn = app
-            .draw(camera.clone(), &[Mat4::IDENTITY], &Settings::default())
+            .draw(camera, &[Mat4::IDENTITY], &Settings::default())
             .unwrap();
         let own = average(&read(&device, &queue, &app.screen.color)).1;
         plain(&device, &queue, app, &camera, eye.as_vec3());
