@@ -79,8 +79,8 @@ struct Draw {
 // Farthest depth per image region. Use this frame's pyramid for NEW_DEPTH and
 // `hidden_in_view`. Other checks use the previous frame.
 @group(0) @binding(11) var pyramid: texture_2d<f32>;
-// The first workgroup of `groups_in_view`, and later of `write_indices`, that works on each
-// batch, counted within its run.
+// Where each batch starts within its run: the first workgroup of `groups_in_view`, and later the
+// first meshlet of `write_indices`.
 @group(0) @binding(12) var<storage, read_write> starts: array<u32>;
 // Rows for Bevy's materials, with the same indices as `placed`.
 @group(0) @binding(13) var<storage, read_write> table: array<Row>;
@@ -99,9 +99,9 @@ struct Draw {
 @group(1) @binding(7) var<storage, read> triangles: array<u32>;
 
 const THREADS: u32 = 64u;
-// Threads that share a group's meshlets in `meshlets_in_view`. Each workgroup checks several
-// groups, because most have only a few meshlets.
-const LANES: u32 = 4u;
+// How many groups a workgroup of `meshlets_in_view` checks, and how many meshlets one of
+// `write_indices` writes. Most are too small to keep a whole workgroup busy.
+const LANES: u32 = 8u;
 // Maximum workgroups per row.
 const ROW: u32 = 32768u;
 
@@ -220,24 +220,30 @@ fn plan_run(row: u32, thread: u32, late: bool) {
         draws[b].mesh_triangles = batches[b].mesh_triangles;
         draws[b].listed = n;
     }
-    if thread == THREADS - 1u { steps[row].indices = rows(select(0u, all, indexed)); }
+    if thread == THREADS - 1u {
+        steps[row].indices = rows(select(0u, (all + LANES - 1u) / LANES, indexed));
+    }
 }
 
-// The number of triangles before this workgroup's meshlet in its draw, or `NO_ROOM`.
-var<workgroup> reserved: u32;
+// The number of triangles before each of this workgroup's meshlets in its draw, or `NO_ROOM`.
+var<workgroup> reserved: array<u32, LANES>;
 
-// One workgroup adds one visible meshlet to the index buffer, or lists it as left out.
+// Adds visible meshlets to the index buffer, or lists them as left out. One workgroup does LANES
+// meshlets.
 @compute @workgroup_size(THREADS)
 fn write_indices(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
-    let workgroup_index = id.y * ROW + id.x;
-    let row = batch_at(workgroup_index);
-    let slot = workgroup_index - starts[row];
-    // The last row of workgroups can be longer than the list.
+    const TEAM = THREADS / LANES;
+    let lane = thread / TEAM;
+    let member = thread % TEAM;
+    let i = (id.y * ROW + id.x) * LANES + lane;
+    let row = batch_at(i);
+    let slot = i - starts[row];
+    // The last workgroups can go past the end of the list.
     let exists = slot < draws[row].listed;
     let own = visible[draws[row].first_visible + select(0u, slot, exists)];
     var meshlet = meshlets[placed[own.x].mesh_meshlets + own.y];
     meshlet.first_triangle += draws[row].mesh_triangles;
-    if thread == 0u {
+    if member == 0u {
         var place = NO_ROOM;
         if exists {
             // The slot shares its bits with `INDEXED`.
@@ -251,15 +257,15 @@ fn write_indices(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_ind
                 atomicAdd(&counts[row].indexed, meshlet.triangle_count);
             }
         }
-        reserved = place;
+        reserved[lane] = place;
     }
-    // Every thread has to get here.
-    let start = workgroupUniformLoad(&reserved);
+    workgroupBarrier();
+    let start = reserved[lane];
     if start == NO_ROOM { return; }
 
     // Swap the last two corners to restore front faces after a reflection.
     let mirrored = placed[own.x].mirrored != 0u;
-    for (var t = thread; t < meshlet.triangle_count; t += THREADS) {
+    for (var t = member; t < meshlet.triangle_count; t += TEAM) {
         let corners = triangle_indices(&triangles, meshlet, t, slot) | vec3u(INDEXED);
         let first = draws[row].indexed.first_index + 3u * (start + t);
         indices[first] = corners.x;
@@ -268,13 +274,13 @@ fn write_indices(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_ind
     }
 }
 
-// Finds the last batch of the run that starts at or before a workgroup.
-fn batch_at(workgroup_index: u32) -> u32 {
+// Finds the last batch of the run that starts at or before a place in `starts`.
+fn batch_at(place: u32) -> u32 {
     var row = run.first_batch;
     var end = row + run.batches;
     while end - row > 1u {
         let middle = (row + end) / 2u;
-        if starts[middle] <= workgroup_index { row = middle; } else { end = middle; }
+        if starts[middle] <= place { row = middle; } else { end = middle; }
     }
     return row;
 }
