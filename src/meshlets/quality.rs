@@ -17,7 +17,7 @@ use lodlets::{Quality, ViewQuality};
 /// use bevy_lodlets::LodQuality;
 ///
 /// let mut quality = LodQuality::MEDIUM;
-/// quality.view.shadow_scale = 3.;
+/// quality.view.voxel_size = 2.;
 /// ```
 #[derive(Resource, Deref, DerefMut, Clone, Copy, Debug, Default, PartialEq)]
 pub struct LodQuality(pub Quality);

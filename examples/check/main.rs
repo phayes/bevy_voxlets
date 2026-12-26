@@ -239,6 +239,11 @@ fn main() -> Result<()> {
     world.insert_resource(DirectionalLightShadowMap {
         size: SIDE as usize,
     });
+    // Most parts check how shadows follow the camera's switch to voxels, so keep nearly all others
+    // from switching sooner.
+    let mut quality = LodQuality::HIGH;
+    quality.view.shadow_switch = 0.25;
+    world.insert_resource(quality);
     world.insert_resource(LodDrawSettings {
         sampling: LodSampling::Screen,
         shadow_cache: ShadowCache::Off,

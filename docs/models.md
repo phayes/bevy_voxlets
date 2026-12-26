@@ -483,8 +483,19 @@ fn simplify_map(mut commands: Commands, map: Single<Entity, With<MapCamera>>) {
 }
 ```
 
-`HIGH` is the default. `MEDIUM` and `LOW` change to voxels and far meshes sooner, draw larger
-voxels and fewer triangles, and simplify shadows more. You can also change single values.
+`HIGH` is the default. `MEDIUM` changes to voxels and far meshes sooner, draws fewer triangles,
+removes small objects sooner and simplifies shadows. `LOW` goes further and draws larger voxels.
+You can also change single values. To save time with the least visible change, try them in this
+order:
+
+1. `voxel_switch` up to 2 helps most where many trees are between near and far. It also takes less
+   CPU time. Higher values show blocky leaves nearby and are hardly faster.
+2. `fade_out` up to 5 removes grass, stones and other small objects that are a few pixels wide.
+3. `triangle_error` up to 3 helps most close to trees and is hard to see there.
+4. `shadow_voxel_size` up to 6 and `shadow_switch` up to 4 make shadows blockier.
+5. `voxel_size` changes the picture most for the time it saves.
+
+Leave `shadow_triangle_error` low. It saves little time, and leaves stop casting shadows.
 
 - **`view`** applies in the next frame. A camera with a `CameraQuality` uses that instead.
 - **`far`** sets the size of the cells in far meshes, which all cameras share. After a change,

@@ -23,6 +23,9 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut own = check.app.world_mut().resource_mut::<LodDrawSettings>();
     own.sampling = LodSampling::Instance;
     own.shadow_cache = ShadowCache::Auto;
+    // Compare changes with an unchanged preset.
+    let quality = *check.app.world().resource::<LodQuality>();
+    check.app.insert_resource(LodQuality::HIGH);
 
     let shot = shots().remove(1);
     check.look(&shot);
@@ -50,6 +53,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         world.despawn(entity);
     }
     world.insert_resource(settings);
+    world.insert_resource(quality);
     check.app.update();
     Ok(())
 }
@@ -135,15 +139,16 @@ fn same(
     Ok(())
 }
 
-/// `shadow_scale` must simplify shadows as much as larger pixel limits would, and leave the
-/// camera's view alone.
+/// The limits for shadows must do the same whatever the limits of the camera are, and leave its
+/// view alone.
 fn shadows(check: &mut Check, shot: &Shot) -> Result<()> {
     const HIGH: ViewQuality = ViewQuality::HIGH;
     const SCALE: f32 = 8.;
     let camera = check.camera;
     let before = image(check, shot)?;
     let own = ViewQuality {
-        shadow_scale: SCALE * HIGH.shadow_scale,
+        shadow_triangle_error: SCALE * HIGH.shadow_triangle_error,
+        shadow_voxel_size: SCALE * HIGH.shadow_voxel_size,
         ..HIGH
     };
     set(check, own);
@@ -151,7 +156,7 @@ fn shadows(check: &mut Check, shot: &Shot) -> Result<()> {
     let coarse = ViewQuality {
         triangle_error: SCALE * HIGH.triangle_error,
         voxel_size: SCALE * HIGH.voxel_size,
-        ..HIGH
+        ..own
     };
     set(check, coarse);
     let coarse = image(check, shot)?;
@@ -224,6 +229,7 @@ fn counterparts(
 
     let own = ViewQuality {
         triangle_error: 6.,
+        shadow_triangle_error: 6.,
         ..HIGH
     };
     let scale = |world: &mut World, scale: f32| {
@@ -241,6 +247,8 @@ fn counterparts(
     voxels(check.app.world_mut(), HandoffMode::Voxels);
     let own = ViewQuality {
         voxel_size: 6.,
+        shadow_voxel_size: 6.,
+        shadow_switch: 4.,
         ..HIGH
     };
     let scale = |world: &mut World, scale| {

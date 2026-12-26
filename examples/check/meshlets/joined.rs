@@ -508,10 +508,12 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
             model(world, b).mode = HandoffMode::Voxels;
         }),
         ("lower quality shadows", true, |world, _| {
-            quality(world).shadow_scale = 16.;
+            quality(world).shadow_triangle_error = 16.;
+            quality(world).shadow_voxel_size = 24.;
         }),
         ("higher quality shadows", true, |world, _| {
-            quality(world).shadow_scale = 1.;
+            quality(world).shadow_triangle_error = 1.;
+            quality(world).shadow_voxel_size = 1.5;
         }),
         ("coarser voxels", true, |world, [a, ..]| {
             model(world, a).voxel_scale = 6.;

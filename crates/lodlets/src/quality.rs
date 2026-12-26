@@ -12,7 +12,7 @@ const LEAST: f32 = 1e-6;
 /// use lodlets::{Quality, ViewQuality};
 ///
 /// let quality = Quality {
-///     view: ViewQuality { shadow_scale: 3., ..ViewQuality::MEDIUM },
+///     view: ViewQuality { voxel_size: 2., ..ViewQuality::MEDIUM },
 ///     ..Quality::MEDIUM
 /// };
 /// ```
@@ -53,9 +53,14 @@ pub struct ViewQuality {
     ///
     /// Each tag's `fade_out` multiplies this width.
     pub fade_out: f32,
-    /// Multiplies `triangle_error` and `voxel_size` in shadow map pixels. Use 1 for the
-    /// camera's pixel limits or raise it to simplify shadows further.
-    pub shadow_scale: f32,
+    /// Like [`Self::triangle_error`], but for shadows and in shadow map pixels. High values can
+    /// remove the shadows of leaves and twigs. Has no effect if `triangle_error` is zero, which
+    /// keeps full detail in shadows too.
+    pub shadow_triangle_error: f32,
+    /// Like [`Self::voxel_size`], but for shadows and in shadow map pixels. Larger voxels are much
+    /// faster to draw but make shadows look blocky. Has no effect if `voxel_size` is zero, which
+    /// keeps the finest voxels in shadows too.
+    pub shadow_voxel_size: f32,
     /// Width in shadow map pixels of the widest voxels that can cast an object's shadow while
     /// the camera still sees its triangles. Voxels are faster to draw into shadow maps, but wide
     /// ones make nearby shadows look blocky. Zero makes shadows switch with the camera.
@@ -107,27 +112,31 @@ impl ViewQuality {
         triangle_error: 1.,
         voxel_size: 1.5,
         fade_out: 1.,
-        shadow_scale: 1.,
+        shadow_triangle_error: 1.,
+        shadow_voxel_size: 1.5,
         shadow_switch: 1.,
     };
-    /// Switches to voxels sooner and doubles the shadow pixel limits relative to the view.
+    /// Much faster than [`Self::HIGH`] with changes that are hard to see. Switches to voxels sooner,
+    /// simplifies triangles and shadows, and removes small objects in the distance.
     pub const MEDIUM: Self = Self {
-        voxel_switch: 1.5,
+        voxel_switch: 2.,
         far_switch: 3.5,
-        triangle_error: 1.25,
-        voxel_size: 2.,
-        fade_out: 1.5,
-        shadow_scale: 2.,
+        triangle_error: 2.,
+        voxel_size: 1.5,
+        fade_out: 3.,
+        shadow_triangle_error: 1.,
+        shadow_voxel_size: 3.,
         shadow_switch: 2.,
     };
-    /// Favours speed with larger voxels, fewer triangles and simpler shadows.
+    /// Favours speed. Adds larger voxels, and simplifies triangles and shadows until it shows.
     pub const LOW: Self = Self {
         voxel_switch: 2.,
         far_switch: 5.,
-        triangle_error: 1.5,
+        triangle_error: 4.,
         voxel_size: 3.,
-        fade_out: 3.,
-        shadow_scale: 3.,
+        fade_out: 5.,
+        shadow_triangle_error: 1.,
+        shadow_voxel_size: 6.,
         shadow_switch: 4.,
     };
 
@@ -153,9 +162,24 @@ impl ViewQuality {
             triangle_error: check(self.triangle_error, high.triangle_error, 0.),
             voxel_size: check(self.voxel_size, high.voxel_size, 0.),
             fade_out: check(self.fade_out, high.fade_out, LEAST),
-            shadow_scale: check(self.shadow_scale, high.shadow_scale, LEAST),
+            shadow_triangle_error: check(
+                self.shadow_triangle_error,
+                high.shadow_triangle_error,
+                LEAST,
+            ),
+            shadow_voxel_size: check(self.shadow_voxel_size, high.shadow_voxel_size, LEAST),
             shadow_switch: check(self.shadow_switch, high.shadow_switch, 0.),
         }
+    }
+
+    /// How many times the camera's triangle error and voxel size to allow in shadow maps.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn shadow_scales(&self) -> [f32; 2] {
+        let times = |shadow: f32, own: f32| shadow / own.max(LEAST);
+        [
+            times(self.shadow_triangle_error, self.triangle_error),
+            times(self.shadow_voxel_size, self.voxel_size),
+        ]
     }
 }
 
@@ -177,7 +201,8 @@ mod tests {
             triangle_error: -3.,
             voxel_size: f32::INFINITY,
             fade_out: -1.,
-            shadow_scale: 0.,
+            shadow_triangle_error: 0.,
+            shadow_voxel_size: f32::NAN,
             shadow_switch: -1.,
         };
         let expected = ViewQuality {
@@ -186,7 +211,8 @@ mod tests {
             triangle_error: 0.,
             voxel_size: 1.5,
             fade_out: 1e-6,
-            shadow_scale: 1e-6,
+            shadow_triangle_error: 1e-6,
+            shadow_voxel_size: 1.5,
             shadow_switch: 0.,
         };
         assert_eq!(odd.checked(), expected);

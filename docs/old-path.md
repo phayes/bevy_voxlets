@@ -100,7 +100,7 @@ and keeps its wording. Timings come from an Apple M1 Max unless they name anothe
 | Feature | Mark | Reason |
 | --- | --- | --- |
 | `ShadowCache` | Keep | Both paths use the setting. The old cache itself goes |
-| `shadow_lod_bias` | Replace | `ViewQuality::shadow_scale` |
+| `shadow_lod_bias` | Replace | `ViewQuality::shadow_triangle_error` and `shadow_voxel_size` |
 | `VoxletSampling` | Keep | Both paths use it |
 | `temporal_sampling` | Remove | The same as `VoxletSampling::Screen` |
 | `packet_ray` | Keep | The far mesh painter's reference shader uses it |

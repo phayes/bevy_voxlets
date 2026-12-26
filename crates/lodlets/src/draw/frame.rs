@@ -385,12 +385,13 @@ impl Renderer {
             Some(maps) => maps.iter().map(|own| own.view).collect(),
             None => views.to_vec(),
         };
-        let app_views = views.iter().map(|view| view.view(quality.shadow_scale));
+        let [coarser_triangles, coarser_voxels] = quality.shadow_scales();
+        let app_views = views.iter().map(|view| view.view(coarser_triangles));
         let app_views: Vec<_> = app_views.collect();
         let (mut all, mut eyes) = (vec![], vec![]);
         for view in &drawn_views {
-            let sizes = (quality.shadow_scale, quality.voxel_switch);
-            all.push(view.view(quality.shadow_scale));
+            let sizes = (coarser_voxels, quality.voxel_switch);
+            all.push(view.view(coarser_triangles));
             eyes.push(Eye::new(view, sizes, pipelines.meshlets.formats.words));
         }
         if settings.paint {

@@ -17,7 +17,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let settings = *check.app.world().resource::<LodDrawSettings>();
     let quality = ViewQuality {
         voxel_size: LARGEST as f32,
-        shadow_scale: 1.,
+        shadow_voxel_size: LARGEST as f32,
         ..default()
     };
     let camera = check.camera;
