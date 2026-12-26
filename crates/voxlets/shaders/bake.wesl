@@ -26,6 +26,9 @@ struct Vertex { p: vec3f, u: f32, v_n: vec4f, t: vec4f }
 struct Surface { base: u32, width: u32, height: u32, flags: u32, cutoff: f32, a: u32, b: u32, c: u32 }
 struct Texel { rgba: vec4f, normal: vec3f, pad: f32 }
 struct Cell { rgb: u32, ab: u32, ce: u32, fg: u32, k: u32, z: u32 }
+// Set this bit in `Cell.z` even when tracing finds an empty cell.
+// Keep its value in sync with `TRACED` in `field.wesl`.
+const TRACED: u32 = 0x80000000u;
 @group(0) @binding(0) var<uniform> cfg: Params;
 @group(0) @binding(1) var<storage,read> nodes: array<BvhNode>;
 @group(0) @binding(2) var<storage,read> instances: array<Instance>;
@@ -384,7 +387,9 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
     // At 8 strata per axis, keep forward and reverse rays in separate
     // groups of 32 lanes. Restore the original reduction order below.
     let offset=select(lane,((lane&31u)<<1u)|(lane>>5u),trials==64u);
-    for(var i=offset;i<3u*trials;i+=64u) {
+    // On retries, skip cells that already have a result.
+    let traced=(cells[cfg.start+group.x].z&TRACED)!=0u;
+    for(var i=offset;i<3u*trials && !traced;i+=64u) {
         let key=cfg.seed^(id*0x9e3779b9u)^(i*0x85ebca6bu);
         let axis=i/trials;
         let reversed=(i%trials)%2u!=0u;
@@ -420,5 +425,9 @@ fn bake(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
             sums[lane].off+=other.off;
         }
     }
-    if lane==0u { cells[cfg.start+group.x]=encode(sums[0],trials); }
+    if lane==0u && !traced {
+        var result=encode(sums[0],trials);
+        result.z|=TRACED;
+        cells[cfg.start+group.x]=result;
+    }
 }

@@ -7,6 +7,7 @@ pub(super) const REPORT: usize = 10;
 const INVALID: u32 = 1;
 const NOT_HALF: u32 = 2;
 const NOT_BYTES: u32 = 4;
+const UNTRACED: u32 = 8;
 
 /// Matches `Params` in `field.wesl`.
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -53,6 +54,12 @@ pub(super) fn blank_report() -> [u32; REPORT] {
     words[2] = u32::MAX;
     words[4..7].fill(u32::MAX);
     words
+}
+
+/// Returns true if the report shows no missed cells at this level.
+/// The GPU can stop tracing early without reporting an error.
+pub(super) fn is_traced(report: &[u32; REPORT]) -> bool {
+    report[1] & UNTRACED == 0
 }
 
 /// Pair each report with its grid in level order to find bounds and usable storage formats.

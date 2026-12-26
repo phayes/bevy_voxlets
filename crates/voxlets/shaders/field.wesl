@@ -29,13 +29,15 @@ struct Params {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read_write> headers: array<u32>;
 
-// Each report stores the cell count, flags, minimum and maximum packed colours, then lower and upper cell coordinates. Bit 0 flags invalid cells,
-// bit 1 flags densities outside the normal half-precision range and bit 2 flags shading
-// values that cannot be packed into bytes.
+// Each report lists the cell count, flags, packed colour range and cell bounds.
+// Bit 0 flags invalid cells. Bit 1 flags densities outside the normal half-precision range.
+// Bit 2 flags shading values that won't fit in bytes.
+// Bit 3 means at least one marked cell still needs tracing.
 @group(0) @binding(2) var<storage, read_write> report: array<atomic<u32>>;
 const INVALID: u32 = 1u;
 const NOT_HALF: u32 = 2u;
 const NOT_BYTES: u32 = 4u;
+const UNTRACED: u32 = 8u;
 
 fn block_count() -> u32 { return params.dims.x * params.dims.y * params.dims.z; }
 
@@ -72,6 +74,15 @@ fn list(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
 
 struct Cell { rgb: u32, ab: u32, ce: u32, fg: u32, k: u32, z: u32 }
 @group(0) @binding(5) var<storage, read> records: array<Cell>;
+// `bake.wesl` sets this bit in `Cell.z` to distinguish empty cells from untraced ones.
+const TRACED: u32 = 0x80000000u;
+
+// Clear the tracing flag in the copy so it doesn't count as density.
+fn record(index: u32) -> Cell {
+    var cell = records[index];
+    cell.z &= ~TRACED;
+    return cell;
+}
 
 // The next two functions must match `solid` in `cpu.rs`.
 
@@ -151,7 +162,8 @@ fn keep(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     }
     workgroupBarrier();
     if at.filled {
-        let baked = records[at.index];
+        if (records[at.index].z & TRACED) == 0u { atomicOr(&problems, UNTRACED); }
+        let baked = record(at.index);
         if stays(baked, 64u * block + lane) {
             let cell = finished(baked);
             atomicOr(&bits[lane / 32u], 1u << (lane % 32u));
@@ -172,9 +184,9 @@ fn keep(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     headers[3u * block] = low;
     headers[3u * block + 1u] = high;
     headers[3u * block + 2u] = countOneBits(low) + countOneBits(high);
-    if (low | high) == 0u { return; }
     let slot = params.slot;
     atomicOr(&report[slot + 1u], atomicLoad(&problems));
+    if (low | high) == 0u { return; }
     atomicMin(&report[slot + 2u], atomicLoad(&least[0]));
     atomicMax(&report[slot + 3u], atomicLoad(&most[0]));
     for (var k = 0u; k < 3u; k++) {
@@ -194,7 +206,7 @@ fn pack(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     if lane < 3u { field[3u * block + lane] = header[lane]; }
     let to = place(header, lane);
     if !to.filled { return; }
-    let cell = finished(records[place(marked_header(block), lane).index]);
+    let cell = finished(record(place(marked_header(block), lane).index));
     let base = 3u * block_count() + params.stride * to.index;
     field[base] = cell.rgb;
     field[base + 1u] = cell.ab;

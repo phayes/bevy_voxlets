@@ -153,10 +153,10 @@ they keep the higher limit.
 every ray has to test them all. In one GPU test, 300 copies of one triangle cover half the
 model. At 4M rays its longest submission took 569 ms, and 28 ms with a single copy.
 
-**Known problem: macOS can stop a submission partway when the GPU is busy.** wgpu doesn't report
-this, so the bake finishes with voxels missing. The lower limit doesn't prevent it. It makes
-`gpu_builds_trees_for_large_meshes` fail now and then when other GPU tests run beside it. See
-[issue 23](https://github.com/phayes/lodlets/issues/23).
+**macOS can stop a submission partway when the GPU is busy,** and wgpu doesn't report it. The lower
+limit doesn't prevent that. The baker notices voxels that were never traced and traces them again. If
+some are still missing after eight more tries, the bake returns an error. Work other than tracing
+rays isn't checked. See [issue 23](https://github.com/phayes/lodlets/issues/23).
 
 **Conditions.** 24 December 2026, voxels of 5, 10 and 20 cm, Metal on macOS and Vulkan on
 Windows 11 with NVIDIA driver 621.47. The first bake in each process was not counted. The

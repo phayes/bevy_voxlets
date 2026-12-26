@@ -22,8 +22,9 @@ See also the [limits of combined models](models.md#limits).
 2. **Vulkan and Direct3D 12.** The current renderer still needs its
    [checks](implementation.md#validation-commands) and timings on both. See the
    [older results](implementation.md#graphics-backends).
-3. **Bakes that lose voxels.** macOS can stop GPU work that takes too long, and the baker
-   [doesn't notice](https://github.com/phayes/lodlets/issues/23). It should report an error.
+3. **GPU work that macOS stops.** The baker recovers when this happens while it traces rays.
+   [Its other steps, far meshes and drawing](https://github.com/phayes/lodlets/issues/23) don't
+   notice it yet.
 4. **Installation.** Turn CI back on, and run `python3 tools/ci/consumer.py --rev TAG` with the
    release's tag.
 5. **Formats.** `.lodlets` and `.voxlets` files are version 1. From the first release on, say so

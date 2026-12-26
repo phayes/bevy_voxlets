@@ -34,6 +34,8 @@ const MOST_COMPUTE_RAYS: u32 = 1_048_576;
 const MOST_MARKED: u32 = 65_535;
 /// Maximum number of outstanding submissions per bake.
 const MOST_RUNNING: usize = 2;
+/// Maximum number of retries per bake after the initial tracing pass.
+const MOST_REPEATS: u32 = 8;
 
 /// Words per cell for its index, nearby triangle count and a placement index and triangle
 /// index for each nearby triangle.
@@ -81,6 +83,8 @@ struct Working {
     marked: w::Buffer,
     /// Block headers marking cells still occupied after tracing.
     kept: w::Buffer,
+    /// Cells marked for tracing at this level. The count starts at zero.
+    count: u32,
     /// Marked cell indices and their tracing results, allocated after counting.
     cells: Option<[w::Buffer; 2]>,
 }
@@ -100,6 +104,8 @@ pub struct GpuBake {
     report: w::Buffer,
     reading: Option<Readback>,
     stage: Stage,
+    /// Number of retries scheduled so far for this bake.
+    repeats: u32,
     tasks: VecDeque<Task>,
     /// Outstanding submissions, oldest first.
     running: VecDeque<w::SubmissionIndex>,
@@ -134,6 +140,7 @@ impl GpuBaker {
                     grid,
                     marked: header()?,
                     kept: header()?,
+                    count: 0,
                     cells: None,
                 })
             })
@@ -152,7 +159,7 @@ impl GpuBaker {
             .min(u32::try_from(shared.largest() / u64::from(list)).unwrap_or(u32::MAX))
             .max(1);
         let nearby = u64::from(batch) * u64::from(list);
-        let report: Vec<_> = levels.iter().flat_map(|_| field::blank_report()).collect();
+        let report = vec![field::blank_report(); levels.len()];
         let mut tasks = VecDeque::new();
         for (level, grid) in grids.iter().enumerate() {
             let blocks = ranges(grid.cells() / 64, MOST_MARKED);
@@ -171,6 +178,7 @@ impl GpuBaker {
             report: shared.filled("report", &report, U::STORAGE | U::COPY_SRC)?,
             reading: None,
             stage: Stage::Marking,
+            repeats: 0,
             tasks,
             running: VecDeque::new(),
             submitted: 0,
@@ -181,15 +189,15 @@ impl GpuBaker {
 }
 
 impl GpuBake {
-    /// Advances the bake without waiting for the GPU. Call again after `Ok(None)`.
-    /// Each call submits at most one batch. Preparing a large [`GpuScene`] can still
-    /// delay drawing.
+    /// Submits at most one batch without waiting for the GPU. Call again after `Ok(None)`.
+    /// Preparing a large [`GpuScene`] can still delay drawing.
     ///
-    /// The GPU may still be writing the last of the voxels. Commands that you submit to the
-    /// same queue afterwards can use them right away.
+    /// Once you get `Ok(Some(voxels))`, you can use the voxels immediately in commands
+    /// submitted to the same queue, even if the GPU is still writing them.
     ///
-    /// Returns an error if the bake needs a larger buffer than the device allows. After
-    /// returning the voxels or an error, further calls also return an error.
+    /// The bake fails if a buffer exceeds the device limit or if any cells remain
+    /// untraced after eight retries. Once you get voxels or an error, every further
+    /// call returns an error.
     pub fn advance(&mut self) -> Result<Option<GpuVoxels>> {
         ensure!(!self.over, "this bake has already finished or failed");
         let result = self.advance_once();
@@ -277,17 +285,28 @@ impl GpuBake {
             Stage::Marking => {
                 // Make room for the marked cells, then trace them.
                 self.tasks.push_back(Task::List);
-                for (id, (level, report)) in self.levels.iter_mut().zip(reports).enumerate() {
-                    let count = u64::from(report[0]);
+                for (level, report) in self.levels.iter_mut().zip(reports) {
+                    level.count = report[0];
+                    let count = u64::from(level.count);
                     level.cells = Some([
                         shared.empty("voxels", count * 4, U::STORAGE)?,
                         shared.empty("voxels", (count * 24).max(24), U::STORAGE)?,
                     ]);
-                    let cells = ranges(report[0], self.batch);
-                    self.tasks.extend(cells.map(|range| Task::Trace(id, range)));
                 }
-                self.tasks.push_back(Task::Keep);
+                self.trace(|_| true);
                 self.stage = Stage::Tracing;
+            }
+            Stage::Tracing if !reports.iter().all(field::is_traced) => {
+                // Reset all reports, then retry only the levels with missing results.
+                ensure!(
+                    self.repeats < MOST_REPEATS,
+                    "the GPU kept stopping before it had traced all voxels"
+                );
+                self.repeats += 1;
+                let blank = vec![field::blank_report(); reports.len()];
+                let blank = bytemuck::cast_slice(&blank);
+                shared.queue.write_buffer(&self.report, 0, blank);
+                self.trace(|id| !field::is_traced(&reports[id]));
             }
             Stage::Tracing => {
                 // Allocate the final buffers.
@@ -312,6 +331,16 @@ impl GpuBake {
             Stage::Packing => unreachable!("nothing asks for a report while packing"),
         }
         Ok(())
+    }
+
+    /// Queues tracing for the selected levels, then counts the cells to keep at every level.
+    /// The shader skips cells it has already traced.
+    fn trace(&mut self, wanted: impl Fn(usize) -> bool) {
+        for (id, level) in self.levels.iter().enumerate().filter(|(id, _)| wanted(*id)) {
+            let cells = ranges(level.count, self.batch);
+            self.tasks.extend(cells.map(|range| Task::Trace(id, range)));
+        }
+        self.tasks.push_back(Task::Keep);
     }
 
     /// Returns a callback that counts one completed submission.
@@ -503,5 +532,99 @@ impl Working {
     /// Returns the cell indices and tracing buffer. Panics before the count is processed.
     fn cells(&self) -> &[w::Buffer; 2] {
         self.cells.as_ref().expect("the cells were counted")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open() -> GpuBaker {
+        let instance =
+            w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = w::util::initialize_adapter_from_env_or_default(&instance, None);
+        let adapter = pollster::block_on(adapter).unwrap();
+        let options = GpuBaker::device_options(&adapter, false);
+        let (device, queue) = pollster::block_on(adapter.request_device(&options)).unwrap();
+        GpuBaker::new(&device, &queue).unwrap()
+    }
+
+    /// A sloped sheet leaves many marked cells empty even after successful tracing.
+    fn sheet() -> Source {
+        let corners = [(0., 0.), (1., 0.), (1., 1.), (0., 1.)];
+        let vertices = corners.map(|(x, y)| Vertex::at(Vec3::new(x, y, 0.3 * x + 0.2 * y)));
+        let faces = vec![[0, 1, 2], [0, 2, 3]];
+        Source::single(vertices.into(), faces, Material::opaque(Vec3::ONE))
+    }
+
+    /// Lets the test edit each new batch of planned tasks before submission.
+    /// Returns the baked voxels and the number of retries.
+    fn bake(
+        baker: &GpuBaker,
+        settings: Settings,
+        mut change: impl FnMut(&mut VecDeque<Task>),
+    ) -> Result<(Voxels, u32)> {
+        let scene = baker.upload(&sheet().prepare()?)?;
+        let mut job = baker.start(&scene, &[0.02, 0.04], settings)?;
+        loop {
+            match job.step()? {
+                Step::Submitted => {}
+                Step::Planned => change(&mut job.tasks),
+                Step::Waiting => match job.running.front() {
+                    Some(submission) => wait_for(&baker.0.device, submission)?,
+                    None => std::thread::sleep(PAUSE),
+                },
+                Step::Done => return Ok((job.result().read(baker, [1; 16])?, job.repeats)),
+            }
+        }
+    }
+
+    /// Simulate an early stop by skipping the last third of each range, rounded up.
+    fn cut(tasks: &mut VecDeque<Task>) {
+        for task in tasks {
+            if let Task::Trace(_, range) = task {
+                range.end -= range.len().div_ceil(3) as u32;
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "uses a native wgpu adapter"]
+    fn cells_that_the_gpu_left_out_are_traced_again() {
+        let baker = open();
+        for fit in [Fit::Scalar, Fit::Directional] {
+            for solid in [false, true] {
+                let settings = Settings {
+                    fit,
+                    solid,
+                    ..Default::default()
+                };
+                let (whole, repeats) = bake(&baker, settings, |_| {}).unwrap();
+                assert_eq!(repeats, 0);
+                assert!(whole.levels()[0].occupied() > 500);
+
+                // Leave the same cells untraced twice so the third pass must fill them in.
+                let mut cuts = 2;
+                let (repaired, repeats) = bake(&baker, settings, |tasks| {
+                    if cuts > 0 {
+                        cut(tasks);
+                        cuts -= 1;
+                    }
+                })
+                .unwrap();
+                assert_eq!(repeats, 2);
+                assert_eq!(whole.levels(), repaired.levels());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "uses a native wgpu adapter"]
+    fn bakes_that_never_finish_tracing_are_errors() {
+        let error = bake(&open(), Settings::default(), |tasks| {
+            tasks.retain(|task| !matches!(task, Task::Trace(1, _)));
+        });
+        let error = error.err().unwrap().to_string();
+        assert!(error.contains("traced"), "{error}");
     }
 }
