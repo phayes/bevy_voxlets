@@ -149,7 +149,7 @@ The other settings have defaults that suit most models:
 | `keep_area` | The share of its surface that a part must keep as its triangles get simpler, from 0 to 1. Use about `0.8` for leaves, so that they don't look bare before they turn into voxels. | `0` (off) |
 | `grow` | Enlarges the leaves or needles that remain as triangles get simpler, so that a tree doesn't look bare. This is the share of the surface to aim for. Try `0.9`, but only for a tag without trunks or branches, because those can swell too. It should be higher than `keep_area`. | `0` (off) |
 | `fade_out` | How soon something drawn only as triangles fades out once it is tiny. `2` starts when it looks twice as large, and `0` never fades. | `1` |
-| `split` | The most mesh placements in one part, such as twigs on a tree. Larger parts are divided by position, and the pieces change separately. | not divided |
+| `split` | The most mesh placements in one part, such as twigs on a tree. Larger parts are divided by position, and the pieces change separately. That draws fewer triangles close to large trees, but every piece takes CPU time in each frame, so start with about `1024`. | not divided |
 | `merge` | Whether to also save the voxels of a divided part as one set, used once all of its pieces have changed to voxels. This draws much faster from afar, but takes about as much memory again. A part that is very spread out, such as shrubs across a field, is never merged. Set it to `false` if you divide a model because it's too large for the GPU to bake at once. | `true` |
 | `fit` | `scalar`, or `directional` for flat cards that look different from each side. | `scalar` |
 | `solid` | Whether to make every voxel opaque, and leave out some of the thin ones so that light still gets through. They draw faster, take less space and flicker less. Good for leaves, needles and grass. Closed surfaces such as rocks would get holes, and thin things only a few voxels wide could disappear. | `false` |
@@ -488,6 +488,10 @@ removes small objects sooner and simplifies shadows. `LOW` goes further and draw
 You can also change single values. To save time with the least visible change, try them in this
 order:
 
+Before you change any of them, bake leaves, needles and grass with
+[`solid: true`](#2-write-the-settings). In a test forest, that took 32 to 54% less time per frame.
+The presets also save much less time with see-through voxels, and sometimes none.
+
 1. `voxel_switch` up to 2 helps most where many trees are between near and far. It also takes less
    CPU time. Higher values show blocky leaves nearby and are hardly faster.
 2. `fade_out` up to 5 removes grass, stones and other small objects that are a few pixels wide.
@@ -546,16 +550,17 @@ shadows were redrawn in every frame, although models that stand still normally r
 | The same without its shadows | 2.6 | 3.3 | 2.1 | 1.8 |
 
 Presets help most where many triangles are left to draw. These are also whole frames, but
-with shadows reused as usual. Each is the average of two runs.
+with shadows reused as usual. They are from the forest in the `ridge` example, started with
+`--wooded --quality medium`, for example. Each is the average of two runs.
 
 | | High | Medium | Low |
 | --- | ---: | ---: | ---: |
-| Pine, 1.2 heights away | 20.4 | 22.6 | 22.6 |
-| Pine, 2 heights away | 22.3 | 3.1 | 4.4 |
-| 7,143 trees, 500 m away | 18.9 | 14.2 | 11.5 |
+| Above the trees (`--view overlook`) | 32.3 | 26.2 | 20.5 |
+| The whole forest from far away (`--view far`) | 4.3 | 3.6 | 3.0 |
+| Below the trees (`--view pines`) | 30.1 | 18.7 | 15.0 |
+| On the path (`--view 0.61`) | 26.2 | 21.9 | 17.9 |
 
-One linden takes 3 to 5 ms at any of them. If a model stays slow close up, raise the `switch`
-of its tag instead.
+If a model stays slow close up, raise the `switch` of its tag instead.
 
 | Baking a file | Pine | Linden |
 | --- | ---: | ---: |
