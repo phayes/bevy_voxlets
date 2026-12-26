@@ -88,6 +88,7 @@ impl DrawModel {
                 grouped: part.policy.far && outermost,
                 merges: part.merges,
                 gradual: part.set.is_some(),
+                solid: part.policy.solid,
             }
         });
         let voxels = streamer.add(device, &pipelines.voxels, sources)?;

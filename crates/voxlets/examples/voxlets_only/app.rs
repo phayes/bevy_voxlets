@@ -85,6 +85,7 @@ impl App {
             grouped: false,
             merges: 0,
             gradual: false,
+            solid: false,
         };
         let voxels = ModelVoxels::new(device, &pipelines, [part])?;
 

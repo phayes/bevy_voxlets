@@ -72,6 +72,9 @@ struct PartRow {
 const FAR: u32 = 2;
 /// Bit 2 of [`PartRow::flags`] marks parts for which [`ModelVoxels::lags`] is true.
 const LAGS: u32 = 4;
+/// Marks parts with [`VoxelSource::solid`] in [`PartRow::flags`]. Must match `SOLID` in
+/// `scene.wesl`.
+const SOLID: u32 = 16;
 
 /// Camera or shadow map parameters. Layout must match `Eye` in `levels.wesl` with trailing
 /// padding to fill one uniform row. [`Frame::new`] sets the offsets and `count`.
@@ -254,6 +257,9 @@ pub struct VoxelSource<'a> {
     ///
     /// If false, the merged copy replaces all its pieces at once.
     pub gradual: bool,
+    /// Set this if the voxels are opaque, as with [`Settings::solid`](crate::bake::Settings::solid).
+    /// Opaque voxels then draw faster, but see-through ones slower. The image stays the same.
+    pub solid: bool,
 }
 
 struct Part {
@@ -360,7 +366,9 @@ impl ModelVoxels {
             own.push(Part {
                 // Fine voxels may still contain detail when the coarsest level is empty.
                 // Keep drawing those parts individually during the far mesh transition.
-                flags: fit | if coarsest.is_some() { FAR } else { 0 },
+                flags: fit
+                    | if coarsest.is_some() { FAR } else { 0 }
+                    | if part.solid { SOLID } else { 0 },
                 switch: part.switch,
                 merges: part.merges,
                 gradual: part.gradual,

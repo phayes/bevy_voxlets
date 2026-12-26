@@ -91,6 +91,7 @@ impl Bed {
             grouped: false,
             merges: 0,
             gradual: false,
+            solid: false,
         };
         let model = self.streamer.add(&self.device, &self.app.pipelines, [part]);
         model.unwrap()

@@ -1,7 +1,7 @@
 // Choose a voxel size for every part and list the voxels to draw. Run `fill` for a camera and
 // each shadow map after setting each part's voxel share. Models and voxel sizes can share a draw
 // list when they use the same buffer and format.
-import lodlets_core::scene::{CASTS, Instance, REST, Row, far_seed, follow, part_seed};
+import lodlets_core::scene::{CASTS, Instance, REST, Row, SOLID, far_seed, follow, part_seed};
 
 const NONE: u32 = 0xffffffffu;
 public const THREADS: u32 = 64u;
@@ -29,7 +29,7 @@ public struct Part {
     // Finest first.
     first_level: u32,
     levels: u32,
-    // DIRECTIONAL selects per-axis coverage. FAR marks parts eligible for far meshes. LAGS means
+    // DIRECTIONAL selects per-axis coverage. SOLID marks opaque voxels. FAR marks parts eligible for far meshes. LAGS means
     // every piece has finer voxels loaded than the merged part.
     flags: u32,
     // The size in pixels of the finest voxel halfway through the change to voxels. Only
@@ -266,7 +266,7 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         items[item] = Instance(
             object.world, object.inverse, mat3x4f(previous[0], previous[1], previous[2]),
             select(0u, anchor(m, finest.lower), eye.anchored != 0u), bounds.nearest, object.custom,
-            bounds.rect, level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL) | eye.paint | rest | select(0u, CASTS, eye.shadow != 0u),
+            bounds.rect, level.lower, level.edge, level.dims, (own << 16u) | (part.flags & (DIRECTIONAL | SOLID)) | eye.paint | rest | select(0u, CASTS, eye.shadow != 0u),
             seed, level.field, eye.words,
         );
         let depth = vec4f(clamp(bounds.nearest, 0., 1.));

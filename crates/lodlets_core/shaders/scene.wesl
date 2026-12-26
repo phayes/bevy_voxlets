@@ -23,6 +23,8 @@ public const PAINTED_VOXELS:u32=2u;
 public const REST:u32=4u;
 // Set in the instances of shadow maps, whose rays can start in front of the near plane.
 public const CASTS:u32=8u;
+// Set if a ray nearly always stops at the first voxel that it meets. This only affects speed.
+public const SOLID:u32=16u;
 // Give each part a distinct pattern during the switch to voxels.
 public fn part_seed(seed:u32,part:u32)->u32 { return seed^(part*0x9e3779b9u); }
 // Use a different multiplier so equal part and placement indices don't cancel out.

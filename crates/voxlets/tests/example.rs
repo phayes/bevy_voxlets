@@ -161,6 +161,7 @@ fn jumps_over_empty_blocks_change_nothing() {
             grouped: false,
             merges: 0,
             gradual: false,
+            solid: false,
         };
         let model = ModelVoxels::new(&device, &app.pipelines, [part]).unwrap();
         app.models = vec![model.into()];
@@ -180,6 +181,47 @@ fn jumps_over_empty_blocks_change_nothing() {
     // Rounding can move a ray that passes within a hair of a voxel's edge.
     assert!(same * 1000 < covered);
     assert!(holes * 10 > covered);
+}
+
+/// Opaque voxels have a faster way to trace rays. It must find the same voxels for any density.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn marking_voxels_as_solid_changes_nothing() {
+    let (device, queue) = open();
+    let mut app = App::new(&device, &queue, SIZE).unwrap();
+    let (vertices, faces) = bush();
+    let leaves = Material::opaque(Vec3::new(0.16, 0.42, 0.08));
+    let source = Source::single(vertices, faces, leaves).prepare().unwrap();
+    let baker = GpuBaker::new(&device, &queue).unwrap();
+    let scene = baker.upload(&source).unwrap();
+    let mut covered = vec![];
+    for opaque in [false, true] {
+        let settings = voxlets::bake::Settings {
+            solid: opaque,
+            ..Default::default()
+        };
+        let voxels = baker.start(&scene, &[0.04], settings).unwrap();
+        let voxels = voxels.finish().unwrap();
+        let images = [false, true].map(|solid| {
+            let part = VoxelSource {
+                voxels: Some(Voxels::Loaded(&voxels)),
+                switch: 1.,
+                grouped: false,
+                merges: 0,
+                gradual: false,
+                solid,
+            };
+            let model = ModelVoxels::new(&device, &app.pipelines, [part]).unwrap();
+            app.models = vec![model.into()];
+            let settings = Settings::default();
+            app.draw(camera(4.).0, &[Mat4::IDENTITY], &settings)
+                .unwrap();
+            read(&device, &queue, &app.screen.color)
+        });
+        assert!(images[0] == images[1], "opaque: {opaque}");
+        covered.push(average(&images[0]).1);
+    }
+    assert!(covered[0] != covered[1] && covered.iter().all(|&own| own > 50_000));
 }
 
 /// A recorded frame must keep its voxels even if another model uses the same shared buffer.
@@ -205,6 +247,7 @@ fn new_voxels_leave_recorded_frames_alone() {
             grouped: false,
             merges: 0,
             gradual: false,
+            solid: false,
         };
         vec![
             ModelVoxels::new(&device, &app.pipelines, [part])

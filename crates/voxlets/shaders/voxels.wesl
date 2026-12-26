@@ -5,7 +5,7 @@ import nibe_gpu::bits::rank::mask_rank_u32;
 import nibe_gpu::rand::sample::cosine_hemisphere_direction;
 import nibe_gpu::transforms::frame::orthonormal_basis;
 
-import lodlets_core::scene::{Instance, REST};
+import lodlets_core::scene::{Instance, REST, SOLID};
 
 // Whether the voxels are in the compact format.
 @id(2) public override PACKED:bool=false;
@@ -60,6 +60,75 @@ public struct Events { offsets:vec4u, distances:vec4f }
 // stop is a distance from ray.o in those same units, including for shear.
 public struct RayBounds { lo:vec3f, hi:vec3f, stop:f32 }
 
+// What stays the same along a ray. Positions are relative to the grid's lower corner.
+struct Path {
+    origin:vec3f, h:f32, d:vec3f, end:f32,
+    // One over `d`, except for axes that the ray is parallel to.
+    inv:vec3f,
+    // Position of this ray's jumps in the third header word of an empty block.
+    direction:u32,
+    parallel:vec3<bool>, forward:vec3i, dims:vec3i, blocks_dim:vec3u, headers:u32,
+}
+// A stretch of a ray inside one voxel or through empty space, and the cell after it. `rank` is how
+// many voxels the grid stores before this one.
+struct Step { exit:f32, occupied:bool, rank:u32, leaves:bool, cell:vec3i }
+
+// Goes from a place inside `cell` to the end of that voxel or of the empty space around it. There
+// are no branches, because neighbouring pixels that take different ones wait for each other.
+fn step_from(path:Path,cell:vec3i,entry:f32)->Step {
+    let c=vec3u(cell);
+    let q=c/4u;
+    let header=path.headers+3u*(q.x+path.blocks_dim.x*(q.y+path.blocks_dim.y*q.z));
+    let mask=vec2u(word(header),word(header+1u));
+    let vacant=(mask.x|mask.y)==0u;
+    // Each 32-bit half contains two adjacent Z slices. Test the
+    // 2³ octant in that half before stepping one cell at a time.
+    // Bits 0,1,4,5 in each 16-bit slice are its lower-left 2×2.
+    let high=(c.z&2u)!=0u;
+    let slices=select(mask.x,mask.y,high);
+    let shift=(c.x&2u)+4u*(c.y&2u);
+    let empty=((slices>>shift)&0x00330033u)==0u;
+    let width=select(1,select(2,4,vacant),empty);
+    // Empty blocks say how many blocks a ray in this direction can cross at once. In others, the
+    // same word counts the voxels before the block.
+    let third=word(header+2u);
+    let more=select(0,4*max(i32((third>>path.direction)&15u)-1,0),vacant);
+    let start=cell&vec3i(-width);
+    let low=start-more*(1-path.forward);
+    let top=start+width+more*path.forward;
+    let boundary=select(low,top,path.forward==vec3i(1));
+    let next=select((vec3f(boundary)*path.h-path.origin)*path.inv,vec3f(1e30),path.parallel);
+    let exit=min(path.end,min(next.x,min(next.y,next.z)));
+
+    // Test just the half containing this cell. A high-half hit
+    // also counts all occupied cells in the low half of the brick.
+    let sub=c%4u;
+    let bit=sub.x+4u*sub.y+16u*sub.z;
+    let found=mask_rank_u32(slices,bit&31u);
+    let rank=third+found.rank+select(0u,countOneBits(mask.x),high);
+
+    let crossed=next<=vec3f(exit);
+    // Jumps can reach past the grid. Rounding must not move a ray along its face out of it.
+    let place=vec3i(floor((path.origin+path.d*exit)/path.h));
+    let along=clamp(place,max(low,vec3i(0)),min(top,path.dims)-1);
+    let after=select(along,boundary+path.forward-1,crossed);
+    // Negative coordinates wrap beyond the grid on conversion.
+    let leaves=exit>=path.end || any(vec3u(after)>=vec3u(path.dims));
+    return Step(exit,found.present && exit>entry,rank,leaves,after);
+}
+
+// Where a voxel's record is, and how quickly it absorbs light along `d`.
+struct Record { offset:u32, rate:f32 }
+fn record(rank:u32,field:u32,payload:u32,info:vec4u,item:Instance,d:vec3f)->Record {
+    if PACKED {
+        // Use a virtual colour word just before a constant-colour record.
+        let i=field+info.z+(info.x>>8u)*rank-(info.x&1u);
+        return Record(i,compact_rate(i,rank,field,info,item,d));
+    }
+    let i=payload+(5u+(item.flags & 1u))*rank;
+    return Record(i,rate(i,item,d));
+}
+
 public fn walk(item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,field:u32,
         multi:bool,events:ptr<function,Events>)->Hit {
     let miss=Hit(vec3f(0.),EMPTY,vec3f(0.));
@@ -83,60 +152,53 @@ public fn walk(item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,field:u32,
     let dims=vec3i(item.dims);
     var cell=clamp(vec3i(floor((origin+d*entry)/h)),vec3i(0),dims-1);
     let forward=select(vec3i(0),vec3i(1),d>vec3f(0.));
-    // Position of this ray's jumps in the third header word of an empty block.
     let direction=u32(4*(forward.x+2*forward.y+4*forward.z));
     let blocks_dim=item.dims/4u;
     let headers=field+select(0u,4u,PACKED);
+    let path=Path(origin,h,d,end,inv,direction,parallel,forward,dims,blocks_dim,headers);
     let payload=field+3u*blocks_dim.x*blocks_dim.y*blocks_dim.z;
-    let stride=5u+(item.flags & 1u);
     var info=vec4u(0u);
     if PACKED {info=descriptor(field);}
     @if(!voxlet_proxy) var budget=-log(1.-draw(seed));
     var lanes=vec4f(0.);
     if multi {lanes=-log(1.-fract(draw(seed)+vec4f(0.,0.25,0.5,0.75)));}
-    for(var j=0;j<dims.x+dims.y+dims.z+3;j++) {
-        let c=vec3u(cell);
-        let q=c/4u;
-        let header=headers+3u*(q.x+blocks_dim.x*(q.y+blocks_dim.y*q.z));
-        let mask=vec2u(word(header),word(header+1u));
-        let vacant=(mask.x|mask.y)==0u;
-        // Each 32-bit half contains two adjacent Z slices. Test the
-        // 2³ octant in that half before stepping one cell at a time.
-        // Bits 0,1,4,5 in each 16-bit slice are its lower-left 2×2.
-        let high=(c.z&2u)!=0u;
-        let slices=select(mask.x,mask.y,high);
-        let shift=(c.x&2u)+4u*(c.y&2u);
-        let empty=((slices>>shift)&0x00330033u)==0u;
-        let width=select(1,select(2,4,vacant),empty);
-        var low=cell&vec3i(-width);
-        var top=low+width;
-        // Empty blocks say how many blocks a ray in this direction can cross at once.
-        if vacant {
-            let more=4*max(i32((word(header+2u)>>direction)&15u)-1,0);
-            low-=more*(1-forward);
-            top+=more*forward;
-        }
-        let boundary=select(low,top,forward==vec3i(1));
-        let next=select((vec3f(boundary)*h-origin)*inv,vec3f(1e30),parallel);
-        let exit=min(end,min(next.x,min(next.y,next.z)));
-        let sub=c%4u;
-        let bit=sub.x+4u*sub.y+16u*sub.z;
-        // Test just the half containing this cell. A high-half hit
-        // also counts all occupied cells in the low half of the brick.
-        let found=mask_rank_u32(slices,bit&31u);
-        if found.present && exit>entry {
-            let within=found.rank+select(0u,countOneBits(mask.x),high);
-            let rank=word(header+2u)+within;
-            var i=0u;
-            var k=0.;
-            if PACKED {
-                // Use a virtual colour word just before a constant-colour record.
-                i=field+info.z+(info.x>>8u)*rank-(info.x&1u);
-                k=compact_rate(i,rank,field,info,item,d);
-            } else {
-                i=payload+stride*rank;
-                k=rate(i,item,d);
+    let most=dims.x+dims.y+dims.z+3;
+
+    // Search for the next voxel without reading its record. Neighbouring pixels wait for each
+    // other's longest search once instead of at every voxel that one of them finds. That only pays
+    // off if the first voxel usually stops the ray.
+    @if(!voxlet_proxy) if !multi && (item.flags&SOLID)!=0u {
+        var j=0;
+        while j<most {
+            // Where the last step started.
+            var start=entry;
+            var step=Step();
+            while j<most {
+                j++;
+                start=entry;
+                step=step_from(path,cell,entry);
+                cell=step.cell;
+                entry=max(entry,step.exit);
+                if step.occupied || step.leaves {break;}
             }
+            if step.occupied {
+                let own=record(step.rank,field,payload,info,item,d);
+                let tau=own.rate*(step.exit-start);
+                if budget<tau {return Hit(o+d*(start+budget/own.rate),own.offset,d);}
+                budget-=tau;
+            }
+            if step.leaves {break;}
+        }
+        return miss;
+    }
+
+    for(var j=0;j<most;j++) {
+        let step=step_from(path,cell,entry);
+        let exit=step.exit;
+        if step.occupied {
+            let own=record(step.rank,field,payload,info,item,d);
+            let i=own.offset;
+            let k=own.rate;
             let tau=k*(exit-entry);
             @if(voxlet_proxy) if tau>0. {
                 transfer.tau+=tau;
@@ -157,13 +219,8 @@ public fn walk(item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,field:u32,
                 @if(!voxlet_proxy) budget-=tau;
             }
         }
-        if exit>=end {break;}
-        let crossed=next<=vec3f(exit);
-        // Jumps can reach past the grid. Rounding must not move a ray along its face out of it.
-        let along=clamp(vec3i(floor((origin+d*exit)/h)),max(low,vec3i(0)),min(top,dims)-1);
-        cell=select(along,boundary+forward-1,crossed);
-        // Negative coordinates wrap beyond the grid on conversion.
-        if any(vec3u(cell)>=item.dims){break;}
+        if step.leaves {break;}
+        cell=step.cell;
         entry=max(entry,exit);
     }
     return miss;
