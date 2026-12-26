@@ -46,6 +46,19 @@ fn spawn(check: &mut Check, asset: &Handle<LodModelAsset>, mode: HandoffMode) ->
     check.app.world_mut().spawn(model).id()
 }
 
+/// Sets the streaming budget to zero and waits for earlier loads to finish.
+/// Returns the memory baseline for the next check.
+fn settled(check: &mut Check) -> Result<LodModelStats> {
+    limit(check, 0);
+    until(check, "earlier loads", |s| s.jobs == 0)?;
+    // Allow six frames for the app to release unused models.
+    for _ in 0..6 {
+        check.app.update();
+        check.read()?;
+    }
+    Ok(check.stats())
+}
+
 /// Draws a few frames and returns the last one.
 fn still(check: &mut Check) -> Result<Pixels> {
     check.wait()?;
@@ -102,7 +115,7 @@ fn memory(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     };
     // Count the extra copy of each model's coarsest voxels kept for far meshes.
     let copies = field.levels[2].buffer.size() + 2 * coarsest;
-    let least = check.stats().voxel_bytes + all + 2 * coarsest + copies;
+    let least = settled(check)?.voxel_bytes + all + 2 * coarsest + copies;
     let file = save(baker, &model)?;
     let full = check.add(model);
     let both = add(check, &file)?;
@@ -342,10 +355,7 @@ fn removed(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let file = rock(12, false).bake_with(baker, &settings("voxlets"))?;
     let file = save(baker, &file)?;
     check.look(&away(shots().remove(1), 1.4));
-    // Drop what earlier checks have left behind.
-    limit(check, 0);
-    until(check, "earlier loads", |s| s.jobs == 0)?;
-    let start = check.stats();
+    let start = settled(check)?;
     limit(check, LodStreaming::default().memory_bytes);
     for mode in [Mode::Open, Mode::Hold, Mode::Block] {
         let asset = add(check, &file)?;
