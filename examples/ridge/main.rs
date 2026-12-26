@@ -86,6 +86,9 @@ struct Args {
     /// Direction of the far view in degrees, measured from +Z.
     #[arg(long, default_value_t = -53., allow_hyphen_values = true)]
     azimuth: f32,
+    /// Start with high, medium or low detail.
+    #[arg(long, default_value = "high", value_parser = quality)]
+    quality: LodQuality,
     /// GPU memory for all voxels, in MiB.
     #[arg(long, default_value_t = 256)]
     memory: u64,
@@ -104,6 +107,16 @@ struct Args {
     /// Save a PNG image of each view in this folder and print GPU times, without a window.
     #[arg(long)]
     capture: Option<PathBuf>,
+}
+
+/// Reads the name of a preset.
+fn quality(text: &str) -> Result<LodQuality, String> {
+    match text {
+        "high" => Ok(LodQuality::HIGH),
+        "medium" => Ok(LodQuality::MEDIUM),
+        "low" => Ok(LodQuality::LOW),
+        _ => Err("use high, medium or low".into()),
+    }
 }
 
 /// Reads a width and a height, such as 1920x1080.
@@ -242,6 +255,7 @@ fn main() -> Result<()> {
     }
 
     let world = app.world_mut();
+    world.insert_resource(args.quality);
     let (camera, picture) = trail::camera(world, args.size);
     sky::add(world, camera);
     let trees = match args.wooded {
