@@ -1400,22 +1400,31 @@ fn wait_for_far_meshes(app: &mut App, scene: &Scene, count: usize) {
     panic!("the far meshes take too long");
 }
 
-/// Splits the image into squares, so that a missing tree can't hide behind the others. Returns the
-/// smallest part of the expected leaves in any square.
+/// Each square we check must show more than 78% of the expected leaf pixels.
+/// At 130 units, a tree nearly fills a square, so a missing tree usually fails this check.
+const LEAST: f64 = 0.78;
+
+/// Returns the lowest ratio of observed to expected leaf pixel counts across overlapping
+/// squares. Comparing small regions helps catch a single missing tree in a grove.
 fn least_leaves(own: &Shot, expected: &Shot) -> f64 {
     let [own, expected] = [own, expected].map(|shot| {
-        let across = SIZE.x as usize / SQUARE;
-        let mut squares = vec![0; across * (SIZE.y as usize / SQUARE)];
+        let mut quarters = vec![0; across * down];
         for i in (0..shot.depth.len()).filter(|&i| shot.leaf(i)) {
             let (x, y) = (i % SIZE.x as usize, i / SIZE.x as usize);
-            squares[y / SQUARE * across + x / SQUARE] += 1;
+            quarters[y / SQUARE * across + x / SQUARE] += 1;
         }
-        squares
+        let starts = (0..down - 1).flat_map(|y| (0..across - 1).map(move |x| y * across + x));
+        let squares = starts.map(|i| [0, 1, across, across + 1].map(|k| quarters[i + k]));
+        let squares = squares.map(|four| four.iter().sum::<u32>());
+        squares.collect::<Vec<_>>()
     });
-    // Skip squares with only the edge of a tree.
-    let pairs = own.iter().zip(&expected).filter(|(_, all)| **all > 50);
+    // Skip squares with 200 or fewer expected leaf pixels. Small changes at the edge
+    // of a tree can otherwise cause large swings in the ratio.
+    let pairs = own.iter().zip(&expected).filter(|(_, all)| **all > 200);
     let parts = pairs.map(|(&own, &all)| f64::from(own) / f64::from(all));
     let (count, least) = parts.fold((0, f64::INFINITY), |(n, least), own| {
+    // Combine four 16×16 blocks per square, sliding one block at a time.
+    let (across, down) = (SIZE.x as usize / SQUARE, SIZE.y as usize / SQUARE);
         (n + 1, least.min(own))
     });
     assert!(count > 0, "there are no leaves");
@@ -1481,7 +1490,7 @@ fn trees_can_move_away_from_their_far_mesh() {
         let own = Shot::new(&device, &queue, &app.screen);
         let least = least_leaves(&own, &Shot::new(&device, &queue, &fresh.screen));
         eprintln!("{step}: the new mesh has at least {least} of the leaves in every square");
-        assert!(least > 0.7);
+        assert!(least > LEAST);
     }
 }
 
@@ -1523,7 +1532,7 @@ fn shared_voxels_bring_trunks_into_a_far_mesh() {
         assert_eq!(app.counts.material_draws > 0, trunks);
         let least = least_leaves(&Shot::new(&device, &queue, &app.screen), &expected);
         eprintln!("trunks: {trunks}, at least {least} of the voxels in every square");
-        assert!(least > 0.7);
+        assert!(least > LEAST);
     }
 }
 
@@ -1631,7 +1640,7 @@ fn trees_come_back_when_their_far_mesh_is_dropped() {
         ));
         // Far meshes and voxels don't cover exactly the same pixels.
         assert!(
-            least > 0.7,
+            least > LEAST,
             "frame {frame}: only {least} of the leaves in a square"
         );
         frame += 1;

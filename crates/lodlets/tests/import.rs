@@ -793,7 +793,7 @@ tags:
     assert_eq!(text.lines().count(), 12);
     let wood = text.lines().find(|l| l.contains("Wood")).unwrap();
     assert!(
-        wood.contains("material name") && wood.contains("Meshlets"),
+        wood.contains("material name") && wood.contains("meshlets"),
         "{wood}"
     );
     assert_eq!(
