@@ -39,9 +39,12 @@ public fn box_corner(instance: u32, index: u32) -> Box {
         let depth = clamp(items[item].nearest, 0., 1.);
         at = vec4f(mix(rect.xy, rect.zw, select(vec2f(0.), corner, axis == 0u)), depth, 1.);
     }
-    // Start shadow rays early enough to include voxels between the light and the near plane.
+    // Start rays at the spot or point light so voxels before its near plane can block the light.
+    // Start parallel rays in front of the box.
     let casts = (items[item].flags & CASTS) != 0u;
-    let ray = line(items[item], at.xy, select(1., max(1., items[item].nearest), casts));
+    var ray = line(items[item], at.xy, select(1., max(1., items[item].nearest), casts));
+    let light = view.world[2];
+    if casts && light.w != 0. { ray.near = items[item].inv * light; }
     return Box(at, item, ray.near, ray.far);
 }
 
@@ -132,5 +135,7 @@ public fn shadow_hit(in: Box) -> f32 {
     if hit.offset == EMPTY { discard; }
     let clip = view.clip * item.model * vec4f(hit.pos, 1.);
     if clip.z < 0. { discard; }
-    return min(clip.z / clip.w, 1.);
+    // Record hits between the light and its near plane at the closest depth (1).
+    // Using z as the divisor there also avoids dividing by zero at the light.
+    return clip.z / max(clip.z, clip.w);
 }

@@ -4,6 +4,7 @@
 #[path = "../examples/voxlets_only/app.rs"]
 mod app;
 mod native;
+mod shadows;
 
 use app::{App, COLOR, DEPTH, bush};
 use glam::{

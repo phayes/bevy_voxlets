@@ -136,12 +136,18 @@ public fn pixel_scale(m: mat4x4f, w: f32) -> f32 {
     return most / (2. * max(w, 1e-5));
 }
 
-// Projects the portion of the box beyond the near plane onto the screen. If the whole box lies on
-// the camera side, the lower corner exceeds the upper corner.
+// When a box straddles the light, clipping can miss shadows within roughly 0.1% of the distance
+// from the light to its near plane.
+const LIGHT_CUT: f32 = 0.001;
+
+// Find the rectangle the box covers on screen. For the camera, cut the box at the near plane.
+// For shadows, cut much closer to the light so nearby voxels can still cast shadows.
+// An empty rectangle means the box is out of view.
 fn clipped(m: mat4x4f, low: vec3f, high: vec3f) -> vec4f {
+    let cut = select(1., LIGHT_CUT, eye.shadow != 0u);
     var least = vec2f(1e30);
     var most = vec2f(-1e30);
-    // Clip each of the 12 edges to the near plane before projecting its endpoints.
+    // Trim each of the 12 box edges before projecting its endpoints onto the screen.
     for (var i = 0u; i < 12u; i++) {
         let along = vec3u(0u, 1u, 2u) == vec3u(i / 4u);
         let up = vec3u(0u, 1u, 2u) == vec3u((i / 4u + 1u) % 3u);
@@ -151,14 +157,16 @@ fn clipped(m: mat4x4f, low: vec3f, high: vec3f) -> vec4f {
         let a = m * vec4f(start, 1.);
         let b = m * vec4f(end, 1.);
         // Negative values mark endpoints on the camera side of the plane.
-        let past = vec2f(a.w - a.z, b.w - b.z);
+        let past = vec2f(a.w - cut * a.z, b.w - cut * b.z);
         if past.x < 0. && past.y < 0. { continue; }
         var p = a;
         var q = b;
         // Allow for rounding when calculating where a long edge crosses the plane.
         var margin = 0.;
         if past.x < 0. || past.y < 0. {
-            let middle = mix(a, b, clamp(past.x / (past.x - past.y), 0., 1.));
+            var middle = mix(a, b, clamp(past.x / (past.x - past.y), 0., 1.));
+            // At the crossing, w = cut * z. Keep rounding from making w zero before we divide.
+            middle.w = max(middle.w, cut * middle.z);
             p = select(a, middle, past.x < 0.);
             q = select(b, middle, past.y < 0.);
             let size = max(abs(a), abs(b));
@@ -206,8 +214,7 @@ fn project(m: mat4x4f, low: vec3f, high: vec3f) -> Bounds {
         nearest = max(nearest, p.z / p.w);
     }
     if crosses {
-        var rect = vec4f(-1., -1., 1., 1.);
-        if eye.shadow == 0u { rect = clipped(m, low, high); }
+        let rect = clipped(m, low, high);
         return Bounds(rect, 1., !behind && !beyond && all(rect.xy < rect.zw));
     }
     let rect = whole_pixels(least, most);
