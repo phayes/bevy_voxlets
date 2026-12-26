@@ -306,21 +306,23 @@ fn faded(row: u32, pair: Pair, placement: u32, stretch: f32, halfway: f32) -> u3
     return u32(round(65535. * t * t * (3. - 2. * t)));
 }
 
-// Tests whether each placement is in view. One workgroup per item of the run.
+// Tests whether each placement is in view. One thread per placement. Items with few placements share
+// a workgroup, because scattered stones have just one each.
 @compute @workgroup_size(THREADS)
 fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
-    let i = id.y * ROW + id.x;
+    let i = (id.y * ROW + id.x) * (THREADS / run.lanes) + thread / run.lanes;
     if i >= run.items { return; }
     let item = items[run.first_item + i];
     let row = item.batch;
+    let lane = thread % run.lanes;
     // Batches that draw nothing have no room.
-    if thread >= item.count || batches[row].most_placed == 0u { return; }
+    if lane >= item.count || batches[row].most_placed == 0u { return; }
     let pair = pairs[item.pair];
     // Voxels may own some or all of the part's pixels.
     var share = shares[item.share];
     if share == 65535u { return; }
     var seed = part_seed(pair.seed, item.share - pair.first_share);
-    let placement = item.first + thread;
+    let placement = item.first + lane;
     let view_from_mesh = pair.view_from_object * placements[placement];
     let flat = batches[row].clip_from_view;
     var view = meshlet_view(view_from_mesh, flat, batches[row].image, batches[row].near, pair.threshold);

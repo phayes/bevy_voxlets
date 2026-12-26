@@ -125,8 +125,10 @@ struct Run {
     round: u32,
     // The number of triangles that fit in the index buffer.
     most_triangles: u32,
+    // Threads that share an item in `places`, enough for the most placements of any. A power of two.
+    lanes: u32,
     // Fills the space between two dynamic offsets.
-    @size(212) pad: u32,
+    @size(208) pad: u32,
 }
 
 // Camera and shadow views use the same camera scale to estimate placement size.

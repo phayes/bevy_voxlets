@@ -474,6 +474,8 @@ pub struct Batch {
     /// Whether the objects in it move. See [`Movement::moves`].
     pub moves: bool,
     pub items: Range<u32>,
+    /// The largest [`Item::count`] among them.
+    pub most_count: u32,
     /// Which of [`Plan::item_jobs`] write its items. Empty if the items are in [`Plan::items`].
     pub jobs: Range<u32>,
     /// Largest group count per placement in this batch.
@@ -711,6 +713,7 @@ impl Plan {
                 (Some(b), Some(total)) => {
                     b.most = total;
                     b.tests = b.tests.max(need.item.groups);
+                    b.most_count = b.most_count.max(need.item.count);
                     b.items.end = at + need.objects;
                     b.jobs.end = jobs.end;
                 }
@@ -722,6 +725,7 @@ impl Plan {
                         fades: need.fades,
                         moves,
                         items: at..at + need.objects,
+                        most_count: need.item.count,
                         jobs,
                         tests: need.item.groups,
                         first: [0; 3],
@@ -1500,6 +1504,7 @@ mod tests {
             fades: false,
             moves: false,
             items: 0..1,
+            most_count: 1,
             jobs: 0..0,
             tests: 1,
             first: [0; 3],

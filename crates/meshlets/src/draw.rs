@@ -2,7 +2,7 @@
 use crate::{
     MARK, PICK, SPREAD, hidden,
     meshes::{Batch, MATERIAL, Meshes, NEW_DEPTH, PAINTED, SKIP_HIDDEN, TWO_SIDED, UNINDEXED},
-    plan::{Item, Lengths, Pair, Plan},
+    plan::{CHUNK, Item, Lengths, Pair, Plan},
 };
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -617,8 +617,11 @@ struct Run {
     most_hidden: u32,
     round: u32,
     most_triangles: u32,
+    /// Threads that share an item in `places`, enough for the most placements of any. A power of
+    /// two up to [`CHUNK`].
+    lanes: u32,
     /// Fills the space between two dynamic offsets.
-    pad: [u32; 53],
+    pad: [u32; 52],
 }
 const _: () = assert!(size_of::<Run>() == size_of::<Batch>());
 
@@ -644,6 +647,7 @@ fn split(plan: &Plan, models: &[Arc<Meshes>], most_triangles: u32) -> (Vec<Run>,
             // The items and list entries of neighbouring batches follow each other.
             let (first, last) = (&own[0], &own[own.len() - 1]);
             let most = |k: usize| (last.first[k] + last.most[k] - first.first[k]) as u32;
+            let most_count = own.iter().map(|batch| batch.most_count).max();
             runs.push(Run {
                 row: runs.len() as u32,
                 first_item: first.items.start,
@@ -656,7 +660,8 @@ fn split(plan: &Plan, models: &[Arc<Meshes>], most_triangles: u32) -> (Vec<Run>,
                 most_hidden: most(2),
                 round: number,
                 most_triangles,
-                pad: [0; 53],
+                lanes: most_count.unwrap_or(1).next_power_of_two(),
+                pad: [0; 52],
             });
             start += own.len();
         }
@@ -1218,9 +1223,10 @@ impl Frame {
             pass.set_bind_group(0, &self.pick[k], &[offset(r)]);
             pass.set_bind_group(1, &draw.model.tables[tables][k], &[]);
             match k.checked_sub(1) {
-                // One workgroup per item.
+                // Items with few placements share a workgroup.
                 None => {
-                    pass.dispatch_workgroups(run.items.min(ROW), run.items.div_ceil(ROW), 1);
+                    let groups = run.items.div_ceil(CHUNK as u32 / run.lanes);
+                    pass.dispatch_workgroups(groups.min(ROW), groups.div_ceil(ROW), 1);
                 }
                 Some(step) => {
                     let start = STEPS * r as u64 + STEP * step as u64;
