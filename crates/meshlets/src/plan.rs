@@ -250,6 +250,13 @@ impl Gauge {
         limits: &[Arc<MeshletLimits>],
         fades: &mut Vec<Fade>,
     ) {
+        let mut next = fades.len();
+        let chunks = sections.iter().map(|section| section.chunks.len());
+        fades.resize(next + chunks.sum::<usize>(), Fade::None);
+        if sections.iter().all(|section| section.fade_out <= 0.) {
+            return;
+        }
+
         let view_from_object = camera.view_from_world * world;
         let mut own = Stretch::new(lens, view_from_object);
         let mut everywhere = None;
@@ -258,13 +265,14 @@ impl Gauge {
             own = own.over(many.stretch, many.uneven);
         }
         for section in sections {
+            let states = next..next + section.chunks.len();
+            next = states.end;
             let halfway = section.fade_out;
             if halfway <= 0. {
-                fades.extend(section.chunks.iter().map(|_| Fade::None));
                 continue;
             }
             let scale = limits[section.mesh].width * self.scale;
-            fades.extend(section.chunks.iter().map(|chunk| {
+            for (state, chunk) in fades[states].iter_mut().zip(section.chunks.iter()) {
                 let mut distances = [1., 1.];
                 if lens.perspective {
                     let (center, radius) = everywhere
@@ -276,14 +284,14 @@ impl Gauge {
                 }
                 let most = 1.01 * scale * own.most * chunk.stretch[1] / distances[0];
                 let least = 0.99 * scale * own.least * chunk.stretch[0] / distances[1];
-                if most <= halfway * (1. - 0.5 * FADE) {
+                *state = if most <= halfway * (1. - 0.5 * FADE) {
                     Fade::All
                 } else if least >= halfway * (1. + 0.5 * FADE) {
                     Fade::None
                 } else {
                     Fade::Some
-                }
-            }));
+                };
+            }
         }
     }
 }

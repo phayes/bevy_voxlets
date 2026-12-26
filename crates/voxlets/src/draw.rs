@@ -534,8 +534,10 @@ impl ModelVoxels {
         let Part {
             merges, gradual, ..
         } = self.parts[part];
-        let own = self.loaded_level(part);
-        merges > 0 && !gradual && (part + 1..=part + merges).all(|p| self.loaded_level(p) < own)
+        merges > 0 && !gradual && {
+            let own = self.loaded_level(part);
+            (part + 1..=part + merges).all(|p| self.loaded_level(p) < own)
+        }
     }
 
     /// Width in model units of each part's finest loaded voxels. Zero means the part has no finer

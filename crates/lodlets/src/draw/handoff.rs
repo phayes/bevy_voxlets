@@ -71,14 +71,15 @@ fn size(world: Mat4, camera: &Eye) -> impl Fn(&Finest) -> f32 + '_ {
     let (clip_from_world, viewport, origin) = camera.place();
     let image = Vec2::new(viewport.z, viewport.w);
     let inside = world.inverse().transform_point3(origin.truncate());
-    let clip = clip_from_world * world;
+    // Pixels per model unit at distance 1. The rest of `pixel_scale` only divides by the distance.
+    let scale = pixel_scale(clip_from_world * world, image, 1.);
     move |finest| {
         let mut apart = 1.;
         if origin.w != 0. {
             let nearest = inside.clamp(finest.low, finest.high);
             apart = world.transform_vector3(nearest - inside).length();
         }
-        let size = finest.edge * pixel_scale(clip, image, apart);
+        let size = finest.edge * scale / apart.max(1e-5);
         size / (finest.switch * camera.voxel_switch())
     }
 }
@@ -103,6 +104,8 @@ pub struct Handoff {
     merges: Vec<usize>,
     /// True for parts that represent a shared set. See [`Part::set`].
     shared: Vec<bool>,
+    /// How each part's voxel share depends on the camera.
+    kinds: Vec<Kind>,
     /// For each part, the index of the shared set that replaces it, if any.
     within: Vec<Option<usize>>,
     /// Per-part voxel shares for [`Fill::Own`] and [`Fill::Shared`], including any resulting
@@ -186,12 +189,19 @@ impl Handoff {
             }
         }
 
+        let kinds = (0..uses.len()).map(|p| match uses[p] {
+            _ if merges[p] > 0 && !shared[p] => Kind::Merged,
+            None | Some(Use::Meshlets) => Kind::None,
+            Some(Use::Voxlets) if !shared[p] => Kind::Voxels,
+            Some(Use::Voxlets | Use::Both) => Kind::Switches,
+        });
         let own = Self {
             widest: switching.map(|switching| Widest {
                 switching,
                 merged,
                 shared: sets,
             }),
+            kinds: kinds.collect(),
             uses,
             finest,
             merges,
@@ -213,12 +223,7 @@ impl Handoff {
     }
 
     fn kind(&self, part: usize) -> Kind {
-        match self.uses[part] {
-            _ if self.merges[part] > 0 && !self.shared[part] => Kind::Merged,
-            None | Some(Use::Meshlets) => Kind::None,
-            Some(Use::Voxlets) if !self.shared[part] => Kind::Voxels,
-            Some(Use::Voxlets | Use::Both) => Kind::Switches,
-        }
+        self.kinds[part]
     }
 
     /// Decides which voxels to use regardless of camera distance. Pass the range of
