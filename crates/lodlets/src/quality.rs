@@ -37,10 +37,7 @@ pub struct ViewQuality {
     ///
     /// Each tag's `switch` multiplies this width.
     ///
-    /// Shadows usually switch from triangles to voxels when the camera does. For lights with
-    /// parallel rays, such as sunlight, large shadow pixels can hide the difference. To save time,
-    /// these maps can use voxels for still objects even up close. Set this to zero to disable
-    /// automatic switching.
+    /// Shadows switch when the camera does, or sooner if [`Self::shadow_switch`] allows.
     pub voxel_switch: f32,
     /// Cell width in pixels halfway through the switch from voxels to a far mesh.
     /// Raise this to switch sooner. Zero keeps the voxels.
@@ -59,6 +56,12 @@ pub struct ViewQuality {
     /// Multiplies `triangle_error` and `voxel_size` in shadow map pixels. Use 1 for the
     /// camera's pixel limits or raise it to simplify shadows further.
     pub shadow_scale: f32,
+    /// Width in shadow map pixels of the widest voxels that can cast an object's shadow while
+    /// the camera still sees its triangles. Voxels are faster to draw into shadow maps, but wide
+    /// ones make nearby shadows look blocky. Zero makes shadows switch with the camera.
+    ///
+    /// Only applies to still objects, lit by lights with parallel rays such as sunlight.
+    pub shadow_switch: f32,
 }
 
 /// Detail of the far meshes that groups of models share.
@@ -105,6 +108,7 @@ impl ViewQuality {
         voxel_size: 1.5,
         fade_out: 1.,
         shadow_scale: 1.,
+        shadow_switch: 1.,
     };
     /// Switches to voxels sooner and doubles the shadow pixel limits relative to the view.
     pub const MEDIUM: Self = Self {
@@ -114,6 +118,7 @@ impl ViewQuality {
         voxel_size: 2.,
         fade_out: 1.5,
         shadow_scale: 2.,
+        shadow_switch: 2.,
     };
     /// Favours speed with larger voxels, fewer triangles and simpler shadows.
     pub const LOW: Self = Self {
@@ -123,6 +128,7 @@ impl ViewQuality {
         voxel_size: 3.,
         fade_out: 3.,
         shadow_scale: 3.,
+        shadow_switch: 4.,
     };
 
     /// Whether parts available as both triangles and voxels can switch automatically.
@@ -148,6 +154,7 @@ impl ViewQuality {
             voxel_size: check(self.voxel_size, high.voxel_size, 0.),
             fade_out: check(self.fade_out, high.fade_out, LEAST),
             shadow_scale: check(self.shadow_scale, high.shadow_scale, LEAST),
+            shadow_switch: check(self.shadow_switch, high.shadow_switch, 0.),
         }
     }
 }
@@ -171,6 +178,7 @@ mod tests {
             voxel_size: f32::INFINITY,
             fade_out: -1.,
             shadow_scale: 0.,
+            shadow_switch: -1.,
         };
         let expected = ViewQuality {
             voxel_switch: 1e-6,
@@ -179,6 +187,7 @@ mod tests {
             voxel_size: 1.5,
             fade_out: 1e-6,
             shadow_scale: 1e-6,
+            shadow_switch: 0.,
         };
         assert_eq!(odd.checked(), expected);
         assert_eq!(ViewQuality::LOW.checked(), ViewQuality::LOW);

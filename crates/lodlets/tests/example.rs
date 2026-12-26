@@ -434,7 +434,8 @@ fn camera_at(distance: f64, side: f64) -> Camera {
     Camera::new(look_at_mat4(eye, target, DVec3::Y), lens, SIZE)
 }
 
-/// One tree without wind.
+/// One tree without wind. Only very coarse shadow maps use voxels while the camera draws
+/// triangles, so that most tests cover shadows that follow the camera.
 fn scene(camera: Camera, mode: HandoffMode, triangle_error: f32) -> Scene<'static> {
     Scene {
         camera,
@@ -448,6 +449,7 @@ fn scene(camera: Camera, mode: HandoffMode, triangle_error: f32) -> Scene<'stati
         mode,
         settings: settings(ViewQuality {
             triangle_error,
+            shadow_switch: 0.25,
             ..ViewQuality::HIGH
         }),
         far: None,
@@ -2010,6 +2012,48 @@ fn coarse_shadow_maps_draw_only_voxels() {
         });
         assert_eq!(never.1.voxels, [0; 2]);
         assert!(never.0.shadow == triangles.0.shadow, "{name}");
+    }
+}
+
+/// When shared voxels are too wide for a shadow map, the leaves can still cast shadows with their
+/// own finer voxels while the trunk stays triangles.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn leaves_cast_shadows_with_their_own_voxels() {
+    let (device, queue) = open();
+    let source = tree::bake_with((&device, &queue), SHARED).unwrap();
+    let shaders = programs(&device).unwrap();
+    let mut app = App::new((&device, &queue), shaders, &source, SIZE).unwrap();
+    // The leaves' finest voxels are 1.4 shadow pixels wide, and the shared ones twice that.
+    let reach = app.screen.shadow_size().x as f32 / 140.;
+    let many = forest(16);
+    for (trees, name) in [(&vec![Mat4::IDENTITY], "one tree"), (&many, "a forest")] {
+        let mut shoot = |mode: HandoffMode, shadow_switch: f32| {
+            let mut own = Scene {
+                shadow_reach: reach,
+                trees,
+                ..scene(camera(4.), mode, 1.)
+            };
+            own.settings.quality.shadow_switch = shadow_switch;
+            draw(&mut app, &own);
+            let totals = draw(&mut app, &own);
+            (Shot::new(&device, &queue, &app.screen), totals)
+        };
+        let triangles = shoot(HandoffMode::Mesh, 2.);
+        let follows = shoot(HandoffMode::Auto, 1.);
+        let own = shoot(HandoffMode::Auto, 2.);
+
+        // Only the shadows change. Their trunks are still triangles.
+        assert!(own.0.depth == follows.0.depth, "{name}");
+        assert_eq!(own.1.meshlets.drawn[0], follows.1.meshlets.drawn[0]);
+        let drawn = [&triangles, &follows, &own].map(|shot| shot.1.meshlets.drawn[1]);
+        let voxels = [&follows, &own].map(|shot| shot.1.voxels[1]);
+        eprintln!("{name}: {drawn:?} meshlets and {voxels:?} voxel boxes in shadow maps");
+        assert!(0 < drawn[2] && 2 * drawn[2] < drawn[1], "{name}");
+        assert!(voxels[1] > 0, "{name}");
+        let covers = own.0.shadowed() as f32 / triangles.0.shadowed() as f32;
+        eprintln!("the voxels cover {covers} times the area");
+        assert!((0.9..1.1).contains(&covers), "{name}");
     }
 }
 

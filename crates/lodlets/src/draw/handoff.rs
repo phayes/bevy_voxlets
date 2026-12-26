@@ -20,10 +20,48 @@ const BACK: f32 = 0.5;
 /// Allow merged voxels up to 20% wider than requested. This covers the shader's 10% margin in
 /// `levels.wesl` so the two representations don't alternate between frames.
 const ENOUGH: f32 = 1.2;
-/// For a shadow map to switch independently of the camera, divide its voxel width limit by this
-/// factor for the finest voxels that replace triangles. In a mixed set, apply this stricter limit
-/// to the parts' own voxels and the usual limit to the shared set.
-const FINER: f32 = 6.;
+
+/// Which voxels a shadow map draws instead of triangles, regardless of camera distance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fill {
+    /// Follow the camera's choice.
+    Never,
+    /// Each part uses its own voxels, including merged copies. A shared set only draws if its
+    /// parts have no voxels of their own.
+    Own,
+    /// Shared sets replace their parts, and the other parts use their own voxels.
+    Shared,
+}
+
+/// Maximum voxel widths for a shadow map to use voxels regardless of camera distance.
+#[derive(Clone, Copy)]
+pub struct FillLimits {
+    /// Limit in shadow map pixels for the finest voxels that replace triangles. See
+    /// [`ViewQuality::shadow_switch`](crate::ViewQuality::shadow_switch).
+    pub switching: f32,
+    /// Limit for voxels that replace finer ones, before [`Eye::bias`].
+    pub voxel_size: f32,
+}
+
+impl FillLimits {
+    /// Expresses both limits in the quality-adjusted pixels that `map` uses for scales.
+    fn for_map(self, map: &Eye) -> Self {
+        Self {
+            switching: self.switching * map.bias(),
+            ..self
+        }
+    }
+}
+
+/// Maximum widths of a model's finest voxels, in model units.
+struct Widest {
+    /// Voxels that replace triangles.
+    switching: f32,
+    /// Merged copies of a part's pieces.
+    merged: f32,
+    /// Shared sets that replace the voxels of their parts.
+    shared: f32,
+}
 
 /// Measures the finest voxel width on screen relative to the width at which voxels draw half the
 /// samples. A value of 1 marks the midpoint of the switch.
@@ -67,12 +105,11 @@ pub struct Handoff {
     shared: Vec<bool>,
     /// For each part, the index of the shared set that replaces it, if any.
     within: Vec<Option<usize>>,
-    /// Per-part voxel shares after all eligible parts have switched, including any resulting
+    /// Per-part voxel shares for [`Fill::Own`] and [`Fill::Shared`], including any resulting
     /// merges.
-    full: Vec<u32>,
-    /// Maximum width of the finest voxels in model units, first for parts that can switch, then
-    /// including merged parts. `None` if no part can switch.
-    widest: Option<[f32; 2]>,
+    full: [Vec<u32>; 2],
+    /// `None` if no part can switch.
+    widest: Option<Widest>,
 }
 
 /// How much of a part's image its voxels draw, measured as a share of pixel samples.
@@ -129,14 +166,20 @@ impl Handoff {
         for p in (0..uses.len()).filter(|&p| shared[p]) {
             within[p + 1..=p + merges[p]].fill(Some(p));
         }
-        // Apply the stricter shadow limit to a set only if none of its parts has its own voxels.
-        let (mut switching, mut merged) = (None, 0f32);
+        // A set replaces triangles directly if none of its parts has its own voxels.
+        let optional = (0..uses.len()).map(|p| {
+            let parts = &uses[p + 1..=p + merges[p]];
+            shared[p] && !parts.iter().all(only_triangles)
+        });
+        let optional: Vec<_> = optional.collect();
+        let (mut switching, mut merged, mut sets) = (None, 0f32, 0f32);
         for (p, finest) in finest.iter().enumerate() {
             let Some(edge) = finest.as_ref().map(|own| own.edge) else {
                 continue;
             };
-            let first = shared[p] && uses[p + 1..=p + merges[p]].iter().all(only_triangles);
-            if first || uses[p] == Some(Use::Both) && merges[p] == 0 {
+            if optional[p] {
+                sets = sets.max(edge);
+            } else if shared[p] || uses[p] == Some(Use::Both) && merges[p] == 0 {
                 switching = Some(edge.max(switching.unwrap_or(0.)));
             } else if merges[p] > 0 {
                 merged = merged.max(edge);
@@ -144,20 +187,28 @@ impl Handoff {
         }
 
         let own = Self {
-            widest: switching.map(|width| [width, width.max(merged)]),
+            widest: switching.map(|switching| Widest {
+                switching,
+                merged,
+                shared: sets,
+            }),
             uses,
             finest,
             merges,
             shared,
             within,
-            full: vec![],
+            full: Default::default(),
         };
-        let shares = (0..own.uses.len()).map(|p| match own.kind(p) {
-            Kind::None | Kind::Merged => 0,
-            Kind::Voxels | Kind::Switches => ALL,
+        let full = [false, true].map(|with_sets| {
+            let shares = (0..own.uses.len()).map(|p| match own.kind(p) {
+                Kind::None | Kind::Merged => 0,
+                Kind::Switches if optional[p] && !with_sets => 0,
+                Kind::Voxels | Kind::Switches => ALL,
+            });
+            let mut shares: Vec<_> = shares.collect();
+            own.settle(&mut shares);
+            shares
         });
-        let mut full: Vec<_> = shares.collect();
-        own.settle(&mut full);
         Self { full, ..own }
     }
 
@@ -170,23 +221,47 @@ impl Handoff {
         }
     }
 
-    /// Decides whether to use voxels regardless of camera distance. Pass the range of pixels per
-    /// model unit across the objects. Returns `None` if the smallest qualifies but the largest
-    /// would exceed the map's voxel size limit.
-    fn fills(&self, mode: HandoffMode, voxel_size: f32, [least, most]: [f32; 2]) -> Option<bool> {
-        let Some([switching, all]) = self.widest.filter(|_| mode == HandoffMode::Auto) else {
-            return Some(false);
+    /// Decides which voxels to use regardless of camera distance. Pass the range of
+    /// quality-adjusted pixels per model unit across the objects. Returns `None` if the smallest
+    /// and largest objects need different voxels.
+    fn fills(
+        &self,
+        mode: HandoffMode,
+        limits: FillLimits,
+        [least, most]: [f32; 2],
+    ) -> Option<Fill> {
+        let widest = self.widest.as_ref();
+        let Some(widest) = widest.filter(|_| mode == HandoffMode::Auto) else {
+            return Some(Fill::Never);
         };
-        let small = |width: f32, scale: f32| width * scale <= voxel_size;
-        if !small(FINER * switching, least) || !small(all, least) {
-            return Some(false);
+        if widest.switching * least > limits.switching {
+            return Some(Fill::Never);
         }
-        small(all, most).then_some(true)
+
+        // Prefer the coarsest voxels that suit every object. Larger objects may exceed the
+        // switching limit as long as their voxels stay within the usual size.
+        let own = |scale| {
+            let widest = widest.switching.max(widest.merged);
+            widest * scale <= limits.voxel_size.max(limits.switching)
+        };
+        let shared = |scale| own(scale) && widest.shared * scale <= limits.voxel_size;
+        match () {
+            _ if shared(most) => Some(Fill::Shared),
+            _ if shared(least) => None,
+            _ if own(most) => Some(Fill::Own),
+            _ if own(least) => None,
+            _ => Some(Fill::Never),
+        }
     }
 
-    /// Voxel shares for a shadow map that switches all eligible parts to voxels.
-    pub fn full(&self) -> &[u32] {
-        &self.full
+    /// Voxel shares for a shadow map with this fill. Panics for [`Fill::Never`], which leaves
+    /// them to the camera.
+    pub fn full(&self, fill: Fill) -> &[u32] {
+        match fill {
+            Fill::Never => panic!("the camera decides these shares"),
+            Fill::Own => &self.full[0],
+            Fill::Shared => &self.full[1],
+        }
     }
 
     /// Largest width from [`ModelVoxels::unfinished`] among parts drawn as voxels. Returns zero if
@@ -417,15 +492,15 @@ pub struct Object<'a> {
     pub voxels: &'a ModelVoxels,
     pub world: Mat4,
     pub mode: HandoffMode,
-    /// Set for shadow maps that [use voxels at any camera distance](Self::fills).
-    pub filled: bool,
+    /// Which voxels the shadow maps [use at any camera distance](Self::fills).
+    pub fill: Fill,
 }
 
 impl Object<'_> {
     /// Return zero or [`ALL`] for each part, leaving transitions [`UNDECIDED`] for the GPU.
     pub fn decide(&self, camera: &Eye) -> Vec<u32> {
-        if self.filled {
-            return self.handoff.full.clone();
+        if self.fill != Fill::Never {
+            return self.handoff.full(self.fill).to_vec();
         }
         self.handoff.decide(self.world, self.mode, camera)
     }
@@ -436,13 +511,14 @@ impl Object<'_> {
         parallel(map, self.world)
     }
 
-    /// Whether this map can use voxels for all eligible parts even close to the camera. Pass the
-    /// object's `voxel_size` in pixels.
-    pub fn fills(&self, map: &Eye, voxel_size: f32) -> bool {
-        self.scale(map).is_some_and(|scale| {
-            let fills = self.handoff.fills(self.mode, voxel_size, [scale; 2]);
-            fills == Some(true)
-        })
+    /// Which voxels this map can use for all eligible parts even close to the camera. Pass the
+    /// object's own limits.
+    pub fn fills(&self, map: &Eye, limits: FillLimits) -> Fill {
+        let fill = self.scale(map).and_then(|scale| {
+            let limits = limits.for_map(map);
+            self.handoff.fills(self.mode, limits, [scale; 2])
+        });
+        fill.unwrap_or(Fill::Never)
     }
 
     /// Whether every part that a far mesh can replace is drawn entirely as voxels.
@@ -458,7 +534,7 @@ impl Object<'_> {
     /// zero before any part starts to turn into them. The whole model shares one number to stay
     /// in one piece. Parts that are always voxels don't count.
     pub fn strength(&self, camera: &Eye) -> f32 {
-        if self.filled {
+        if self.fill != Fill::Never {
             return 0.;
         }
         self.handoff.strength(self.world, self.mode, camera)
@@ -475,7 +551,7 @@ impl Object<'_> {
         seen: bool,
     ) -> Pieces {
         // These maps use merged voxels even up close, so they never need individual pieces.
-        if self.filled {
+        if self.fill != Fill::Never {
             return Pieces::Skip;
         }
         let (clip_from_world, viewport, _) = camera.place();
@@ -547,18 +623,18 @@ impl Tile<'_> {
     }
 
     /// The smallest object determines whether to switch the tile to voxels. A flattened object counts
-    /// as being as small as its shortest axis. If the largest object would then exceed the map's
-    /// voxel size limit, return `None` to try smaller tiles or individual objects.
-    pub fn fills(&self, map: &Eye, voxel_size: f32) -> Option<bool> {
+    /// as being as small as its shortest axis. If the largest object would then need different
+    /// voxels, return `None` to try smaller tiles or individual objects.
+    pub fn fills(&self, map: &Eye, limits: FillLimits) -> Option<Fill> {
         let Some(scale) = parallel(map, Mat4::IDENTITY) else {
-            return Some(false);
+            return Some(Fill::Never);
         };
         // Expand both bounds to cover floating-point error.
         let scales = [
             0.99 * self.stretch[0] * scale,
             1.01 * self.stretch[1] * scale,
         ];
-        self.handoff.fills(self.mode, voxel_size, scales)
+        self.handoff.fills(self.mode, limits.for_map(map), scales)
     }
 
     /// Lower and upper bounds on pixels per model unit across the tile.
@@ -702,6 +778,13 @@ mod tests {
         }
     }
 
+    fn limits(switching: f32, voxel_size: f32) -> FillLimits {
+        FillLimits {
+            switching,
+            voxel_size,
+        }
+    }
+
     /// Compares what tiles say about their objects with each object's own result, for objects of
     /// very different sizes that move between frames.
     #[test]
@@ -756,7 +839,7 @@ mod tests {
         let (mut agreed, mut larger, mut mixed, mut kinds) = (0, 0, 0, [0; 2]);
         // Try tiles where no objects qualify, all qualify or sizes vary too much to decide
         // together.
-        let (mut divided, mut filled) = ([0; 2], [0; 3]);
+        let (mut divided, mut filled) = ([0; 2], [0; 4]);
         // Count tiles using only shared voxels and parts to reload as the camera approaches.
         let (mut whole, mut returned) = (0, 0);
         // Huge, tiny, stretched and mirrored objects, and some without any size.
@@ -839,20 +922,26 @@ mod tests {
                             sphere: tile.common.sphere,
                             stretch: [stretches.least, stretches.most],
                         };
-                        let camera = own.fills(&eye, f32::INFINITY);
-                        assert_eq!(camera, Some(false), "a camera");
+                        let any = limits(f32::INFINITY, f32::INFINITY);
+                        assert_eq!(own.fills(&eye, any), Some(Fill::Never), "a camera");
                         assert_eq!(own.scale(&map).is_some(), k % 5 == 0);
-                        let fills = own.fills(&map, voxel_size);
-                        filled[fills.map_or(2, usize::from)] += u32::from(k % 5 == 0);
+                        let limits = limits(voxel_size, voxel_size);
+                        let fills = own.fills(&map, limits);
+                        filled[fills.map_or(3, |fill| fill as usize)] += u32::from(k % 5 == 0);
                         for &slot in tile.slots.iter().filter(|_| k % 5 == 0) {
                             let world = scene.get(slot).unwrap().object.world;
                             let scale = parallel(&map, world).unwrap();
-                            let alone = handoff.fills(mode, voxel_size, [scale; 2]);
+                            let alone = handoff.fills(mode, limits.for_map(&map), [scale; 2]);
                             // A shared decision must respect the size limit and include every
                             // qualifying object.
                             match fills {
-                                Some(true) => assert!(0.2 * scale <= voxel_size, "{world:?}"),
-                                Some(false) => assert_eq!(alone, Some(false), "{world:?}"),
+                                Some(Fill::Shared) => {
+                                    assert!(0.2 * scale <= voxel_size, "{world:?}");
+                                }
+                                Some(Fill::Own) => {
+                                    assert!(0.05 * scale <= voxel_size, "{world:?}");
+                                }
+                                Some(Fill::Never) => assert_eq!(alone, fills, "{world:?}"),
                                 None => {}
                             }
                         }
@@ -913,7 +1002,8 @@ mod tests {
         };
         let both = Some(Use::Both);
         // At two pixels per unit, one pixel spans 0.5 units. To replace triangles, the finest
-        // voxels must be at most one sixth of that width.
+        // voxels must be at most one sixth of that width here.
+        let limits = limits(1. / 6., 1.);
         for (uses, edges, merges, shares, fills) in [
             (vec![both], vec![0.08], vec![0], vec![ALL], true),
             (vec![both], vec![0.09], vec![0], vec![ALL], false),
@@ -960,24 +1050,30 @@ mod tests {
             let shared = vec![false; uses.len()];
             let edges = edges.into_iter().map(finest).collect();
             let handoff = Handoff::from_parts(uses, edges, merges, shared);
-            assert_eq!(handoff.full(), shares, "{what}");
-            let auto = |scales| handoff.fills(HandoffMode::Auto, 1., scales);
-            assert_eq!(auto([2.; 2]), Some(fills), "{what}");
+            for fill in [Fill::Own, Fill::Shared] {
+                assert_eq!(handoff.full(fill), shares, "{what}");
+            }
+            let auto = |scales| handoff.fills(HandoffMode::Auto, limits, scales);
+            let expected = if fills { Fill::Shared } else { Fill::Never };
+            assert_eq!(auto([2.; 2]), Some(expected), "{what}");
             // An explicit drawing mode overrides the automatic choice.
             for mode in [HandoffMode::Mesh, HandoffMode::Voxels] {
-                assert_eq!(handoff.fills(mode, 1., [2.; 2]), Some(false), "{what}");
+                let forced = handoff.fills(mode, limits, [2.; 2]);
+                assert_eq!(forced, Some(Fill::Never), "{what}");
             }
             // Split the tile if the largest object's voxels would be too wide.
-            assert_eq!(auto([2., 200.]), if fills { None } else { Some(false) });
+            let split = if fills { None } else { Some(Fill::Never) };
+            assert_eq!(auto([2., 200.]), split);
         }
 
-        // Only sets that replace triangles alone need to meet the stricter limit.
+        // Only sets that replace triangles alone need to meet the stricter limit. If a set is too
+        // wide, its parts can still use their own voxels.
         for (leaves, edges, fills) in [
-            (both, [Some(0.4), None, Some(0.08)], true),
-            (both, [Some(0.6), None, Some(0.08)], false),
-            (both, [Some(0.4), None, Some(0.09)], false),
-            (Some(Use::Meshlets), [Some(0.08), None, None], true),
-            (Some(Use::Meshlets), [Some(0.09), None, None], false),
+            (both, [Some(0.4), None, Some(0.08)], Fill::Shared),
+            (both, [Some(0.6), None, Some(0.08)], Fill::Own),
+            (both, [Some(0.4), None, Some(0.09)], Fill::Never),
+            (Some(Use::Meshlets), [Some(0.08), None, None], Fill::Shared),
+            (Some(Use::Meshlets), [Some(0.09), None, None], Fill::Never),
         ] {
             let handoff = Handoff::from_parts(
                 vec![Some(Use::Voxlets), Some(Use::Meshlets), leaves],
@@ -985,15 +1081,17 @@ mod tests {
                 vec![2, 0, 0],
                 vec![true, false, false],
             );
-            assert_eq!(handoff.full()[..2], [ALL, 0]);
-            let auto = handoff.fills(HandoffMode::Auto, 1., [2.; 2]);
+            assert_eq!(handoff.full(Fill::Shared)[..2], [ALL, 0]);
+            let own = if leaves == both { [0, 0, ALL] } else { [ALL, 0, 0] };
+            assert_eq!(handoff.full(Fill::Own), own);
+            let auto = handoff.fills(HandoffMode::Auto, limits, [2.; 2]);
             assert_eq!(auto, Some(fills), "{leaves:?} {edges:?}");
         }
 
         // Similar sizes let the smallest object trigger the switch for the whole tile.
         let handoff = Handoff::from_parts(vec![both], vec![finest(0.08)], vec![0], vec![false]);
-        for (scales, fills) in [([2., 12.], Some(true)), ([2., 13.], None)] {
-            assert_eq!(handoff.fills(HandoffMode::Auto, 1., scales), fills);
+        for (scales, fills) in [([2., 12.], Some(Fill::Shared)), ([2., 13.], None)] {
+            assert_eq!(handoff.fills(HandoffMode::Auto, limits, scales), fills);
         }
     }
 
@@ -1045,7 +1143,8 @@ mod tests {
             [0, 1, 2, 3].map(|p| handoff.taker(p)),
             [None, Some(0), None, Some(3)]
         );
-        assert_eq!(handoff.full(), [ALL, 0, ALL, ALL, ALL]);
+        assert_eq!(handoff.full(Fill::Shared), [ALL, 0, ALL, ALL, ALL]);
+        assert_eq!(handoff.full(Fill::Own), [0, 0, ALL, ALL, ALL]);
 
         // As the camera backs away, each model unit spans 1000 / distance pixels.
         let decide = |distance: f64, mode| {

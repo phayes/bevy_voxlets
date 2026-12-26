@@ -5,7 +5,7 @@ use super::{
     draw::{self, ENTRIES, Lists, Material},
     gpu::{Bindings, Canvas, Growing, Targets, binding_limit},
     groups::{Away, Groups, Subject},
-    handoff,
+    handoff::{self, Fill, FillLimits},
     hidden::Pyramid,
     ids::{Key, ObjectId, ViewId},
     model::{DrawModel, Pipelines},
@@ -123,9 +123,9 @@ struct Shown<'a> {
     entry: &'a Entry,
     seen: Seen,
     object: &'a Object,
-    /// These shadow maps use voxels regardless of camera distance. Other views can have a separate
-    /// entry for the same object.
-    filled: bool,
+    /// Which voxels these shadow maps use regardless of camera distance. Other views can have a
+    /// separate entry for the same object.
+    fill: Fill,
 }
 
 impl Deref for Shown<'_> {
@@ -152,8 +152,8 @@ struct Crowd<'a> {
     known: bool,
     /// True if only the earlier camera lets us draw these objects as a group.
     earlier: bool,
-    /// Whether this group uses voxels independently of camera distance, as in [`Shown::filled`].
-    filled: bool,
+    /// Which voxels this group uses regardless of camera distance, as in [`Shown::fill`].
+    fill: Fill,
     /// One of the objects. The others have the same settings.
     object: &'a Object,
 }
@@ -165,7 +165,7 @@ struct Alike {
     movement: Movement,
     known: bool,
     earlier: bool,
-    filled: bool,
+    fill: Fill,
 }
 
 /// How much a frame draws.
@@ -362,6 +362,10 @@ impl Renderer {
         let quality = &settings.quality;
         let error = |object: &Object| (object.error_scale * quality.triangle_error).max(0.);
         let voxel_size = |object: &Object| (object.voxel_scale * quality.voxel_size).max(0.);
+        let fill_limits = |object: &Object| FillLimits {
+            switching: (object.voxel_scale * quality.shadow_switch).max(0.),
+            voxel_size: voxel_size(object),
+        };
         // Use the same voxels for the whole frame.
         let fields: Vec<_> = models.iter().map(|model| model.voxels.current()).collect();
 
@@ -484,16 +488,19 @@ impl Renderer {
 
             // Use the current camera for moving objects so their shadows follow them.
             let reach = reach(look, object);
-            let fills = |map: &Eye| rules.fills(map, voxel_size(object));
-            let views_that = |expected: Option<bool>| match object.shadows {
+            let fills = |map: &Eye| rules.fills(map, fill_limits(object));
+            let views_that = |expected: Option<Fill>| match object.shadows {
                 true => coarse(views, &|map| fills(map) == expected),
                 false => Seen::NONE,
             };
-            let filled = views_that(Some(true));
             let still = || reach <= 0. || rules.alike(&eyes[0]).is_some_and(|own| own.1 <= 0.);
-            if !filled.is_empty() && still() {
+            for fill in [Fill::Shared, Fill::Own] {
+                let filled = views_that(Some(fill));
+                if filled.is_empty() || !still() {
+                    continue;
+                }
                 // Share one entry below if all views can use the same voxel shares.
-                let full = models[look].handoff.full();
+                let full = models[look].handoff.full(fill);
                 let same = |eye: &Eye| rules.alike(eye).is_some_and(|own| own.0 == full);
                 let others = !groups.splits(number)
                     && same(&eyes[0])
@@ -505,7 +512,7 @@ impl Renderer {
                         movement: Movement::default(),
                         known: known[0],
                         earlier: false,
-                        filled: true,
+                        fill,
                     };
                     return Some((filled, own));
                 }
@@ -545,7 +552,7 @@ impl Renderer {
                 movement,
                 known: known[0],
                 earlier,
-                filled: false,
+                fill: Fill::Never,
             };
 
             // A far mesh needs each object's current mix of triangles and voxels.
@@ -589,7 +596,7 @@ impl Renderer {
                 movement,
                 known,
                 earlier,
-                filled,
+                fill,
             } = own;
             Crowd {
                 number,
@@ -605,7 +612,7 @@ impl Renderer {
                 seen,
                 known,
                 earlier,
-                filled,
+                fill,
                 object: &object.object,
             }
         });
@@ -615,7 +622,7 @@ impl Renderer {
             voxels: &models[object.look].coarse,
             world: object.world,
             mode: object.mode,
-            filled: object.filled,
+            fill: object.fill,
         };
         let mut objects = vec![];
         for (number, views) in found.others {
@@ -636,34 +643,39 @@ impl Renderer {
                     entry: own,
                     seen,
                     object: &own.object,
-                    filled: false,
+                    fill: Fill::Never,
                 };
 
-                // Give coarse maps a separate voxel entry only while the object is still.
+                // Give coarse maps separate voxel entries only while the object is still.
                 let rules = part_rules(&shown);
-                let filled = match own.object.shadows {
-                    true => coarse(seen, &|map| rules.fills(map, voxel_size(&own.object))),
-                    false => Seen::NONE,
-                };
                 let still = || shown.reach <= 0. || rules.strength(&eyes[0]) <= 0.;
-                let differs = || rules.decide(&eyes[0]) != rules.handoff.full();
-                if filled.is_empty() || !still() || !differs() {
-                    objects.push(shown);
-                    continue;
-                }
-                let others = seen.without(filled);
+                let limits = fill_limits(&own.object);
+                let fills = [Fill::Shared, Fill::Own].map(|fill| {
+                    let filled = match own.object.shadows {
+                        true => coarse(seen, &|map| rules.fills(map, limits) == fill),
+                        false => Seen::NONE,
+                    };
+                    let differs = || rules.decide(&eyes[0]) != rules.handoff.full(fill);
+                    match !filled.is_empty() && still() && differs() {
+                        true => (fill, filled),
+                        false => (fill, Seen::NONE),
+                    }
+                });
+                let others = fills.iter().fold(seen, |rest, own| rest.without(own.1));
                 if !others.is_empty() {
                     objects.push(Shown {
                         seen: others,
                         ..shown
                     });
                 }
-                objects.push(Shown {
-                    reach: 0.,
-                    seen: filled,
-                    filled: true,
-                    ..shown
-                });
+                for (fill, seen) in fills.into_iter().filter(|own| !own.1.is_empty()) {
+                    objects.push(Shown {
+                        reach: 0.,
+                        seen,
+                        fill,
+                        ..shown
+                    });
+                }
             }
         }
         clock.lap("prepare: tiles");
@@ -680,7 +692,7 @@ impl Renderer {
         // Ask for voxels a little early for objects in view that will soon turn into them.
         let lens = Lens::new(&all[0]);
         let near = objects.iter().zip(&placed).filter(|(object, own)| {
-            if object.filled {
+            if object.fill != Fill::Never {
                 return false;
             }
             let view_from_object = all[0].view_from_world * own.world.as_dmat4();
@@ -688,7 +700,8 @@ impl Renderer {
         });
         let soon = near.flat_map(|(object, own)| own.soon(&eyes[0], voxel_size(object)));
         let mut soon: Vec<_> = soon.collect();
-        for crowd in crowds.iter().filter(|own| own.seen.by(0) && !own.filled) {
+        let follows = |own: &&Crowd| own.seen.by(0) && own.fill == Fill::Never;
+        for crowd in crowds.iter().filter(follows) {
             if let Some((tile, object, look)) = whole(crowd.tile) {
                 soon.extend(tile.soon(&eyes[0], &models[look].coarse, voxel_size(object)));
             }
@@ -720,11 +733,11 @@ impl Renderer {
 
         // Only switch to a far mesh after voxels have fully replaced the triangles.
         let members = objects.iter().map(|own| {
-            let subject = (!own.filled).then(|| Subject::Object(key(own)));
+            let subject = (own.fill == Fill::Never).then(|| Subject::Object(key(own)));
             (subject, own.mode, &models[own.look])
         });
         let tiles = crowds.iter().map(|own| {
-            let subject = (!own.filled).then_some(Subject::Tile(own.number));
+            let subject = (own.fill == Fill::Never).then_some(Subject::Tile(own.number));
             (subject, own.object.mode, &models[own.look])
         });
         let members: Vec<_> = members.chain(tiles).collect();
@@ -742,7 +755,7 @@ impl Renderer {
                 voxels: &models[look].coarse,
                 world: own.object.world,
                 mode: own.object.mode,
-                filled: false,
+                fill: Fill::Never,
             }
             .far(&eyes[0])
         };
@@ -776,10 +789,10 @@ impl Renderer {
         for mesh in &choice.meshes {
             shares.push([mesh.left_out]);
         }
-        // Allow separate shares for the same object drawn alone, in a crowd or as voxels in a
-        // coarse shadow map.
-        let filled = objects.iter().filter(|own| own.filled);
-        let filled = filled.map(|own| models[own.look].handoff.full().len());
+        // Allow separate shares for the same object drawn alone, in a crowd or as voxels in
+        // coarse shadow maps.
+        let filled = objects.iter().filter(|own| own.fill != Fill::Never);
+        let filled = filled.map(|own| models[own.look].handoff.full(own.fill).len());
         let crowded = crowds.iter().map(|own| own.shares.len());
         let more: usize = crowded.chain(filled).sum();
         shares.room = u64::from(places.end) + (more + choice.meshes.len()) as u64;
@@ -820,7 +833,7 @@ impl Renderer {
             shadows: own.object.shadows,
             seen: own.seen,
             known: own.known,
-            pieces: match whole(own.tile).filter(|_| !own.filled) {
+            pieces: match whole(own.tile).filter(|_| own.fill == Fill::Never) {
                 Some((tile, object, look)) => {
                     let (loaded, seen) = (&fields[look], own.seen.by(0));
                     tile.pieces(&eyes[0], loaded, voxel_size(object), seen)
