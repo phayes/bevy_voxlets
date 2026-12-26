@@ -11,7 +11,7 @@ use wgpu as w;
 /// Width and height of the leaf's image.
 const PIXELS: u32 = 64;
 /// The trunk and branches stay triangles, and the leaves turn into voxels.
-const CONFIG: &str = "
+pub const CONFIG: &str = "
 voxlets: { edges: [0.02, 0.04, 0.08, 0.16, 0.32] }
 tags:
   Wood: { use: meshlets }
@@ -25,10 +25,17 @@ pub fn bake(gpu: (&w::Device, &w::Queue)) -> Result<Source> {
 
 /// Like [`bake`], but divides the leaves into parts with up to `twigs` twigs each. Every part can
 /// change to voxels on its own.
-pub fn bake_split((device, queue): (&w::Device, &w::Queue), twigs: Option<u32>) -> Result<Source> {
+pub fn bake_split(gpu: (&w::Device, &w::Queue), twigs: Option<u32>) -> Result<Source> {
     let split = twigs.map_or(String::new(), |twigs| format!(", split: {twigs}"));
-    let config = CONFIG.replace("use: both", &format!("use: both{split}"));
-    let config = ModelConfig::from_yaml(&config)?;
+    bake_with(
+        gpu,
+        &CONFIG.replace("use: both", &format!("use: both{split}")),
+    )
+}
+
+/// Like [`bake`], but with other settings. Start with [`CONFIG`].
+pub fn bake_with((device, queue): (&w::Device, &w::Queue), config: &str) -> Result<Source> {
+    let config = ModelConfig::from_yaml(config)?;
     let baker = ModelBaker::new(device, queue)?;
     let source = baker.importer().upload(&tree())?.finish()?;
     let plan = ModelPlan::new(&source.scene, &config)?;

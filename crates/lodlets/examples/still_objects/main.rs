@@ -18,7 +18,13 @@
 //!
 //! GPU pass times exclude overlap with earlier passes and can include preparation between passes.
 //!
-//! There are no far meshes. Use `--crowds off` to let the CPU handle each tree individually.
+//! There are no far meshes by default. Use `--far 0.5` to combine distant trees into meshes with
+//! cells 0.5 units wide. Each mesh covers 32 by 32 units of ground. Use `--group 128` to change
+//! that. The timing starts when all meshes in view are ready, which can take minutes and
+//! gigabytes of memory. `--far-switch 1000` uses the meshes as near as possible, whatever they look
+//! like. By default, that has to wait until a cell is about 1.75 pixels wide.
+//!
+//! Use `--crowds off` to let the CPU handle each tree individually.
 //! Use `--passes 1` to time a single pass that draws voxels from near to far.
 //! Use `--split 16` to divide the leaves of each tree into parts of up to 16 twigs.
 //!
@@ -56,13 +62,18 @@ use glam::{
 use lodlets::{
     ViewQuality,
     draw::{
-        Bindings, Camera, Canvas, DrawModel, Formats, FrameSettings, FrameView, HandoffMode,
-        Loader, Look, Material, Object, ObjectId, PreviousUniform, Renderer, Scene, Shader,
-        Streaming, Targets, ViewId, ViewUniform,
+        Bindings, Camera, Canvas, DrawModel, FarGroup, FarTotals, Formats, FrameSettings,
+        FrameView, GroupId, HandoffMode, Loader, Look, Material, Member, Object, ObjectId,
+        PreviousUniform, Renderer, Scene, Shader, Streaming, Targets, Update, ViewId, ViewUniform,
     },
 };
 use screen::{COLORS, DEPTH, Screen};
-use std::{cell::RefCell, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use wgpu as w;
 
 const SIZE: UVec2 = UVec2::new(1920, 1080);
@@ -74,6 +85,10 @@ const CASCADES: [f32; 4] = [12., 40., 130., 420.];
 const WIDE_CASCADES: [f32; 4] = [0.05, 0.12, 0.3, 0.7];
 /// Distance between neighbouring trees.
 const SPACING: f32 = 4.5;
+/// The most memory for far meshes, which is enough for all of them on a large machine.
+const FAR_BYTES: u64 = 24 << 30;
+/// How long to wait for far meshes.
+const PATIENCE: Duration = Duration::from_secs(400);
 /// Frames before timing starts.
 const WARMUP: usize = 12;
 const MOST_MARKS: u32 = 64;
@@ -100,6 +115,11 @@ struct Args {
     passes: usize,
     /// The most twigs in each part of the leaves. All of them share one part if this is `None`.
     split: Option<u32>,
+    /// Lets trunks turn into voxels too, with this value for the tag's `switch`. A value of 0.1
+    /// means at about ten times the distance of the leaves.
+    trunks: Option<f32>,
+    /// How many sizes of voxels to add. Each is twice as wide as the one before.
+    coarser: usize,
     /// True for `--shadows follow` (the default). With `stay`, the maps cover their starting area.
     shadows_follow: bool,
     /// Number of shadow maps to draw, starting with the smallest area.
@@ -115,6 +135,12 @@ struct Args {
     /// Memory budget per meshlet list in MiB. See [`FrameSettings::list_bytes`].
     lists: u64,
     motions: Vec<Motion>,
+    /// Cell width of the far meshes in world units, or `None` to draw single trees only.
+    far: Option<f32>,
+    /// Width in world units of the square of ground that shares a far mesh.
+    group: f32,
+    /// See [`ViewQuality::far_switch`].
+    far_switch: f32,
 }
 
 /// Camera movement selected by `--motion`.
@@ -149,6 +175,8 @@ impl Args {
             crowds: true,
             passes: settings(ViewQuality::HIGH).voxel_passes,
             split: None,
+            trunks: None,
+            coarser: 0,
             shadows_follow: true,
             lights: CASCADES.len(),
             reaches: None,
@@ -157,6 +185,9 @@ impl Args {
             shadow_size: 2048,
             lists: settings(ViewQuality::HIGH).list_bytes >> 20,
             motions: vec![Motion::Still, Motion::Moving],
+            far: None,
+            group: 32.,
+            far_switch: ViewQuality::HIGH.far_switch,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -172,6 +203,8 @@ impl Args {
                 "--models" => own.models = value.parse()?,
                 "--passes" => own.passes = value.parse()?,
                 "--split" => own.split = Some(value.parse()?),
+                "--trunks" => own.trunks = Some(value.parse()?),
+                "--coarser" => own.coarser = value.parse()?,
                 "--lights" => own.lights = value.parse()?,
                 "--reaches" => {
                     let reaches = value.split(',').map(str::parse);
@@ -194,6 +227,9 @@ impl Args {
                         _ => bail!("--draw must be auto, meshes or voxels"),
                     }
                 }
+                "--far" => own.far = Some(value.parse()?),
+                "--group" => own.group = value.parse()?,
+                "--far-switch" => own.far_switch = value.parse()?,
                 "--shadow-size" => own.shadow_size = value.parse()?,
                 "--lists" => own.lists = value.parse()?,
                 "--motion" => {
@@ -244,6 +280,12 @@ impl Args {
             "--shadow-size must be 1 to 8192"
         );
         ensure!((1..=1024).contains(&own.lists), "--lists must be 1 to 1024");
+        for (name, size) in [("--far", own.far.unwrap_or(1.)), ("--group", own.group)] {
+            ensure!(
+                size.is_finite() && size > 0.,
+                "{name} must be more than zero"
+            );
+        }
         let width = own.width.unwrap_or(1.);
         ensure!(
             width.is_finite() && width > 0.,
@@ -403,7 +445,14 @@ fn main() -> Result<()> {
     let args = Args::parse()?;
     let (device, queue) = pollster::block_on(open())?;
     let gpu = (&device, &queue);
-    let source = tree::bake_split(gpu, args.split)?;
+    let split = args.split.map(|twigs| format!("use: both, split: {twigs}"));
+    let mut config = tree::CONFIG.replace("use: both", split.as_deref().unwrap_or("use: both"));
+    if let Some(switch) = args.trunks {
+        config = config.replace("use: meshlets", &format!("use: both, switch: {switch}"));
+    }
+    let more = (1..=args.coarser).map(|i| format!(", {}", 0.32 * f64::from(1 << i)));
+    config = config.replace("0.32", &format!("0.32{}", more.collect::<String>()));
+    let source = tree::bake_with(gpu, &config)?;
     let parts = source.layout().parts.iter();
     let (own, merged): (Vec<_>, Vec<_>) = parts.partition(|part| part.merges == 0);
     let (own, merged) = (own.len(), merged.len());
@@ -470,6 +519,28 @@ fn run(
             ..object(id, id as usize % args.models, world)
         });
     }
+
+    // Trees that stand on the same square of ground share a far mesh.
+    let members = scene.iter().map(|(_, entry)| {
+        let object = &entry.object;
+        let look = object.look.expect("every tree has a model");
+        let at = (object.world.w_axis / args.group).floor().as_ivec4();
+        let at = at.as_uvec4();
+        let group = GroupId(u64::from(at.x) << 32 | u64::from(at.z));
+        let own = Member {
+            key: (object.id, models[look].id),
+            world: object.world,
+            seed: object.seed,
+            mode: object.mode,
+        };
+        (group, own, look)
+    });
+    let members: Vec<_> = members.collect();
+    let groups = members.iter().zip(args.far.iter().cycle());
+    let groups: HashMap<_, _> = groups
+        .map(|((group, ..), &pitch)| (*group, FarGroup::new(pitch)))
+        .collect();
+
     let width = args.width.unwrap_or(side as f32 * SPACING);
     let half = 0.5 * f64::from(width);
     let ground = args.width.map_or(0., |_| f64::from(height(0., 0.)));
@@ -478,7 +549,10 @@ fn run(
         crowds: args.crowds,
         voxel_passes: args.passes,
         list_bytes: args.lists << 20,
-        ..settings(ViewQuality::HIGH)
+        ..settings(ViewQuality {
+            far_switch: args.far_switch,
+            ..ViewQuality::HIGH
+        })
     };
 
     let mut renderer = Renderer::default();
@@ -486,7 +560,12 @@ fn run(
     let mut last = None;
     let (mut uploaded, mut drawn, mut stored) = (Times::default(), None, 0);
     let (mut handled, mut most_rounds) = ([0; 3], 0);
-    for number in 0..WARMUP + args.frames {
+    let (mut next, mut settled) = (0, 0);
+    let (started, mut far) = (Instant::now(), FarTotals::default());
+    while next < WARMUP + args.frames {
+        // Stay at the last untimed frame until the far meshes in view are ready.
+        let number = next;
+        let waits = args.far.is_some() && number + 1 == WARMUP;
         let (step, turn) = match motion {
             Motion::Still => (0., 0.),
             Motion::Moving => (0.05 * number as f64, 0.),
@@ -551,6 +630,21 @@ fn run(
         lap("app: update the scene");
 
         let pipelines = loader.pipelines().context("no model is loaded")?;
+        if args.far.is_some() {
+            let members = members.iter().map(|(group, own, look)| {
+                let own = own.clone();
+                (*group, own, &models[*look])
+            });
+            let update = Update {
+                settings: groups.clone(),
+                pitch_scale: 1.,
+                members: members.collect(),
+                loading: Default::default(),
+                most_bytes: FAR_BYTES,
+            };
+            far = renderer.groups.update((device, queue), pipelines, update);
+            lap("app: update the far meshes");
+        }
         let materials = leaves.iter().map(|&own| match own {
             true => Material::Shader(leaf.clone()),
             false => Material::Shader(pipelines.meshlets.matte.clone()),
@@ -618,6 +712,11 @@ fn run(
         let stamps: Vec<u64> = bytemuck::pod_collect_to_vec(&read.get_mapped_range(..)?);
         read.unmap();
         drawn = renderer.collect(|_| true).pop().or(drawn);
+        // A mesh takes several frames to appear after the last one is ready.
+        settled = if far.waiting == 0 { settled + 1 } else { 0 };
+        if !waits || settled > 20 || started.elapsed() > PATIENCE {
+            next += 1;
+        }
         if number < WARMUP {
             continue;
         }
@@ -697,6 +796,13 @@ fn run(
     println!("  the CPU handled {objects} trees one by one and {crowds} crowds");
     println!("  draw calls: {draws}, in up to {most_rounds} rounds of choosing meshlets");
     println!("  lists: {:.1} MB", renderer.list_bytes() as f64 / 1e6);
+    if args.far.is_some() {
+        let time = started.elapsed().as_secs_f64();
+        println!(
+            "  far meshes: {far:?} of {}, {time:.0} s in all",
+            groups.len()
+        );
+    }
     println!("  drawn: {:?}", drawn.context("the GPU reported nothing")?);
     Ok(())
 }
