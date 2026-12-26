@@ -15,9 +15,9 @@ pub const CONFIG: &str = "\
 voxlets:
   edges: [0.02, 0.04, 0.08, 0.16]
 tags:
-  Wood: { use: meshlets }
-  Leaf: { use: both }
-  Rock: { use: meshlets }
+  Wood: { lod: [meshlets] }
+  Leaf: { lod: [meshlets, voxlets], keep_area: 0.8 }
+  Rock: { lod: [meshlets] }
 ";
 
 /// Width and height of the leaf texture in pixels.

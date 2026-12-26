@@ -89,7 +89,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 /// coarser ones. With enough memory they look the same as fully loaded models.
 fn memory(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(12, false);
-    let model = subject.bake_with(baker, &settings("both"))?;
+    let model = subject.bake_with(baker, &settings("meshlets, voxlets"))?;
     let field = model.voxels[0].as_ref().unwrap();
     let bounds = field.profile.occupied_bounds(0).unwrap();
     let edge = field.levels[0].grid.edge;
@@ -199,7 +199,10 @@ fn replaced(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subjects = [card(&mut images), trunk(&mut images)?, rock(24, false)];
     let mut files = vec![];
     for subject in &subjects {
-        files.push(save(baker, &subject.bake_with(baker, &settings("both"))?)?);
+        files.push(save(
+            baker,
+            &subject.bake_with(baker, &settings("meshlets, voxlets"))?,
+        )?);
     }
     check.look(&shots()[1]);
     // Keep only the coarsest voxels, so that each model always uses the same memory.
@@ -291,7 +294,7 @@ fn cameras(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 fn layouts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(12, false);
     let mut add = |compact| -> Result<_> {
-        let defaults = format!("defaults: {{ use: voxlets, compact: {compact} }}");
+        let defaults = format!("defaults: {{ lod: [voxlets], compact: {compact} }}");
         let config = format!("voxlets: {{ edges: [0.025, 0.05, 0.1] }}\n{defaults}");
         add(check, &save(baker, &subject.bake_with(baker, &config)?)?)
     };

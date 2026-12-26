@@ -29,8 +29,14 @@ const TREES: &str = "
 voxlets:
   edges: [0.025, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6]
 tags:
-  Wood: { use: meshlets }
-  Foliage: { use: both, split: 256, solid: true, compact: true, grow: 0.9 }
+  Wood: { lod: [meshlets] }
+  Foliage:
+    lod: [meshlets, voxlets]
+    split: 256
+    solid: true
+    compact: true
+    keep_area: 0.8
+    grow: 0.9
 ";
 
 /// Each patch of grass or shrubs is a part of its own, so that it can change by itself.
@@ -38,11 +44,11 @@ const SCENERY: &str = "
 voxlets:
   edges: [0.05, 0.1, 0.2, 0.4, 0.8, 1.6]
 tags:
-  Ground: { use: meshlets, fade_out: 0 }
-  Rock: { use: meshlets }
-  Stem: { use: meshlets }
-  Shrub: { use: both, split: 1, solid: true, compact: true }
-  Grass: { use: both, split: 1, solid: true, compact: true }
+  Ground: { lod: [meshlets], fade_out: 0 }
+  Rock: { lod: [meshlets] }
+  Stem: { lod: [meshlets] }
+  Shrub: { lod: [meshlets, voxlets], split: 1, solid: true, compact: true, keep_area: 0.8 }
+  Grass: { lod: [meshlets, voxlets], split: 1, solid: true, compact: true, keep_area: 0.8 }
 ";
 
 /// Pixels along each side of a [`Palette`].

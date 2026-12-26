@@ -31,14 +31,14 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         Ok(check.add(rock(12, false).bake_with(baker, &settings)?))
     };
     let assets = [
-        bake("use: both, switch: 1")?,
-        bake("use: meshlets, fade_out: 8")?,
-        bake("use: voxlets")?,
+        bake("lod: [meshlets, voxlets], switch: 1")?,
+        bake("lod: [meshlets], fade_out: 8")?,
+        bake("lod: [voxlets]")?,
     ];
     let sooner = [
         // Partway through the change.
-        bake("use: both, switch: 1.4")?,
-        bake("use: meshlets, fade_out: 32")?,
+        bake("lod: [meshlets, voxlets], switch: 1.4")?,
+        bake("lod: [meshlets], fade_out: 32")?,
     ];
     let rocks = spawn(check, &assets);
     counterparts(check, &shot, &rocks, &assets, &sooner)?;

@@ -12,7 +12,7 @@ voxlets: { edges: [0.1, 0.2] }
 meshlets: { max_vertices: 64, max_triangles: 32, group_size: 4 }
 tags:
   Wood: { keep_area: 0.5 }
-  Leaf: { use: both, split: 1 }
+  Leaf: { lod: [meshlets, voxlets], split: 1 }
 ";
 
 fn bake(baker: &ModelBaker, source: &GpuSource, config: &ModelConfig) -> GpuModel {
@@ -584,13 +584,77 @@ fn both_workflows_give_the_same_model() {
 
 #[test]
 #[ignore = "uses a native wgpu adapter"]
+fn shared_voxels_hold_every_tag_and_survive_a_file() {
+    let (device, queue) = open();
+    let baker = ModelBaker::new(&device, &queue).unwrap();
+    let source = grow(&device, &queue);
+    let source = baker.importer().start(source).unwrap().finish().unwrap();
+    let config = ModelConfig::from_yaml(
+        "voxlets: { edges: [0.1, 0.2, 0.4] }
+shared: { tree: { finest: 0.2, solid: true } }
+tags:
+  Wood: { lod: [meshlets, tree] }
+  Leaf: { lod: [meshlets, voxlets, tree], split: 1 }",
+    );
+    let model = bake(&baker, &source, &config.unwrap());
+
+    // Expect the shared set first, with both wood and leaves and only the coarser voxel sizes.
+    let sizes = |part: usize| {
+        let voxels = model.voxels[part].as_ref()?;
+        Some(
+            voxels
+                .levels
+                .iter()
+                .map(|l| l.grid.edge)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let parts = &model.layout.parts;
+    assert_eq!(
+        (parts[0].set.as_deref(), parts[0].merges),
+        (Some("tree"), 4)
+    );
+    assert_eq!(sizes(0).unwrap(), [0.2, 0.4]);
+    let wood = parts.iter().position(|p| p.tag.as_deref() == Some("Wood"));
+    let wood = wood.unwrap();
+    assert_eq!(
+        (sizes(wood), sizes(1).unwrap()),
+        (None, vec![0.1, 0.2, 0.4])
+    );
+    let (low, high) = model.voxels[0]
+        .as_ref()
+        .unwrap()
+        .profile
+        .occupied_bounds(0)
+        .unwrap();
+    for part in [1, wood] {
+        let (from, to) = model.layout.part_bounds(part);
+        let middle = 0.5 * (from + to);
+        assert!(
+            low.cmple(middle).all() && high.cmpge(middle).all(),
+            "{part}"
+        );
+    }
+    let (from, to) = model.layout.part_bounds(wood);
+    assert!(low.y < from.y + 0.2 && high.y > to.y - 0.2);
+
+    let file = baker.read(&model, [7; 16]).unwrap();
+    let back = ModelFile::from_bytes(&file.to_bytes().unwrap()).unwrap();
+    assert!(back == file, "the file changed something");
+    let restored = baker.upload(&back).unwrap().finish().unwrap();
+    assert_eq!(restored.layout, model.layout);
+}
+
+#[test]
+#[ignore = "uses a native wgpu adapter"]
 fn opened_files_leave_the_finer_voxels_for_later() {
     let (device, queue) = open();
     let baker = ModelBaker::new(&device, &queue).unwrap();
     let source = sheet(16, |x, _| usize::from(x > 7));
     let source = baker.importer().upload(&source).unwrap();
     let source = source.finish().unwrap();
-    let settings = "voxlets: { edges: [0.25, 0.5, 1.0] }\ndefaults: { use: both, compact: ";
+    let settings =
+        "voxlets: { edges: [0.25, 0.5, 1.0] }\ndefaults: { lod: [meshlets, voxlets], compact: ";
     let files = [false, true].map(|compact| {
         let config = ModelConfig::from_yaml(&format!("{settings}{compact} }}")).unwrap();
         baker
@@ -633,7 +697,7 @@ fn plain_voxels_become_a_model() {
     let baker = ModelBaker::new(&device, &queue).unwrap();
     let source = sheet(16, |_, _| 0);
     let source = baker.importer().upload(&source).unwrap();
-    let config = "voxlets: { edges: [0.5, 1.0] }\ndefaults: { use: voxlets, fit: directional }";
+    let config = "voxlets: { edges: [0.5, 1.0] }\ndefaults: { lod: [voxlets], fit: directional }";
     let config = ModelConfig::from_yaml(config).unwrap();
     let model = bake(&baker, &source.finish().unwrap(), &config);
     let voxels = baker.read(&model, [4; 16]).unwrap().voxels()[0].clone();
@@ -643,7 +707,10 @@ fn plain_voxels_become_a_model() {
     assert_eq!(model.fingerprint(), [4; 16]);
     assert_eq!(model.voxels(), [Some(voxels)]);
     let part = &model.layout().parts[0];
-    assert_eq!((part.policy.uses, part.placements.len()), (Use::Voxlets, 0));
+    assert_eq!(
+        (part.policy.lod.own, part.placements.len()),
+        (Use::Voxlets, 0)
+    );
     // Such a model can be saved like any other.
     let back = ModelFile::from_bytes(&model.to_bytes().unwrap()).unwrap();
     assert!(back == model);
@@ -741,7 +808,7 @@ fn damaged_files_are_errors() {
         rgba: vec![255; 16],
         srgb: true,
     });
-    let config = "voxlets: { edges: [0.5, 1.0] }\ndefaults: { use: both }";
+    let config = "voxlets: { edges: [0.5, 1.0] }\ndefaults: { lod: [meshlets, voxlets] }";
     let config = ModelConfig::from_yaml(config).unwrap();
     let source = baker.importer().upload(&model).unwrap().finish().unwrap();
     let model = bake(&baker, &source, &config);

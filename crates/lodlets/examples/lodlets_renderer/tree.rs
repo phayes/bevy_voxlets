@@ -14,8 +14,8 @@ const PIXELS: u32 = 64;
 pub const CONFIG: &str = "
 voxlets: { edges: [0.02, 0.04, 0.08, 0.16, 0.32] }
 tags:
-  Wood: { use: meshlets }
-  Leaf: { use: both }
+  Wood: { lod: [meshlets] }
+  Leaf: { lod: [meshlets, voxlets], keep_area: 0.8 }
 ";
 
 /// Turns the tree into meshlets and voxels. An app would do this ahead of time.
@@ -27,13 +27,11 @@ pub fn bake(gpu: (&w::Device, &w::Queue)) -> Result<Source> {
 /// change to voxels on its own.
 pub fn bake_split(gpu: (&w::Device, &w::Queue), twigs: Option<u32>) -> Result<Source> {
     let split = twigs.map_or(String::new(), |twigs| format!(", split: {twigs}"));
-    bake_with(
-        gpu,
-        &CONFIG.replace("use: both", &format!("use: both{split}")),
-    )
+    let own = "keep_area: 0.8";
+    bake_with(gpu, &CONFIG.replace(own, &format!("{own}{split}")))
 }
 
-/// Like [`bake`], but with other settings. Start with [`CONFIG`].
+/// Bakes the same tree as [`bake`] with custom YAML settings. Start from [`CONFIG`].
 pub fn bake_with((device, queue): (&w::Device, &w::Queue), config: &str) -> Result<Source> {
     let config = ModelConfig::from_yaml(config)?;
     let baker = ModelBaker::new(device, queue)?;

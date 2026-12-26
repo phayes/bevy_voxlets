@@ -20,9 +20,34 @@ const BACK: f32 = 0.5;
 /// Allow merged voxels up to 20% wider than requested. This covers the shader's 10% margin in
 /// `levels.wesl` so the two representations don't alternate between frames.
 const ENOUGH: f32 = 1.2;
-/// For a shadow map to switch independently of the camera, each switching part's finest voxels must
-/// fit this many times across the allowed voxel width.
+/// For a shadow map to switch independently of the camera, divide its voxel width limit by this
+/// factor for the finest voxels that replace triangles. In a mixed set, apply this stricter limit
+/// to the parts' own voxels and the usual limit to the shared set.
 const FINER: f32 = 6.;
+
+/// Measures the finest voxel width on screen relative to the width at which voxels draw half the
+/// samples. A value of 1 marks the midpoint of the switch.
+///
+/// The calculation must match `share` in `share.wesl`.
+fn size(world: Mat4, camera: &Eye) -> impl Fn(&Finest) -> f32 + '_ {
+    let (clip_from_world, viewport, origin) = camera.place();
+    let image = Vec2::new(viewport.z, viewport.w);
+    let inside = world.inverse().transform_point3(origin.truncate());
+    let clip = clip_from_world * world;
+    move |finest| {
+        let mut apart = 1.;
+        if origin.w != 0. {
+            let nearest = inside.clamp(finest.low, finest.high);
+            apart = world.transform_vector3(nearest - inside).length();
+        }
+        let size = finest.edge * pixel_scale(clip, image, apart);
+        size / (finest.switch * camera.voxel_switch())
+    }
+}
+
+fn only_triangles(uses: &Option<Use>) -> bool {
+    !uses.is_some_and(Use::voxlets)
+}
 
 /// Compiles the shader that calculates [`UNDECIDED`] shares, for
 /// [`Frame::choose`](voxels::Frame::choose).
@@ -38,12 +63,29 @@ pub struct Handoff {
     finest: Vec<Option<Finest>>,
     /// Number of pieces each part combines, from [`Part::merges`].
     merges: Vec<usize>,
+    /// True for parts that represent a shared set. See [`Part::set`].
+    shared: Vec<bool>,
+    /// For each part, the index of the shared set that replaces it, if any.
+    within: Vec<Option<usize>>,
     /// Per-part voxel shares after all eligible parts have switched, including any resulting
     /// merges.
     full: Vec<u32>,
     /// Maximum width of the finest voxels in model units, first for parts that can switch, then
     /// including merged parts. `None` if no part can switch.
     widest: Option<[f32; 2]>,
+}
+
+/// How much of a part's image its voxels draw, measured as a share of pixel samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// Zero share for parts with only triangles or nothing to draw.
+    None,
+    /// Voxels always draw every sample.
+    Voxels,
+    /// The voxel share grows as the camera moves away. Shared sets use this rule too.
+    Switches,
+    /// The share jumps from zero to full when every piece has a full share.
+    Merged,
 }
 
 /// A part eligible for a far mesh in the current drawing mode.
@@ -60,7 +102,7 @@ impl Handoff {
     /// are loaded.
     pub fn new(parts: &[Part], voxels: &ModelVoxels) -> Self {
         let uses = parts.iter().enumerate().map(|(p, part)| {
-            match (part.policy.uses, voxels.finest(p).is_none()) {
+            match (part.policy.lod.own, voxels.finest(p).is_none()) {
                 (Use::Voxlets, true) => None,
                 (Use::Both, true) => Some(Use::Meshlets),
                 (uses, _) => Some(uses),
@@ -68,25 +110,36 @@ impl Handoff {
         });
         let finest = (0..parts.len()).map(|p| voxels.finest(p));
         let merges = parts.iter().map(|part| part.merges);
-        Self::from_parts(uses.collect(), finest.collect(), merges.collect())
+        let shared = parts.iter().map(|part| part.set.is_some());
+        Self::from_parts(
+            uses.collect(),
+            finest.collect(),
+            merges.collect(),
+            shared.collect(),
+        )
     }
 
-    fn from_parts(uses: Vec<Option<Use>>, finest: Vec<Option<Finest>>, merges: Vec<usize>) -> Self {
-        let shares = uses.iter().zip(&merges).map(|(own, &merges)| match own {
-            _ if merges > 0 => 0,
-            None | Some(Use::Meshlets) => 0,
-            Some(Use::Both | Use::Voxlets) => ALL,
-        });
-        let mut full: Vec<_> = shares.collect();
+    fn from_parts(
+        uses: Vec<Option<Use>>,
+        finest: Vec<Option<Finest>>,
+        merges: Vec<usize>,
+        shared: Vec<bool>,
+    ) -> Self {
+        let mut within = vec![None; uses.len()];
+        for p in (0..uses.len()).filter(|&p| shared[p]) {
+            within[p + 1..=p + merges[p]].fill(Some(p));
+        }
+        // Apply the stricter shadow limit to a set only if none of its parts has its own voxels.
         let (mut switching, mut merged) = (None, 0f32);
-        for ((own, finest), &merges) in uses.iter().zip(&finest).zip(&merges) {
+        for (p, finest) in finest.iter().enumerate() {
             let Some(edge) = finest.as_ref().map(|own| own.edge) else {
                 continue;
             };
-            if merges > 0 {
-                merged = merged.max(edge);
-            } else if *own == Some(Use::Both) {
+            let first = shared[p] && uses[p + 1..=p + merges[p]].iter().all(only_triangles);
+            if first || uses[p] == Some(Use::Both) && merges[p] == 0 {
                 switching = Some(edge.max(switching.unwrap_or(0.)));
+            } else if merges[p] > 0 {
+                merged = merged.max(edge);
             }
         }
 
@@ -95,10 +148,26 @@ impl Handoff {
             uses,
             finest,
             merges,
+            shared,
+            within,
             full: vec![],
         };
-        own.merge(&mut full);
+        let shares = (0..own.uses.len()).map(|p| match own.kind(p) {
+            Kind::None | Kind::Merged => 0,
+            Kind::Voxels | Kind::Switches => ALL,
+        });
+        let mut full: Vec<_> = shares.collect();
+        own.settle(&mut full);
         Self { full, ..own }
+    }
+
+    fn kind(&self, part: usize) -> Kind {
+        match self.uses[part] {
+            _ if self.merges[part] > 0 && !self.shared[part] => Kind::Merged,
+            None | Some(Use::Meshlets) => Kind::None,
+            Some(Use::Voxlets) if !self.shared[part] => Kind::Voxels,
+            Some(Use::Voxlets | Use::Both) => Kind::Switches,
+        }
     }
 
     /// Decides whether to use voxels regardless of camera distance. Pass the range of pixels per
@@ -128,17 +197,31 @@ impl Handoff {
             if p < next || shares[p] == 0 {
                 continue;
             }
-            next = p + 1 + self.merges[p];
+            if shares[p] == ALL {
+                next = p + 1 + self.merges[p];
+            }
             widest = widest.max(width);
         }
         widest
     }
 
-    /// Enable a merged part only once every piece uses voxels exclusively. Keep each piece's
-    /// full voxel share so it draws no triangles.
-    fn merge(&self, shares: &mut [u32]) {
-        for (p, &count) in self.merges.iter().enumerate().filter(|own| *own.1 > 0) {
-            let ready = shares[p + 1..=p + count].iter().all(|&share| share == ALL);
+    /// Resolves switches that depend on other parts.
+    ///
+    /// When shared voxels start to appear, finish any earlier switch to a part's own voxels.
+    /// Rounding or slightly different bounds can cause a small overlap.
+    ///
+    /// Enable a merged copy only when every piece uses voxels alone. Keep each piece's share full
+    /// so its triangles stay hidden.
+    fn settle(&self, shares: &mut [u32]) {
+        for p in 0..shares.len() {
+            let replaced = self.within[p].is_some_and(|set| shares[set] != 0);
+            if replaced && self.kind(p) == Kind::Switches {
+                shares[p] = ALL;
+            }
+        }
+        for p in (0..shares.len()).filter(|&p| self.kind(p) == Kind::Merged) {
+            let pieces = p + 1..=p + self.merges[p];
+            let ready = shares[pieces].iter().all(|&share| share == ALL);
             shares[p] = if ready && self.uses[p].is_some() {
                 ALL
             } else {
@@ -150,36 +233,21 @@ impl Handoff {
     /// The size on screen of each part's finest voxels, as a fraction of the size at which half
     /// of its samples use voxels. Merged, empty and triangle-only parts give infinity, as do
     /// forced triangles. Forced voxels give zero and ordinary voxel-only parts give `None`.
-    ///
-    /// The calculation must match `share` in `share.wesl`.
     fn sizes<'a>(
         &'a self,
         world: Mat4,
         mode: HandoffMode,
         camera: &'a Eye,
     ) -> impl Iterator<Item = Option<f32>> + 'a {
-        let (clip_from_world, viewport, origin) = camera.place();
-        let image = Vec2::new(viewport.z, viewport.w);
-        let inside = world.inverse().transform_point3(origin.truncate());
-        let clip = clip_from_world * world;
-        let parts = self.uses.iter().zip(&self.finest).zip(&self.merges);
-        parts.map(move |(own, &merges)| {
-            let finest = match (own, mode) {
-                _ if merges > 0 => return Some(f32::INFINITY),
-                ((None | Some(Use::Meshlets), _), _) => return Some(f32::INFINITY),
-                ((Some(Use::Voxlets), _), _) => return None,
-                ((Some(Use::Both), _), HandoffMode::Mesh) => return Some(f32::INFINITY),
-                ((Some(Use::Both), _), HandoffMode::Voxels) => return Some(0.),
-                ((Some(Use::Both), None), HandoffMode::Auto) => return Some(f32::INFINITY),
-                ((Some(Use::Both), Some(finest)), HandoffMode::Auto) => finest,
-            };
-            let mut apart = 1.;
-            if origin.w != 0. {
-                let nearest = inside.clamp(finest.low, finest.high);
-                apart = world.transform_vector3(nearest - inside).length();
+        let size = size(world, camera);
+        (0..self.uses.len()).map(move |p| match (self.kind(p), mode) {
+            (Kind::None | Kind::Merged, _) => Some(f32::INFINITY),
+            (Kind::Voxels, _) => None,
+            (Kind::Switches, HandoffMode::Mesh) => Some(f32::INFINITY),
+            (Kind::Switches, HandoffMode::Voxels) => Some(0.),
+            (Kind::Switches, HandoffMode::Auto) => {
+                Some(self.finest[p].as_ref().map_or(f32::INFINITY, &size))
             }
-            let size = finest.edge * pixel_scale(clip, image, apart);
-            Some(size / (finest.switch * camera.voxel_switch()))
         })
     }
 
@@ -196,28 +264,89 @@ impl Handoff {
             }
         });
         let mut shares: Vec<_> = shares.collect();
-        self.merge(&mut shares);
+        self.settle(&mut shares);
         shares
+    }
+
+    /// Whether any merged copy has pieces that can also draw separately.
+    fn has_pieces(&self) -> bool {
+        (0..self.uses.len()).any(|p| self.kind(p) == Kind::Merged)
     }
 
     /// Whether the camera may soon be close enough to draw individual pieces again.
     fn divides(&self, world: Mat4, mode: HandoffMode, camera: &Eye) -> bool {
-        self.merges.iter().any(|&count| count > 0) && {
-            let mut sizes = self.sizes(world, mode, camera).flatten();
+        self.has_pieces() && {
+            let sizes = self.sizes(world, mode, camera).zip(&self.shared);
+            let mut sizes = sizes.filter_map(|(size, shared)| size.filter(|_| !shared));
             sizes.any(|size| size.is_finite() && size > BACK)
         }
     }
 
-    /// Whether a merged part still looks too coarse and all its pieces have finer voxels loaded.
-    /// `scale` gives pixels per model unit at the part's center.
-    fn waits(&self, loaded: &ModelVoxels, voxel_size: f32, scale: impl Fn(Vec3) -> f32) -> bool {
+    /// Lists parts about to reappear as the camera approaches a shared set. Includes merged copies
+    /// but skips their individual pieces. Supply a function like [`size`].
+    fn returning(&self, size: impl Fn(&Finest) -> f32) -> Vec<usize> {
+        let mut parts = vec![];
+        for set in (0..self.shared.len()).filter(|&p| self.shared[p]) {
+            let own = self.finest[set].as_ref().map(&size);
+            if !own.is_some_and(|size| (BACK..1. - 0.5 * WIDTH).contains(&size)) {
+                continue;
+            }
+            let mut next = set + 1;
+            while next <= set + self.merges[set] {
+                parts.push(next);
+                next += 1 + self.merges[next];
+            }
+        }
+        parts
+    }
+
+    /// Selects the voxel level to load using [`size`]. Returns `None` for parts without voxels.
+    fn want(
+        &self,
+        voxels: &ModelVoxels,
+        part: usize,
+        (camera, voxel_size): (&Eye, f32),
+        size: impl Fn(&Finest) -> f32,
+    ) -> Option<Want> {
+        // Doubling the voxel width moves up one level.
+        let finest = self.finest[part].as_ref()?;
+        let pixels = size(finest) * finest.switch * camera.voxel_switch();
+        Some(Want {
+            model: voxels.id(),
+            part,
+            level: (voxel_size / (camera.bias() * pixels)).log2().max(0.) as usize,
+        })
+    }
+
+    /// Whether the shared set now draws every sample for this part. Supply a function like
+    /// [`size`].
+    fn replaced(&self, part: usize, mode: HandoffMode, size: impl Fn(&Finest) -> f32) -> bool {
+        let set = self.within[part].and_then(|set| self.finest[set].as_ref());
+        set.is_some_and(|own| match mode {
+            HandoffMode::Mesh => false,
+            HandoffMode::Voxels => true,
+            HandoffMode::Auto => size(own) <= 1. - 0.5 * WIDTH,
+        })
+    }
+
+    /// Whether a merged copy still looks too coarse and every piece has finer voxels loaded.
+    /// Ignore copies fully [replaced](Self::replaced) by a shared set. Supply that check and a
+    /// function giving pixels per model unit at the part's centre.
+    fn waits(
+        &self,
+        loaded: &ModelVoxels,
+        voxel_size: f32,
+        replaced: impl Fn(usize) -> bool,
+        scale: impl Fn(Vec3) -> f32,
+    ) -> bool {
         (0..self.merges.len()).any(|part| {
             let finest = self.finest[part].filter(|_| loaded.lags(part));
-            finest.is_some_and(|own| {
+            let coarse = finest.is_some_and(|own| {
                 let level = loaded.loaded_level(part) as i32;
                 let pixels = own.edge * scale(0.5 * (own.low + own.high));
                 pixels * 2f32.powi(level) > ENOUGH * voxel_size
-            })
+            });
+            coarse && !replaced(part)
         })
     }
 
@@ -229,29 +358,35 @@ impl Handoff {
         t * t * (3. - 2. * t)
     }
 
-    /// How many following parts each part replaces. Zero for ordinary parts.
-    pub fn merges(&self) -> &[usize] {
-        &self.merges
+    /// Marks merged copies whose shares depend entirely on their pieces.
+    pub fn sums(&self) -> impl Iterator<Item = bool> {
+        (0..self.uses.len()).map(|p| self.kind(p) == Kind::Merged)
     }
 
-    /// True when both meshlets and voxels are available for this part's transition.
-    /// Panics if the part index is out of range.
-    pub fn fades(&self, part: usize) -> bool {
-        self.uses[part] == Some(Use::Both)
+    /// Returns the index that controls which samples the triangles skip. This is the part itself
+    /// if it switches to its own voxels, or the shared set if it switches directly to that set.
+    /// Returns `None` if no triangles switch. Panics if `part` is out of range.
+    pub fn taker(&self, part: usize) -> Option<usize> {
+        match self.uses[part]? {
+            Use::Both => Some(part),
+            Use::Meshlets => self.within[part].filter(|&set| self.uses[set].is_some()),
+            Use::Voxlets => None,
+        }
     }
 
-    /// List parts a far mesh can replace in this mode, with their switch thresholds. Pass the
-    /// voxels given to [`Self::new`].
+    /// Lists the parts a far mesh can replace in this mode and the threshold for each switch. Pass
+    /// the same voxels as for [`Self::new`].
     pub fn far_parts<'a>(
         &'a self,
         voxels: &'a ModelVoxels,
         mode: HandoffMode,
     ) -> impl Iterator<Item = FarPart<'a>> {
         // Maximum pixels per model unit for voxels alone, before camera scaling.
-        let limit = move |i: usize| match (self.uses[i]?, mode) {
-            (Use::Meshlets, _) | (Use::Both, HandoffMode::Mesh) => None,
-            (Use::Voxlets, _) | (Use::Both, HandoffMode::Voxels) => Some(f32::INFINITY),
-            (Use::Both, HandoffMode::Auto) => {
+        let limit = move |i: usize| match (self.kind(i), mode) {
+            (Kind::None, _) | (Kind::Switches, HandoffMode::Mesh) => None,
+            (Kind::Merged, _) => self.uses[i].map(|_| f32::INFINITY),
+            (Kind::Voxels, _) | (Kind::Switches, HandoffMode::Voxels) => Some(f32::INFINITY),
+            (Kind::Switches, HandoffMode::Auto) => {
                 let finest = voxels.finest(i)?;
                 Some((1. - 0.5 * WIDTH) * finest.switch / finest.edge)
             }
@@ -261,8 +396,9 @@ impl Handoff {
             .enumerate()
             .filter_map(move |(i, merges)| {
                 let mut pixels_per_unit = limit(i)?;
-                // Every piece must qualify, so use the lowest limit.
-                for own in i + 1..=i + merges {
+                // Use the strictest limit among the pieces. A shared set uses its own limit.
+                let pieces = if self.shared[i] { 0 } else { *merges };
+                for own in i + 1..=i + pieces {
                     pixels_per_unit = pixels_per_unit.min(limit(own)?);
                 }
                 Some(FarPart {
@@ -347,7 +483,9 @@ impl Object<'_> {
         let image = Vec2::new(viewport.z, viewport.w);
         let depth = |at: Vec3| (clip * at.extend(1.)).w;
         let scale = |at| camera.bias() * pixel_scale(clip, image, depth(at));
-        if seen && self.handoff.waits(loaded, voxel_size, scale) {
+        let size = size(self.world, camera);
+        let replaced = |part| self.handoff.replaced(part, self.mode, &size);
+        if seen && self.handoff.waits(loaded, voxel_size, replaced, scale) {
             Pieces::Draw
         } else if self.handoff.divides(self.world, self.mode, camera) {
             Pieces::Load
@@ -356,35 +494,30 @@ impl Object<'_> {
         }
     }
 
-    /// The voxels that parts need once they start to turn into them, for parts that are close to
-    /// that point. Also request merged voxels before the last piece switches to avoid a blurry
-    /// first frame. Use the same `voxel_size` as in [`voxels::Object`].
+    /// Requests voxels just before they appear to avoid a blurry first frame. This includes merged
+    /// copies as the last piece switches and individual parts as the camera approaches a shared
+    /// set. Use the same `voxel_size` as in [`voxels::Object`].
     pub fn soon<'a>(&'a self, camera: &'a Eye, voxel_size: f32) -> impl Iterator<Item = Want> + 'a {
         let handoff = self.handoff;
         let sizes = handoff.sizes(self.world, self.mode, camera);
         let sizes: Vec<_> = sizes.collect();
-        (0..sizes.len()).filter_map(move |part| {
-            let (size, near) = match handoff.merges[part] {
-                0 => (sizes[part]?, 1. + 0.5 * WIDTH..FREE),
+        let mut parts: Vec<_> = (0..sizes.len())
+            .filter(|&part| match handoff.kind(part) {
                 // The last piece to switch determines when the merged part can appear.
-                merges => {
-                    let own = sizes[part + 1..=part + merges].iter().flatten();
-                    let most = own.copied().fold(0., f32::max);
-                    (most, 1. - 0.5 * WIDTH..1. + 0.5 * WIDTH)
+                Kind::Merged => {
+                    let own = sizes[part + 1..=part + handoff.merges[part]].iter();
+                    let most = own.flatten().copied().fold(0., f32::max);
+                    (1. - 0.5 * WIDTH..1. + 0.5 * WIDTH).contains(&most)
                 }
-            };
-            if !near.contains(&size) {
-                return None;
-            }
-            let finest = handoff.finest[part]?;
-            // Each level is twice as wide as the one before.
-            let pixels = size * finest.switch * camera.voxel_switch();
-            Some(Want {
-                model: self.voxels.id(),
-                part,
-                level: (voxel_size / (camera.bias() * pixels)).log2().max(0.) as usize,
+                _ => sizes[part].is_some_and(|size| (1. + 0.5 * WIDTH..FREE).contains(&size)),
             })
-        })
+            .collect();
+        let size = size(self.world, camera);
+        if self.mode == HandoffMode::Auto {
+            parts.extend(handoff.returning(&size));
+        }
+        let wants = parts.into_iter();
+        wants.filter_map(move |part| handoff.want(self.voxels, part, (camera, voxel_size), &size))
     }
 }
 
@@ -453,9 +586,11 @@ impl Tile<'_> {
         voxel_size: f32,
         seen: bool,
     ) -> Pieces {
-        let [least, _] = self.scales(camera);
+        let [least, most] = self.scales(camera);
         let least = camera.bias() * least;
-        if seen && self.handoff.waits(loaded, voxel_size, |_| least) {
+        let size = |own: &Finest| most * own.edge / (own.switch * camera.voxel_switch());
+        let replaced = |part| self.handoff.replaced(part, self.mode, size);
+        if seen && self.handoff.waits(loaded, voxel_size, replaced, |_| least) {
             Pieces::Draw
         } else if self.divides(camera) {
             Pieces::Load
@@ -464,10 +599,24 @@ impl Tile<'_> {
         }
     }
 
+    /// Requests voxels about to replace shared sets on the nearest objects. Pass the model's
+    /// voxels as for [`Object::soon`]. The tile's bounds can trigger early loading.
+    pub fn soon(&self, camera: &Eye, voxels: &ModelVoxels, voxel_size: f32) -> Vec<Want> {
+        if self.mode != HandoffMode::Auto || !self.handoff.shared.contains(&true) {
+            return vec![];
+        }
+        let [_, most] = self.scales(camera);
+        let size = |own: &Finest| most * own.edge / (own.switch * camera.voxel_switch());
+        let parts = self.handoff.returning(size).into_iter();
+        parts
+            .filter_map(|part| self.handoff.want(voxels, part, (camera, voxel_size), size))
+            .collect()
+    }
+
     /// Whether any object may soon need its pieces. Tile bounds can trigger loading early.
     fn divides(&self, camera: &Eye) -> bool {
         let handoff = self.handoff;
-        self.mode == HandoffMode::Auto && handoff.merges.iter().any(|&count| count > 0) && {
+        self.mode == HandoffMode::Auto && handoff.has_pieces() && {
             let [_, most] = self.scales(camera);
             let mut parts = handoff.uses.iter().zip(&handoff.finest);
             parts.any(|(uses, finest)| {
@@ -484,19 +633,17 @@ impl Tile<'_> {
     pub fn alike(&self, camera: &Eye) -> Option<(Vec<u32>, f32)> {
         let [least, most] = self.scales(camera);
         let mut strength = 1.;
-        let shares = self.handoff.uses.iter().enumerate().map(|(p, uses)| {
-            match (uses, self.mode) {
+        let shares = (0..self.handoff.uses.len()).map(|p| {
+            match (self.handoff.kind(p), self.mode) {
                 // Compute the merged share once all piece shares are known.
-                _ if self.handoff.merges[p] > 0 => return Some(0),
-                // These draw nothing here.
-                (None | Some(Use::Meshlets), _) => return Some(0),
-                (Some(Use::Voxlets), _) => return Some(ALL),
-                (Some(Use::Both), HandoffMode::Mesh) => return Some(0),
-                (Some(Use::Both), HandoffMode::Voxels) => {
+                (Kind::None | Kind::Merged, _) => return Some(0),
+                (Kind::Voxels, _) => return Some(ALL),
+                (Kind::Switches, HandoffMode::Mesh) => return Some(0),
+                (Kind::Switches, HandoffMode::Voxels) => {
                     strength = 0.;
                     return Some(ALL);
                 }
-                (Some(Use::Both), HandoffMode::Auto) => {}
+                (Kind::Switches, HandoffMode::Auto) => {}
             }
             let Some(finest) = &self.handoff.finest[p] else {
                 return Some(0);
@@ -513,7 +660,7 @@ impl Tile<'_> {
         });
         let shares: Option<Vec<_>> = shares.collect();
         let mut shares = shares?;
-        self.handoff.merge(&mut shares);
+        self.handoff.settle(&mut shares);
         Some((shares, strength))
     }
 }
@@ -576,6 +723,13 @@ mod tests {
                 Some(Use::Voxlets),
                 Some(Use::Meshlets),
                 None,
+                // This shared set replaces the next five parts.
+                Some(Use::Voxlets),
+                Some(Use::Meshlets),
+                Some(Use::Voxlets),
+                Some(Use::Both),
+                Some(Use::Both),
+                Some(Use::Voxlets),
             ],
             vec![
                 finest(0.02, Vec3::new(-2., 0., -2.), Vec3::new(2., 6., 1.)),
@@ -584,8 +738,15 @@ mod tests {
                 finest(0.1, Vec3::ZERO, Vec3::ONE),
                 None,
                 None,
+                finest(0.2, Vec3::new(-2., 0., -2.), Vec3::new(2., 6., 1.)),
+                None,
+                finest(0.05, Vec3::new(-2., 0., -2.), Vec3::new(2., 6., 1.)),
+                finest(0.05, Vec3::new(-2., 1., -2.), Vec3::new(2., 6., 1.)),
+                finest(0.05, Vec3::new(-0.3, 0., -0.3), Vec3::new(0.3, 3., 0.3)),
+                finest(0.05, Vec3::ZERO, Vec3::ONE),
             ],
-            vec![2, 0, 0, 0, 0, 0],
+            vec![2, 0, 0, 0, 0, 0, 5, 0, 2, 0, 0, 0],
+            (0..12).map(|p| p == 6).collect(),
         );
         let sphere = (Vec3::new(0., 3., 0.), 4.5);
         let shapes = [Some(Shape {
@@ -596,6 +757,8 @@ mod tests {
         // Try tiles where no objects qualify, all qualify or sizes vary too much to decide
         // together.
         let (mut divided, mut filled) = ([0; 2], [0; 3]);
+        // Count tiles using only shared voxels and parts to reload as the camera approaches.
+        let (mut whole, mut returned) = (0, 0);
         // Huge, tiny, stretched and mirrored objects, and some without any size.
         for (size, uneven, flat) in [
             (1., 0., false),
@@ -688,7 +851,7 @@ mod tests {
                             // A shared decision must respect the size limit and include every
                             // qualifying object.
                             match fills {
-                                Some(true) => assert!(0.05 * scale <= voxel_size, "{world:?}"),
+                                Some(true) => assert!(0.2 * scale <= voxel_size, "{world:?}"),
                                 Some(false) => assert_eq!(alone, Some(false), "{world:?}"),
                                 None => {}
                             }
@@ -700,6 +863,11 @@ mod tests {
                         agreed += 1;
                         larger += u32::from(!tile.children.is_empty());
                         kinds[usize::from(shares[0] == ALL)] += 1;
+                        whole += u32::from(shares[6] == ALL);
+                        // Use the largest projected scale in the tile, as `soon` does.
+                        let [_, most] = own.scales(&eye);
+                        let ratio = |f: &Finest| most * f.edge / (f.switch * eye.voxel_switch());
+                        let soon = handoff.returning(ratio);
                         for &slot in &tile.slots {
                             let object = &scene.get(slot).unwrap().object;
                             assert_eq!(object.mode, mode);
@@ -714,6 +882,12 @@ mod tests {
                             let single = handoff.divides(object.world, mode, &eye);
                             assert!(own.divides(&eye) || !single, "{object:?}");
                             divided[usize::from(own.divides(&eye))] += 1;
+                            if mode == HandoffMode::Auto {
+                                let single = handoff.returning(super::size(object.world, &eye));
+                                assert!(single.is_empty() || single == [7, 8, 11]);
+                                assert!(single.is_empty() || single == soon, "{object:?}");
+                                returned += single.len();
+                            }
                         }
                     }
                 }
@@ -722,6 +896,7 @@ mod tests {
         eprintln!("{agreed} tiles agreed ({kinds:?} as triangles and voxels), {mixed} didn't");
         assert!(kinds.iter().all(|&count| count > 1000) && mixed > 1000);
         assert!(divided.iter().all(|&count| count > 1000), "{divided:?}");
+        assert!(whole > 1000 && returned > 1000, "{whole} {returned}");
         assert!(larger > 1000, "only {larger} of the larger tiles agreed");
         assert!(filled.iter().all(|&count| count > 100), "{filled:?}");
     }
@@ -782,8 +957,9 @@ mod tests {
             ),
         ] {
             let what = format!("{uses:?} {edges:?}");
-            let handoff =
-                Handoff::from_parts(uses, edges.into_iter().map(finest).collect(), merges);
+            let shared = vec![false; uses.len()];
+            let edges = edges.into_iter().map(finest).collect();
+            let handoff = Handoff::from_parts(uses, edges, merges, shared);
             assert_eq!(handoff.full(), shares, "{what}");
             let auto = |scales| handoff.fills(HandoffMode::Auto, 1., scales);
             assert_eq!(auto([2.; 2]), Some(fills), "{what}");
@@ -795,8 +971,27 @@ mod tests {
             assert_eq!(auto([2., 200.]), if fills { None } else { Some(false) });
         }
 
+        // Only sets that replace triangles alone need to meet the stricter limit.
+        for (leaves, edges, fills) in [
+            (both, [Some(0.4), None, Some(0.08)], true),
+            (both, [Some(0.6), None, Some(0.08)], false),
+            (both, [Some(0.4), None, Some(0.09)], false),
+            (Some(Use::Meshlets), [Some(0.08), None, None], true),
+            (Some(Use::Meshlets), [Some(0.09), None, None], false),
+        ] {
+            let handoff = Handoff::from_parts(
+                vec![Some(Use::Voxlets), Some(Use::Meshlets), leaves],
+                edges.map(|edge| edge.and_then(finest)).into(),
+                vec![2, 0, 0],
+                vec![true, false, false],
+            );
+            assert_eq!(handoff.full()[..2], [ALL, 0]);
+            let auto = handoff.fills(HandoffMode::Auto, 1., [2.; 2]);
+            assert_eq!(auto, Some(fills), "{leaves:?} {edges:?}");
+        }
+
         // Similar sizes let the smallest object trigger the switch for the whole tile.
-        let handoff = Handoff::from_parts(vec![both], vec![finest(0.08)], vec![0]);
+        let handoff = Handoff::from_parts(vec![both], vec![finest(0.08)], vec![0], vec![false]);
         for (scales, fills) in [([2., 12.], Some(true)), ([2., 13.], None)] {
             assert_eq!(handoff.fills(HandoffMode::Auto, 1., scales), fills);
         }
@@ -809,6 +1004,7 @@ mod tests {
             vec![Some(Use::Both); 4],
             (0..4).map(|_| None).collect(),
             vec![2, 0, 0, 0],
+            vec![false; 4],
         );
         let widths = [0.1, 0.4, 0.2, 0.3];
         for (shares, expected) in [
@@ -820,5 +1016,75 @@ mod tests {
         ] {
             assert_eq!(handoff.unfinished(&widths, &shares), expected, "{shares:?}");
         }
+    }
+
+    #[test]
+    fn shared_voxels_replace_a_whole_tree_together() {
+        let finest = |edge| {
+            Some(Finest {
+                edge,
+                low: Vec3::ZERO,
+                high: Vec3::ONE,
+                switch: 1.,
+            })
+        };
+        // The set covers a triangle trunk, two leaf pieces and their merged copy.
+        let handoff = Handoff::from_parts(
+            vec![
+                Some(Use::Voxlets),
+                Some(Use::Meshlets),
+                Some(Use::Voxlets),
+                Some(Use::Both),
+                Some(Use::Both),
+            ],
+            vec![finest(0.4), None, finest(0.1), finest(0.1), finest(0.1)],
+            vec![4, 0, 2, 0, 0],
+            vec![true, false, false, false, false],
+        );
+        assert_eq!(
+            [0, 1, 2, 3].map(|p| handoff.taker(p)),
+            [None, Some(0), None, Some(3)]
+        );
+        assert_eq!(handoff.full(), [ALL, 0, ALL, ALL, ALL]);
+
+        // As the camera backs away, each model unit spans 1000 / distance pixels.
+        let decide = |distance: f64, mode| {
+            let place = look_at_mat4(
+                DVec3::new(0.5, 0.5, 1. + distance),
+                DVec3::splat(0.5),
+                DVec3::Y,
+            );
+            let lens = perspective_infinite_reverse(2. * 0.5f32.atan(), 1., 0.1);
+            let camera = Camera::new(place, lens, UVec2::splat(1000));
+            let eye = Eye::new(&FrameView::new(ViewId([0; 3]), camera), (1., 1.), [0; 2]);
+            handoff.decide(Mat4::IDENTITY, mode, &eye)
+        };
+        // The leaves switch halfway at 100 units and the whole tree at 400.
+        let auto = |distance| decide(distance, HandoffMode::Auto);
+        assert_eq!(auto(50.), [0; 5]);
+        assert_eq!(auto(100.), [0, 0, 0, UNDECIDED, UNDECIDED]);
+        assert_eq!(auto(200.), [0, 0, ALL, ALL, ALL]);
+        assert_eq!(auto(400.), [UNDECIDED, 0, ALL, ALL, ALL]);
+        assert_eq!(auto(800.), [ALL, 0, ALL, ALL, ALL]);
+        assert_eq!(decide(800., HandoffMode::Mesh), [0; 5]);
+        assert_eq!(decide(50., HandoffMode::Voxels), [ALL, 0, ALL, ALL, ALL]);
+
+        // As relative width drops from 1.21 to 0.79, shared voxels take over. Until the switch
+        // ends, the merged leaves can still need finer voxels.
+        for (size, mode, expected) in [
+            (1.3, HandoffMode::Auto, false),
+            (0.8, HandoffMode::Auto, false),
+            (0.78, HandoffMode::Auto, true),
+            (0.1, HandoffMode::Mesh, false),
+            (9., HandoffMode::Voxels, true),
+        ] {
+            let replaced = [0, 2].map(|part| handoff.replaced(part, mode, |_| size));
+            assert_eq!(replaced, [false, expected], "{size} {mode:?}");
+        }
+
+        // Coarse leaves still affect visible detail until shared voxels take over completely.
+        let widths = [0.4, 0., 0.8, 0.1, 0.1];
+        assert_eq!(handoff.unfinished(&widths, &auto(400.)), 0.8);
+        assert_eq!(handoff.unfinished(&widths, &auto(800.)), 0.4);
     }
 }

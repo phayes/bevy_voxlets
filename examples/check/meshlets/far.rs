@@ -230,7 +230,7 @@ fn normals_apart(
 
 /// Check that the far mesh resembles the voxels and each pixel has one owner during the switch.
 fn fades(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [voxlets] }}");
     let model = rock(12, false).bake_with(baker, &settings)?;
     let bounds = model.voxels[0].as_ref().unwrap();
     let bounds = bounds.profile.occupied_bounds(2).unwrap();
@@ -363,7 +363,7 @@ fn ungrouped(check: &mut Check, id: Entity, shot: &Shot, name: &str) -> Result<(
 
 /// Check that a stale far mesh never shows a model in its previous state.
 fn changes(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: both, switch: 1000 }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [meshlets, voxlets], switch: 1000 }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
     let shot = shots().remove(1);
     check.look(&shot);
@@ -491,9 +491,9 @@ fn kept(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let settings = format!("{EDGES}\ndefaults: {{ {settings} }}");
         Ok(check.add(subject.bake_with(baker, &settings)?))
     };
-    let solid = bake("use: meshlets")?;
-    let left_out = bake("use: voxlets, far: false")?;
-    let included = bake("use: voxlets")?;
+    let solid = bake("lod: [meshlets]")?;
+    let left_out = bake("lod: [voxlets], far: false")?;
+    let included = bake("lod: [voxlets]")?;
     let poses = poses();
 
     // A group with no eligible parts should never build a mesh.
@@ -533,7 +533,7 @@ fn kept(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 /// Each camera waits for every eligible part to finish switching to voxels before drawing
 /// the far mesh.
 fn waits(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: both, switch: 2 }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [meshlets, voxlets], switch: 2 }}");
     let model = rock(12, false).bake_with(baker, &settings)?;
     let bounds = model.voxels[0].as_ref().unwrap();
     let bounds = bounds.profile.occupied_bounds(2).unwrap();
@@ -608,7 +608,7 @@ fn waits(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
 /// Check that groups draw independently and moving groups cannot delay stationary ones.
 fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [voxlets] }}");
     let model = rock(12, false).bake_with(baker, &settings)?;
     let bounds = model.voxels[0].as_ref().unwrap();
     let bounds = bounds.profile.occupied_bounds(2).unwrap();
@@ -734,7 +734,7 @@ fn several(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
 /// Check which far meshes stay loaded when the memory budget shrinks.
 fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [voxlets] }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
     // Only one of them is ever in view.
     let places = [-20., 0., 20.];
@@ -832,7 +832,7 @@ fn budget(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
 /// A group can replace its mesh even when a larger mesh consumes the remaining budget.
 fn replaced(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [voxlets] }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
     check.look(&shots()[0]);
     let mut models = vec![];
@@ -900,7 +900,7 @@ fn replaced(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
 /// Replacing a model must free its memory for the next model.
 fn reload(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [voxlets] }}");
     let file = rock(12, false).bake_with(baker, &settings)?;
     let file = baker.read(&file, [7; 16])?;
     let before = check.stats().voxel_bytes;
@@ -941,7 +941,7 @@ fn reload(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 fn parallel(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let subject = card(&mut images);
-    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets, fit: directional }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [voxlets], fit: directional }}");
     let asset = check.add(subject.bake_with(baker, &settings)?);
     let settings = far_group(PITCH, f32::INFINITY);
     let id = check.app.world_mut().spawn(settings).id();
@@ -985,7 +985,7 @@ fn far_view(check: &mut Check, shot: &Shot) -> Result<(Pixels, [u64; 2])> {
 
 /// Check that simplification preserves coverage until the far mesh starts fading out.
 fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [voxlets] }}");
     let model = rock(12, false).bake_with(baker, &settings)?;
     let bounds = model.voxels[0].as_ref().unwrap();
     let bounds = bounds.profile.occupied_bounds(2).unwrap();
@@ -1119,7 +1119,7 @@ fn simpler(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
 /// Adding or replacing meshes in shared buffers must leave neighbouring meshes unchanged.
 fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [voxlets] }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
     let shot = shots().remove(0);
     let add = |check: &mut Check, place: Vec3, scale: f32, pitch: f32| {
@@ -1192,7 +1192,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
     // Skipping meshlets hidden by the foreground rock must preserve the image.
     let door = Transform::from_xyz(0., 0., 0.6).with_scale(Vec3::new(1.2, 1.2, 0.1));
-    let solid = check.add(rock(12, false).bake_with(baker, "defaults: { use: meshlets }")?);
+    let solid = check.add(rock(12, false).bake_with(baker, "defaults: { lod: [meshlets] }")?);
     let mut model = LodModel::new(solid);
     model.error_scale = 0.;
     let door = check.app.world_mut().spawn((model, door)).id();
@@ -1232,7 +1232,7 @@ fn crowd(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
 /// Verify that highlighting meshlets, voxels and far meshes changes only their colours.
 fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: both }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [meshlets, voxlets] }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
     let shot = shots().remove(2);
     check.look(&shot);
@@ -1298,7 +1298,7 @@ fn shown(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
 /// Check that the far mesh and voxels use the same sampling phase as it changes each frame.
 fn temporal(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: voxlets }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [voxlets] }}");
     let model = rock(12, false).bake_with(baker, &settings)?;
     let bounds = model.voxels[0].as_ref().unwrap();
     let bounds = bounds.profile.occupied_bounds(2).unwrap();

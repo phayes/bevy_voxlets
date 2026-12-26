@@ -18,15 +18,20 @@
 //!
 //! GPU pass times exclude overlap with earlier passes and can include preparation between passes.
 //!
-//! There are no far meshes by default. Use `--far 0.5` to combine distant trees into meshes with
-//! cells 0.5 units wide. Each mesh covers 32 by 32 units of ground. Use `--group 128` to change
-//! that. The timing starts when all meshes in view are ready, which can take minutes and
-//! gigabytes of memory. `--far-switch 1000` uses the meshes as near as possible, whatever they look
-//! like. By default, that has to wait until a cell is about 1.75 pixels wide.
+//! Far meshes are off by default. Use `--far 0.5` to combine distant trees into meshes with cells
+//! 0.5 world units wide. Each mesh covers a square 32 units on a side. Use `--group 128` for
+//! squares 128 units on a side. Building the visible meshes can take minutes and gigabytes of
+//! memory. Timing waits for them for up to 400 seconds.
 //!
-//! Use `--crowds off` to let the CPU handle each tree individually.
+//! By default, the switch to a far mesh is halfway complete when a cell spans about 1.75 pixels.
+//! Use `--far-switch 1000` to show meshes as close as possible, even if they look coarse.
+//!
+//! Use `--crowds off` to have the CPU process trees one at a time.
 //! Use `--passes 1` to time a single pass that draws voxels from near to far.
 //! Use `--split 16` to divide the leaves of each tree into parts of up to 16 twigs.
+//! Use `--shared 0.16` to draw each distant tree's trunk and leaves together as voxels. The number
+//! is the smallest shared voxel width. Choose a size from `tree.rs` or add larger sizes with
+//! `--coarser 3` (0.64, 1.28 and 2.56 units).
 //!
 //! Use `--shadows stay` to keep the shadow maps over the same ground as the camera moves.
 //! Most frames can then reuse stored shadows. Use `--store off` to redraw them every frame.
@@ -85,9 +90,9 @@ const CASCADES: [f32; 4] = [12., 40., 130., 420.];
 const WIDE_CASCADES: [f32; 4] = [0.05, 0.12, 0.3, 0.7];
 /// Distance between neighbouring trees.
 const SPACING: f32 = 4.5;
-/// The most memory for far meshes, which is enough for all of them on a large machine.
+/// Memory budget for far meshes, large enough to keep them all on a large machine.
 const FAR_BYTES: u64 = 24 << 30;
-/// How long to wait for far meshes.
+/// Time limit for waiting for far meshes before timing begins.
 const PATIENCE: Duration = Duration::from_secs(400);
 /// Frames before timing starts.
 const WARMUP: usize = 12;
@@ -115,11 +120,10 @@ struct Args {
     passes: usize,
     /// The most twigs in each part of the leaves. All of them share one part if this is `None`.
     split: Option<u32>,
-    /// Lets trunks turn into voxels too, with this value for the tag's `switch`. A value of 0.1
-    /// means at about ten times the distance of the leaves.
-    trunks: Option<f32>,
-    /// How many sizes of voxels to add. Each is twice as wide as the one before.
-    coarser: usize,
+    /// Smallest voxel width for a whole tree. `None` keeps the trunk and leaves separate.
+    shared: Option<f32>,
+    /// Number of extra voxel sizes. Each doubles the previous width.
+    coarser: u32,
     /// True for `--shadows follow` (the default). With `stay`, the maps cover their starting area.
     shadows_follow: bool,
     /// Number of shadow maps to draw, starting with the smallest area.
@@ -135,11 +139,12 @@ struct Args {
     /// Memory budget per meshlet list in MiB. See [`FrameSettings::list_bytes`].
     lists: u64,
     motions: Vec<Motion>,
-    /// Cell width of the far meshes in world units, or `None` to draw single trees only.
+    /// Far mesh cell width in world units. `None` keeps distant trees separate.
     far: Option<f32>,
-    /// Width in world units of the square of ground that shares a far mesh.
+    /// Side length in world units of the ground square covered by one far mesh.
     group: f32,
-    /// See [`ViewQuality::far_switch`].
+    /// Cell width in pixels midway through the switch to a far mesh. See
+    /// [`ViewQuality::far_switch`].
     far_switch: f32,
 }
 
@@ -175,7 +180,7 @@ impl Args {
             crowds: true,
             passes: settings(ViewQuality::HIGH).voxel_passes,
             split: None,
-            trunks: None,
+            shared: None,
             coarser: 0,
             shadows_follow: true,
             lights: CASCADES.len(),
@@ -203,7 +208,7 @@ impl Args {
                 "--models" => own.models = value.parse()?,
                 "--passes" => own.passes = value.parse()?,
                 "--split" => own.split = Some(value.parse()?),
-                "--trunks" => own.trunks = Some(value.parse()?),
+                "--shared" => own.shared = Some(value.parse()?),
                 "--coarser" => own.coarser = value.parse()?,
                 "--lights" => own.lights = value.parse()?,
                 "--reaches" => {
@@ -445,13 +450,16 @@ fn main() -> Result<()> {
     let args = Args::parse()?;
     let (device, queue) = pollster::block_on(open())?;
     let gpu = (&device, &queue);
-    let split = args.split.map(|twigs| format!("use: both, split: {twigs}"));
-    let mut config = tree::CONFIG.replace("use: both", split.as_deref().unwrap_or("use: both"));
-    if let Some(switch) = args.trunks {
-        config = config.replace("use: meshlets", &format!("use: both, switch: {switch}"));
+    let mut config = tree::CONFIG.to_owned();
+    if let Some(twigs) = args.split {
+        config = config.replace("keep_area", &format!("split: {twigs}, keep_area"));
     }
-    let more = (1..=args.coarser).map(|i| format!(", {}", 0.32 * f64::from(1 << i)));
+    let more = (1..=args.coarser).map(|i| format!(", {}", 0.32 * f64::from(i).exp2()));
     config = config.replace("0.32", &format!("0.32{}", more.collect::<String>()));
+    if let Some(finest) = args.shared {
+        config = config.replace("lets]", "lets, tree]");
+        config += &format!("shared: {{ tree: {{ finest: {finest} }} }}\n");
+    }
     let source = tree::bake_with(gpu, &config)?;
     let parts = source.layout().parts.iter();
     let (own, merged): (Vec<_>, Vec<_>) = parts.partition(|part| part.merges == 0);
@@ -520,7 +528,7 @@ fn run(
         });
     }
 
-    // Trees that stand on the same square of ground share a far mesh.
+    // Group trees by the square of ground they occupy so each square gets one far mesh.
     let members = scene.iter().map(|(_, entry)| {
         let object = &entry.object;
         let look = object.look.expect("every tree has a model");
@@ -563,7 +571,7 @@ fn run(
     let (mut next, mut settled) = (0, 0);
     let (started, mut far) = (Instant::now(), FarTotals::default());
     while next < WARMUP + args.frames {
-        // Stay at the last untimed frame until the far meshes in view are ready.
+        // Repeat the last warmup frame while waiting for visible far meshes or the timeout.
         let number = next;
         let waits = args.far.is_some() && number + 1 == WARMUP;
         let (step, turn) = match motion {
@@ -712,7 +720,7 @@ fn run(
         let stamps: Vec<u64> = bytemuck::pod_collect_to_vec(&read.get_mapped_range(..)?);
         read.unmap();
         drawn = renderer.collect(|_| true).pop().or(drawn);
-        // A mesh takes several frames to appear after the last one is ready.
+        // Allow several frames for the last mesh to fade in.
         settled = if far.waiting == 0 { settled + 1 } else { 0 };
         if !waits || settled > 20 || started.elapsed() > PATIENCE {
             next += 1;

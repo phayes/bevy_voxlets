@@ -160,6 +160,7 @@ fn jumps_over_empty_blocks_change_nothing() {
             switch: 1.,
             grouped: false,
             merges: 0,
+            gradual: false,
         };
         let model = ModelVoxels::new(&device, &app.pipelines, [part]).unwrap();
         app.models = vec![model.into()];
@@ -203,6 +204,7 @@ fn new_voxels_leave_recorded_frames_alone() {
             switch: 1.,
             grouped: false,
             merges: 0,
+            gradual: false,
         };
         vec![
             ModelVoxels::new(&device, &app.pipelines, [part])

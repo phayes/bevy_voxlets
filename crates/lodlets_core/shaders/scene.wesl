@@ -19,6 +19,8 @@ public struct Instance {
 }
 // Set in an instance's flags to show its voxels in `VOXEL_PAINT`.
 public const PAINTED_VOXELS:u32=2u;
+// Set this flag to draw the samples left over after another set of voxels takes its share.
+public const REST:u32=4u;
 // Give each part a distinct pattern during the switch to voxels.
 public fn part_seed(seed:u32,part:u32)->u32 { return seed^(part*0x9e3779b9u); }
 // Use a different multiplier so equal part and placement indices don't cancel out.
@@ -28,3 +30,5 @@ public fn far_seed(seed:u32,tag:u32)->u32 {
     let high=(seed*0x9e3779b9u)>>16u;
     return (high<<16u)|(high^((tag>>1u)&32767u));
 }
+// Match the pixel pattern of `leader` in `owns` but sample each part independently.
+public fn follow(seed:u32,leader:u32)->u32 { return far_seed(seed,(leader^(leader>>16u))<<1u); }

@@ -38,7 +38,9 @@ mod shaders;
 mod tangents;
 mod textures;
 
-pub use config::{MeshletSettings, ModelConfig, Policy, TagPolicy, Use, VoxletSettings};
+pub use config::{
+    Lod, MeshletSettings, ModelConfig, Policy, SharedVoxels, TagPolicy, Use, VoxletSettings,
+};
 pub use fingerprint::file_identity;
 #[cfg(feature = "gpu")]
 pub use gpu::{

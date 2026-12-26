@@ -160,7 +160,7 @@ impl App {
                 color: None,
             }],
             fade_out: 1.,
-            joins: false,
+            taker: None,
         };
         let meshes = Meshes::new((device, queue), &pipelines, &[source], vec![part])?;
 

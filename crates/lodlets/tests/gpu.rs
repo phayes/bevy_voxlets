@@ -350,7 +350,7 @@ fn a_grown_tree_matches_the_same_tree_from_a_file() {
     // The generated model and the file should produce identical bake plans.
     let config = ModelConfig::from_yaml(
         "voxlets: { edges: [0.1] }
-tags: { Wood: {}, Leaf: { use: both, split: 1 } }",
+tags: { Wood: {}, Leaf: { lod: [meshlets, voxlets], split: 1 } }",
     )
     .unwrap();
     let plan = ModelPlan::new(&source.scene, &config).unwrap();
@@ -908,8 +908,8 @@ fn a_grown_tree_bakes_like_the_same_tree_from_a_file() {
     let config = ModelConfig::from_yaml(
         "voxlets: { edges: [0.05, 0.1, 0.2] }
 tags:
-  Wood: { use: voxlets }
-  Leaf: { use: both, fit: directional, split: 1, solid: true }",
+  Wood: { lod: [voxlets] }
+  Leaf: { lod: [meshlets, voxlets], fit: directional, split: 1, solid: true }",
     )
     .unwrap();
     let plan = ModelPlan::new(&source.scene, &config).unwrap();
@@ -962,7 +962,7 @@ fn converted_textures_bake_like_the_importers() {
         for limit in [64, 9] {
             let text = format!(
                 "voxlets: {{ edges: [0.02, 0.04], max_texture: {limit} }}
-defaults: {{ use: voxlets }}"
+defaults: {{ lod: [voxlets] }}"
             );
             let config = ModelConfig::from_yaml(&text).unwrap();
             let plan = ModelPlan::new(&source.scene, &config).unwrap();
@@ -996,7 +996,7 @@ defaults: {{ use: voxlets }}"
             texture_binding_view_dimension: None,
         })
         .create_view(&Default::default());
-    let text = "voxlets: { edges: [0.1], max_texture: 16 }\ndefaults: { use: voxlets }";
+    let text = "voxlets: { edges: [0.1], max_texture: 16 }\ndefaults: { lod: [voxlets] }";
     let config = ModelConfig::from_yaml(text).unwrap();
     let plan = ModelPlan::new(&source.scene, &config).unwrap();
     let error = importer.scene(&baker, &source, &plan.parts[0], &config);

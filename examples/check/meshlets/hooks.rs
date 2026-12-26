@@ -230,7 +230,7 @@ fn starts_and_stops(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 /// Movement must stop where voxels appear,at strength zero, and in debug colours.
 fn stops_before_voxels(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let shader = wind(check, GUST);
-    let settings = format!("{EDGES}\ndefaults: {{ use: both, switch: 2 }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [meshlets, voxlets], switch: 2 }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
     let mut shot = shots().remove(1);
     let toward = shot.camera.translation.normalize();
@@ -335,7 +335,7 @@ fn broken(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 
 /// Voxels and far meshes must show what the function returns, and nothing else may change.
 pub(super) fn colors(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = format!("{EDGES}\ndefaults: {{ use: both }}");
+    let settings = format!("{EDGES}\ndefaults: {{ lod: [meshlets, voxlets] }}");
     let asset = check.add(rock(12, false).bake_with(baker, &settings)?);
     let shot = shots().remove(1);
     let group = far::far_group(0.05, f32::INFINITY);

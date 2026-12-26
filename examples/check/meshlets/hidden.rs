@@ -117,7 +117,8 @@ fn same(a: &Pixels, b: &Pixels) -> bool {
 }
 
 pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
-    let settings = "voxlets: { edges: [0.025, 0.05, 0.1] }\ndefaults: { use: both, switch: 1.5 }";
+    let settings = "voxlets: { edges: [0.025, 0.05, 0.1] }
+defaults: { lod: [meshlets, voxlets], switch: 1.5 }";
     let mut images = check.app.world_mut().resource_mut::<Assets<Image>>();
     let (trunk, card) = (trunk(&mut images)?, card(&mut images));
     let trunk = check.add(trunk.bake_with(baker, settings)?);

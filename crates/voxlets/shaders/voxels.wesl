@@ -5,7 +5,7 @@ import nibe_gpu::bits::rank::mask_rank_u32;
 import nibe_gpu::rand::sample::cosine_hemisphere_direction;
 import nibe_gpu::transforms::frame::orthonormal_basis;
 
-import lodlets_core::scene::Instance;
+import lodlets_core::scene::{Instance, REST};
 
 // Whether the voxels are in the compact format.
 @id(2) public override PACKED:bool=false;
@@ -214,10 +214,11 @@ public fn sample_key(item:Instance,p:vec2f,phase:u32)->u32 {
 public fn shadow_key(item:Instance,p:vec2f)->u32 {
     return key(p,item.shift,item.seed)^0x81798ba7u;
 }
-// Bits 16–31 of an instance's flags divide pixels between triangles and voxels. Bit 0 selects
-// the coverage fit, and bit 1 is reserved for PAINTED_VOXELS.
+// Whether this instance draws the pixel. Bits 16–31 of flags store the voxel share. REST (bit 2)
+// selects the pixels outside that share. Bit 0 selects the coverage fit and bit 1 is reserved for
+// PAINTED_VOXELS.
 public fn owns(item:Instance, p:vec2f, phase:u32)->bool {
     let salt=((item.seed ^ (item.seed>>16u))<<1u)&65534u;
     let tag=(item.flags & 0xffff0000u) | salt;
-    return volume_pixel(p,tag,phase);
+    return volume_pixel(p,tag,phase) == ((item.flags & REST)==0u);
 }

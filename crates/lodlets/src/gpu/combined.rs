@@ -107,7 +107,7 @@ impl ModelBaker {
         let lods = shared.lods(source, &layout, &config.meshlets)?;
 
         let voxels = layout.parts.iter().map(|part| {
-            if !part.policy.uses.voxlets() {
+            if !part.policy.lod.own.voxlets() {
                 return Ok(None);
             }
             let scene = self.importer.scene(&self.voxels, source, part, config)?;
@@ -117,7 +117,8 @@ impl ModelBaker {
                 seed: config.voxlets.seed,
                 solid: part.policy.solid,
             };
-            let job = self.voxels.start(&scene, &config.voxlets.edges, settings)?;
+            let edges = config.edges(part.set.as_deref());
+            let job = self.voxels.start(&scene, edges, settings)?;
             job.finish().map(Some)
         });
         let voxels = voxels.collect::<Result<_>>()?;

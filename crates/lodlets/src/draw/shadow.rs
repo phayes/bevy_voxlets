@@ -42,8 +42,9 @@ pub struct Object<'a> {
     pub values: Values,
     /// Fraction of each part drawn as voxels, or `UNDECIDED` during a transition.
     pub shares: &'a [u32],
-    /// Number of pieces each part combines, from [`Part::merges`](crate::Part::merges).
-    pub merges: &'a [usize],
+    /// Flags from [`Handoff::sums`](super::handoff::Handoff::sums) mark merged copies. Tracking
+    /// their pieces already accounts for changes in their shares.
+    pub sums: &'a [bool],
     /// Fade state for each chunk of placements as seen by the camera.
     pub fades: &'a [Fade],
     /// Set when only the earlier camera from [`Shadows::hold`] lets us draw the tile as a group.
@@ -791,8 +792,8 @@ impl Scene {
                 });
                 // Track only the pieces. The merged share jumps from zero to full when the last
                 // piece switches, even if the shadow barely changes.
-                let shares = object.shares.iter().zip(object.merges);
-                let shares = shares.filter(|(_, merges)| **merges == 0);
+                let shares = object.shares.iter().zip(object.sums);
+                let shares = shares.filter(|(_, sums)| !**sums);
                 scene.shares.extend(shares.map(|(share, _)| share));
                 scene.fades.extend(fades);
             }
@@ -1045,7 +1046,7 @@ mod tests {
                     moves,
                 },
                 shares: &shares,
-                merges: &[2, 0, 0],
+                sums: &[true, false, false],
                 fades: &[],
                 earlier: false,
                 shadows: true,

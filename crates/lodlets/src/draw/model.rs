@@ -76,18 +76,18 @@ impl DrawModel {
         (model, voxels): (&GpuModel, &[Option<Voxels>]),
     ) -> Result<Self> {
         let layout = &model.layout;
-        // Include only the merged copy of each group in far meshes.
+        // Use the outermost copy so the far mesh includes each placement only once.
         let mut merged = 0;
         let parts = layout.parts.iter().zip(voxels).enumerate();
         let sources = parts.map(|(p, (part, &voxels))| {
-            if part.merges > 0 {
-                merged = p + 1 + part.merges;
-            }
+            let outermost = p >= merged;
+            merged = merged.max(p + 1 + part.merges);
             VoxelSource {
                 voxels,
                 switch: part.policy.switch,
-                grouped: part.policy.far && (part.merges > 0 || p >= merged),
+                grouped: part.policy.far && outermost,
                 merges: part.merges,
+                gradual: part.set.is_some(),
             }
         });
         let voxels = streamer.add(device, &pipelines.voxels, sources)?;
@@ -105,11 +105,14 @@ impl DrawModel {
                     color: own.color,
                 }
             });
-            let joins = handoff.fades(p);
+            let taker = handoff.taker(p);
             PartSource {
                 placements: placements.collect(),
-                fade_out: if joins { 0. } else { part.policy.fade_out },
-                joins,
+                fade_out: match taker {
+                    Some(_) => 0.,
+                    None => part.policy.fade_out,
+                },
+                taker,
             }
         });
         let parts = parts.collect();

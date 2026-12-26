@@ -208,7 +208,7 @@ impl ModelFile {
         for (part, voxels) in layout.parts.iter().zip(&voxels) {
             let policy = &part.policy;
             ensure!(
-                voxels.is_some() == policy.uses.voxlets(),
+                voxels.is_some() == policy.lod.own.voxlets(),
                 "a part's voxels don't match its settings"
             );
             let Some(voxels) = voxels else { continue };
@@ -245,7 +245,7 @@ impl ModelFile {
     pub fn from_voxels(voxels: StoredVoxels) -> Result<Self> {
         let levels = voxels.levels();
         let mut policy = ModelConfig::default().policy(None);
-        policy.uses = Use::Voxlets;
+        policy.lod = Use::Voxlets.into();
         policy.fit = levels[0].entry.fit;
         policy.compact = levels.iter().any(StoredLevel::packed);
         let part = Part {
@@ -253,6 +253,7 @@ impl ModelFile {
             policy,
             placements: vec![],
             merges: 0,
+            set: None,
         };
         let layout = ModelLayout::new(Scene::default(), vec![part])?;
         Self::new(
@@ -307,7 +308,7 @@ impl ModelFile {
         surfaces.dedup();
         let mut sections = vec![(Kind::Description, 0)];
         let parts = (0..).zip(&layout.parts);
-        let parts = parts.filter(|(_, part)| part.policy.uses.voxlets());
+        let parts = parts.filter(|(_, part)| part.policy.lod.own.voxlets());
         sections.extend(parts.map(|(p, _)| (Kind::VoxelDescription, p)));
         for s in surfaces {
             let colored = layout.scene.surfaces[s as usize].vertex_colors;

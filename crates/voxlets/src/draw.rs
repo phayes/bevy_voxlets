@@ -16,7 +16,7 @@ use lodlets_core::{
         buffer_entry, check, range, whole,
     },
     ids::ViewId,
-    rules::{UNDECIDED, pixel_scale},
+    rules::{ALL, UNDECIDED, pixel_scale},
     view::{FrameView, Lens, Pattern, Seen, View, stretch},
 };
 use std::{
@@ -65,6 +65,8 @@ struct PartRow {
     switch_size: f32,
     loaded: u32,
     merges: u32,
+    /// Index of the set that gradually takes over from this part, or [`NONE`] if there is none.
+    shared: u32,
 }
 /// Bit 1 of [`PartRow::flags`] marks parts eligible for far meshes. Bit 0 stores the fit mode.
 const FAR: u32 = 2;
@@ -243,9 +245,15 @@ pub struct VoxelSource<'a> {
     pub switch: f32,
     /// Whether a mesh shared by a group of models may replace the coarsest voxels.
     pub grouped: bool,
-    /// Number of following parts these voxels replace when drawn. Use zero for ordinary parts.
-    /// Put the merged part first. Its pieces can't merge other parts.
+    /// Number of parts these voxels replace. List them immediately after this part. Use zero for
+    /// ordinary parts. Only a [`Self::gradual`] set may include merged parts.
     pub merges: usize,
+    /// If true, these voxels take over more samples as their share grows. The parts they replace
+    /// draw the remaining samples and must each have a share of zero or full during the switch. A
+    /// gradual set may include merged parts but never another gradual set.
+    ///
+    /// If false, the merged copy replaces all its pieces at once.
+    pub gradual: bool,
 }
 
 struct Part {
@@ -253,6 +261,10 @@ struct Part {
     switch: f32,
     /// Number of following pieces, from [`VoxelSource::merges`].
     merges: usize,
+    /// Whether this part takes over gradually. See [`VoxelSource::gradual`].
+    gradual: bool,
+    /// Index of the shared set that takes over from this part, if any.
+    shared: Option<usize>,
     /// All levels, loaded or not, with the finest first.
     levels: Vec<LevelRow>,
     /// `None` if the part opts out of far meshes or its coarsest level is missing or empty.
@@ -351,6 +363,8 @@ impl ModelVoxels {
                 flags: fit | if coarsest.is_some() { FAR } else { 0 },
                 switch: part.switch,
                 merges: part.merges,
+                gradual: part.gradual,
+                shared: None,
                 levels,
                 coarsest,
             });
@@ -361,12 +375,20 @@ impl ModelVoxels {
             following.all(|(part, rest)| part.merges <= rest),
             "a part merges more parts than there are"
         );
-        let merged = own.iter().enumerate().filter(|(_, part)| part.merges > 0);
-        let mut pieces = merged.flat_map(|(p, part)| &own[p + 1..=p + part.merges]);
-        ensure!(
-            pieces.all(|part| part.merges == 0),
-            "a part merges parts that merge others"
-        );
+        for p in 0..own.len() {
+            let gradual = own[p].gradual;
+            let merges = own[p].merges;
+            for (i, piece) in own[p + 1..=p + merges].iter_mut().enumerate() {
+                let inside = gradual && !piece.gradual && i + 1 + piece.merges <= merges;
+                ensure!(
+                    piece.merges == 0 && !piece.gradual || inside,
+                    "a part merges parts that merge others"
+                );
+                if gradual {
+                    piece.shared = Some(p);
+                }
+            }
+        }
 
         // Include every level, because any of them can be drawn later.
         let rows = own.iter().flat_map(|part| &part.levels);
@@ -498,12 +520,14 @@ impl ModelVoxels {
         ready.by_ref().last().map_or(0, |(k, _)| k)
     }
 
-    /// True if every piece has a finer level loaded than the merged part. Returns false for
-    /// ordinary parts. Panics if `part` is out of range.
+    /// Returns true if every piece has finer voxels loaded than its merged copy. Always false for
+    /// ordinary parts and [gradual sets](VoxelSource::gradual). Panics if `part` is out of range.
     pub fn lags(&self, part: usize) -> bool {
-        let merges = self.parts[part].merges;
+        let Part {
+            merges, gradual, ..
+        } = self.parts[part];
         let own = self.loaded_level(part);
-        merges > 0 && (part + 1..=part + merges).all(|p| self.loaded_level(p) < own)
+        merges > 0 && !gradual && (part + 1..=part + merges).all(|p| self.loaded_level(p) < own)
     }
 
     /// Width in model units of each part's finest loaded voxels. Zero means the part has no finer
@@ -616,7 +640,10 @@ impl Object<'_> {
             if divided && self.voxels.lags(p) {
                 return None;
             }
-            next = p + 1 + part.merges;
+            // Keep undecided parts eligible until the shader assigns their shares.
+            if shares[p] == ALL {
+                next = p + 1 + part.merges;
+            }
             let gone = camera && far >> 16 == 0 && part.flags & FAR != 0;
             (!gone).then_some(part)
         })
@@ -641,8 +668,8 @@ impl Object<'_> {
     }
 }
 
-/// The voxels' share of every part for a camera, from 0 to [`ALL`](lodlets_core::rules::ALL). Use
-/// [`UNDECIDED`] for shares that a shader calculates.
+/// How many pixel samples each part's voxels draw for one camera, from 0 (none) to [`ALL`]. Use
+/// [`UNDECIDED`] when the shader chooses the share.
 #[derive(Default)]
 pub struct Shares {
     values: Vec<u32>,
@@ -1224,6 +1251,7 @@ impl Frame {
                     switch_size: part.switch,
                     loaded: model.loaded_level(p) as u32,
                     merges: part.merges as u32,
+                    shared: part.shared.map_or(NONE, |p| p as u32),
                 });
                 for (level, field) in part.levels.iter().zip(&model.fields[p]) {
                     let mut level = *level;
@@ -1659,6 +1687,8 @@ mod tests {
             flags: 0,
             switch: 1.,
             merges: 0,
+            gradual: false,
+            shared: None,
             levels: vec![LevelRow::zeroed(); levels],
             coarsest: None,
         };

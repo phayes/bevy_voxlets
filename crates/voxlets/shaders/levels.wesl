@@ -1,7 +1,7 @@
 // Choose a voxel size for every part and list the voxels to draw. Run `fill` for a camera and
 // each shadow map after setting each part's voxel share. Models and voxel sizes can share a draw
 // list when they use the same buffer and format.
-import lodlets_core::scene::{Instance, Row, far_seed, part_seed};
+import lodlets_core::scene::{Instance, REST, Row, far_seed, follow, part_seed};
 
 const NONE: u32 = 0xffffffffu;
 public const THREADS: u32 = 64u;
@@ -37,8 +37,10 @@ public struct Part {
     switch_size: f32,
     // This level and all coarser ones are in memory.
     loaded: u32,
-    // Number of following pieces this part replaces when drawn.
+    // Number of following parts these voxels replace at full share.
     merges: u32,
+    // Model index of the shared set that gradually takes over, or NONE.
+    shared_by: u32,
 }
 
 const DIRECTIONAL: u32 = 1u;
@@ -202,15 +204,27 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         if part.merges != 0u {
             if sight.pieces == DRAW_PIECES && (part.flags & LAGS) != 0u && sight.far == NONE {
                 hidden = true;
-            } else {
-                merged = next + part.merges;
-                if sight.pieces == SKIP_PIECES { next = merged; }
+            } else if own == u32(ALL) {
+                // A merge inside a shared set must not shorten the range hidden by the set.
+                merged = max(merged, next + part.merges);
+                if sight.pieces == SKIP_PIECES { next += part.merges; }
+            }
+        }
+
+        // Draw only the samples the shared set has yet to take over.
+        var seed = part_seed(object.seed, p);
+        var rest = 0u;
+        if part.shared_by != NONE {
+            let taken = state[sight.first_share + part.shared_by];
+            if taken != 0u && taken != u32(ALL) {
+                own = taken;
+                rest = REST;
+                seed = follow(seed, part_seed(object.seed, part.shared_by));
             }
         }
 
         // A far mesh may take over only after the part has switched fully to voxels.
         // Shadow maps keep using the individual parts.
-        var seed = part_seed(object.seed, p);
         if eye.shadow == 0u && sight.far != NONE && (part.flags & FAR) != 0u {
             own = sight.far >> 16u;
             if own == 0u { continue; }
@@ -251,7 +265,7 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         items[item] = Instance(
             object.world, object.inverse, mat3x4f(previous[0], previous[1], previous[2]),
             select(0u, anchor(m, finest.lower), eye.anchored != 0u), bounds.nearest, object.custom,
-            bounds.rect, level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL) | eye.paint,
+            bounds.rect, level.lower, level.edge, level.dims, (own << 16u) | (part.flags & DIRECTIONAL) | eye.paint | rest,
             seed, level.field, eye.words,
         );
         let depth = vec4f(clamp(bounds.nearest, 0., 1.));

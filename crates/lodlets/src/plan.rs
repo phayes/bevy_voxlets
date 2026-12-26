@@ -53,11 +53,14 @@ pub struct Part {
     pub policy: Policy,
     /// Positions in [`Scene::placements`], in increasing order.
     pub placements: Vec<usize>,
-    /// Number of following parts this part replaces. Zero for ordinary parts.
+    /// Number of following parts this part replaces, or zero for ordinary parts.
     ///
-    /// A merged part contains only voxels and repeats the placements of the next `merges` parts.
-    /// It can replace them once they all draw entirely as voxels.
+    /// A merged copy repeats its pieces' placements as voxels. It takes over once all pieces use
+    /// only voxels. A shared set can include both the merged copy and its pieces.
     pub merges: usize,
+    /// Name in [`ModelConfig::shared`] if this part is a shared set. Its voxels gradually replace
+    /// the next `merges` parts, including any triangles.
+    pub set: Option<String>,
 }
 
 /// Groups placements into parts. Each placement belongs to one ordinary part and may also appear
@@ -87,44 +90,33 @@ impl ModelPlan {
             origins.push(origin);
         }
 
-        // Split groups that exceed their placement limit, keeping nearby copies together.
-        let mut parts = vec![];
+        // Group parts by shared set, starting with those that belong to none.
+        let mut sets = BTreeMap::<Option<String>, Vec<Part>>::new();
         for (tag, placements) in groups {
             let policy = config.policy(tag.as_deref());
-            let centers = |&id: &usize| {
-                let p = &scene.placements[id];
-                let (low, high) = scene.surfaces[p.surface].bounds;
-                p.transform.transform_point3(0.5 * (low + high))
-            };
-            let part = |policy, placements, merges| Part {
-                tag: tag.clone(),
-                policy,
-                placements,
-                merges,
-            };
-            let limit = policy.split.map(|limit| limit as usize);
-            let Some(limit) = limit.filter(|&limit| placements.len() > limit) else {
-                parts.push(part(policy, placements, 0));
-                continue;
-            };
-            let centers: Vec<_> = placements.iter().map(centers).collect();
-            let sets: Vec<Vec<_>> = divide(&centers, limit)
-                .into_iter()
-                .map(|set| set.into_iter().map(|i| placements[i]).collect())
-                .collect();
-            // Put the optional merged part immediately before its pieces.
-            let merge = policy.merge && policy.uses == Use::Both;
-            if merge && compact(scene, &placements, &policy, config) {
-                let voxels = Policy {
-                    uses: Use::Voxlets,
-                    ..policy
-                };
-                parts.push(part(voxels, placements, sets.len()));
-            }
-            parts.extend(sets.into_iter().map(|set| part(policy, set, 0)));
+            let parts = sets.entry(policy.lod.shared.clone()).or_default();
+            Self::divide_group(scene, config, (tag, policy, placements), parts);
         }
 
-        if let Some(part) = parts.iter().find(|p| p.policy.uses.voxlets()) {
+        // Each set must directly precede the parts counted by `merges`.
+        let mut parts = vec![];
+        for (name, members) in sets {
+            if let Some(name) = name {
+                let single = members.iter().filter(|part| part.merges == 0);
+                let mut placements: Vec<_> = single.flat_map(|p| &p.placements).copied().collect();
+                placements.sort_unstable();
+                parts.push(Part {
+                    tag: None,
+                    policy: config.shared[&name].policy(),
+                    placements,
+                    merges: members.len(),
+                    set: Some(name),
+                });
+            }
+            parts.extend(members);
+        }
+
+        if let Some(part) = parts.iter().find(|p| p.policy.lod.own.voxlets()) {
             ensure!(
                 !config.voxlets.edges.is_empty(),
                 "{} needs voxels. Set voxlets.edges to the voxel sizes, finest first",
@@ -132,6 +124,47 @@ impl ModelPlan {
             );
         }
         Ok(Self { parts, origins })
+    }
+
+    /// Adds one tag's placements to `parts`. If they exceed the limit, split them into smaller
+    /// groups of nearby placements.
+    fn divide_group(
+        scene: &Scene,
+        config: &ModelConfig,
+        (tag, policy, placements): (Option<String>, Policy, Vec<usize>),
+        parts: &mut Vec<Part>,
+    ) {
+        let part = |policy, placements, merges| Part {
+            tag: tag.clone(),
+            policy,
+            placements,
+            merges,
+            set: None,
+        };
+        let limit = policy.split.map(|limit| limit as usize);
+        let Some(limit) = limit.filter(|&limit| placements.len() > limit) else {
+            parts.push(part(policy, placements, 0));
+            return;
+        };
+        let centers = placements.iter().map(|&id| {
+            let p = &scene.placements[id];
+            let (low, high) = scene.surfaces[p.surface].bounds;
+            p.transform.transform_point3(0.5 * (low + high))
+        });
+        let pieces: Vec<Vec<_>> = divide(&centers.collect::<Vec<_>>(), limit)
+            .into_iter()
+            .map(|piece| piece.into_iter().map(|i| placements[i]).collect())
+            .collect();
+
+        // If the pieces have a merged copy, list it just before them.
+        let merge = policy.merge && policy.lod.own == Use::Both;
+        if merge && compact(scene, &placements, &policy, config) {
+            let mut voxels = policy.clone();
+            voxels.lod.own = Use::Voxlets;
+            parts.push(part(voxels, placements, pieces.len()));
+        }
+        let pieces = pieces.into_iter();
+        parts.extend(pieces.map(|piece| part(policy.clone(), piece, 0)));
     }
 
     /// Lists each part's tag, its source, placement and triangle counts, and how it draws.
@@ -153,11 +186,11 @@ impl ModelPlan {
                 count => format!(", merges the next {count} parts"),
             };
             text += &format!(
-                "{i:3}  {}  from {}  {} placements  {triangles} triangles  {:?}{merges}\n",
+                "{i:3}  {}  from {}  {} placements  {triangles} triangles  {}{merges}\n",
                 part.label(),
                 origins.join(" and "),
                 part.placements.len(),
-                part.policy.uses,
+                part.policy.lod,
             );
         }
         text
@@ -168,7 +201,7 @@ impl ModelPlan {
     /// indices can panic.
     pub fn warnings(&self, scene: &Scene) -> Vec<String> {
         let mut found = BTreeSet::new();
-        for part in self.parts.iter().filter(|p| p.policy.uses.voxlets()) {
+        for part in self.parts.iter().filter(|p| p.policy.lod.own.voxlets()) {
             for id in part.contents(scene).materials {
                 let material = &scene.materials[id];
                 let lost = lost_as_voxels(material);
@@ -177,7 +210,7 @@ impl ModelPlan {
                     let lost = lost.join(", ");
                     found.insert(format!(
                         "{} uses voxels, which can't show this about {name}: {lost}. \
-                         \"use: meshlets\" keeps it at every distance",
+                         \"lod: [meshlets]\" keeps it at every distance",
                         part.label(),
                     ));
                 }
@@ -239,9 +272,10 @@ fn lost_as_voxels(material: &Material) -> Vec<&'static str> {
 
 impl Part {
     fn label(&self) -> String {
-        match &self.tag {
-            Some(tag) => format!("part \"{tag}\""),
-            None => "untagged part".into(),
+        match (&self.set, &self.tag) {
+            (Some(set), _) => format!("shared voxels \"{set}\""),
+            (None, Some(tag)) => format!("part \"{tag}\""),
+            (None, None) => "untagged part".into(),
         }
     }
 

@@ -687,7 +687,12 @@ impl Renderer {
             lens.sees_inside(view_from_object, own.voxels.center, own.voxels.radius)
         });
         let soon = near.flat_map(|(object, own)| own.soon(&eyes[0], voxel_size(object)));
-        let soon = soon.collect();
+        let mut soon: Vec<_> = soon.collect();
+        for crowd in crowds.iter().filter(|own| own.seen.by(0) && !own.filled) {
+            if let Some((tile, object, look)) = whole(crowd.tile) {
+                soon.extend(tile.soon(&eyes[0], &models[look].coarse, voxel_size(object)));
+            }
+        }
         clock.lap("prepare: wanted soon");
 
         // New objects and cameras start with the current strength.
@@ -986,6 +991,8 @@ impl Renderer {
             // Find maps that can reuse this shadow when finer voxels load.
             let unfinished = fields.iter().map(|own| own.unfinished().collect());
             let unfinished: Vec<Vec<_>> = unfinished.collect();
+            let sums = models.iter().map(|own| own.handoff.sums().collect());
+            let sums: Vec<Vec<_>> = sums.collect();
             let tiles = crowds.iter().map(|own| whole(own.tile));
             let tiles: Vec<_> = tiles.collect();
             let scale = |i: usize, map: &Eye| match i.checked_sub(objects.len()) {
@@ -1026,7 +1033,7 @@ impl Renderer {
                     spheres: shape.expect("has a model").spheres,
                     values,
                     shares: own.shares,
-                    merges: models[own.model].handoff.merges(),
+                    sums: &sums[own.model],
                     fades: own.fades,
                     earlier,
                     shadows: object.shadows,

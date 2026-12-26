@@ -9,9 +9,9 @@ const EDGES: &str = "voxlets: { edges: [0.025, 0.05, 0.1] }";
 const SWITCH: f32 = 2.;
 const SEED: u32 = 0x5a17_93c1;
 
-/// Applies the same `use` and `switch` settings to every part.
-pub(super) fn settings(uses: &str) -> String {
-    format!("{EDGES}\ndefaults: {{ use: {uses}, switch: {SWITCH} }}")
+/// Sets `lod` and `switch` for all parts. Supply the `lod` names in order, separated by commas.
+pub(super) fn settings(lod: &str) -> String {
+    format!("{EDGES}\ndefaults: {{ lod: [{lod}], switch: {SWITCH} }}")
 }
 
 pub(super) fn film(
@@ -145,7 +145,7 @@ pub(super) fn fade(
     materials: &LodModelMaterials,
 ) -> Result<()> {
     let light = Vec3::new(0.5, 0.5, 1.).normalize();
-    let model = subject.bake_with(baker, &settings("both"))?;
+    let model = subject.bake_with(baker, &settings("meshlets, voxlets"))?;
     let field = model.voxels[0].as_ref().unwrap();
     let bounds = field.profile.occupied_bounds(0).unwrap();
     let edge = field.levels[0].grid.edge;
@@ -201,7 +201,7 @@ pub(super) fn fade(
 fn resolution(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     const SMALL: UVec2 = UVec2::new(88, 88);
     let subject = rock(12, false);
-    let model = subject.bake_with(baker, &settings("both"))?;
+    let model = subject.bake_with(baker, &settings("meshlets, voxlets"))?;
     let asset = check.add(model);
     let shot = away(shots().remove(2), 1.6);
     check.look(&shot);
@@ -267,7 +267,7 @@ fn single(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let bytes = baker.read(&model, [7; 16])?.to_bytes()?;
         Ok(check.add(ModelFile::from_bytes(&bytes)?))
     };
-    let [both, meshlets, voxlets] = [add("both")?, add("meshlets")?, add("voxlets")?];
+    let [both, meshlets, voxlets] = [add("meshlets, voxlets")?, add("meshlets")?, add("voxlets")?];
     check.streams = true;
     for distance in [1.3, 3., 8.] {
         check.look(&away(shots().remove(1), distance));
@@ -305,7 +305,7 @@ pub(super) fn remove(check: &mut Check, asset: &Handle<LodModelAsset>) {
 /// One camera's choice of detail must leave the other camera and its shadows unchanged.
 fn cameras(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(12, false);
-    let asset = check.add(subject.bake_with(baker, &settings("both"))?);
+    let asset = check.add(subject.bake_with(baker, &settings("meshlets, voxlets"))?);
     for distance in [1.3, 2.95, 8.] {
         let shot = away(shots().remove(1), distance);
         check.look(&shot);
@@ -370,8 +370,9 @@ fn parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     // Keep cards separate so we can tell which ones use voxels.
     let config = format!(
         "{EDGES}\n\
-         defaults: {{ use: both, split: 1, merge: false, switch: 1.5, fit: directional }}\n\
-         tags: {{ Pole: {{ use: meshlets }} }}"
+         defaults: {{ lod: [meshlets, voxlets], split: 1, merge: false, switch: 1.5, \
+         fit: directional }}\n\
+         tags: {{ Pole: {{ lod: [meshlets] }} }}"
     );
     let config = ModelConfig::from_yaml(&config)?;
     let source = baker.importer().upload(&model)?.finish()?;
@@ -433,7 +434,7 @@ fn many_parts(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     // At the transition midpoint, a voxel spans 2.5% of a one-unit view's width. Keep rocks
     // separate for pixel-by-pixel comparisons.
     let config = format!(
-        "{EDGES}\ndefaults: {{ use: both, split: 1, merge: false, switch: {} }}",
+        "{EDGES}\ndefaults: {{ lod: [meshlets, voxlets], split: 1, merge: false, switch: {} }}",
         0.025 * SIDE as f32
     );
     let model = subject.bake_with(baker, &config)?;
@@ -555,8 +556,8 @@ fn stored_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     ];
 
     let subject = rock(12, false);
-    let asset = check.add(subject.bake_with(baker, &settings("both"))?);
-    let other = check.add(rock(6, false).bake_with(baker, &settings("both"))?);
+    let asset = check.add(subject.bake_with(baker, &settings("meshlets, voxlets"))?);
+    let other = check.add(rock(6, false).bake_with(baker, &settings("meshlets, voxlets"))?);
     // Halving a rock's size halves its switch distance.
     let shot = away(shots().remove(1), 1.5);
     check.look(&shot);
@@ -737,7 +738,7 @@ fn moving_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let old_cache = world.resource::<LodDrawSettings>().shadow_cache;
 
     // Place rocks at several distances so every cascade contains shadows.
-    let asset = check.add(rock(12, false).bake_with(baker, &settings("both"))?);
+    let asset = check.add(rock(12, false).bake_with(baker, &settings("meshlets, voxlets"))?);
     let shot = shots().remove(1);
     let ahead = Vec3::from(shot.camera.forward());
     let world = check.app.world_mut();
@@ -813,7 +814,7 @@ fn moving_shadows(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 /// Meshlets and voxels must use complementary pixel patterns as sampling changes each frame.
 fn temporal(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let subject = rock(12, false);
-    let model = subject.bake_with(baker, &settings("both"))?;
+    let model = subject.bake_with(baker, &settings("meshlets, voxlets"))?;
     let field = model.voxels[0].as_ref().unwrap();
     let bounds = field.profile.occupied_bounds(0).unwrap();
     let edge = field.levels[0].grid.edge;

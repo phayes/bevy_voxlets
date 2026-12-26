@@ -14,12 +14,13 @@ use glam::{
     camera::rh::proj::directx::perspective_infinite_reverse, dcamera::rh::view::look_at_mat4,
 };
 use lodlets::{
-    Vertex, ViewQuality,
+    Use, Vertex, ViewQuality,
     draw::{
         Camera, FrameSettings, HandoffMode, Object, ObjectId, Program, Source, Totals, VoxelProgram,
     },
 };
 use screen::{COLORS, Screen, depth};
+use std::collections::HashSet;
 use wesl::{Compiler, resolver::StandardResolver};
 use wgpu::{self as w, util::DeviceExt};
 
@@ -961,6 +962,212 @@ fn each_pixel_of_a_leaf_is_drawn_once_while_it_changes() {
     assert_eq!((twice, lost), (0, 0));
 }
 
+/// At 32 units, the shared tree voxels draw about three quarters of the samples. The trunk
+/// triangles and leaf voxels draw the rest.
+const SHARED: &str = "
+voxlets: { edges: [0.02, 0.04, 0.08, 0.16, 0.32] }
+shared: { tree: { finest: 0.04 } }
+tags:
+  Wood: { lod: [meshlets, tree] }
+  Leaf: { lod: [meshlets, voxlets, tree], keep_area: 0.8, split: 16 }
+";
+
+/// Draws a tree from 32 units away and returns a pixel mask and the distinct colours in it. Pass
+/// `None` for triangles or an entry point from `tests/custom/owners.wesl` for voxels. Each voxel
+/// colour encodes a random seed.
+fn owners(
+    (device, queue): (&w::Device, &w::Queue),
+    source: &Source,
+    voxels: Option<&'static str>,
+) -> (Vec<bool>, HashSet<[u8; 4]>) {
+    let mut shaders = programs(device).unwrap();
+    let program = |source: String| Program {
+        source: source.into(),
+        camera: ["vertex", "camera", "camera"],
+        shadow: None,
+        always_fades: false,
+        resources: None,
+    };
+    let triangles = match voxels {
+        Some(_) => program(NOTHING.into()),
+        None => program(custom("triangles")),
+    };
+    shaders.leaf = triangles.clone();
+    shaders.programs.meshlets = triangles;
+    shaders.programs.voxels = VoxelProgram {
+        source: custom("owners").into(),
+        vertex: "vertex",
+        camera: [voxels.unwrap_or("rest"); 2],
+        shadow: "shadow",
+        resources: None,
+    };
+    if voxels.is_none() {
+        shaders.programs.voxels.source = NOTHING.into();
+        shaders.programs.voxels.camera = ["camera"; 2];
+    }
+
+    let mut app = App::new((device, queue), shaders, source, SIZE).unwrap();
+    tree_at(&mut app, camera(32.), HandoffMode::Auto, 1.);
+    let [seeds, marks]: [Vec<[u8; 4]>; 2] =
+        [0, 1].map(|i| read(device, queue, &app.screen.colors[i]));
+    let marks: Vec<_> = marks.iter().map(|pixel| pixel[3] == 255).collect();
+    let seeds = seeds.iter().zip(&marks).filter(|(_, own)| **own);
+    let seeds = seeds.map(|(&seed, _)| seed).collect();
+    (marks, seeds)
+}
+
+/// Overlapping leaf parts need independent random seeds. If they all skip the same samples, the
+/// tree looks thinner during the switch.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn parts_stay_independent_while_their_voxels_are_shared() {
+    let (device, queue) = open();
+    let gpu = (&device, &queue);
+    let config = SHARED.replace("split: 16", "split: 16, merge: false");
+    let source = tree::bake_with(gpu, &config).unwrap();
+    let parts = source.layout().parts.iter();
+    let leaves = parts
+        .filter(|part| part.policy.lod.own == Use::Both)
+        .count();
+    let [shared, own] = ["share", "rest"].map(|kind| owners(gpu, &source, Some(kind)).1.len());
+    eprintln!("{leaves} parts with leaves use {own} seeds, and the shared voxels {shared}");
+    assert_eq!(shared, 1);
+    assert!(leaves > 4 && own > leaves / 2);
+}
+
+/// Checks that shared voxels take pixels from the trunk triangles and leaf voxels without leaving
+/// gaps or drawing any of those pixels twice.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn each_pixel_of_a_tree_is_drawn_once_while_its_voxels_are_shared() {
+    let (device, queue) = open();
+    let gpu = (&device, &queue);
+    let source = tree::bake_with(gpu, SHARED).unwrap();
+    let apart = SHARED.replace(", tree]", "]");
+    let apart = tree::bake_with(gpu, &apart).unwrap();
+    let [shared, leaves, trunk] =
+        [Some("share"), Some("rest"), None].map(|voxels| owners(gpu, &source, voxels).0);
+    let whole_trunk = owners(gpu, &apart, None).0;
+
+    let count = |own: &dyn Fn(usize) -> bool| (0..shared.len()).filter(|&i| own(i)).count();
+    // Check for gaps where the leaf and whole-tree boxes overlap on screen.
+    let width = SIZE.x as usize;
+    let area = |own: &[bool]| {
+        let places = (0..own.len()).filter(|&i| own[i]);
+        places.fold([usize::MAX, usize::MAX, 0, 0], |[x, y, right, low], i| {
+            let (a, b) = (i % width, i / width);
+            [x.min(a), y.min(b), right.max(a), low.max(b)]
+        })
+    };
+    let (a, b) = (area(&shared), area(&leaves));
+    let inside = |i: usize| {
+        let (x, y) = (i % width, i / width);
+        x > a[0].max(b[0]) && y > a[1].max(b[1]) && x < a[2].min(b[2]) && y < a[3].min(b[3])
+    };
+    let both = count(&|i| shared[i] && leaves[i]);
+    let neither = count(&|i| inside(i) && !shared[i] && !leaves[i]);
+    let share = count(&|i| inside(i) && shared[i]) as f32 / count(&inside) as f32;
+    let twice = count(&|i| trunk[i] && shared[i]);
+    let lost = count(&|i| whole_trunk[i] && !trunk[i] && !shared[i]);
+    let [left, all] = [&trunk, &whole_trunk].map(|own| count(&|i| own[i]));
+    eprintln!(
+        "{share} of {} pixels are shared, {both} drawn twice, {neither} lost. {left} of {all} \
+         trunk pixels remain, {twice} drawn twice, {lost} lost",
+        count(&inside)
+    );
+    assert!((0.1..0.9).contains(&share) && count(&inside) > 5000);
+    assert!(left > 50 && left < all);
+    assert_eq!([both, neither, twice, lost], [0; 4]);
+}
+
+/// Compares the tree with and without shared voxels as the camera moves away.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn trees_keep_their_look_when_their_voxels_are_shared() {
+    let (device, queue) = open();
+    let gpu = (&device, &queue);
+    let mut apps = [SHARED.to_owned(), SHARED.replace(", tree]", "]")].map(|config| {
+        let source = tree::bake_with(gpu, &config).unwrap();
+        App::new(gpu, programs(&device).unwrap(), &source, SIZE).unwrap()
+    });
+    let mut started = None;
+    let mut finished = None;
+    // Stop before the tree covers too few squares for a useful comparison.
+    for i in 0..24 {
+        let distance = 20. * 1.05f64.powi(i);
+        let camera = camera(distance);
+        let shots = apps.each_mut().map(|app| {
+            let totals = tree_at(app, camera, HandoffMode::Auto, 1.);
+            (totals, Shot::new(&device, &queue, &app.screen))
+        });
+        let [(totals, own), (_, expected)] = &shots;
+        // During the switch, expect one box for the merged leaves and one for the whole tree.
+        let camera_draws = (totals.voxels[0], totals.meshlets.drawn[0] > 0);
+        match camera_draws {
+            (1, true) => assert!(started.is_none(), "the leaves came back at {distance}"),
+            (2, true) => assert!(finished.is_none(), "the parts came back at {distance}"),
+            (1, false) => _ = finished.get_or_insert(distance),
+            // Nearby leaf pieces may still be switching to voxels independently.
+            _ => assert!(
+                started.is_none() && distance < 26.,
+                "{distance}: {totals:?}"
+            ),
+        }
+        if camera_draws == (2, true) {
+            started.get_or_insert(distance);
+        }
+
+        // Use the empty scene to exclude background squares from the colour comparison.
+        let empty = draw(
+            &mut apps[1],
+            &Scene {
+                trees: &[],
+                ..scene(camera, HandoffMode::Auto, 1.)
+            },
+        );
+        assert_eq!(empty.voxels, [0, 0]);
+        let ground = Shot::new(&device, &queue, &apps[1].screen);
+        let [own_squares, expected_squares, ground_squares] =
+            [own, expected, &ground].map(|shot| squares(&shot.color));
+        let (mut differ, mut tree, mut count) = (0., 0., 0);
+        for ((a, b), c) in own_squares
+            .iter()
+            .zip(&expected_squares)
+            .zip(&ground_squares)
+        {
+            if b != c {
+                differ += (*a - *b).abs().max_element();
+                tree += (*c - *b).abs().max_element();
+                count += 1;
+            }
+        }
+        let shadow = own.shadowed() as f32 / expected.shadowed() as f32;
+        let (differ, tree) = (differ / count as f32, tree / count as f32);
+        eprintln!(
+            "{distance}: {camera_draws:?}, {differ} apart where the tree changes the ground by \
+             {tree}, in {count} squares. {shadow} of the shadow"
+        );
+        assert!(count > 10 && differ < 0.15 * tree, "{distance}");
+        assert!((shadow - 1.).abs() < 0.05, "{distance}");
+    }
+    // Shared voxels start to appear near 26 units and take over by about 40.
+    let (started, finished) = (started.unwrap(), finished.unwrap());
+    eprintln!("from {started} to {finished}");
+    assert!((22. ..30.).contains(&started) && (36. ..46.).contains(&finished));
+}
+
+/// Returns the mean colour of each square of [`SQUARE`] by [`SQUARE`] pixels.
+fn squares(image: &[[u8; 4]]) -> Vec<Vec3> {
+    let width = SIZE.x as usize;
+    let mut colors = vec![Vec3::ZERO; image.len() / (SQUARE * SQUARE)];
+    for (i, pixel) in image.iter().enumerate() {
+        let square = i / width / SQUARE * (width / SQUARE) + i % width / SQUARE;
+        let color = Vec3::from_array([pixel[0], pixel[1], pixel[2]].map(f32::from));
+        colors[square] += color / (SQUARE * SQUARE) as f32;
+    }
+    colors
+}
+
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn motion_vectors_follow_the_camera() {
@@ -1256,6 +1463,48 @@ fn trees_can_move_away_from_their_far_mesh() {
         let own = Shot::new(&device, &queue, &app.screen);
         let least = least_leaves(&own, &Shot::new(&device, &queue, &fresh.screen));
         eprintln!("{step}: the new mesh has at least {least} of the leaves in every square");
+        assert!(least > 0.7);
+    }
+}
+
+/// Checks that the far mesh includes the trunk when the whole tree shares voxels, even with trunk
+/// fading disabled.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn shared_voxels_bring_trunks_into_a_far_mesh() {
+    let (device, queue) = open();
+    let gpu = (&device, &queue);
+    let trees = grove(6, Vec3::ZERO);
+    let scene = Scene {
+        shadow_reach: 24.,
+        settings: settings(ViewQuality {
+            fade_out: 0.,
+            ..ViewQuality::LOW
+        }),
+        trees: &trees,
+        ..scene(camera(130.), HandoffMode::Auto, 1.)
+    };
+    // Only trees without shared voxels should need separate trunk draws.
+    for (config, trunks) in [
+        (SHARED.to_owned(), false),
+        (SHARED.replace(", tree]", "]"), true),
+    ] {
+        let source = tree::bake_with(gpu, &config).unwrap();
+        let mut app = App::new(gpu, programs(&device).unwrap(), &source, SIZE).unwrap();
+        assert_eq!(draw(&mut app, &scene).voxels[0], 36);
+        assert_eq!(app.counts.material_draws > 0, trunks);
+        let expected = Shot::new(&device, &queue, &app.screen);
+
+        let far = Scene {
+            far: Some(0.3),
+            ..scene
+        };
+        wait_for_far_meshes(&mut app, &far, 1);
+        assert_eq!(draw(&mut app, &far).voxels[0], 0);
+        assert_eq!(app.counts.far_draws, 1);
+        assert_eq!(app.counts.material_draws > 0, trunks);
+        let least = least_leaves(&Shot::new(&device, &queue, &app.screen), &expected);
+        eprintln!("trunks: {trunks}, at least {least} of the voxels in every square");
         assert!(least > 0.7);
     }
 }
@@ -1606,9 +1855,26 @@ fn far_meshes_look_like_the_trees() {
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn scattered_trees_look_the_same_in_a_crowd() {
+    compare_scattered_trees(tree::CONFIG);
+}
+
+/// Checks that grouping scattered trees into crowds preserves each frame as the trees switch to
+/// shared voxels.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn scattered_trees_with_shared_voxels_look_the_same_in_a_crowd() {
+    compare_scattered_trees(SHARED);
+}
+
+fn compare_scattered_trees(config: &str) {
     const COUNT: usize = 3000;
     let (device, queue) = open();
-    let mut apps = [true, false].map(|crowds| (crowds, start(&device, &queue)));
+    let gpu = (&device, &queue);
+    let mut apps = [true, false].map(|crowds| {
+        let source = tree::bake_with(gpu, config).unwrap();
+        let app = App::new(gpu, programs(&device).unwrap(), &source, SIZE);
+        (crowds, app.unwrap())
+    });
     let mut state = 1u32;
     let mut random = || {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);

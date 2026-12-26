@@ -445,7 +445,7 @@ fn refused(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         sampler: ImageSampler::Descriptor(ImageSamplerDescriptor::linear()),
         ..default()
     });
-    let fading = "voxlets: { edges: [0.025, 0.05, 0.1] }\ndefaults: { use: both }";
+    let fading = "voxlets: { edges: [0.025, 0.05, 0.1] }\ndefaults: { lod: [meshlets, voxlets] }";
     let mut kept = subject.clone();
     kept.material.keep_uvs = true;
     let with = |change: &dyn Fn(&mut StandardMaterial), subject: &Subject| {

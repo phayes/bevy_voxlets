@@ -8,9 +8,8 @@ use std::{
 };
 use voxlets::{Fit, MAX_LEVELS};
 
-/// How to draw a part of a model.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Whether a part uses its own triangles, voxels or both before any shared set takes over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Use {
     /// Triangles at every distance, until the part is too small to see.
     #[default]
@@ -29,6 +28,146 @@ impl Use {
     /// Whether to bake voxels for this part.
     pub fn voxlets(self) -> bool {
         self != Self::Meshlets
+    }
+}
+
+/// How to draw a part as the camera moves away.
+///
+/// Start the YAML list with `meshlets` (triangles), `voxlets` (voxels) or both in that order. You
+/// can finish with one name from [`ModelConfig::shared`]. For example, `[meshlets, voxlets, tree]`
+/// draws leaves as triangles, then as leaf voxels, then as part of the whole tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub struct Lod {
+    /// What the part draws on its own. Defaults to triangles only.
+    pub own: Use,
+    /// Optional name of the voxel set that replaces this part in the distance.
+    pub shared: Option<String>,
+}
+
+const MESHLETS: &str = "meshlets";
+const VOXLETS: &str = "voxlets";
+
+impl From<Use> for Lod {
+    fn from(own: Use) -> Self {
+        Self { own, shared: None }
+    }
+}
+
+impl TryFrom<Vec<String>> for Lod {
+    type Error = String;
+
+    fn try_from(list: Vec<String>) -> Result<Self, String> {
+        // Read the part's own choices first. Only a shared set name may follow.
+        let names: Vec<_> = list.iter().map(String::as_str).collect();
+        let (own, rest) = match names[..] {
+            [MESHLETS, VOXLETS, ref rest @ ..] => (Use::Both, rest),
+            [MESHLETS, ref rest @ ..] => (Use::Meshlets, rest),
+            [VOXLETS, ref rest @ ..] => (Use::Voxlets, rest),
+            _ => {
+                return Err(format!(
+                    "lod must start with meshlets or voxlets: {names:?}"
+                ));
+            }
+        };
+        match *rest {
+            [] => Ok(own.into()),
+            [name] if ![MESHLETS, VOXLETS].contains(&name) => Ok(Self {
+                own,
+                shared: Some(name.into()),
+            }),
+            _ => Err(format!(
+                "lod must be meshlets, voxlets or both in that order, and then at most one \
+                 shared set: {names:?}"
+            )),
+        }
+    }
+}
+
+impl From<Lod> for Vec<String> {
+    fn from(lod: Lod) -> Self {
+        let own = [(lod.own.meshlets(), MESHLETS), (lod.own.voxlets(), VOXLETS)];
+        let own = own.into_iter().filter(|(used, _)| *used);
+        own.map(|(_, name)| name.into()).chain(lod.shared).collect()
+    }
+}
+
+impl std::fmt::Display for Lod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&Vec::from(self.clone()).join(", then "))
+    }
+}
+
+/// Voxels that gradually replace several parts together as the camera moves away.
+///
+/// For example, end [`Policy::lod`] with `tree` for both wood and leaves to include every
+/// placement with either tag in the `tree` set.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedVoxels {
+    /// Smallest voxel width in model units. Choose a value from [`VoxletSettings::edges`]. The set
+    /// uses this width and all larger ones. Larger widths move the switch farther away.
+    ///
+    /// If a tag switches from triangles to its own voxels first, the shared width must be at least
+    /// twice the tag's finest width. Divide each width by its own `switch` before comparing them.
+    /// This lets the first switch finish before the next begins.
+    pub finest: f32,
+    /// How soon the shared set takes over. Must be positive. Defaults to 1. See
+    /// [`Policy::switch`].
+    #[serde(default = "one")]
+    pub switch: f32,
+    /// How to estimate how much of each voxel is covered. Defaults to scalar. See [`Policy::fit`].
+    #[serde(default = "scalar")]
+    pub fit: Fit,
+    /// Make voxels opaque as in [`Policy::solid`]. Leave this off (the default) to keep thin
+    /// branches visible.
+    #[serde(default)]
+    pub solid: bool,
+    /// Save memory at the cost of some precision. Defaults to false. See [`Policy::compact`].
+    #[serde(default)]
+    pub compact: bool,
+    /// Include the whole set in the group's distant mesh by default. This overrides each tag's
+    /// [`Policy::far`].
+    #[serde(default = "yes")]
+    pub far: bool,
+}
+
+fn one() -> f32 {
+    1.
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn scalar() -> Fit {
+    Fit::Scalar
+}
+
+impl SharedVoxels {
+    /// Creates a set with the given minimum voxel width and all other settings at their defaults.
+    pub fn new(finest: f32) -> Self {
+        Self {
+            finest,
+            switch: 1.,
+            fit: Fit::Scalar,
+            solid: false,
+            compact: false,
+            far: true,
+        }
+    }
+
+    /// Builds the voxel-only drawing policy for the shared set.
+    pub(crate) fn policy(&self) -> Policy {
+        Policy {
+            lod: Use::Voxlets.into(),
+            switch: self.switch,
+            fit: self.fit,
+            solid: self.solid,
+            compact: self.compact,
+            far: self.far,
+            ..ModelConfig::default().policy(None)
+        }
     }
 }
 
@@ -91,11 +230,10 @@ impl Default for MeshletSettings {
 
 /// Settings for one tag. Missing values come from [`ModelConfig::defaults`], and
 /// then from the values described on [`Policy`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TagPolicy {
-    #[serde(rename = "use")]
-    pub uses: Option<Use>,
+    pub lod: Option<Lod>,
     pub switch: Option<f32>,
     pub keep_area: Option<f32>,
     pub grow: Option<f32>,
@@ -112,17 +250,17 @@ pub struct TagPolicy {
 }
 
 /// Complete settings for a part, with every default filled in.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
-    /// How to draw the part. Meshlets by default.
-    pub uses: Use,
-    /// For [`Use::Both`], multiplies the on-screen voxel width at which the change to
-    /// voxels is halfway complete. Use 2 to switch at about half the usual distance.
-    /// Must be positive. Defaults to 1.
+    /// How to draw the part as distance increases. Defaults to triangles only.
+    pub lod: Lod,
+    /// For [`Use::Both`], scales the voxel width in pixels at which the part's own voxels draw
+    /// half the samples. Use 2 to switch at about half the usual distance. Must be positive.
+    /// Defaults to 1.
     pub switch: f32,
-    /// The share of surface area that simpler triangles must keep, from 0 to 1.
-    /// Zero sets no limit. The default is 0.8 for parts using both and 0 for others.
+    /// Minimum fraction of surface area to keep when simplifying triangles, from 0 to 1. Try 0.8
+    /// if leaves look sparse before they switch to voxels. Defaults to 0 (no limit).
     pub keep_area: f32,
     /// Enlarges the leaves or needles that remain as triangles simplify, to make up for those
     /// that are gone. This is the share of surface area to aim for, from 0 to 1. Try 0.9 for a
@@ -133,10 +271,12 @@ pub struct Policy {
     /// Use it only for parts made entirely of small separate pieces. Trunks and branches need a
     /// tag of their own without it, or they can swell too.
     pub grow: f32,
-    /// For [`Use::Meshlets`], multiplies the width in pixels at which each placement fades.
-    /// The width is that of a square covering the same area, so a long, thin twig can
-    /// fade while it still looks long. Use 2 to fade sooner or 0 to disable fading.
-    /// Must be nonnegative. Defaults to 1.
+    /// Scales the width in pixels at which each placement fades out. Only applies to parts that
+    /// stay triangles. Use 2 to fade sooner or 0 to disable fading. Must be nonnegative. Defaults
+    /// to 1.
+    ///
+    /// Width is the side of a square with the same area on screen. A thin twig can fade while it
+    /// still looks long.
     pub fade_out: f32,
     /// Maximum placements per part, at least 1. Larger groups split by position so
     /// nearby placements change detail together. Defaults to `None` (no splitting).
@@ -168,7 +308,8 @@ pub struct Policy {
     /// Higher values give vertex colours more influence when reducing the triangle count.
     /// Must be finite and non-negative. Defaults to 0.5. Ignored without vertex colours.
     pub color_weight: f32,
-    /// Whether this part's voxels join the group's far mesh. Defaults to true.
+    /// Include this part's voxels in the group's distant mesh by default. For parts that switch to
+    /// shared voxels, only [`SharedVoxels::far`] applies.
     pub far: bool,
 }
 
@@ -179,6 +320,9 @@ pub struct Policy {
 pub struct ModelConfig {
     pub voxlets: VoxletSettings,
     pub meshlets: MeshletSettings,
+    /// Named sets of voxels for distant views. End each participating tag's [`Policy::lod`] with
+    /// the set name. Names must be nonblank and cannot be `meshlets` or `voxlets`.
+    pub shared: BTreeMap<String, SharedVoxels>,
     /// Used where a tag has no value of its own, and for parts with no tag.
     pub defaults: TagPolicy,
     /// Settings for each tag name. Names match exactly, including capitals.
@@ -226,15 +370,13 @@ impl ModelConfig {
     pub fn policy(&self, tag: Option<&str>) -> Policy {
         let own = tag
             .and_then(|name| self.tags.get(name))
-            .copied()
+            .cloned()
             .unwrap_or_default();
         let base = &self.defaults;
-        let uses = own.uses.or(base.uses).unwrap_or_default();
-        let keep = if uses == Use::Both { 0.8 } else { 0. };
         Policy {
-            uses,
+            lod: own.lod.or(base.lod.clone()).unwrap_or_default(),
             switch: own.switch.or(base.switch).unwrap_or(1.),
-            keep_area: own.keep_area.or(base.keep_area).unwrap_or(keep),
+            keep_area: own.keep_area.or(base.keep_area).unwrap_or(0.),
             grow: own.grow.or(base.grow).unwrap_or(0.),
             fade_out: own.fade_out.or(base.fade_out).unwrap_or(1.),
             split: own.split.or(base.split),
@@ -287,7 +429,54 @@ impl ModelConfig {
             ensure!(!name.trim().is_empty(), "a tag has an empty name");
             policy.validate(&format!("tags.{name}"))?;
         }
+
+        for (name, set) in &self.shared {
+            let place = format!("shared.{name}");
+            ensure!(
+                !name.trim().is_empty() && ![MESHLETS, VOXLETS].contains(&name.as_str()),
+                "{place} needs a name other than meshlets and voxlets"
+            );
+            ensure!(
+                v.edges.contains(&set.finest),
+                "{place}.finest must be one of voxlets.edges"
+            );
+            set.policy().validate(&place)?;
+        }
+        self.validate_lod("defaults", &self.policy(None))?;
+        for name in self.tags.keys() {
+            self.validate_lod(&format!("tags.{name}"), &self.policy(Some(name)))?;
+        }
         Ok(())
+    }
+
+    /// Rejects unknown sets and switches to shared voxels that start too soon.
+    fn validate_lod(&self, place: &str, policy: &Policy) -> Result<()> {
+        let Some(name) = &policy.lod.shared else {
+            return Ok(());
+        };
+        let set = self.shared.get(name);
+        let set = set.with_context(|| {
+            format!("{place}.lod ends in \"{name}\", which isn't listed under shared")
+        })?;
+
+        // A factor of two keeps the two switches from overlapping.
+        let own = self.voxlets.edges[0] / policy.switch;
+        ensure!(
+            policy.lod.own != Use::Both || set.finest / set.switch >= 2. * own,
+            "{place}.lod changes to \"{name}\" too soon after voxlets. Divided by its switch, \
+             shared.{name}.finest must be at least twice the part's finest voxel size"
+        );
+        Ok(())
+    }
+
+    /// Lists voxel widths from smallest to largest, starting at the set's `finest` width. Returns
+    /// all widths for a missing or unknown set.
+    #[cfg(any(feature = "gpu", test))]
+    pub(crate) fn edges(&self, set: Option<&str>) -> &[f32] {
+        let edges = &self.voxlets.edges;
+        let finest = set.and_then(|name| self.shared.get(name));
+        let first = finest.map_or(0, |set| edges.partition_point(|&edge| edge < set.finest));
+        &edges[first..]
     }
 }
 
@@ -295,7 +484,7 @@ impl Policy {
     /// Returns an error if any value is out of range.
     pub(crate) fn validate(&self, place: &str) -> Result<()> {
         TagPolicy {
-            uses: Some(self.uses),
+            lod: Some(self.lod.clone()),
             switch: Some(self.switch),
             keep_area: Some(self.keep_area),
             grow: Some(self.grow),
@@ -350,13 +539,20 @@ mod tests {
 voxlets:
   edges: [0.05, 0.10, 0.20]
 meshlets: { group_size: 8 }
-defaults: { use: meshlets, uv_weight: 2, grow: 0.5 }
+shared:
+  tree: { finest: 0.10, switch: 0.8 }
+defaults: { lod: [meshlets, tree], uv_weight: 2, grow: 0.5 }
 tags:
   Wood: {}
-  Foliage: { use: both, split: 256, switch: 1.5, uv_weight: 0, grow: 0.9 }
-  Moss: { use: voxlets, fit: directional, solid: true, compact: true, far: false }
-  Petals: { color_weight: 4 }
+  Foliage: { lod: [meshlets, voxlets, tree], split: 256, switch: 1.5, uv_weight: 0, grow: 0.9 }
+  Moss: { lod: [voxlets], fit: directional, solid: true, compact: true, far: false }
+  Petals: { lod: [meshlets], color_weight: 4 }
 ";
+
+    fn lod(own: Use, shared: Option<&str>) -> Lod {
+        let shared = shared.map(str::to_owned);
+        Lod { own, shared }
+    }
 
     #[test]
     fn tags_override_defaults() {
@@ -367,31 +563,76 @@ tags:
         assert_eq!(config.meshlets.max_triangles, 128);
 
         let foliage = config.policy(Some("Foliage"));
-        assert_eq!(foliage.uses, Use::Both);
+        assert_eq!(foliage.lod, lod(Use::Both, Some("tree")));
         assert_eq!(foliage.switch, 1.5);
-        assert_eq!((foliage.keep_area, foliage.uv_weight), (0.8, 0.));
+        assert_eq!((foliage.keep_area, foliage.uv_weight), (0., 0.));
         assert_eq!((foliage.split, foliage.grow), (Some(256), 0.9));
 
         let wood = config.policy(Some("Wood"));
-        assert_eq!(wood.uses, Use::Meshlets);
+        assert_eq!(wood.lod, lod(Use::Meshlets, Some("tree")));
         assert_eq!((wood.keep_area, wood.grow, wood.uv_weight), (0., 0.5, 2.));
         assert_eq!(wood, config.policy(None));
         let petals = config.policy(Some("Petals"));
         assert_eq!((petals.color_weight, wood.color_weight), (4., 0.5));
+        assert_eq!(petals.lod, Use::Meshlets.into());
+        assert_eq!(ModelConfig::default().policy(None).lod, petals.lod);
 
         let moss = config.policy(Some("Moss"));
+        assert_eq!(moss.lod, Use::Voxlets.into());
         assert_eq!((moss.fit, moss.far), (Fit::Directional, false));
         assert_eq!((moss.compact, wood.compact), (true, false));
         assert_eq!((moss.solid, wood.solid), (true, false));
         assert_eq!(moss.switch, 1.);
+
+        let tree = config.shared["tree"];
+        assert_eq!((tree.switch, tree.solid, tree.far), (0.8, false, true));
+        assert_eq!(config.edges(Some("tree")), [0.1, 0.2]);
+        assert_eq!(config.edges(None), [0.05, 0.1, 0.2]);
+    }
+
+    #[test]
+    fn shared_voxels_must_follow_a_parts_own_voxels() {
+        let config = |finest: f32, switches: [f32; 2], own: &str| {
+            let [part, shared] = switches;
+            ModelConfig::from_yaml(&format!(
+                "voxlets: {{ edges: [0.1, 0.2, 0.4] }}
+shared: {{ tree: {{ finest: {finest}, switch: {shared} }} }}
+tags: {{ Leaf: {{ lod: [{own}, tree], switch: {part} }} }}"
+            ))
+        };
+        let both = "meshlets, voxlets";
+        config(0.2, [1.; 2], both).unwrap();
+        config(0.2, [1.5, 1.4], both).unwrap();
+        config(0.4, [1., 2.], both).unwrap();
+        for (finest, switches) in [(0.1, [1.; 2]), (0.2, [1., 1.5]), (0.2, [0.5, 1.])] {
+            let error = config(finest, switches, both).unwrap_err().to_string();
+            assert!(error.contains("tags.Leaf.lod"), "{finest}: {error}");
+            // With no earlier switch to finish, the set can use any configured width.
+            config(finest, switches, "meshlets").unwrap();
+            config(finest, switches, "voxlets").unwrap();
+        }
     }
 
     #[test]
     fn mistakes_are_errors() {
         for (text, expected) in [
             ("voxlet: {}", "voxlet"),
-            ("tags: { Wood: { uses: both } }", "uses"),
-            ("defaults: { use: mesh }", "mesh"),
+            ("tags: { Wood: { use: both } }", "use"),
+            ("defaults: { lod: [mesh] }", "mesh"),
+            ("defaults: { lod: [] }", "lod must start"),
+            ("defaults: { lod: [voxlets, meshlets] }", "at most one"),
+            ("defaults: { lod: [meshlets, a, b] }", "at most one"),
+            ("tags: { Wood: { lod: [meshlets, tree] } }", "tags.Wood.lod"),
+            ("shared: { tree: {} }", "finest"),
+            ("shared: { tree: { finest: 0.1 } }", "shared.tree.finest"),
+            (
+                "{ voxlets: { edges: [1] }, shared: { voxlets: { finest: 1 } } }",
+                "shared.voxlets",
+            ),
+            (
+                "{ voxlets: { edges: [1] }, shared: { a: { finest: 1, switch: 0 } } }",
+                "shared.a.switch",
+            ),
             ("defaults: { switch: soon }", "soon"),
             ("defaults: { switch: 0 }", "defaults.switch"),
             ("tags: { Wood: { split: 0 } }", "tags.Wood.split"),

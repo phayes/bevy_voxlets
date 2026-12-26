@@ -10,6 +10,8 @@ leaves    triangles   →   voxels      →   far mesh      →   simpler, then 
 trunk     triangles   →   simpler     →   simpler still →   gone
 ```
 
+The trunk can also turn into voxels far away, [together with the leaves](#draw-whole-trees-as-voxels).
+
 Triangles are drawn as *meshlets*, small groups that are left out or simplified separately.
 The far mesh is optional. It draws the voxels of many models, such as the trees in one part
 of a forest, as a single mesh.
@@ -92,27 +94,59 @@ Put them beside the model. `pine.glb` uses `pine.bake.yaml`. If that doesn't exi
 voxlets:
   edges: [0.05, 0.10, 0.20]    # voxel sizes, in the model's units
 tags:
-  Wood:    { use: meshlets }
-  Foliage: { use: both, solid: true }
+  Wood:    { lod: [meshlets] }
+  Foliage: { lod: [meshlets, voxlets], solid: true, keep_area: 0.8 }
 ```
 
-`use` is the setting that matters most:
+`lod` is the setting that matters most. It lists what a part is drawn as, from near to far:
 
-| `use` | Near the camera | Further away | Good for |
+| `lod` | Near the camera | Further away | Good for |
 | --- | --- | --- | --- |
-| `meshlets` (default) | Triangles | Simpler triangles, then nothing | Trunks, rocks and other solid things |
-| `both` | Triangles | Voxels | Leaves, grass, fences and anything with gaps |
-| `voxlets` | Voxels | Voxels | Things that are never seen up close |
+| `[meshlets]` (default) | Triangles | Simpler triangles, then nothing | Trunks, rocks and other solid things |
+| `[meshlets, voxlets]` | Triangles | Voxels | Leaves, grass, fences and anything with gaps |
+| `[voxlets]` | Voxels | Voxels | Things that are never seen up close |
 
-**Bare trees need `both` on their branches.** Leaves normally hide thin branches as those
-simplify and fade out. Without leaves, distant twigs would visibly disappear.
+**Bare trees need `[meshlets, voxlets]` on their branches.** Leaves normally hide thin branches as
+those simplify and fade out. Without leaves, distant twigs would visibly disappear.
+
+#### Draw whole trees as voxels
+
+A tree whose leaves are voxels still has a trunk made of triangles, which adds up in a large forest.
+In the distance, one set of voxels can replace both:
+
+```yaml
+voxlets:
+  edges: [0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56]
+shared:
+  tree: { finest: 0.16 }
+tags:
+  Trunk:  { lod: [meshlets, tree] }
+  Leaves: { lod: [meshlets, voxlets, tree], solid: true, keep_area: 0.8 }
+  Stone:  {}
+```
+
+Here, the leaves turn into their own voxels at about 26 m. At about 208 m, the whole tree turns into
+the `tree` voxels. Stones stay triangles.
+
+- **Choose any name** except `meshlets` and `voxlets`, list it under `shared`, and put it at the end of
+  each tag's `lod`. The set contains every part of the model with one of those tags.
+- **`finest` decides when the change happens,** in the same way as the
+  [finest size of a part](#3-choose-the-voxel-sizes). It must be one of `edges`. If a tag lists
+  `meshlets`, `voxlets` and the set, it must be at least twice the finest of all `edges`. If you
+  set `switch` for the tag or the set, divide each of the two sizes by its `switch` first.
+- **Don't change too close to the camera.** Voxels are a slow way to draw a trunk that covers many
+  pixels.
+- **`switch`, `fit`, `solid`, `compact` and `far`** work as they do for a tag, and are set
+  separately for each shared set. Leave `solid` off if thin branches have to stay visible.
+- **The set needs memory of its own,** on top of the voxels that the leaves already have. Baking also
+  takes more GPU memory, because all of the set's parts are baked at once, even with `split`.
 
 The other settings have defaults that suit most models:
 
 | Setting for a tag | What it does | Default |
 | --- | --- | --- |
 | `switch` | How soon to change to voxels, compared with other parts. `2` changes at half the distance, where the voxels look twice as large. | `1` |
-| `keep_area` | The share of its surface that a part must keep as its triangles get simpler, from 0 to 1. | `0.8` for `both`, otherwise `0` |
+| `keep_area` | The share of its surface that a part must keep as its triangles get simpler, from 0 to 1. Use about `0.8` for leaves, so that they don't look bare before they turn into voxels. | `0` (off) |
 | `grow` | Enlarges the leaves or needles that remain as triangles get simpler, so that a tree doesn't look bare. This is the share of the surface to aim for. Try `0.9`, but only for a tag without trunks or branches, because those can swell too. It should be higher than `keep_area`. | `0` (off) |
 | `fade_out` | How soon something drawn only as triangles fades out once it is tiny. `2` starts when it looks twice as large, and `0` never fades. | `1` |
 | `split` | The most mesh placements in one part, such as twigs on a tree. Larger parts are divided by position, and the pieces change separately. | not divided |
@@ -122,7 +156,7 @@ The other settings have defaults that suit most models:
 | `compact` | Whether to save the voxels in a smaller format. They then usually need half to two thirds of the memory, but their shading and density are rounded a little. | `false` |
 | `normal_weight`, `uv_weight` | How strongly to protect shading and textures while simplifying. | `0.5`, `1` |
 | `color_weight` | The same for vertex colours. With `0`, a pattern painted on a flat surface disappears. It makes no difference to leaves that each have a single colour. | `0.5` |
-| `far` | Whether the voxels join a far mesh. | `true` |
+| `far` | Whether the voxels join a far mesh. Parts that end in a shared set use that set's own `far`. | `true` |
 
 A misspelled setting stops the bake with an error. So does a `bake_tag` that isn't listed. For the
 settings under `voxlets` and `meshlets`, see `VoxletSettings` and `MeshletSettings` in
@@ -533,8 +567,8 @@ pine took 1.7 s with frames of up to 64 ms. Bake while a loading screen is up if
 - **Materials are opaque or masked.** Blended transparency is an error. The
   opacity of vertex colours is ignored with a warning, or an error on a masked material.
 - **Voxels and far meshes are always matte.** They have no metal and don't glow, so shiny
-  parts change as they switch. The bake warns about them. Use `meshlets` to keep such a part
-  the same at every distance.
+  parts change as they switch. The bake warns about them. Use `lod: [meshlets]` to keep such a
+  part the same at every distance.
 - **Set the metal value of every glTF material.** The format treats a missing
   `metallicFactor` as fully metal. If a model looks too dark or mirror-like, check this first.
 - **Your app needs forks of Bevy and wgpu.** Copy [these lines](implementation.md#add-to-a-bevy-app)

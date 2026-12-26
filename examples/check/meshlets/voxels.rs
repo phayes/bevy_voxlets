@@ -506,7 +506,8 @@ fn behind(check: &mut Check) -> Result<()> {
 fn first_frame(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     /// How far the model moves. The view is one unit wide.
     const SHIFT: f32 = 0.125;
-    let model: GpuModel = rock(12, false).bake_with(baker, &joined::settings("both"))?;
+    let model: GpuModel =
+        rock(12, false).bake_with(baker, &joined::settings("meshlets, voxlets"))?;
     let asset = check.add(model);
     check.look(&shots()[0]);
     let mut model = LodModel::new(asset);

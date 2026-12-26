@@ -126,7 +126,7 @@ fn limited_last(check: &mut Check, baker: &ModelBaker) -> Result<()> {
         let colors = vec![[vertex, vertex, vertex, 1.]; count];
         own.mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
         own.tints = vec![Vec3::splat(tint)];
-        let model = own.bake_with(baker, &joined::settings("both"))?;
+        let model = own.bake_with(baker, &joined::settings("meshlets, voxlets"))?;
         let asset = check.add(model);
         let mut image = |mode| joined::film(check, &asset, &[Transform::IDENTITY], mode);
         Ok([image(HandoffMode::Mesh)?, image(HandoffMode::Voxels)?])
@@ -163,7 +163,10 @@ fn limited_last(check: &mut Check, baker: &ModelBaker) -> Result<()> {
 fn voxels_match(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut subject = pair(rock(24, false));
     paint(&mut subject);
-    let [left, right] = same_average(check, subject.bake_with(baker, &joined::settings("both"))?)?;
+    let [left, right] = same_average(
+        check,
+        subject.bake_with(baker, &joined::settings("meshlets, voxlets"))?,
+    )?;
     ensure!(
         left.x > 2. * right.x && right.z > 2. * left.z,
         "both copies look alike: {left} {right}"
@@ -180,7 +183,7 @@ fn voxels_match(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     model.scene.surfaces.append(&mut plain.scene.surfaces);
     model.scene.placements.append(&mut plain.scene.placements);
     model.meshes.append(&mut plain.meshes);
-    let config = ModelConfig::from_yaml(&joined::settings("both"))?;
+    let config = ModelConfig::from_yaml(&joined::settings("meshlets, voxlets"))?;
     let source = baker.importer().upload(&model)?.finish()?;
     let plan = ModelPlan::new(&source.scene, &config)?;
     let [first, second] = same_average(check, baker.bake(&source, &plan, &config)?)?;

@@ -186,9 +186,10 @@ pub struct PartSource {
     pub placements: Vec<PlacementSource>,
     /// Placement width in pixels at the midpoint of the fade, or zero to never fade.
     pub fade_out: f32,
-    /// Whether the part shares its pixels with something else, such as voxels. `fade_out`
-    /// must then be zero.
-    pub joins: bool,
+    /// Index of the part whose voxel share tells these triangles which samples to skip. Usually
+    /// this is the same part. Use `None` if triangles never switch to voxels. Otherwise set
+    /// `fade_out` to zero.
+    pub taker: Option<usize>,
 }
 
 /// One mesh and its bindings.
@@ -198,8 +199,8 @@ pub struct DrawMesh {
     pub kind: Kind,
     /// Draws the mesh when no material does.
     pub shader: Arc<Shader>,
-    /// Whether any part that uses this mesh has [`PartSource::joins`] set. Its shader must
-    /// then support fading.
+    /// True if any part using this mesh has a [`PartSource::taker`]. In that case the shader must
+    /// support fading.
     pub joins: bool,
     /// Index in [`Meshes::tables`].
     pub tables: usize,
@@ -312,11 +313,11 @@ impl Meshes {
                 colored[mesh] |= own.iter().any(|own| own.color.is_some());
                 let sphere = meshes[mesh].limits.sphere;
                 let chunks = chunks(&rows[first as usize..], first, sphere);
-                fades[mesh][0] |= part.joins || part.fade_out > 0.;
-                fades[mesh][1] |= part.joins;
+                fades[mesh][0] |= part.taker.is_some() || part.fade_out > 0.;
+                fades[mesh][1] |= part.taker.is_some();
                 sections.push(Section {
                     mesh,
-                    part: p,
+                    part: part.taker.unwrap_or(p),
                     fade_out: part.fade_out,
                     chunks,
                 });

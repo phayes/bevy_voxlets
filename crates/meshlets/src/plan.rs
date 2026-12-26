@@ -46,7 +46,8 @@ pub struct Chunk {
 pub struct Section {
     /// Mesh index within the model.
     pub mesh: usize,
-    /// Part index within the model.
+    /// Index in the model of the part that controls which samples the triangles skip. This can be
+    /// a shared set even when the placements belong to another part.
     pub part: usize,
     /// Placement width in pixels at the midpoint of the fade. Zero disables fading
     /// and is required for parts that share their pixels with something else.

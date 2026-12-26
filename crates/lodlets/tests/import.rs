@@ -131,7 +131,10 @@ fn tag_mistakes_name_the_object() {
     assert!(failure(&bytes).contains("Stump"));
 
     let model = import(&square(|_| ())).unwrap();
-    let error = ModelPlan::new(&model.scene, &config("tags: { Leaf: { use: both } }"));
+    let error = ModelPlan::new(
+        &model.scene,
+        &config("tags: { Leaf: { lod: [meshlets, voxlets] } }"),
+    );
     let error = error.unwrap_err().to_string();
     assert!(
         error.contains("Leaf") && error.contains("voxlets.edges"),
@@ -237,7 +240,7 @@ fn a_masked_card_bakes_with_no_special_handling() {
 
     let settings = config(
         "voxlets: { edges: [0.25] }
-tags: { card: { use: both, fit: directional } }",
+tags: { card: { lod: [meshlets, voxlets], fit: directional } }",
     );
     let plan = ModelPlan::new(&model.scene, &settings).unwrap();
     assert_eq!(plan.parts[0].policy.fit, Fit::Directional);
@@ -392,11 +395,11 @@ fn a_crown_of_copies_splits_by_position() {
     assert_eq!((model.meshes.len(), model.scene.placements.len()), (2, 301));
     let settings = config(
         "voxlets: { edges: [0.5] }
-tags: { Bark: { use: meshlets }, Leaf: { use: both, split: 64 } }",
+tags: { Bark: { lod: [meshlets] }, Leaf: { lod: [meshlets, voxlets], split: 64 } }",
     );
     let plan = ModelPlan::new(&model.scene, &settings).unwrap();
     let mut covered = vec![];
-    for part in plan.parts.iter().filter(|p| p.policy.uses == Use::Both) {
+    for part in plan.parts.iter().filter(|p| p.policy.lod.own == Use::Both) {
         assert!(part.placements.len() <= 64);
         let source = part.source(&model, &settings).unwrap();
         assert_eq!((source.meshes.len(), source.materials.len()), (1, 1));
@@ -415,8 +418,8 @@ tags: { Bark: { use: meshlets }, Leaf: { use: both, split: 64 } }",
     // The merged part covers all 300 placements.
     let merged = plan.parts.iter().position(|p| p.merges > 0).unwrap();
     let (merged, pieces) = plan.parts[merged..].split_first().unwrap();
-    assert_eq!((merged.policy.uses, merged.merges), (Use::Voxlets, 5));
-    assert!(pieces[..5].iter().all(|p| p.policy.uses == Use::Both));
+    assert_eq!((merged.policy.lod.own, merged.merges), (Use::Voxlets, 5));
+    assert!(pieces[..5].iter().all(|p| p.policy.lod.own == Use::Both));
     let places = &merged.source(&model, &settings).unwrap().placements;
     assert_eq!((places.len(), plan.parts.len()), (300, 7));
 
@@ -424,7 +427,7 @@ tags: { Bark: { use: meshlets }, Leaf: { use: both, split: 64 } }",
     let merges = |edge: f32, switch: f32| {
         let settings = config(&format!(
             "voxlets: {{ edges: [{edge}] }}
-tags: {{ Bark: {{ use: meshlets }}, Leaf: {{ use: both, split: 64, switch: {switch} }} }}"
+tags: {{ Bark: {{ lod: [meshlets] }}, Leaf: {{ lod: [meshlets, voxlets], split: 64, switch: {switch} }} }}"
         ));
         let plan = ModelPlan::new(&model.scene, &settings).unwrap();
         plan.parts.iter().map(|p| p.merges).sum::<usize>()
@@ -436,7 +439,7 @@ tags: {{ Bark: {{ use: meshlets }}, Leaf: {{ use: both, split: 64, switch: {swit
     let settings = config(
         "voxlets: { edges: [0.5] }
 defaults: { merge: false }
-tags: { Bark: { use: meshlets }, Leaf: { use: both, split: 64 } }",
+tags: { Bark: { lod: [meshlets] }, Leaf: { lod: [meshlets, voxlets], split: 64 } }",
     );
     let plan = ModelPlan::new(&model.scene, &settings).unwrap();
     assert_eq!((plan.parts.len(), plan.parts[0].merges), (6, 0));
@@ -457,7 +460,7 @@ fn groups_too_large_for_one_grid_stay_divided() {
     let merges = |edge: f32| {
         let settings = config(&format!(
             "voxlets: {{ edges: [{edge}] }}
-defaults: {{ use: both, split: 4 }}"
+defaults: {{ lod: [meshlets, voxlets], split: 4 }}"
         ));
         let plan = ModelPlan::new(&model.scene, &settings).unwrap();
         plan.parts.iter().map(|p| p.merges).sum::<usize>()
@@ -559,7 +562,7 @@ fn objects_can_have_a_colour() {
     let own = Some(Vec3::new(4.2, 0.5, 0.));
     assert_eq!(colors, [own, own, None, None]);
     // Check that the voxel baker receives the same placement tints as the imported model.
-    let settings = config("voxlets: { edges: [0.5] }\ndefaults: { use: both }");
+    let settings = config("voxlets: { edges: [0.5] }\ndefaults: { lod: [meshlets, voxlets] }");
     let plan = ModelPlan::new(&model.scene, &settings).unwrap();
     let source = plan.parts[0].source(&model, &settings).unwrap();
     let colors: Vec<_> = source.placements.iter().map(|p| p.color).collect();
@@ -775,14 +778,14 @@ fn trees_split_into_wood_and_foliage_by_material_name() {
     let settings = config(
         "voxlets: { edges: [0.05, 0.1] }
 tags:
-  Wood: { use: meshlets }
-  Foliage: { use: both, split: 256 }",
+  Wood: { lod: [meshlets] }
+  Foliage: { lod: [meshlets, voxlets], split: 256 }",
     );
     let plan = ModelPlan::new(&pine.scene, &settings).unwrap();
     let foliage: Vec<_> = plan
         .parts
         .iter()
-        .filter(|p| p.policy.uses == Use::Both)
+        .filter(|p| p.policy.lod.own == Use::Both)
         .collect();
     assert_eq!(foliage.len(), 10);
     let text = plan.describe(&pine.scene);

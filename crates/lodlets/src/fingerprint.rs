@@ -64,13 +64,17 @@ mod tests {
 
     #[test]
     fn every_input_changes_the_fingerprint() {
-        let base = ModelConfig::from_yaml("tags: { Leaf: { use: both } }\nvoxlets: { edges: [1] }");
-        let base = base.unwrap();
+        let base = "tags: { Leaf: { lod: [meshlets, voxlets] } }\nvoxlets: { edges: [1] }";
+        let base = ModelConfig::from_yaml(base).unwrap();
         let first = base.fingerprint(b"tree 1").unwrap();
         assert_eq!(first, base.clone().fingerprint(b"tree 1").unwrap());
         assert_ne!(first, base.fingerprint(b"tree 2").unwrap());
 
-        let changes: [fn(&mut ModelConfig); 10] = [
+        let changes: [fn(&mut ModelConfig); 11] = [
+            |c| {
+                c.shared
+                    .extend([("tree".into(), crate::SharedVoxels::new(1.))])
+            },
             |c| c.defaults.grow = Some(0.9),
             |c| c.defaults.color_weight = Some(0.),
             |c| c.keep_uvs.extend(["Bark".into()]),

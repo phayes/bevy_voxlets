@@ -71,9 +71,12 @@ the other version, after one pair that doesn't count. All use one voxel pass.
 
 - **A map counts as coarse** if it may use voxels at least six times wider than the finest ones of the
   parts that switch. In sharper maps, triangles are faster, so those still follow the camera.
+  [Shared voxels](models.md#draw-whole-trees-as-voxels) only have to be small enough for the map if
+  they replace parts that have voxels of their own.
 - **The shadows are closer to the right size.** Compared with a sharp map, voxels cover 2% too little of
   a coarse map, and triangles cover 12% too much.
-- **Trunks still cost time,** because they have no voxels. So do trees that sway, because voxels don't.
+- **Trunks still cost time here,** because they have no voxels. Shared voxels would replace them. Trees
+  that sway cost time too, because voxels don't move.
 - **Lamps don't gain anything.** This only works for parallel light, such as the sun's.
 - **Loading voxels redraws fewer stored maps.** A map stays as it is if its own voxels are fine enough.
 - **RTX 3050 timings are still to do.**

@@ -14,11 +14,12 @@ const MOST: u32 = 16_384;
 /// Keeps wood as meshlets and lets leaves switch to voxels with distance.
 pub fn config() -> ModelConfig {
     let wood = TagPolicy {
-        uses: Some(Use::Meshlets),
+        lod: Some(Use::Meshlets.into()),
         ..default()
     };
     let leaves = TagPolicy {
-        uses: Some(Use::Both),
+        lod: Some(Use::Both.into()),
+        keep_area: Some(0.8),
         ..default()
     };
     ModelConfig {
