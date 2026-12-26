@@ -1,5 +1,6 @@
 // Split samples between meshlets and voxels. Run `decide` once per camera before choosing
-// voxel levels for that camera and its shadow maps. They all share the split.
+// voxel detail for the camera and its shadow maps. Most maps use the camera's split. For coarse
+// maps, the CPU can assign all samples of a stationary part to voxels.
 import lodlets_core::scene::Row;
 import voxlets::levels::{ALL, Part, ROW, THREADS, eye, levels, objects, parts, pixel_scale, sights, state};
 

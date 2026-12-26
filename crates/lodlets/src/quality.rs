@@ -36,6 +36,11 @@ pub struct ViewQuality {
     /// to voxels. Raise this to switch sooner. Zero keeps meshlets on parts with both.
     ///
     /// Each tag's `switch` multiplies this width.
+    ///
+    /// Shadows usually switch from triangles to voxels when the camera does. For lights with
+    /// parallel rays, such as sunlight, large shadow pixels can hide the difference. To save time,
+    /// these maps can use voxels for still objects even up close. Set this to zero to disable
+    /// automatic switching.
     pub voxel_switch: f32,
     /// Cell width in pixels halfway through the switch from voxels to a far mesh.
     /// Raise this to switch sooner. Zero keeps the voxels.
@@ -119,6 +124,12 @@ impl ViewQuality {
         fade_out: 3.,
         shadow_scale: 3.,
     };
+
+    /// Whether parts available as both triangles and voxels can switch automatically.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn switches(&self) -> bool {
+        self.voxel_switch > LEAST
+    }
 
     /// Raises values that are too small and replaces nonfinite values with defaults.
     pub fn checked(self) -> Self {

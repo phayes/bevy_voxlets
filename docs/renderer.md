@@ -266,6 +266,10 @@ impl Canvas for Screen {
 - **Objects can stand far apart.** Tiles get larger with distance, up to 4096 units wide, so the GPU
   can also list sparse landscapes with many models. Only the smallest tiles work for objects that
   belong to a far mesh.
+- **Use one large, coarse shadow map for a landscape, and small, sharp ones near the camera.** In a
+  map whose pixels are much larger than a model's finest voxels, still objects cast their shadows as
+  voxels even next to the camera. That is [much faster](still-objects.md#coarse-shadow-maps) than
+  triangles. It needs a parallel projection, such as the sun's.
 - **Use `Pattern::Frame`** if you have temporal anti-aliasing. Fading pixels then change in every
   frame and average out. Otherwise keep the default, which stays still.
 

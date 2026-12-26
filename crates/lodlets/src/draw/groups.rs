@@ -863,13 +863,13 @@ impl Groups {
 
     /// Choose far meshes for one camera, after calling [`Self::cover`]. Pass objects and then
     /// crowds in the same order as `shares`, with the key or tile, drawing mode and model of
-    /// each. For members and tiles that aren't there, `away` must tell whether the parts in far
-    /// meshes are drawn entirely as voxels. It returns the members of a tile to handle them one
-    /// by one instead.
+    /// each. Use a `None` key for entries visible only in shadow maps. For missing members and
+    /// tiles, `away` reports whether all parts covered by far meshes use only voxels. It returns
+    /// tile members for individual checks when needed.
     pub(super) fn choose(
         &mut self,
         (camera, eye, quality): (&View, &Eye, &ViewQuality),
-        objects: &[(Subject, HandoffMode, &Arc<DrawModel>)],
+        objects: &[(Option<Subject>, HandoffMode, &Arc<DrawModel>)],
         shares: &Shares,
         away: impl Fn(Subject) -> Away,
     ) -> Choice {
@@ -881,7 +881,8 @@ impl Groups {
         if self.groups.is_empty() {
             return choice;
         }
-        let numbers = objects.iter().enumerate().map(|(i, o)| (o.0, i));
+        let numbers = objects.iter().enumerate();
+        let numbers = numbers.filter_map(|(i, own)| Some((own.0?, i)));
         let numbers: HashMap<Subject, usize> = numbers.collect();
         // Lists the objects and crowds in `subjects`, or returns false if any isn't all voxels.
         let voxels = |subjects: &mut dyn Iterator<Item = Subject>, found: &mut Vec<usize>| {

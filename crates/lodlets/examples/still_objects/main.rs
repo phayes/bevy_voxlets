@@ -23,7 +23,11 @@
 //! Use `--split 16` to divide the leaves of each tree into parts of up to 16 twigs.
 //!
 //! Use `--shadows stay` to keep the shadow maps over the same ground as the camera moves.
-//! This lets most frames reuse shadows, as they could under a fixed lamp.
+//! Most frames can then reuse stored shadows. Use `--store off` to redraw them every frame.
+//! Use `--reaches 1500` for one shadow map covering a square 3000 world units wide. For multiple
+//! maps, list up to four half-widths.
+//!
+//! Use `--draw voxels` or `--draw meshes` to keep every tree in the chosen format at all distances.
 //!
 //! For an overhead view of 100,000 trees scattered across hills, run the example with 12
 //! separately loaded copies of the same model.
@@ -100,6 +104,12 @@ struct Args {
     shadows_follow: bool,
     /// Number of shadow maps to draw, starting with the smallest area.
     lights: usize,
+    /// Half-width of each shadow map in world units. Omit to use [`CASCADES`] or [`WIDE_CASCADES`].
+    reaches: Option<Vec<f32>>,
+    /// See [`FrameSettings::store_shadows`].
+    store: bool,
+    /// See [`Object::mode`].
+    mode: HandoffMode,
     /// Side length of each square shadow map in pixels.
     shadow_size: u32,
     /// Memory budget per meshlet list in MiB. See [`FrameSettings::list_bytes`].
@@ -141,6 +151,9 @@ impl Args {
             split: None,
             shadows_follow: true,
             lights: CASCADES.len(),
+            reaches: None,
+            store: true,
+            mode: HandoffMode::Auto,
             shadow_size: 2048,
             lists: settings(ViewQuality::HIGH).list_bytes >> 20,
             motions: vec![Motion::Still, Motion::Moving],
@@ -160,6 +173,27 @@ impl Args {
                 "--passes" => own.passes = value.parse()?,
                 "--split" => own.split = Some(value.parse()?),
                 "--lights" => own.lights = value.parse()?,
+                "--reaches" => {
+                    let reaches = value.split(',').map(str::parse);
+                    let reaches = reaches.collect::<Result<Vec<_>, _>>()?;
+                    own.lights = reaches.len();
+                    own.reaches = Some(reaches);
+                }
+                "--store" => {
+                    own.store = match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => bail!("--store must be on or off"),
+                    }
+                }
+                "--draw" => {
+                    own.mode = match value.as_str() {
+                        "auto" => HandoffMode::Auto,
+                        "meshes" => HandoffMode::Mesh,
+                        "voxels" => HandoffMode::Voxels,
+                        _ => bail!("--draw must be auto, meshes or voxels"),
+                    }
+                }
                 "--shadow-size" => own.shadow_size = value.parse()?,
                 "--lists" => own.lists = value.parse()?,
                 "--motion" => {
@@ -200,6 +234,11 @@ impl Args {
         ensure!(own.frames > 0, "--frames must be at least 1");
         ensure!(own.models > 0, "--models must be at least 1");
         ensure!(own.lights <= CASCADES.len(), "--lights must be 0 to 4");
+        let reaches = own.reaches.as_ref().map_or(CASCADES.len(), Vec::len);
+        ensure!(
+            own.lights <= reaches,
+            "--reaches has fewer values than --lights"
+        );
         ensure!(
             (1..=8192).contains(&own.shadow_size),
             "--shadow-size must be 1 to 8192"
@@ -426,13 +465,16 @@ fn run(
             Some(width) => scatter(id, width),
             None => place(id, side),
         };
-        scene.insert(object(id, id as usize % args.models, world));
+        scene.insert(Object {
+            mode: args.mode,
+            ..object(id, id as usize % args.models, world)
+        });
     }
     let width = args.width.unwrap_or(side as f32 * SPACING);
     let half = 0.5 * f64::from(width);
     let ground = args.width.map_or(0., |_| f64::from(height(0., 0.)));
     let frame_settings = FrameSettings {
-        store_shadows: true,
+        store_shadows: args.store,
         crowds: args.crowds,
         voxel_passes: args.passes,
         list_bytes: args.lists << 20,
@@ -467,6 +509,7 @@ fn run(
             Place::Above => (WIDE_CASCADES.map(|part| part * width), eye + ahead),
             _ => (CASCADES, eye),
         };
+        let cascades = args.reaches.as_deref().unwrap_or(&cascades);
         let walked = if args.shadows_follow { 0. } else { step };
         let middle = middle - walked * DVec3::X;
         let depth = 600f32.max(width);

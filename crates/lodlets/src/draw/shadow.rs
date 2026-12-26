@@ -50,6 +50,9 @@ pub struct Object<'a> {
     pub earlier: bool,
     pub shadows: bool,
     pub seen: Seen,
+    /// Views where the loaded voxels already provide enough detail to reuse this shadow when finer
+    /// voxels arrive.
+    pub settled: Seen,
 }
 
 /// Tells objects and tiles apart.
@@ -65,6 +68,17 @@ pub enum Who {
     Tile { scene: u64, version: u64 },
 }
 
+/// How changes to loaded voxels affect shadow reuse.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Loading {
+    /// This view draws no voxels for the object.
+    Unused,
+    /// This view already has enough detail. See [`Object::settled`].
+    Settled,
+    /// Track the model's voxel version because loading or dropping voxels may change the shadow.
+    Version(u64),
+}
+
 /// Placement and detail settings that can change the object's shadow.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Values {
@@ -78,11 +92,25 @@ pub struct Values {
     pub fade_out: f32,
     /// The version of the materials, or zero for the built-in shader.
     pub look: u64,
-    /// The version of the voxels, which changes when some are loaded or dropped.
-    pub voxels: u64,
+    /// Supply [`Loading::Version`]. Each view can ignore the version when it draws no voxels or
+    /// already has enough detail.
+    pub voxels: Loading,
     /// Set this if the object's triangles move. Their shadows are then never stored, only
     /// those of its voxels.
     pub moves: bool,
+}
+
+impl Values {
+    /// Compares shadow settings. Shares and fades are checked separately. If either frame draws no
+    /// voxels, the shares determine whether the switch changes the shadow.
+    fn matches(&self, later: &Self) -> bool {
+        let unused = [self, later].map(|own| own.voxels == Loading::Unused);
+        let voxels = match unused.contains(&true) {
+            true => later.voxels,
+            false => self.voxels,
+        };
+        Self { voxels, ..*self } == *later
+    }
 }
 
 /// The camera used as a reference for fades and switches between triangles and voxels.
@@ -525,7 +553,8 @@ impl Shadows {
             // Go by what this view sees. Which other objects are in the list depends on the
             // camera, and turning it must not change the scene.
             let objects = objects.iter().filter(|o| o.shadows && o.seen.by(i));
-            let (scene, area) = Scene::new((&views[i], &eyes[i]), &eyes[0], objects, size);
+            let view = (i, &views[i], &eyes[i]);
+            let (scene, area) = Scene::new(view, &eyes[0], objects, size);
             // A widened view needs a layer even when there are no shadows to store.
             if scene.objects.is_empty() && own.shift.is_none() {
                 continue;
@@ -662,8 +691,10 @@ fn spread(mut maps: Vec<&mut Next>) {
 impl Scene {
     /// Can the later frame reuse these shadows? Set `held` if the reference camera is unchanged.
     fn matches(&self, later: &Self, held: bool) -> bool {
+        let mut objects = self.objects.iter().zip(&later.objects);
         let same = (self.view, self.eye) == (later.view, later.eye)
-            && self.objects == later.objects
+            && self.objects.len() == later.objects.len()
+            && objects.all(|(own, later)| own.matches(later))
             && self.shares.len() == later.shares.len()
             && self.fades.len() == later.fades.len();
         if !same || !held {
@@ -692,7 +723,7 @@ impl Scene {
 
     /// Collects possible shadow casters and the pixel rectangle they can affect.
     fn new<'a>(
-        (view, eye): (&View, &Eye),
+        (number, view, eye): (usize, &View, &Eye),
         camera: &Eye,
         objects: impl Iterator<Item = &'a Object<'a>>,
         size: UVec2,
@@ -747,7 +778,17 @@ impl Scene {
                         uneven: if switching { uneven(turn) } else { 1. },
                     });
                 }
-                scene.objects.push(object.values);
+                let voxels = if object.shares.iter().all(|&share| share == 0) {
+                    Loading::Unused
+                } else if object.settled.by(number) {
+                    Loading::Settled
+                } else {
+                    object.values.voxels
+                };
+                scene.objects.push(Values {
+                    voxels,
+                    ..object.values
+                });
                 // Track only the pieces. The merged share jumps from zero to full when the last
                 // piece switches, even if the shadow barely changes.
                 let shares = object.shares.iter().zip(object.merges);
@@ -985,7 +1026,8 @@ mod tests {
             look_at_mat4(DVec3::ZERO, -DVec3::Z, DVec3::Y),
             1.,
         );
-        let blown = |shares: [u32; 3], moves| {
+        // Only view 2 already has enough voxel detail.
+        let make = |shares: [u32; 3], moves, version, number| {
             let object = Object {
                 spheres: [(Vec3::ZERO, 1.); 2],
                 values: Values {
@@ -999,7 +1041,7 @@ mod tests {
                     voxel_size: 1.,
                     fade_out: 1.,
                     look: 0,
-                    voxels: 0,
+                    voxels: Loading::Version(version),
                     moves,
                 },
                 shares: &shares,
@@ -1008,10 +1050,12 @@ mod tests {
                 earlier: false,
                 shadows: true,
                 seen: Seen::ALL,
+                settled: Seen::which(3, |view| view == 2),
             };
             let size = UVec2::new(1500, 1000);
-            Scene::new((&view, &eye), &eye, [&object].into_iter(), size).0
+            Scene::new((number, &view, &eye), &eye, [&object].into_iter(), size).0
         };
+        let blown = |shares, moves| make(shares, moves, 0, 1);
         let scene = |shares| blown(shares, false);
         let (switching, voxels) = (scene([0, ALL, UNDECIDED]), scene([ALL; 3]));
         assert!(switching.matches(&voxels, true) && voxels.matches(&switching, true));
@@ -1021,6 +1065,22 @@ mod tests {
         let [still, moving] = [false, true].map(|moves| blown([0; 3], moves));
         assert!(!still.can_wait(&moving) && !moving.can_wait(&still));
         assert!(moving.can_wait(&blown([0, 0, ALL], true)));
+
+        // Only views that need the newly loaded detail must redraw.
+        for (number, same) in [(1, false), (2, true)] {
+            let [before, after] = [3, 4].map(|version| make([ALL; 3], false, version, number));
+            assert_eq!(before.matches(&after, true), same, "view {number}");
+        }
+        assert!(!make([ALL; 3], false, 3, 1).matches(&make([ALL; 3], false, 3, 2), true));
+
+        // At the boundary between triangles and a transition, matching shares can allow reuse
+        // despite a version change. Once both frames use voxels, the version matters.
+        let make = |shares, version| make(shares, false, version, 1);
+        let [before, after] = [(0, 3), (UNDECIDED, 4)].map(|(share, v)| make([0, share, 0], v));
+        assert!(before.matches(&after, true) && after.matches(&before, true));
+        assert!(!before.matches(&after, false));
+        assert!(!after.matches(&make([0, UNDECIDED, 0], 5), true));
+        assert!(!before.matches(&make([0, ALL, 0], 3), true));
     }
 
     #[test]

@@ -45,6 +45,42 @@ that doesn't count. The 400,000 trees had two runs. GPU time is how long the app
 - **The lists on the GPU grow by up to 4%,** to 499 MB from above and 292 MB with 400,000 trees.
 - **RTX 3050 timings are still to do.**
 
+## Coarse shadow maps
+
+**Frames that draw all shadow maps again take the GPU 10 to 13% less time, and the CPU 11 to 28% less.**
+In a shadow map too coarse to show the difference, still trees now cast their shadows as voxels even
+next to the camera. Before, trees that the camera saw as triangles were triangles in every map.
+
+| Trees | Shadow maps | GPU before | GPU now | CPU before | CPU now |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 180,000, scattered | One, reaching 1,500 units | 129.9 | **113.1** | 6.9 | 5.0 |
+| 112,000, scattered | Four, reaching 145 to 2,030 units | 123.0 | **110.7** | 6.7 | 5.9 |
+| 100,000, dense | Four, reaching 12 to 420 units | 103.7 | **93.6** | 2.9 | 2.3 |
+
+These are times per frame in milliseconds for a moving camera in the middle, with every map drawn again
+in each frame. Each map has 2048 × 2048 pixels. With stored shadows, few or no frames draw them, so the GPU gains little on average:
+
+| Trees, with stored shadows | GPU before | GPU now | CPU before | CPU now | Maps kept before | Now |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 180,000, scattered | 40.2 | 38.1 | 6.0 | 4.2 | 98% | 100% |
+| 100,000, dense | 38.7 | 36.2 | 2.2 | 2.1 | 95.5% | 97.5% |
+
+GPU times are averages and CPU times are medians. "Before" is commit `0676c6f` with the example's new
+options, on the same M1 Max. Each number is the median of three runs of 50 frames that took turns with
+the other version, after one pair that doesn't count. All use one voxel pass.
+
+- **A map counts as coarse** if it may use voxels at least six times wider than the finest ones of the
+  parts that switch. In sharper maps, triangles are faster, so those still follow the camera.
+- **The shadows are closer to the right size.** Compared with a sharp map, voxels cover 2% too little of
+  a coarse map, and triangles cover 12% too much.
+- **Trunks still cost time,** because they have no voxels. So do trees that sway, because voxels don't.
+- **Lamps don't gain anything.** This only works for parallel light, such as the sun's.
+- **Loading voxels redraws fewer stored maps.** A map stays as it is if its own voxels are fine enough.
+- **RTX 3050 timings are still to do.**
+
+To repeat this, run the example with `--store off`. For the first row, add `--counts 180000 --models 12
+--width 2900 --reaches 1500`. The test `coarse_shadow_maps_draw_only_voxels` checks the shadows.
+
 ## Shadow maps that follow the camera
 
 **A walking camera now costs the GPU 47 to 74% less time on average, and most frames take as long as

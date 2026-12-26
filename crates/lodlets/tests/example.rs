@@ -1681,6 +1681,102 @@ fn scattered_trees_look_the_same_in_a_crowd() {
     assert!(worst.iter().all(|&own| own < 30) && fewest < 150);
 }
 
+/// For both a single tree and a forest, a coarse shadow map can use voxels while the camera still
+/// draws nearby trees as triangles.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn coarse_shadow_maps_draw_only_voxels() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let one = vec![Mat4::IDENTITY];
+    let many = forest(30);
+    for (trees, name) in [(&one, "one tree"), (&many, "a forest")] {
+        let mut shoot = |reach: f32, mode: HandoffMode, change: &dyn Fn(&mut Scene)| {
+            let mut own = Scene {
+                shadow_reach: reach,
+                trees,
+                ..scene(camera(4.), mode, 1.)
+            };
+            change(&mut own);
+            draw(&mut app, &own);
+            let totals = draw(&mut app, &own);
+            let shot = Shot::new(&device, &queue, &app.screen);
+            (shot, totals, app.counts.crowds)
+        };
+        let same = |_: &mut Scene| {};
+        let coarse = shoot(150., HandoffMode::Auto, &same);
+        let fine = shoot(30., HandoffMode::Auto, &same);
+        assert_eq!(coarse.2 > 0, trees.len() > 1);
+
+        // Compare the coarse map with a forced voxel render and check that the camera still draws
+        // triangles.
+        let voxels = shoot(150., HandoffMode::Voxels, &same);
+        assert!(coarse.0.shadow == voxels.0.shadow, "{name}");
+        assert_eq!(coarse.1.meshlets.drawn[1], voxels.1.meshlets.drawn[1]);
+        assert_eq!(coarse.1.voxels[1], voxels.1.voxels[1]);
+        assert!(coarse.1.meshlets.drawn[0] > voxels.1.meshlets.drawn[0]);
+        assert_eq!(coarse.1.meshlets.drawn[0], fine.1.meshlets.drawn[0]);
+        assert_eq!(coarse.1.voxels[0], fine.1.voxels[0]);
+        assert!(coarse.0.depth == fine.0.depth, "{name}");
+
+        let triangles = shoot(150., HandoffMode::Mesh, &same);
+        assert!(coarse.1.meshlets.drawn[1] < triangles.1.meshlets.drawn[1]);
+        if trees.len() == 1 {
+            // The voxel shadow should cover about the same area as a detailed triangle shadow.
+            let sharp = shoot(REACH, HandoffMode::Mesh, &same);
+            let area = |shot: &Shot, reach: f32| shot.shadowed() as f32 * reach.powi(2);
+            let sharp = area(&sharp.0, REACH);
+            let ratios = [&coarse, &triangles].map(|own| area(&own.0, 150.) / sharp);
+            eprintln!("voxels and triangles cover {ratios:?} times the right area");
+            assert!((0.95..1.05).contains(&ratios[0]));
+        }
+
+        // Nearby trees still cast triangle shadows in detailed maps.
+        let voxels = shoot(30., HandoffMode::Voxels, &same);
+        assert!(fine.1.meshlets.drawn[1] > voxels.1.meshlets.drawn[1]);
+
+        // Keep triangles for swaying trees because voxels cannot sway, and when switching is
+        // disabled.
+        let sways = shoot(150., HandoffMode::Auto, &|own| own.sway = SWAY);
+        assert!(sways.1.meshlets.drawn[1] > coarse.1.meshlets.drawn[1]);
+        let never = shoot(150., HandoffMode::Auto, &|own| {
+            own.settings.quality.voxel_switch = 0.;
+        });
+        assert_eq!(never.1.voxels, [0; 2]);
+        assert!(never.0.shadow == triangles.0.shadow, "{name}");
+    }
+}
+
+/// Walking through the forest changes which trees the camera draws as triangles. The coarse map
+/// keeps using voxels and can reuse the same shadows.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn coarse_shadow_maps_ignore_a_walking_camera() {
+    let (device, queue) = open();
+    let mut app = start(&device, &queue);
+    let trees = forest(30);
+    let mut redrawn = |reach: f32| {
+        let mut count = 0;
+        for i in -10..40 {
+            // Wait for voxel loading to finish so only camera motion can cause redraws.
+            let eye = DVec3::new(1.3 + 0.5 * f64::from(i.max(0)), 9., 2.1);
+            let place = look_at_mat4(eye, eye + DVec3::new(0., -0.3, -1.), DVec3::Y);
+            let lens = camera(1.).clip_from_view;
+            let mut scene = Scene {
+                shadow_reach: reach,
+                trees: &trees,
+                ..scene(Camera::new(place, lens, SIZE), HandoffMode::Auto, 1.)
+            };
+            scene.settings.store_shadows = true;
+            app.draw(&scene).unwrap();
+            count += u32::from(i > 0 && !app.stored);
+        }
+        count
+    };
+    assert_eq!(redrawn(150.), 0);
+    assert!(redrawn(60.) > 10);
+}
+
 /// Checks how closely reused shadows match freshly drawn ones as the camera walks through
 /// a forest and trees switch between triangles and voxels.
 #[test]
@@ -1910,10 +2006,11 @@ fn moving_among_trees_mostly_keeps_their_shadows() {
     }
     assert_eq!(redrawn(&trees, [0., 2., 0.]), 39, "a camera that races");
 
-    // Flatten each tree along one axis so turning can change its apparent size.
+    // Flatten each tree along one axis so turning can change its apparent size. If they were much
+    // flatter, this shadow map would be coarse enough to always draw them as voxels.
     let flat = trees
         .iter()
-        .map(|tree| *tree * Mat4::from_scale(Vec3::new(1., 1., 0.6)));
+        .map(|tree| *tree * Mat4::from_scale(Vec3::new(1., 1., 0.8)));
     let flat: Vec<_> = flat.collect();
     assert_eq!(redrawn(&flat, [0.1, 0., 0.]), 39, "among flat trees");
 

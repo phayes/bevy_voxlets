@@ -51,7 +51,8 @@ impl Scale {
 /// Tiles that may be visible this frame. Each view gets each object at most once.
 pub struct Found<T> {
     /// Each entry gives the tile number, the views drawing it as a group, and the value returned
-    /// by `whole` in [`find`].
+    /// by `whole` in [`find`]. Views that need different drawing data get separate entries for the
+    /// same tile.
     pub crowds: Vec<(u32, Seen, T)>,
     /// Tile numbers paired with the views that need to check each object separately.
     pub others: Vec<(u32, Seen)>,
@@ -59,8 +60,8 @@ pub struct Found<T> {
 
 /// Finds potentially visible tiles, largest first. For each tile, `whole` receives the views
 /// that might see it and returns those that can draw it as a group, along with the drawing data.
-/// The remaining views try smaller tiles or individual objects. If `whole` returns `None`,
-/// all candidate views take that path.
+/// Each call to `whole` can group another set of views for the same tile. When it returns `None`,
+/// the remaining views try smaller tiles or individual objects.
 ///
 /// Views 63 and above share a bit in [`Seen`] and choose together. Other views choose
 /// independently. Results follow a stable traversal order.
@@ -102,7 +103,7 @@ fn visit<T>(
 
     let (count, smallest) = (tile.slots.len(), tile.children.is_empty());
     if count >= FEWEST {
-        let fits = if smallest {
+        let mut fits = if smallest {
             seen
         } else {
             let misfit = |view: usize| {
@@ -111,11 +112,12 @@ fn visit<T>(
             };
             seen.without(Seen::which(views.frusta.len(), misfit))
         };
-        if !fits.is_empty()
+        while !fits.is_empty()
             && let Some((able, own)) = whole(number, tile, fits)
         {
+            debug_assert!(!able.and(fits).is_empty(), "this would never end");
             found.crowds.push((number, able, own));
-            seen = seen.without(able);
+            (seen, fits) = (seen.without(able), fits.without(able));
         }
     }
     if seen.is_empty() {
@@ -298,6 +300,45 @@ mod tests {
         let all = 0..scene.slots() as u32;
         let seen = all.filter(|&slot| small.sees(sphere(&scene, slot))).count();
         assert!(seen > 20 && listed < 20 * seen, "{listed} for {seen}");
+    }
+
+    /// Views can draw the same tile as a group even when they need separate drawing data.
+    #[test]
+    fn views_that_disagree_still_get_whole_tiles() {
+        let (scene, tiles) = grid(60, 10.);
+        let middle = DVec3::new(300., 0., 300.);
+        let make = |view: usize| {
+            let eye = middle + DVec3::new(20. * view as f64, 900., 0.);
+            camera(eye, middle)
+        };
+        let (frusta, scales): (Vec<_>, Vec<_>) = (0..4).map(make).unzip();
+        let views = Views {
+            frusta: &frusta,
+            scales: &scales,
+        };
+        // Views 0 and 2 share data. View 1 needs its own entry. View 3 never takes a whole tile.
+        let whole = |_: u32, _: &Tile, seen: Seen| {
+            let groups = [[0, 2], [1, 1]].into_iter().enumerate();
+            let mut groups = groups.map(|(kind, group)| {
+                let own = |view: usize| group.contains(&view) && seen.by(view);
+                (Seen::which(4, own), kind)
+            });
+            groups.find(|own| !own.0.is_empty())
+        };
+        let found = super::find(&tiles, views, whole);
+        for i in 0..4 {
+            let [crowds, others] = check(&scene, &tiles, &make(i), &found_by(i, &found));
+            assert_eq!((crowds > 0, others > 0), (i < 3, i == 3), "view {i}");
+        }
+        for (_, seen, kind) in &found.crowds {
+            let own = [0, 1, 2, 3].map(|view| seen.by(view));
+            assert!(if *kind == 1 {
+                own == [false, true, false, false]
+            } else {
+                !own[1]
+            });
+        }
+        assert!(found.crowds.iter().any(|own| own.1.by(0) && own.1.by(2)));
     }
 
     /// Changes anywhere in a group can force a cached shadow map to redraw. Keep distant objects

@@ -141,6 +141,11 @@ impl Eye {
         self.bias
     }
 
+    /// Whether this is a shadow map: a view from a light that records what casts shadows.
+    pub fn casts(&self) -> bool {
+        self.shadow != 0
+    }
+
     /// Highlight voxels so they stand out from meshlets and far meshes.
     pub fn paint(&mut self) {
         self.paint = PAINTED_VOXELS;
@@ -499,6 +504,19 @@ impl ModelVoxels {
         let merges = self.parts[part].merges;
         let own = self.loaded_level(part);
         merges > 0 && (part + 1..=part + merges).all(|p| self.loaded_level(p) < own)
+    }
+
+    /// Width in model units of each part's finest loaded voxels. Zero means the part has no finer
+    /// detail left to load.
+    pub fn unfinished(&self) -> impl Iterator<Item = f32> {
+        self.parts.iter().enumerate().map(|(p, part)| {
+            let level = self.loaded_level(p);
+            if level > 0 {
+                part.levels[level].edge
+            } else {
+                0.
+            }
+        })
     }
 
     /// Replaces the voxels of one size. `None` drops them.
@@ -1110,7 +1128,8 @@ pub struct Frame {
 
 impl Frame {
     /// Upload data for listing voxels. Pass `views`, `eyes` and stable `ids` in matching
-    /// order, camera first. The camera decides the voxel share for its shadow maps too.
+    /// order, camera first. If some shadow maps need a different split between triangles and
+    /// voxels, add a second entry for the object just for those maps.
     /// `rows` must have a [`Row`](lodlets_core::gpu::Row) at each [`Object::row`], with a place
     /// from the [`Places`](crate::places::Places) that `places` belongs to. `members` is the list
     /// that [`Object::crowd`] refers to. It can be `None` if there are no crowds.

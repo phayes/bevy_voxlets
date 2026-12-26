@@ -383,6 +383,61 @@ fn stored_shadows_keep_their_voxels() {
     assert!(bed.app.streamed.dropped > stats.dropped);
 }
 
+/// Loading finer voxels for the camera should redraw only shadow maps that need the extra detail.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn stored_shadows_ignore_voxels_that_they_dont_need() {
+    for (reach, redrawn) in [(2000., false), (40., true)] {
+        let (mut bed, file) = Bed::new(true);
+        // Start far enough away for the camera to use the coarsest voxels.
+        (bed.distance, bed.mode) = (300., HandoffMode::Voxels);
+        (bed.shadow_reach, bed.store_shadows) = (reach, true);
+        file.set(Mode::Hold);
+        for _ in 0..5 {
+            bed.frame();
+        }
+        assert!(bed.app.stored && bed.app.streamed.loaded == 0);
+
+        // Count shadow redraws while finer voxels load.
+        bed.distance = FAR;
+        file.set(Mode::Open);
+        let end = Instant::now() + Duration::from_secs(20);
+        let (mut count, mut still) = (0, 0);
+        while still < 10 {
+            bed.frame();
+            count += u32::from(!bed.app.stored);
+            let stats = bed.app.streamed;
+            let done = stats.jobs == 0 && stats.coarse_parts == 0;
+            still = if done { still + 1 } else { 0 };
+            assert!(Instant::now() < end, "timed out: {stats:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(bed.app.streamed.loaded > 0);
+        assert_eq!(count > 0, redrawn, "{count} times for {reach}");
+    }
+}
+
+/// The camera draws the tree as triangles and the coarse map uses merged voxels. Neither view needs
+/// to load voxels for individual pieces.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn coarse_shadow_maps_load_no_pieces() {
+    let (device, queue) = open();
+    let bytes = save(&device, &queue, Some(16));
+    let (mut bed, _) = Bed::with((device, queue), bytes, true);
+    bed.shadow_reach = 100.;
+    for (trees, crowds) in [(1, 0), (9, 1)] {
+        bed.trees = vec![Mat4::IDENTITY; trees];
+        let stats = bed.settle();
+        let totals = bed.frame();
+        assert_eq!(bed.app.counts.crowds, crowds);
+        assert_eq!(totals.voxels, [0, trees as u64]);
+        assert!(totals.meshlets.drawn[0] > totals.meshlets.drawn[1]);
+        // Of the tree's five detail levels, the coarsest always stays loaded.
+        assert!((1..=4).contains(&stats.loaded), "{stats:?}");
+    }
+}
+
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn plain_voxels_can_be_drawn_alone() {
