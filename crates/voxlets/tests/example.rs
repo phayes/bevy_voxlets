@@ -251,6 +251,33 @@ fn boxes_around_the_camera_only_cover_what_is_in_view() {
     assert_eq!((drawn, own, expected), (0, 0., 0.));
 }
 
+/// A tilted near plane, as in a mirror, changes the depth of each pixel but not its ray.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn tilted_near_planes_change_nothing() {
+    let (device, queue) = open();
+    let mut app = App::new(&device, &queue, SIZE).unwrap();
+    let eye = DVec3::new(0.3, 0.2, 4.);
+    let view = look_at_mat4(eye, DVec3::ZERO, DVec3::Y);
+    let shape = SIZE.x as f32 / SIZE.y as f32;
+    let straight = perspective_infinite_reverse(0.8, shape, 0.1);
+    let mut tilted = straight.transpose();
+    tilted.z_axis += 0.1 * Mat4::IDENTITY.x_axis + 0.1 * tilted.w_axis;
+    let images = [straight, tilted.transpose()].map(|lens| {
+        let camera = Camera::new(view, lens, SIZE);
+        let settings = Settings::default();
+        assert_eq!(app.draw(camera, &[Mat4::IDENTITY], &settings).unwrap(), 1);
+        read(&device, &queue, &app.screen.color)
+    });
+
+    let covered = average(&images[0]).1;
+    let apart = images[0].iter().zip(&images[1]).filter(|(a, b)| a != b);
+    let apart = apart.count();
+    eprintln!("{apart} of {covered} pixels differ");
+    // Rounding can move a few rays into the next voxel.
+    assert!(covered > 50_000 && apart < covered / 100);
+}
+
 /// A recorded frame must keep its voxels even if another model uses the same shared buffer.
 #[test]
 #[ignore = "uses a native wgpu adapter"]

@@ -240,9 +240,13 @@ fn write_indices(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_ind
     let slot = i - starts[row];
     // The last workgroups can go past the end of the list.
     let exists = slot < draws[row].listed;
-    let own = visible[draws[row].first_visible + select(0u, slot, exists)];
-    var meshlet = meshlets[placed[own.x].mesh_meshlets + own.y];
-    meshlet.first_triangle += draws[row].mesh_triangles;
+    var own = vec2u(0u);
+    var meshlet: Meshlet;
+    if exists {
+        own = visible[draws[row].first_visible + slot];
+        meshlet = meshlets[placed[own.x].mesh_meshlets + own.y];
+        meshlet.first_triangle += draws[row].mesh_triangles;
+    }
     if member == 0u {
         var place = NO_ROOM;
         if exists {

@@ -2,6 +2,9 @@
 
 /// Use a tiny positive value for settings that would otherwise divide by zero.
 const LEAST: f32 = 1e-6;
+/// Largest ratio between two settings. Keeps products and inverses finite.
+#[cfg(feature = "gpu")]
+const MOST: f32 = 1e20;
 
 /// Quality of everything that is drawn.
 ///
@@ -64,6 +67,9 @@ pub struct ViewQuality {
     /// Width in shadow map pixels of the widest voxels that can cast an object's shadow while
     /// the camera still sees its triangles. Voxels are faster to draw into shadow maps, but wide
     /// ones make nearby shadows look blocky. Zero makes shadows switch with the camera.
+    ///
+    /// Distant objects drawn together switch together, once the smallest is small enough. The
+    /// larger ones may then use voxels up to [`Self::shadow_voxel_size`] wide.
     ///
     /// Only applies to still objects, lit by lights with parallel rays such as sunlight.
     pub shadow_switch: f32,
@@ -175,7 +181,7 @@ impl ViewQuality {
     /// How many times the camera's triangle error and voxel size to allow in shadow maps.
     #[cfg(feature = "gpu")]
     pub(crate) fn shadow_scales(&self) -> [f32; 2] {
-        let times = |shadow: f32, own: f32| shadow / own.max(LEAST);
+        let times = |shadow: f32, own: f32| (shadow / own.max(LEAST)).min(MOST);
         [
             times(self.shadow_triangle_error, self.triangle_error),
             times(self.shadow_voxel_size, self.voxel_size),

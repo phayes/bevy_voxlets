@@ -152,11 +152,19 @@ fn clipped(m: mat4x4f, low: vec3f, high: vec3f) -> vec4f {
         // How far they are past the plane.
         let past = vec2f(a.w - a.z, b.w - b.z);
         if past.x < 0. && past.y < 0. { continue; }
-        let middle = mix(a, b, clamp(past.x / (past.x - past.y), 0., 1.));
-        let p = select(a, middle, past.x < 0.);
-        let q = select(b, middle, past.y < 0.);
-        least = min(least, min(p.xy / p.w, q.xy / q.w));
-        most = max(most, max(p.xy / p.w, q.xy / q.w));
+        var p = a;
+        var q = b;
+        // Long edges lose some precision where they are cut.
+        var margin = 0.;
+        if past.x < 0. || past.y < 0. {
+            let middle = mix(a, b, clamp(past.x / (past.x - past.y), 0., 1.));
+            p = select(a, middle, past.x < 0.);
+            q = select(b, middle, past.y < 0.);
+            let size = max(abs(a), abs(b));
+            margin = 1e-6 * max(max(size.x, size.y), max(size.z, size.w)) / middle.w;
+        }
+        least = min(least, min(p.xy / p.w, q.xy / q.w) - margin);
+        most = max(most, max(p.xy / p.w, q.xy / q.w) + margin);
     }
     return whole_pixels(least, most);
 }
@@ -197,7 +205,8 @@ fn project(m: mat4x4f, low: vec3f, high: vec3f) -> Bounds {
         nearest = max(nearest, p.z / p.w);
     }
     if crosses {
-        let rect = select(clipped(m, low, high), vec4f(-1., -1., 1., 1.), eye.shadow != 0u);
+        var rect = vec4f(-1., -1., 1., 1.);
+        if eye.shadow == 0u { rect = clipped(m, low, high); }
         return Bounds(rect, 1., !behind && !beyond && all(rect.xy < rect.zw));
     }
     let rect = whole_pixels(least, most);
@@ -292,12 +301,17 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         }
         let level = levels[part.first_level + drawn];
         let bounds = project(m, level.low, level.high);
-        if level.empty == 0u && !bounds.seen { continue; }
+        let drawable = level.empty == 0u && bounds.seen;
+        // Finer voxels can reach into view where the coarser ones have none.
+        let wanted = levels[part.first_level + k];
+        let seen = drawable
+            || (drawn != k && wanted.empty == 0u && project(m, wanted.low, wanted.high).seen);
+        if level.empty == 0u && !seen { continue; }
         // Remember nothing about parts out of view, because the CPU leaves out some of them.
         state[eye.choices + object.place + p] = k + 1u;
-        if level.empty != 0u { continue; }
+        if !seen { continue; }
         atomicMax(&counts[eye.wants + sight.first_part + p], part.levels - k);
-        if hidden { continue; }
+        if hidden || !drawable { continue; }
         let item = sight.first_item + boxes;
         boxes += 1u;
         items[item] = Instance(

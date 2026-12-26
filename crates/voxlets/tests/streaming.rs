@@ -349,6 +349,50 @@ fn a_size_without_any_voxels_never_stands_in() {
     assert!(bed.image() == all);
 }
 
+/// Coarse voxels can leave out a thin branch that the finer ones have. The branch must still load
+/// if it's the only thing in view.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn voxels_load_where_the_coarser_ones_have_none() {
+    let mut bed = Bed::new();
+    // Keep only the left end of the bush at the coarsest size.
+    let mut levels = baked(&bed.device, &bed.queue).levels().to_vec();
+    let last = levels.pop().unwrap();
+    let grid = last.grid();
+    let mut cells: Vec<_> = last.occupied_cells();
+    cells.retain(|cell| grid.lower.x + (cell.x + 1) as f32 * grid.edge < -0.5);
+    assert!(!cells.is_empty());
+    cells.sort_by_key(|&cell| grid.index(cell));
+    let records = cells.into_iter().map(|cell| {
+        let mut record = [0; 6];
+        let own = last.record(cell).unwrap();
+        record[..own.len()].copy_from_slice(own);
+        (grid.index(cell), record)
+    });
+    levels.push(Level::pack(grid, last.fit(), records).unwrap());
+    let stored = StoredVoxels::new(&Baked::new([1; 16], levels).unwrap(), false);
+    let mut bytes = vec![];
+    stored.write(&mut bytes).unwrap();
+    let model = bed.add(&File::new(bytes));
+
+    // Look at the right end only.
+    let eye = DVec3::new(0.8, 0., 4.);
+    let view = look_at_mat4(eye, eye - DVec3::Z, DVec3::Y);
+    let camera = Camera::new(view, perspective_infinite_reverse(0.1, 1., 0.1), SIZE);
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        bed.update();
+        bed.app.models = vec![model.current()];
+        let settings = Settings::default();
+        let drawn = bed.app.draw(camera, &[Mat4::IDENTITY], &settings);
+        if drawn.unwrap() == 1 {
+            return;
+        }
+        assert!(Instant::now() < end, "the right end never loads");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn a_small_budget_gives_coarser_voxels() {

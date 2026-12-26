@@ -20,8 +20,8 @@ public struct Box {
     @location(0) @interpolate(flat) item: u32,
     // The pixel's ray. See `Line` in `voxel_view.wesl`. The corners have the same w, so these
     // change evenly across the image.
-    @location(1) start: vec4f,
-    @location(2) along: vec4f,
+    @location(1) near: vec4f,
+    @location(2) far: vec4f,
 }
 
 // Pass the vertex shader's instance and vertex indices.
@@ -42,7 +42,7 @@ public fn box_corner(instance: u32, index: u32) -> Box {
     // Shadow maps include voxels between the light and its near plane.
     let casts = (items[item].flags & CASTS) != 0u;
     let ray = line(items[item], at.xy, select(1., max(1., items[item].nearest), casts));
-    return Box(at, item, ray.start, ray.along);
+    return Box(at, item, ray.near, ray.far);
 }
 
 // The least width or height in pixels of boxes that are drawn face by face. That lets the GPU skip
@@ -58,11 +58,18 @@ fn face_corner(item: Instance, axis: u32, corner: vec2f) -> vec4f {
     let widest = max(pixels.x, pixels.y);
     if widest < FACES || (item.flags & CASTS) != 0u { return vec4f(0.); }
 
-    // Extend the box by a fraction of a pixel to allow for rounding.
+    // Extend the box by a fraction of a pixel to allow for rounding. Thin sides need more, because
+    // a unit along them covers fewer pixels, but at most a quarter of the box.
     let size = item.edge * vec3f(item.dims);
     let middle = item.lower + 0.5 * size;
-    let half = 0.5 * size + 0.25 * length(size) / widest;
     let clip = view.clip * item.model;
+    let center = clip * vec4f(middle, 1.);
+    var half = 0.5 * size + 0.25 * length(size) / widest;
+    for (var i = 0u; i < 3u; i++) {
+        let moved = clip[i].xy * center.w - center.xy * clip[i].w;
+        let pixels_per_unit = 0.5 * length(moved * view.viewport.zw) / (center.w * center.w);
+        half[i] += min(0.25 / max(pixels_per_unit, 1e-20), 0.25 * size[i]);
+    }
     let rows = transpose(clip);
     let near = rows[3] - rows[2];
     if dot(near, vec4f(middle, 1.)) <= dot(abs(near.xyz), half) { return vec4f(0.); }
@@ -103,7 +110,7 @@ public fn camera_hit(in: Box, stop: f32) -> VoxelHit {
     let phase = list_start.y;
     if !owns(item, in.at.xy, phase) { discard; }
     let seed = sample_key(item, in.at.xy, phase);
-    let hit = trace(item, Line(in.start, in.along), seed, stop, item.field);
+    let hit = trace(item, Line(in.near, in.far), seed, stop, item.field);
     if hit.offset == EMPTY { discard; }
     let place = item.model * vec4f(hit.pos, 1.);
     let clip = view.clip * place;
@@ -126,7 +133,7 @@ public fn shadow_hit(in: Box) -> f32 {
     let item = items[in.item];
     let pixel = in.at.xy;
     if !owns(item, pixel, 0u) { discard; }
-    let hit = trace(item, Line(in.start, in.along), shadow_key(item, pixel), 0., item.field);
+    let hit = trace(item, Line(in.near, in.far), shadow_key(item, pixel), 0., item.field);
     if hit.offset == EMPTY { discard; }
     let clip = view.clip * item.model * vec4f(hit.pos, 1.);
     if clip.z < 0. { discard; }

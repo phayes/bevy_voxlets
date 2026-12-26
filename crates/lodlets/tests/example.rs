@@ -978,9 +978,19 @@ tags:
 /// `None` for triangles or an entry point from `tests/custom/owners.wesl` for voxels. Each voxel
 /// colour encodes a random seed.
 fn owners(
+    gpu: (&w::Device, &w::Queue),
+    source: &Source,
+    voxels: Option<&'static str>,
+) -> (Vec<bool>, HashSet<[u8; 4]>) {
+    owners_in(gpu, source, voxels, "vertex")
+}
+
+/// Like [`owners`], with the vertex shader that draws the voxels' boxes.
+fn owners_in(
     (device, queue): (&w::Device, &w::Queue),
     source: &Source,
     voxels: Option<&'static str>,
+    vertex: &'static str,
 ) -> (Vec<bool>, HashSet<[u8; 4]>) {
     let mut shaders = programs(device).unwrap();
     let program = |source: String| Program {
@@ -998,7 +1008,7 @@ fn owners(
     shaders.programs.meshlets = triangles;
     shaders.programs.voxels = VoxelProgram {
         source: custom("owners").into(),
-        vertex: "vertex",
+        vertex,
         camera: [voxels.unwrap_or("rest"); 2],
         shadow: "shadow",
         resources: None,
@@ -1069,6 +1079,23 @@ fn each_pixel_of_a_tree_is_drawn_once_while_its_voxels_are_shared() {
     assert!((0.1..0.9).contains(&share) && count(&inside) > 5000);
     assert!(left > 50 && left < all);
     assert_eq!([both, neither, twice, lost], [0; 4]);
+}
+
+/// Large boxes are drawn face by face, which must show the same voxels as one rectangle around
+/// each box.
+#[test]
+#[ignore = "uses a native wgpu adapter"]
+fn the_faces_of_a_box_cover_all_its_voxels() {
+    let (device, queue) = open();
+    let gpu = (&device, &queue);
+    let source = tree::bake_with(gpu, SHARED).unwrap();
+    let hits = |vertex| owners_in(gpu, &source, Some("share_hits"), vertex).0;
+    let [faces, flat] = ["vertex", "flat_vertex"].map(hits);
+    let covered = flat.iter().filter(|&&own| own).count();
+    let apart = faces.iter().zip(&flat).filter(|(a, b)| a != b).count();
+    eprintln!("{apart} of {covered} pixels differ");
+    // The faces' corners aren't on whole pixels, so rounding can move a few rays past an edge.
+    assert!(covered > 3000 && apart < covered / 500);
 }
 
 /// Compares the tree with and without shared voxels as the camera moves away.
