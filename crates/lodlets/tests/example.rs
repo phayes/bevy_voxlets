@@ -548,28 +548,39 @@ fn triangles_look_right(device: &w::Device, queue: &w::Queue, wind: Option<f32>)
 #[ignore = "uses a native wgpu adapter"]
 fn leaves_keep_their_look_when_they_turn_into_voxels() {
     let (device, queue) = open();
-    let mut app = start(&device, &queue);
-    // At about 16 units, triangles draw half of each leaf and voxels the other half. The finest
-    // voxels in the nearest leaves are then as wide as a pixel.
-    for (distance, mode) in [
-        (14., HandoffMode::Voxels),
-        (16., HandoffMode::Auto),
-        (28., HandoffMode::Auto),
-    ] {
-        let camera = camera(distance);
-        let totals = tree_at(&mut app, camera, mode, 1.);
-        let own = Shot::new(&device, &queue, &app.screen);
-        let expected = plain(&device, &queue, &camera, calm);
-        let [area, color, normal] = own.compare(&expected);
-        let shadow = own.shadowed() as f32 / expected.shadowed() as f32;
-        eprintln!(
-            "{distance} {mode:?}: {area} of the area, {color} colour, {normal} normal, {shadow} of \
-             the shadow"
-        );
-        assert_eq!((totals.voxels, totals.meshlets.missed), ([1, 1], 0));
-        assert!((area - 1.).abs() < 0.08 && color < 8. && normal < 15.);
-        assert!((shadow - 1.).abs() < 0.08);
+    // Allow larger differences from the triangle image because opaque voxels can leave gaps.
+    for (solid, limits) in [(false, [0.08, 8., 15.]), (true, [0.12, 10., 20.])] {
+        let source = tree::bake_with((&device, &queue), &leaves(&format!("solid: {solid}")));
+        let shaders = programs(&device).unwrap();
+        let mut app = App::new((&device, &queue), shaders, &source.unwrap(), SIZE).unwrap();
+        // At about 16 units, triangles and voxels each draw roughly half of each leaf.
+        // The finest voxels on nearby leaves then span about one pixel each.
+        for (distance, mode) in [
+            (14., HandoffMode::Voxels),
+            (16., HandoffMode::Auto),
+            (28., HandoffMode::Auto),
+        ] {
+            let camera = camera(distance);
+            let totals = tree_at(&mut app, camera, mode, 1.);
+            let own = Shot::new(&device, &queue, &app.screen);
+            let expected = plain(&device, &queue, &camera, calm);
+            let [area, color, normal] = own.compare(&expected);
+            let shadow = own.shadowed() as f32 / expected.shadowed() as f32;
+            eprintln!(
+                "solid {solid}, {distance} {mode:?}: {area} of the area, {color} colour, {normal} \
+                 normal, {shadow} of the shadow"
+            );
+            assert_eq!((totals.voxels, totals.meshlets.missed), ([1, 1], 0));
+            assert!((area - 1.).abs() < limits[0] && color < limits[1] && normal < limits[2]);
+            assert!((shadow - 1.).abs() < 0.08);
+        }
     }
+}
+
+/// Adds `more` to the leaf settings in the example tree configuration.
+fn leaves(more: &str) -> String {
+    let own = "keep_area: 0.8";
+    tree::CONFIG.replace(own, &format!("{own}, {more}"))
 }
 
 /// Compares the same split tree with voxel merging enabled and disabled.
@@ -577,7 +588,9 @@ fn leaves_keep_their_look_when_they_turn_into_voxels() {
 #[ignore = "uses a native wgpu adapter"]
 fn divided_trees_are_drawn_as_one_from_afar() {
     let (device, queue) = open();
-    let Source::Gpu(model) = tree::bake_split((&device, &queue), Some(16)).unwrap() else {
+    // Disable opaque voxels so random gaps don't shift when the pieces merge.
+    let config = leaves("split: 16, solid: false");
+    let Source::Gpu(model) = tree::bake_with((&device, &queue), &config).unwrap() else {
         panic!("the bake should stay on the GPU");
     };
     let merged = model.layout.parts.iter().position(|part| part.merges > 0);
@@ -1407,6 +1420,8 @@ const LEAST: f64 = 0.78;
 /// Returns the lowest ratio of observed to expected leaf pixel counts across overlapping
 /// squares. Comparing small regions helps catch a single missing tree in a grove.
 fn least_leaves(own: &Shot, expected: &Shot) -> f64 {
+    // Combine four 16×16 blocks per square, sliding one block at a time.
+    let (across, down) = (SIZE.x as usize / SQUARE, SIZE.y as usize / SQUARE);
     let [own, expected] = [own, expected].map(|shot| {
         let mut quarters = vec![0; across * down];
         for i in (0..shot.depth.len()).filter(|&i| shot.leaf(i)) {
@@ -1423,8 +1438,6 @@ fn least_leaves(own: &Shot, expected: &Shot) -> f64 {
     let pairs = own.iter().zip(&expected).filter(|(_, all)| **all > 200);
     let parts = pairs.map(|(&own, &all)| f64::from(own) / f64::from(all));
     let (count, least) = parts.fold((0, f64::INFINITY), |(n, least), own| {
-    // Combine four 16×16 blocks per square, sliding one block at a time.
-    let (across, down) = (SIZE.x as usize / SQUARE, SIZE.y as usize / SQUARE);
         (n + 1, least.min(own))
     });
     assert!(count > 0, "there are no leaves");

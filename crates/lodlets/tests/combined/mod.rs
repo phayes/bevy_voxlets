@@ -808,7 +808,9 @@ fn damaged_files_are_errors() {
         rgba: vec![255; 16],
         srgb: true,
     });
-    let config = "voxlets: { edges: [0.5, 1.0] }\ndefaults: { lod: [meshlets, voxlets] }";
+    // Opaque voxels this large could leave out the whole square, and then there is less to damage.
+    let config = "voxlets: { edges: [0.5, 1.0] }
+defaults: { lod: [meshlets, voxlets], solid: false }";
     let config = ModelConfig::from_yaml(config).unwrap();
     let source = baker.importer().upload(&model).unwrap().finish().unwrap();
     let model = bake(&baker, &source, &config);

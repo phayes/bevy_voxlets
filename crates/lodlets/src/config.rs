@@ -291,11 +291,12 @@ pub struct Policy {
     /// How much of a voxel looks solid. The default, scalar, uses one value for all
     /// views. Use directional for flat sheets that look thin edge-on.
     pub fit: Fit,
-    /// Whether to make every voxel opaque and leave out some of the thin ones, chosen at random.
-    /// Such voxels draw faster, take less space and flicker less. Turn this on for leaves,
-    /// needles and grass. Leave it off for closed surfaces such as rocks, which would get holes,
-    /// and for thin things only a few voxels wide, which could disappear. Far meshes made from
-    /// solid voxels are a little coarser. Defaults to false.
+    /// Whether to make voxels opaque. Defaults to `true`. The baker randomly drops some voxels,
+    /// especially those with little coverage, and makes the rest opaque. This saves memory, speeds
+    /// up drawing and reduces flicker, but far meshes can look slightly coarser.
+    ///
+    /// Set this to `false` if you see holes in solid objects such as rocks or if details only
+    /// a few voxels wide disappear.
     pub solid: bool,
     /// Whether to save the voxels in a smaller format. They then usually need half to two
     /// thirds of the memory, but their shading and density are rounded a little. Models that
@@ -382,7 +383,7 @@ impl ModelConfig {
             split: own.split.or(base.split),
             merge: own.merge.or(base.merge).unwrap_or(true),
             fit: own.fit.or(base.fit).unwrap_or(Fit::Scalar),
-            solid: own.solid.or(base.solid).unwrap_or(false),
+            solid: own.solid.or(base.solid).unwrap_or(true),
             compact: own.compact.or(base.compact).unwrap_or(false),
             normal_weight: own.normal_weight.or(base.normal_weight).unwrap_or(0.5),
             uv_weight: own.uv_weight.or(base.uv_weight).unwrap_or(1.),
@@ -545,7 +546,7 @@ defaults: { lod: [meshlets, tree], uv_weight: 2, grow: 0.5 }
 tags:
   Wood: {}
   Foliage: { lod: [meshlets, voxlets, tree], split: 256, switch: 1.5, uv_weight: 0, grow: 0.9 }
-  Moss: { lod: [voxlets], fit: directional, solid: true, compact: true, far: false }
+  Moss: { lod: [voxlets], fit: directional, solid: false, compact: true, far: false }
   Petals: { lod: [meshlets], color_weight: 4 }
 ";
 
@@ -581,7 +582,7 @@ tags:
         assert_eq!(moss.lod, Use::Voxlets.into());
         assert_eq!((moss.fit, moss.far), (Fit::Directional, false));
         assert_eq!((moss.compact, wood.compact), (true, false));
-        assert_eq!((moss.solid, wood.solid), (true, false));
+        assert_eq!((moss.solid, wood.solid), (false, true));
         assert_eq!(moss.switch, 1.);
 
         let tree = config.shared["tree"];

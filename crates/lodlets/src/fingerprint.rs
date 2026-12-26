@@ -80,7 +80,7 @@ mod tests {
             |c| c.keep_uvs.extend(["Bark".into()]),
             |c| c.voxlets.edges[0] = 2.,
             |c| c.voxlets.seed = 2,
-            |c| c.defaults.solid = Some(true),
+            |c| c.defaults.solid = Some(false),
             |c| c.meshlets.group_size = 8,
             |c| c.defaults.keep_area = Some(0.5),
             |c| c.tags.get_mut("Leaf").unwrap().uv_weight = Some(0.),

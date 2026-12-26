@@ -95,7 +95,7 @@ voxlets:
   edges: [0.05, 0.10, 0.20]    # voxel sizes, in the model's units
 tags:
   Wood:    { lod: [meshlets] }
-  Foliage: { lod: [meshlets, voxlets], solid: true, keep_area: 0.8 }
+  Foliage: { lod: [meshlets, voxlets], keep_area: 0.8 }
 ```
 
 `lod` is the setting that matters most. It lists what a part is drawn as, from near to far:
@@ -121,7 +121,7 @@ shared:
   tree: { finest: 0.16 }
 tags:
   Trunk:  { lod: [meshlets, tree] }
-  Leaves: { lod: [meshlets, voxlets, tree], solid: true, keep_area: 0.8 }
+  Leaves: { lod: [meshlets, voxlets, tree], keep_area: 0.8 }
   Stone:  {}
 ```
 
@@ -152,7 +152,7 @@ The other settings have defaults that suit most models:
 | `split` | The most mesh placements in one part, such as twigs on a tree. Larger parts are divided by position so that the pieces switch separately, which draws fewer triangles close to large trees. Every piece takes CPU time in each frame, so start with about `1024`. | not divided |
 | `merge` | Whether to also save the voxels of a divided part as one set, used once all of its pieces have changed to voxels. This draws much faster from afar, but takes about as much memory again. A part that is very spread out, such as shrubs across a field, is never merged. Set it to `false` if you divide a model because it's too large for the GPU to bake at once. | `true` |
 | `fit` | `scalar`, or `directional` for flat cards that look different from each side. | `scalar` |
-| `solid` | Whether to make every voxel opaque, and leave out some of the thin ones so that light still gets through. They draw faster, take less space and flicker less. Good for leaves, needles and grass. Closed surfaces such as rocks would get holes, and thin things only a few voxels wide could disappear. | `false` |
+| `solid` | Whether to make every voxel opaque, and leave out some of the thin ones so that light still gets through. They draw faster, take less space and flicker less, which suits leaves, needles and grass. Set it to `false` for closed surfaces such as rocks if they get holes, and for thin things only a few voxels wide if they disappear. | `true` |
 | `compact` | Whether to save the voxels in a smaller format. They then usually need half to two thirds of the memory, but their shading and density are rounded a little. | `false` |
 | `normal_weight`, `uv_weight` | How strongly to protect shading and textures while simplifying. | `0.5`, `1` |
 | `color_weight` | The same for vertex colours. With `0`, a pattern painted on a flat surface disappears. It makes no difference to leaves that each have a single colour. | `0.5` |
@@ -488,10 +488,10 @@ closer to the camera, draws fewer triangles, fades out small objects sooner and 
 shadows. `LOW` draws even fewer triangles and uses larger voxels, so nearby objects can look
 blocky.
 
-Before tuning individual settings, try baking leaves, needles and grass with
-[`solid: true`](#2-write-the-settings). This makes the voxels opaque and can leave gaps in thin
-foliage. In a test forest it cut frame time by 37 to 65%. With translucent voxels, switching
-presets saved much less time and sometimes none.
+The presets save the most with opaque voxels, which are the default. Avoid
+[`solid: false`](#2-write-the-settings) for leaves, needles and grass. In a test forest, opaque
+voxels cut frame time by 37 to 65%. With translucent voxels, switching presets saved much less time
+and sometimes none.
 
 To improve speed with as little visible change as possible, try these adjustments in order.
 

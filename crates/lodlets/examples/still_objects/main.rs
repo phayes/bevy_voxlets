@@ -32,8 +32,8 @@
 //! Use `--shared 0.16` to draw each distant tree's trunk and leaves together as voxels. The number
 //! is the smallest shared voxel width. Choose a size from `tree.rs` or add larger sizes with
 //! `--coarser 3` (0.64, 1.28 and 2.56 units).
-//! Use `--solid on` to bake opaque voxels for the leaves and any shared tree voxels. This can speed
-//! up drawing but can make foliage look coarser up close.
+//! Leaf voxels and shared tree voxels are opaque by default. Use `--solid off` to allow
+//! partial transparency. This can preserve finer detail up close but takes longer to draw.
 //! Use `--quality medium` or `--quality low` to compare faster presets with the default `high`.
 //!
 //! Use `--shadows stay` to keep the shadow maps over the same ground as the camera moves.
@@ -149,7 +149,7 @@ struct Args {
     /// Far mesh cell width in screen pixels halfway through the transition from voxels. `None` uses
     /// [`ViewQuality::far_switch`] from the selected preset.
     far_switch: Option<f32>,
-    /// Bake opaque voxels for leaves and shared sets.
+    /// Make leaf voxels and shared tree voxels opaque. Defaults to `true`.
     solid: bool,
     /// Detail preset for the camera and its shadows. Defaults to high.
     quality: ViewQuality,
@@ -200,7 +200,7 @@ impl Args {
             far: None,
             group: 32.,
             far_switch: None,
-            solid: false,
+            solid: true,
             quality: ViewQuality::HIGH,
         };
         let mut args = std::env::args().skip(1);
@@ -480,11 +480,9 @@ fn main() -> Result<()> {
     }
     let more = (1..=args.coarser).map(|i| format!(", {}", 0.32 * f64::from(i).exp2()));
     config = config.replace("0.32", &format!("0.32{}", more.collect::<String>()));
-    if args.solid {
-        config = config.replace("keep_area", "solid: true, keep_area");
-    }
+    let solid = args.solid;
+    config = config.replace("keep_area", &format!("solid: {solid}, keep_area"));
     if let Some(finest) = args.shared {
-        let solid = args.solid;
         config = config.replace("lets]", "lets, tree]");
         config += &format!("shared: {{ tree: {{ finest: {finest}, solid: {solid} }} }}\n");
     }

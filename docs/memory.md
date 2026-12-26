@@ -4,8 +4,8 @@ Voxels load from files as cameras need them, within a limit that you can set. Se
 [limit the memory for voxels](models.md#limit-the-memory-for-voxels). There are two ways to make
 them need less memory:
 
-- [Solid voxels](models.md#2-write-the-settings), with `solid: true` for a tag. They are also faster
-  to draw.
+- [Solid voxels](models.md#2-write-the-settings), which are the default. Don't set `solid: false` for
+  a tag that doesn't need it. Solid voxels are also faster to draw.
 - The compact format, with `compact: true` for a tag.
 
 ## The compact format

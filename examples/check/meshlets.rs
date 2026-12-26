@@ -37,6 +37,14 @@ type Pixels = Vec<[u32; 16]>;
 /// The name of every [`Subject`]'s material.
 const NAME: &str = "Surface";
 
+/// Defaults `solid` to `false` unless the YAML specifies a default. Opaque voxels can
+/// leave holes in closed shapes and skew comparisons with the original triangles.
+fn see_through(settings: &str) -> Result<ModelConfig> {
+    let mut config = ModelConfig::from_yaml(settings)?;
+    config.defaults.solid.get_or_insert(false);
+    Ok(config)
+}
+
 /// The same triangles for Bevy and for the baker.
 #[derive(Clone)]
 struct Subject {
@@ -124,7 +132,7 @@ impl Subject {
     /// Appends `settings` as YAML after the meshlet limits and bakes the model.
     fn bake_with(&self, baker: &ModelBaker, settings: &str) -> Result<GpuModel> {
         let meshlets = "meshlets: { max_vertices: 64, max_triangles: 32, group_size: 8 }";
-        let config = ModelConfig::from_yaml(&format!("{meshlets}\n{settings}"))?;
+        let config = see_through(&format!("{meshlets}\n{settings}"))?;
         let source = baker.importer().upload(&self.model()?)?.finish()?;
         let plan = ModelPlan::new(&source.scene, &config)?;
         baker.bake(&source, &plan, &config)
