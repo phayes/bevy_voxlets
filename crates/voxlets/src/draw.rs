@@ -1299,7 +1299,7 @@ impl Frame {
 
         // The levels that the views want follow the draw commands.
         let wants = 4 * lists.counts;
-        let mut commands = vec![[6u32, 0, 0, 0]; lists.counts].into_flattened();
+        let mut commands = vec![[18u32, 0, 0, 0]; lists.counts].into_flattened();
         commands.resize(wants + parts.len(), 0);
         check(device, 4 * commands.len() as u64)?;
         // Shares are calculated once for all views, so these objects follow those of the views.

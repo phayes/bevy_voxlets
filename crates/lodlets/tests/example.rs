@@ -1053,19 +1053,8 @@ fn each_pixel_of_a_tree_is_drawn_once_while_its_voxels_are_shared() {
 
     let count = |own: &dyn Fn(usize) -> bool| (0..shared.len()).filter(|&i| own(i)).count();
     // Check for gaps where the leaf and whole-tree boxes overlap on screen.
-    let width = SIZE.x as usize;
-    let area = |own: &[bool]| {
-        let places = (0..own.len()).filter(|&i| own[i]);
-        places.fold([usize::MAX, usize::MAX, 0, 0], |[x, y, right, low], i| {
-            let (a, b) = (i % width, i / width);
-            [x.min(a), y.min(b), right.max(a), low.max(b)]
-        })
-    };
-    let (a, b) = (area(&shared), area(&leaves));
-    let inside = |i: usize| {
-        let (x, y) = (i % width, i / width);
-        x > a[0].max(b[0]) && y > a[1].max(b[1]) && x < a[2].min(b[2]) && y < a[3].min(b[3])
-    };
+    let boxes = ["share_box", "rest_box"].map(|kind| owners(gpu, &source, Some(kind)).0);
+    let inside = |i: usize| boxes[0][i] && boxes[1][i];
     let both = count(&|i| shared[i] && leaves[i]);
     let neither = count(&|i| inside(i) && !shared[i] && !leaves[i]);
     let share = count(&|i| inside(i) && shared[i]) as f32 / count(&inside) as f32;

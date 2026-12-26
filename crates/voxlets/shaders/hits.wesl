@@ -24,19 +24,64 @@ public struct Box {
     @location(2) along: vec4f,
 }
 
+// Pass the vertex shader's instance and vertex indices.
 public fn box_corner(instance: u32, index: u32) -> Box {
     let corners = array<vec2f, 6>(
         vec2f(0., 0.), vec2f(1., 0.), vec2f(0., 1.), vec2f(0., 1.), vec2f(1., 0.), vec2f(1., 1.),
     );
     let item = lists[list_start.x + instance];
-    let rect = items[item].rect;
-    // No voxel is nearer than this.
-    let depth = clamp(items[item].nearest, 0., 1.);
-    let xy = mix(rect.xy, rect.zw, corners[index]);
+    let corner = corners[index % 6u];
+    let axis = index / 6u;
+    var at = face_corner(items[item], axis, corner);
+    if at.w == 0. {
+        // Draw a rectangle around the box. No voxel is nearer than its depth.
+        let rect = items[item].rect;
+        let depth = clamp(items[item].nearest, 0., 1.);
+        at = vec4f(mix(rect.xy, rect.zw, select(vec2f(0.), corner, axis == 0u)), depth, 1.);
+    }
     // Shadow maps include voxels between the light and its near plane.
     let casts = (items[item].flags & CASTS) != 0u;
-    let ray = line(items[item], xy, select(1., max(1., items[item].nearest), casts));
-    return Box(vec4f(xy, depth, 1.), item, ray.start, ray.along);
+    let ray = line(items[item], at.xy, select(1., max(1., items[item].nearest), casts));
+    return Box(at, item, ray.start, ray.along);
+}
+
+// The least width or height in pixels of boxes that are drawn face by face. That lets the GPU skip
+// more hidden pixels than a flat rectangle, but takes longer in the vertex shader.
+const FACES: f32 = 64.;
+
+// A corner of one of the up to three faces of a box that point to the viewer, in clip space with a
+// w of one. `axis` picks the face. All its corners are the same if neither face along that axis
+// points to the viewer. W is zero in shadow maps, and for boxes that are small or reach the near
+// plane.
+fn face_corner(item: Instance, axis: u32, corner: vec2f) -> vec4f {
+    let pixels = 0.5 * (item.rect.zw - item.rect.xy) * view.viewport.zw;
+    let widest = max(pixels.x, pixels.y);
+    if widest < FACES || (item.flags & CASTS) != 0u { return vec4f(0.); }
+
+    // Extend the box by a fraction of a pixel to allow for rounding.
+    let size = item.edge * vec3f(item.dims);
+    let middle = item.lower + 0.5 * size;
+    let half = 0.5 * size + 0.25 * length(size) / widest;
+    let clip = view.clip * item.model;
+    let rows = transpose(clip);
+    let near = rows[3] - rows[2];
+    if dot(near, vec4f(middle, 1.)) <= dot(abs(near.xyz), half) { return vec4f(0.); }
+
+    // Find the side of the box that the viewer is on. W is zero if all rays are parallel.
+    let eye = item.inv * view.world[2];
+    var side = sign(eye[axis]);
+    if eye.w != 0. {
+        let away = eye[axis] / eye.w - middle[axis];
+        side = select(0., sign(away), abs(away) > half[axis]);
+    }
+    var signs = vec3f(0.);
+    if side != 0. {
+        signs[axis] = side;
+        signs[(axis + 1u) % 3u] = 2. * corner.x - 1.;
+        signs[(axis + 2u) % 3u] = 2. * corner.y - 1.;
+    }
+    let p = clip * vec4f(middle + signs * half, 1.);
+    return vec4f(p.xyz / p.w, 1.);
 }
 
 public struct VoxelHit {

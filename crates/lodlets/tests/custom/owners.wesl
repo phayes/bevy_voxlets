@@ -29,5 +29,18 @@ fn share(in: Box) -> Output { return fill(in, 0u); }
 @fragment
 fn rest(in: Box) -> Output { return fill(in, REST); }
 
+fn cover(in: Box, kind: u32) -> Output {
+    if (items[in.item].flags & REST) != kind { discard; }
+    return Output(vec4f(1.), vec4f(1.), vec2f(0.));
+}
+
+// Mark every pixel in the box of the shared tree voxels, whoever it's assigned to.
+@fragment
+fn share_box(in: Box) -> Output { return cover(in, 0u); }
+
+// Mark every pixel in the boxes of the leaves.
+@fragment
+fn rest_box(in: Box) -> Output { return cover(in, REST); }
+
 @fragment
 fn shadow(in: Box) -> @builtin(frag_depth) f32 { return shadow_hit(in); }
