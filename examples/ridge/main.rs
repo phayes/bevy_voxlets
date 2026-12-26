@@ -86,7 +86,7 @@ struct Args {
     /// Direction of the far view in degrees, measured from +Z.
     #[arg(long, default_value_t = -53., allow_hyphen_values = true)]
     azimuth: f32,
-    /// Start with high, medium or low detail.
+    /// Choose the initial level of detail for models and shadows (high, medium or low).
     #[arg(long, default_value = "high", value_parser = quality)]
     quality: LodQuality,
     /// GPU memory for all voxels, in MiB.
@@ -109,7 +109,7 @@ struct Args {
     capture: Option<PathBuf>,
 }
 
-/// Reads the name of a preset.
+/// Parses the preset name supplied with `--quality`.
 fn quality(text: &str) -> Result<LodQuality, String> {
     match text {
         "high" => Ok(LodQuality::HIGH),

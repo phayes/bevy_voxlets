@@ -349,13 +349,13 @@ fn a_size_without_any_voxels_never_stands_in() {
     assert!(bed.image() == all);
 }
 
-/// Coarse voxels can leave out a thin branch that the finer ones have. The branch must still load
-/// if it's the only thing in view.
+/// Load finer voxels even when the only visible part of a bush is a branch missing from the
+/// coarsest level.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn voxels_load_where_the_coarser_ones_have_none() {
     let mut bed = Bed::new();
-    // Keep only the left end of the bush at the coarsest size.
+    // Simulate a missing branch by keeping only the left end at the coarsest level.
     let mut levels = baked(&bed.device, &bed.queue).levels().to_vec();
     let last = levels.pop().unwrap();
     let grid = last.grid();
@@ -375,7 +375,7 @@ fn voxels_load_where_the_coarser_ones_have_none() {
     stored.write(&mut bytes).unwrap();
     let model = bed.add(&File::new(bytes));
 
-    // Look at the right end only.
+    // Aim at the missing end so only the finer levels have visible voxels.
     let eye = DVec3::new(0.8, 0., 4.);
     let view = look_at_mat4(eye, eye - DVec3::Z, DVec3::Y);
     let camera = Camera::new(view, perspective_infinite_reverse(0.1, 1., 0.1), SIZE);

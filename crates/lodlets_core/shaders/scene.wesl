@@ -21,9 +21,9 @@ public struct Instance {
 public const PAINTED_VOXELS:u32=2u;
 // Set this flag to draw the samples left over after another set of voxels takes its share.
 public const REST:u32=4u;
-// Set in the instances of shadow maps, whose rays can start in front of the near plane.
+// Marks a shadow map instance. Its rays can start on the light side of the near plane.
 public const CASTS:u32=8u;
-// Set if a ray nearly always stops at the first voxel that it meets. This only affects speed.
+// Optimise for rays that usually stop at the first voxel. This hint leaves the image unchanged.
 public const SOLID:u32=16u;
 // Give each part a distinct pattern during the switch to voxels.
 public fn part_seed(seed:u32,part:u32)->u32 { return seed^(part*0x9e3779b9u); }

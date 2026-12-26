@@ -32,8 +32,9 @@
 //! Use `--shared 0.16` to draw each distant tree's trunk and leaves together as voxels. The number
 //! is the smallest shared voxel width. Choose a size from `tree.rs` or add larger sizes with
 //! `--coarser 3` (0.64, 1.28 and 2.56 units).
-//! Use `--solid on` to make every voxel opaque, which draws faster.
-//! Use `--quality medium` or `--quality low` to time the other presets.
+//! Use `--solid on` to bake opaque voxels for the leaves and any shared tree voxels. This can speed
+//! up drawing but can make foliage look coarser up close.
+//! Use `--quality medium` or `--quality low` to compare faster presets with the default `high`.
 //!
 //! Use `--shadows stay` to keep the shadow maps over the same ground as the camera moves.
 //! Most frames can then reuse stored shadows. Use `--store off` to redraw them every frame.
@@ -145,11 +146,12 @@ struct Args {
     far: Option<f32>,
     /// Side length in world units of the ground square covered by one far mesh.
     group: f32,
-    /// Cell width in pixels midway through the switch to a far mesh. `None` uses the preset's
-    /// [`ViewQuality::far_switch`].
+    /// Far mesh cell width in screen pixels halfway through the transition from voxels. `None` uses
+    /// [`ViewQuality::far_switch`] from the selected preset.
     far_switch: Option<f32>,
-    /// Whether all voxels are opaque.
+    /// Bake opaque voxels for leaves and shared sets.
     solid: bool,
+    /// Detail preset for the camera and its shadows. Defaults to high.
     quality: ViewQuality,
 }
 

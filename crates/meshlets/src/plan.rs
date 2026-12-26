@@ -482,7 +482,7 @@ pub struct Batch {
     /// Whether the objects in it move. See [`Movement::moves`].
     pub moves: bool,
     pub items: Range<u32>,
-    /// The largest [`Item::count`] among them.
+    /// Maximum number of placements ([`Item::count`]) for any item in this batch.
     pub most_count: u32,
     /// Which of [`Plan::item_jobs`] write its items. Empty if the items are in [`Plan::items`].
     pub jobs: Range<u32>,

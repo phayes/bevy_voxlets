@@ -72,7 +72,7 @@ struct PartRow {
 const FAR: u32 = 2;
 /// Bit 2 of [`PartRow::flags`] marks parts for which [`ModelVoxels::lags`] is true.
 const LAGS: u32 = 4;
-/// Marks parts with [`VoxelSource::solid`] in [`PartRow::flags`]. Must match `SOLID` in
+/// Bit in [`PartRow::flags`] for the [`VoxelSource::solid`] hint. Must match `SOLID` in
 /// `scene.wesl`.
 const SOLID: u32 = 16;
 
@@ -257,8 +257,9 @@ pub struct VoxelSource<'a> {
     ///
     /// If false, the merged copy replaces all its pieces at once.
     pub gradual: bool,
-    /// Set this if the voxels are opaque, as with [`Settings::solid`](crate::bake::Settings::solid).
-    /// Opaque voxels then draw faster, but see-through ones slower. The image stays the same.
+    /// Set this hint for opaque voxels, such as those baked with
+    /// [`Settings::solid`](crate::bake::Settings::solid). It can speed up drawing opaque voxels and
+    /// slow down drawing translucent ones. It does not change their opacity or the resulting image.
     pub solid: bool,
 }
 

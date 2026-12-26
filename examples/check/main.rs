@@ -239,8 +239,8 @@ fn main() -> Result<()> {
     world.insert_resource(DirectionalLightShadowMap {
         size: SIDE as usize,
     });
-    // Most parts check how shadows follow the camera's switch to voxels, so keep nearly all others
-    // from switching sooner.
+    // Most checks expect shadows to switch to voxels with the camera. Use a low threshold so only
+    // very small voxels can cast shadows sooner.
     let mut quality = LodQuality::HIGH;
     quality.view.shadow_switch = 0.25;
     world.insert_resource(quality);

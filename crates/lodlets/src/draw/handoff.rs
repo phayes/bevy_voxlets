@@ -21,30 +21,30 @@ const BACK: f32 = 0.5;
 /// `levels.wesl` so the two representations don't alternate between frames.
 const ENOUGH: f32 = 1.2;
 
-/// Which voxels a shadow map draws instead of triangles, regardless of camera distance.
+/// How a shadow map chooses between triangles and voxels for an object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fill {
-    /// Follow the camera's choice.
+    /// Switch to voxels only when the camera does.
     Never,
-    /// Each part uses its own voxels, including merged copies. A shared set only draws if its
-    /// parts have no voxels of their own.
+    /// Use each part's own voxels at any camera distance, merging pieces where possible. Use shared
+    /// voxels only if none of the parts in the set has its own.
     Own,
-    /// Shared sets replace their parts, and the other parts use their own voxels.
+    /// Use shared voxels at any camera distance. Parts outside a set use their own voxels.
     Shared,
 }
 
-/// Maximum voxel widths for a shadow map to use voxels regardless of camera distance.
+/// Voxel width limits for switching a shadow to voxels independently of the camera.
 #[derive(Clone, Copy)]
 pub struct FillLimits {
-    /// Limit in shadow map pixels for the finest voxels that replace triangles. See
+    /// Maximum width in shadow map pixels for voxels that replace triangles directly. See
     /// [`ViewQuality::shadow_switch`](crate::ViewQuality::shadow_switch).
     pub switching: f32,
-    /// Limit for voxels that replace finer ones, before [`Eye::bias`].
+    /// Target maximum width for coarser replacements, in pixels before applying [`Eye::bias`].
     pub voxel_size: f32,
 }
 
 impl FillLimits {
-    /// Expresses both limits in the quality-adjusted pixels that `map` uses for scales.
+    /// Converts the switching limit to the same quality-adjusted pixels as `voxel_size`.
     fn for_map(self, map: &Eye) -> Self {
         Self {
             switching: self.switching * map.bias(),
@@ -53,13 +53,13 @@ impl FillLimits {
     }
 }
 
-/// Maximum widths of a model's finest voxels, in model units.
+/// Widest voxel at the finest level in each category, measured in model units.
 struct Widest {
-    /// Voxels that replace triangles.
+    /// Voxels that replace triangles directly.
     switching: f32,
-    /// Merged copies of a part's pieces.
+    /// Voxels that combine the pieces of one part.
     merged: f32,
-    /// Shared sets that replace the voxels of their parts.
+    /// Shared voxels that replace parts with voxels of their own.
     shared: f32,
 }
 
@@ -71,7 +71,7 @@ fn size(world: Mat4, camera: &Eye) -> impl Fn(&Finest) -> f32 + '_ {
     let (clip_from_world, viewport, origin) = camera.place();
     let image = Vec2::new(viewport.z, viewport.w);
     let inside = world.inverse().transform_point3(origin.truncate());
-    // Pixels per model unit at distance 1. The rest of `pixel_scale` only divides by the distance.
+    // Compute the scale once at unit distance, then divide by the distance to each part.
     let scale = pixel_scale(clip_from_world * world, image, 1.);
     move |finest| {
         let mut apart = 1.;
@@ -104,14 +104,14 @@ pub struct Handoff {
     merges: Vec<usize>,
     /// True for parts that represent a shared set. See [`Part::set`].
     shared: Vec<bool>,
-    /// How each part's voxel share depends on the camera.
+    /// Rule for deciding how many pixel samples each part draws with voxels.
     kinds: Vec<Kind>,
     /// For each part, the index of the shared set that replaces it, if any.
     within: Vec<Option<usize>>,
-    /// Per-part voxel shares for [`Fill::Own`] and [`Fill::Shared`], including any resulting
-    /// merges.
+    /// Fraction of samples drawn as voxels for each part after merging pieces, for [`Fill::Own`]
+    /// and [`Fill::Shared`] respectively.
     full: [Vec<u32>; 2],
-    /// `None` if no part can switch.
+    /// Voxel widths used to test shadow limits, or `None` if no part can switch.
     widest: Option<Widest>,
 }
 
@@ -169,7 +169,7 @@ impl Handoff {
         for p in (0..uses.len()).filter(|&p| shared[p]) {
             within[p + 1..=p + merges[p]].fill(Some(p));
         }
-        // A set replaces triangles directly if none of its parts has its own voxels.
+        // A shared set is optional if any of its parts can already draw its own voxels.
         let optional = (0..uses.len()).map(|p| {
             let parts = &uses[p + 1..=p + merges[p]];
             shared[p] && !parts.iter().all(only_triangles)
@@ -226,9 +226,9 @@ impl Handoff {
         self.kinds[part]
     }
 
-    /// Decides which voxels to use regardless of camera distance. Pass the range of
-    /// quality-adjusted pixels per model unit across the objects. Returns `None` if the smallest
-    /// and largest objects need different voxels.
+    /// Chooses one shadow drawing mode for objects of different sizes. Pass the smallest and
+    /// largest scales in quality-adjusted pixels per model unit. Returns `None` if the two scales
+    /// need different modes.
     fn fills(
         &self,
         mode: HandoffMode,
@@ -243,8 +243,8 @@ impl Handoff {
             return Some(Fill::Never);
         }
 
-        // Prefer the coarsest voxels that suit every object. Larger objects may exceed the
-        // switching limit as long as their voxels stay within the usual size.
+        // Try shared voxels first. Once the smallest object qualifies, larger ones can exceed the
+        // switching limit if their voxels still fit the size limit.
         let own = |scale| {
             let widest = widest.switching.max(widest.merged);
             widest * scale <= limits.voxel_size.max(limits.switching)
@@ -259,8 +259,8 @@ impl Handoff {
         }
     }
 
-    /// Voxel shares for a shadow map with this fill. Panics for [`Fill::Never`], which leaves
-    /// them to the camera.
+    /// Returns each part's share of samples drawn as voxels. Panics for [`Fill::Never`] because the
+    /// camera determines those shares at draw time.
     pub fn full(&self, fill: Fill) -> &[u32] {
         match fill {
             Fill::Never => panic!("the camera decides these shares"),
@@ -497,7 +497,7 @@ pub struct Object<'a> {
     pub voxels: &'a ModelVoxels,
     pub world: Mat4,
     pub mode: HandoffMode,
-    /// Which voxels the shadow maps [use at any camera distance](Self::fills).
+    /// Shadow drawing mode chosen by [`Self::fills`].
     pub fill: Fill,
 }
 
@@ -516,8 +516,8 @@ impl Object<'_> {
         parallel(map, self.world)
     }
 
-    /// Which voxels this map can use for all eligible parts even close to the camera. Pass the
-    /// object's own limits.
+    /// Chooses which parts can cast shadows as voxels even near the camera. Pass this object's
+    /// limits. Maps without a constant scale follow the camera.
     pub fn fills(&self, map: &Eye, limits: FillLimits) -> Fill {
         let fill = self.scale(map).and_then(|scale| {
             let limits = limits.for_map(map);
@@ -627,9 +627,9 @@ impl Tile<'_> {
         Some(1.01 * self.stretch[1] * parallel(map, Mat4::IDENTITY)?)
     }
 
-    /// The smallest object determines whether to switch the tile to voxels. A flattened object counts
-    /// as being as small as its shortest axis. If the largest object would then need different
-    /// voxels, return `None` to try smaller tiles or individual objects.
+    /// Tests whether the whole tile can use the same shadow drawing mode. The smallest scale along
+    /// any axis determines when the tile can switch. If the largest scale needs a different mode,
+    /// returns `None` so the caller can try smaller tiles or individual objects.
     pub fn fills(&self, map: &Eye, limits: FillLimits) -> Option<Fill> {
         let Some(scale) = parallel(map, Mat4::IDENTITY) else {
             return Some(Fill::Never);
@@ -1006,8 +1006,8 @@ mod tests {
             })
         };
         let both = Some(Use::Both);
-        // At two pixels per unit, one pixel spans 0.5 units. To replace triangles, the finest
-        // voxels must be at most one sixth of that width here.
+        // At two pixels per model unit, the switch limit of one sixth of a pixel is 1/12 of a model
+        // unit, between 0.08 and 0.09.
         let limits = limits(1. / 6., 1.);
         for (uses, edges, merges, shares, fills) in [
             (vec![both], vec![0.08], vec![0], vec![ALL], true),
@@ -1071,8 +1071,8 @@ mod tests {
             assert_eq!(auto([2., 200.]), split);
         }
 
-        // Only sets that replace triangles alone need to meet the stricter limit. If a set is too
-        // wide, its parts can still use their own voxels.
+        // A shared set needs to meet the switch limit only if none of its parts has voxels.
+        // Otherwise the leaves can use their own voxels if the shared ones are too wide.
         for (leaves, edges, fills) in [
             (both, [Some(0.4), None, Some(0.08)], Fill::Shared),
             (both, [Some(0.6), None, Some(0.08)], Fill::Own),

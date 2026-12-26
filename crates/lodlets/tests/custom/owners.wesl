@@ -5,10 +5,10 @@ import voxlets::hits::{Box, box_corner, shadow_hit};
 import voxlets::voxel_view::{Line, line, trace};
 import voxlets::voxels::{EMPTY, items, owns};
 
-// Use the same lists as `box_corner`.
+// Indices into `items` in the order used by `box_corner`.
 @group(0) @binding(18) var<storage, read> lists: array<u32>;
-// Use the same uniform as `camera_hit`. Its X component is the offset into `lists`, and its Y
-// component shifts the pattern each frame.
+// As in `camera_hit`, `start.x` selects the first entry in `lists` and `start.y` shifts the
+// sampling pattern between frames.
 @group(0) @binding(19) var<uniform> start: vec4u;
 
 struct Output { @location(0) color: vec4f, @location(1) normal: vec4f, @location(2) motion: vec2f }
@@ -38,15 +38,15 @@ fn cover(in: Box, kind: u32) -> Output {
     return Output(vec4f(1.), vec4f(1.), vec2f(0.));
 }
 
-// Mark every pixel in the box of the shared tree voxels, whoever it's assigned to.
+// Mark the entire shared tree box, including pixels assigned to the leaves.
 @fragment
 fn share_box(in: Box) -> Output { return cover(in, 0u); }
 
-// Mark every pixel in the boxes of the leaves.
+// Mark the entire leaf boxes, including pixels assigned to the shared tree.
 @fragment
 fn rest_box(in: Box) -> Output { return cover(in, REST); }
 
-// Draw one rectangle around each box instead of its faces.
+// Draw a single rectangle enclosing each box for comparison with the individual faces.
 @vertex
 fn flat_vertex(@builtin(instance_index) instance: u32, @builtin(vertex_index) index: u32) -> Box {
     let item = lists[start.x + instance];
@@ -57,7 +57,7 @@ fn flat_vertex(@builtin(instance_index) instance: u32, @builtin(vertex_index) in
     return Box(vec4f(xy, items[item].nearest, 1.), item, ray.near, ray.far);
 }
 
-// Mark every pixel whose ray finds a shared tree voxel.
+// Mark only pixels where the ray hits a shared tree voxel.
 @fragment
 fn share_hits(in: Box) -> Output {
     let item = items[in.item];

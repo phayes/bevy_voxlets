@@ -29,8 +29,9 @@ public struct Part {
     // Finest first.
     first_level: u32,
     levels: u32,
-    // DIRECTIONAL selects per-axis coverage. SOLID marks opaque voxels. FAR marks parts eligible for far meshes. LAGS means
-    // every piece has finer voxels loaded than the merged part.
+    // DIRECTIONAL stores coverage per axis. SOLID hints that voxels are opaque. FAR allows a far
+    // mesh to replace this part. LAGS means every piece has finer voxels loaded than the merged
+    // part.
     flags: u32,
     // The size in pixels of the finest voxel halfway through the change to voxels. Only
     // shaders that calculate shares read this.
@@ -135,12 +136,12 @@ public fn pixel_scale(m: mat4x4f, w: f32) -> f32 {
     return most / (2. * max(w, 1e-5));
 }
 
-// The projected rectangle of the part of a box beyond the near plane. It's empty, with its lower
-// corner past its upper one, if no part is in view.
+// Projects the portion of the box beyond the near plane onto the screen. If the whole box lies on
+// the camera side, the lower corner exceeds the upper corner.
 fn clipped(m: mat4x4f, low: vec3f, high: vec3f) -> vec4f {
     var least = vec2f(1e30);
     var most = vec2f(-1e30);
-    // Go over the ends of the 12 edges, and where they pass through the plane.
+    // Clip each of the 12 edges to the near plane before projecting its endpoints.
     for (var i = 0u; i < 12u; i++) {
         let along = vec3u(0u, 1u, 2u) == vec3u(i / 4u);
         let up = vec3u(0u, 1u, 2u) == vec3u((i / 4u + 1u) % 3u);
@@ -149,12 +150,12 @@ fn clipped(m: mat4x4f, low: vec3f, high: vec3f) -> vec4f {
         let end = select(low, high, other | along);
         let a = m * vec4f(start, 1.);
         let b = m * vec4f(end, 1.);
-        // How far they are past the plane.
+        // Negative values mark endpoints on the camera side of the plane.
         let past = vec2f(a.w - a.z, b.w - b.z);
         if past.x < 0. && past.y < 0. { continue; }
         var p = a;
         var q = b;
-        // Long edges lose some precision where they are cut.
+        // Allow for rounding when calculating where a long edge crosses the plane.
         var margin = 0.;
         if past.x < 0. || past.y < 0. {
             let middle = mix(a, b, clamp(past.x / (past.x - past.y), 0., 1.));
@@ -169,9 +170,9 @@ fn clipped(m: mat4x4f, low: vec3f, high: vec3f) -> vec4f {
     return whole_pixels(least, most);
 }
 
-// Extends a rectangle in clip space to the borders of pixels in view. The GPU would round other
-// corners a little, which would shift the rays between them. Allows for jitter, which moves the
-// image by up to half a pixel, and for rounding.
+// Round the rectangle out to pixel boundaries and clamp it to the viewport. This keeps GPU rounding
+// from shifting the rays between corners. Leave room for rounding errors and up to half a pixel of
+// jitter between frames.
 fn whole_pixels(least: vec2f, most: vec2f) -> vec4f {
     let size = eye.viewport.zw;
     let low = floor((0.5 * least + 0.5) * size - 0.6);
@@ -303,7 +304,8 @@ fn fill(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) threa
         var low = level.low;
         var high = level.high;
         var empty = level.empty != 0u;
-        // Include the wanted voxels, which can reach into view where the coarser ones have none.
+        // Include the finer level in the visibility test so a branch missing from the loaded level
+        // can still trigger a request for finer voxels.
         if drawn != k && levels[part.first_level + k].empty == 0u {
             let wanted = levels[part.first_level + k];
             low = select(min(low, wanted.low), wanted.low, empty);

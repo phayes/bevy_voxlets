@@ -60,37 +60,37 @@ public struct Events { offsets:vec4u, distances:vec4f }
 // stop is a distance from ray.o in those same units, including for shear.
 public struct RayBounds { lo:vec3f, hi:vec3f, stop:f32 }
 
-// What stays the same along a ray. Positions are relative to the grid's lower corner.
+// Values shared by every step along a ray. Measure positions from the grid's lower corner.
 struct Path {
     origin:vec3f, h:f32, d:vec3f, end:f32,
-    // One over `d`, except for axes that the ray is parallel to.
+    // Reciprocal of each direction component. Ignore components marked in `parallel`.
     inv:vec3f,
-    // Position of this ray's jumps in the third header word of an empty block.
+    // Bit offset of the skip distance for this direction in an empty block's third header word.
     direction:u32,
     parallel:vec3<bool>, forward:vec3i, dims:vec3i, blocks_dim:vec3u, headers:u32,
 }
-// A stretch of a ray inside one voxel or through empty space, and the cell after it. `rank` is how
-// many voxels the grid stores before this one.
+// One step through a voxel or an empty region. `exit` is the distance along the ray to the end of
+// the step and `cell` is the next cell. For an occupied cell, `rank` counts the voxels stored
+// before it.
 struct Step { exit:f32, occupied:bool, rank:u32, leaves:bool, cell:vec3i }
 
-// Goes from a place inside `cell` to the end of that voxel or of the empty space around it. There
-// are no branches, because neighbouring pixels that take different ones wait for each other.
+// Advance from `entry` in `cell` to the next boundary or the end of the ray. Skip empty regions in
+// one step so the ray need not visit every cell.
 fn step_from(path:Path,cell:vec3i,entry:f32)->Step {
     let c=vec3u(cell);
     let q=c/4u;
     let header=path.headers+3u*(q.x+path.blocks_dim.x*(q.y+path.blocks_dim.y*q.z));
     let mask=vec2u(word(header),word(header+1u));
     let vacant=(mask.x|mask.y)==0u;
-    // Each 32-bit half contains two adjacent Z slices. Test the
-    // 2³ octant in that half before stepping one cell at a time.
-    // Bits 0,1,4,5 in each 16-bit slice are its lower-left 2×2.
+    // Each half of the mask covers two adjacent Z slices. Shift the current 2×2×2 region into bits
+    // 0, 1, 4 and 5 of each 16-bit slice to test all eight cells at once.
     let high=(c.z&2u)!=0u;
     let slices=select(mask.x,mask.y,high);
     let shift=(c.x&2u)+4u*(c.y&2u);
     let empty=((slices>>shift)&0x00330033u)==0u;
     let width=select(1,select(2,4,vacant),empty);
-    // Empty blocks say how many blocks a ray in this direction can cross at once. In others, the
-    // same word counts the voxels before the block.
+    // For an empty block the third word gives the number of blocks to skip in each direction.
+    // Otherwise it counts the voxels stored before this block.
     let third=word(header+2u);
     let more=select(0,4*max(i32((third>>path.direction)&15u)-1,0),vacant);
     let start=cell&vec3i(-width);
@@ -100,28 +100,30 @@ fn step_from(path:Path,cell:vec3i,entry:f32)->Step {
     let next=select((vec3f(boundary)*path.h-path.origin)*path.inv,vec3f(1e30),path.parallel);
     let exit=min(path.end,min(next.x,min(next.y,next.z)));
 
-    // Test just the half containing this cell. A high-half hit
-    // also counts all occupied cells in the low half of the brick.
+    // Count occupied cells before this cell in its half of the mask. For the upper half, add all
+    // occupied cells in the lower half too.
     let sub=c%4u;
     let bit=sub.x+4u*sub.y+16u*sub.z;
     let found=mask_rank_u32(slices,bit&31u);
     let rank=third+found.rank+select(0u,countOneBits(mask.x),high);
 
     let crossed=next<=vec3f(exit);
-    // Jumps can reach past the grid. Rounding must not move a ray along its face out of it.
+    // A skip can extend beyond the grid. Clamp coordinates on axes where the ray crossed no
+    // boundary so rounding cannot push it outside.
     let place=vec3i(floor((path.origin+path.d*exit)/path.h));
     let along=clamp(place,max(low,vec3i(0)),min(top,path.dims)-1);
     let after=select(along,boundary+path.forward-1,crossed);
-    // Negative coordinates wrap beyond the grid on conversion.
+    // Converting to unsigned makes negative coordinates exceed the grid bounds too.
     let leaves=exit>=path.end || any(vec3u(after)>=vec3u(path.dims));
     return Step(exit,found.present && exit>entry,rank,leaves,after);
 }
 
-// Where a voxel's record is, and how quickly it absorbs light along `d`.
+// Offset of the voxel data and the rate of light absorption along the ray.
 struct Record { offset:u32, rate:f32 }
 fn record(rank:u32,field:u32,payload:u32,info:vec4u,item:Instance,d:vec3f)->Record {
     if PACKED {
-        // Use a virtual colour word just before a constant-colour record.
+        // Constant-colour records omit the colour word. Count from one word earlier to keep the
+        // remaining offsets unchanged.
         let i=field+info.z+(info.x>>8u)*rank-(info.x&1u);
         return Record(i,compact_rate(i,rank,field,info,item,d));
     }
@@ -164,13 +166,12 @@ public fn walk(item:Instance,ray:Ray,region_bounds:RayBounds,seed:u32,field:u32,
     if multi {lanes=-log(1.-fract(draw(seed)+vec4f(0.,0.25,0.5,0.75)));}
     let most=dims.x+dims.y+dims.z+3;
 
-    // Search for the next voxel without reading its record. Neighbouring pixels wait for each
-    // other's longest search once instead of at every voxel that one of them finds. That only pays
-    // off if the first voxel usually stops the ray.
+    // For opaque voxels, let neighbouring rays search empty space before reading any voxel data.
+    // This reduces waiting between pixels when most rays stop at the first occupied cell.
     @if(!voxlet_proxy) if !multi && (item.flags&SOLID)!=0u {
         var j=0;
         while j<most {
-            // Where the last step started.
+            // Save the entry distance so we can measure the path through the occupied cell.
             var start=entry;
             var step=Step();
             while j<most {

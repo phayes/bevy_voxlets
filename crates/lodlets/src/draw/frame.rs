@@ -123,8 +123,8 @@ struct Shown<'a> {
     entry: &'a Entry,
     seen: Seen,
     object: &'a Object,
-    /// Which voxels these shadow maps use regardless of camera distance. Other views can have a
-    /// separate entry for the same object.
+    /// How these shadow maps draw the object. Views that use different voxels can have separate
+    /// entries for the same object.
     fill: Fill,
 }
 
@@ -152,7 +152,7 @@ struct Crowd<'a> {
     known: bool,
     /// True if only the earlier camera lets us draw these objects as a group.
     earlier: bool,
-    /// Which voxels this group uses regardless of camera distance, as in [`Shown::fill`].
+    /// How these shadow maps draw the group. See [`Shown::fill`].
     fill: Fill,
     /// One of the objects. The others have the same settings.
     object: &'a Object,
@@ -647,7 +647,8 @@ impl Renderer {
                     fill: Fill::Never,
                 };
 
-                // Give coarse maps separate voxel entries only while the object is still.
+                // Only still objects can use separate voxels for coarse shadow maps. Moving objects
+                // must follow the camera.
                 let rules = part_rules(&shown);
                 let still = || shown.reach <= 0. || rules.strength(&eyes[0]) <= 0.;
                 let limits = fill_limits(&own.object);
@@ -790,8 +791,8 @@ impl Renderer {
         for mesh in &choice.meshes {
             shares.push([mesh.left_out]);
         }
-        // Allow separate shares for the same object drawn alone, in a crowd or as voxels in
-        // coarse shadow maps.
+        // Reserve separate sample shares for each way the same object can appear, on its own, in a
+        // crowd or as voxels in a coarse shadow map.
         let filled = objects.iter().filter(|own| own.fill != Fill::Never);
         let filled = filled.map(|own| models[own.look].handoff.full(own.fill).len());
         let crowded = crowds.iter().map(|own| own.shares.len());

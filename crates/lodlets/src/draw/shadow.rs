@@ -393,12 +393,11 @@ impl Shadows {
         self.views.clear();
     }
 
-    /// Records this frame. Returns `true` for the same or next frame of the same scene with
-    /// unchanged looks and quality. Otherwise, any shadow map may need an immediate update.
-    /// Discards all stored shadows if [`ViewQuality::shadow_switch`] changed.
+    /// Records this frame and returns `true` for the same or next frame of the same scene with
+    /// unchanged looks and quality. Otherwise any map may need updating. Changing
+    /// [`ViewQuality::shadow_switch`] clears all cached shadows.
     pub fn follows(&mut self, now: Stamp) -> bool {
-        // This setting decides what a shadow is drawn with even if the camera and objects stay
-        // still, so nothing else shows that stored shadows are out of date.
+        // The new threshold can switch a shadow from triangles to voxels even when nothing moves.
         let last = self.stamp.replace(now.clone());
         let switch = last.as_ref().map(|last| last.quality.shadow_switch);
         if switch.is_some_and(|switch| switch != now.quality.shadow_switch) {
@@ -1153,7 +1152,7 @@ mod tests {
         assert!(hold(shadows(&[1], near), &ids[..2], 10.).is_none());
         assert!(hold(shadows(&[1], Changing::NOTHING), &ids[..2], 1.).is_none());
 
-        // A new `shadow_switch` can change what still objects cast, so nothing stays stored.
+        // Changing `shadow_switch` must clear even the cached shadows of still objects.
         let stamp = |quality| Stamp {
             scene: 0,
             frame: 0,

@@ -183,7 +183,8 @@ fn jumps_over_empty_blocks_change_nothing() {
     assert!(holes * 10 > covered);
 }
 
-/// Opaque voxels have a faster way to trace rays. It must find the same voxels for any density.
+/// The solid drawing hint must give the same image with or without transparency in the baked
+/// voxels.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn marking_voxels_as_solid_changes_nothing() {
@@ -224,7 +225,8 @@ fn marking_voxels_as_solid_changes_nothing() {
     assert!(covered[0] != covered[1] && covered.iter().all(|&own| own > 50_000));
 }
 
-/// Checks bushes that start behind the camera, one partly in view and one just outside it.
+/// When a bush extends behind the camera, draw only the visible part and skip the box entirely if
+/// the bush is out of view.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn boxes_around_the_camera_only_cover_what_is_in_view() {
@@ -251,7 +253,8 @@ fn boxes_around_the_camera_only_cover_what_is_in_view() {
     assert_eq!((drawn, own, expected), (0, 0., 0.));
 }
 
-/// A tilted near plane, as in a mirror, changes the depth of each pixel but not its ray.
+/// Tilting the near clipping plane changes depth values but should leave each pixel looking along
+/// the same ray.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn tilted_near_planes_change_nothing() {
@@ -274,7 +277,7 @@ fn tilted_near_planes_change_nothing() {
     let apart = images[0].iter().zip(&images[1]).filter(|(a, b)| a != b);
     let apart = apart.count();
     eprintln!("{apart} of {covered} pixels differ");
-    // Rounding can move a few rays into the next voxel.
+    // Allow small differences where rounding moves a ray across a voxel boundary.
     assert!(covered > 50_000 && apart < covered / 100);
 }
 

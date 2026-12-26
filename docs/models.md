@@ -149,7 +149,7 @@ The other settings have defaults that suit most models:
 | `keep_area` | The share of its surface that a part must keep as its triangles get simpler, from 0 to 1. Use about `0.8` for leaves, so that they don't look bare before they turn into voxels. | `0` (off) |
 | `grow` | Enlarges the leaves or needles that remain as triangles get simpler, so that a tree doesn't look bare. This is the share of the surface to aim for. Try `0.9`, but only for a tag without trunks or branches, because those can swell too. It should be higher than `keep_area`. | `0` (off) |
 | `fade_out` | How soon something drawn only as triangles fades out once it is tiny. `2` starts when it looks twice as large, and `0` never fades. | `1` |
-| `split` | The most mesh placements in one part, such as twigs on a tree. Larger parts are divided by position, and the pieces change separately. That draws fewer triangles close to large trees, but every piece takes CPU time in each frame, so start with about `1024`. | not divided |
+| `split` | The most mesh placements in one part, such as twigs on a tree. Larger parts are divided by position so that the pieces switch separately, which draws fewer triangles close to large trees. Every piece takes CPU time in each frame, so start with about `1024`. | not divided |
 | `merge` | Whether to also save the voxels of a divided part as one set, used once all of its pieces have changed to voxels. This draws much faster from afar, but takes about as much memory again. A part that is very spread out, such as shrubs across a field, is never merged. Set it to `false` if you divide a model because it's too large for the GPU to bake at once. | `true` |
 | `fit` | `scalar`, or `directional` for flat cards that look different from each side. | `scalar` |
 | `solid` | Whether to make every voxel opaque, and leave out some of the thin ones so that light still gets through. They draw faster, take less space and flicker less. Good for leaves, needles and grass. Closed surfaces such as rocks would get holes, and thin things only a few voxels wide could disappear. | `false` |
@@ -483,23 +483,31 @@ fn simplify_map(mut commands: Commands, map: Single<Entity, With<MapCamera>>) {
 }
 ```
 
-`HIGH` is the default. `MEDIUM` changes to voxels and far meshes sooner, draws fewer triangles,
-removes small objects sooner and simplifies shadows. `LOW` goes further and draws larger voxels.
-You can also change single values. To save time with the least visible change, try them in this
-order:
+`HIGH` is the default. For faster drawing, try `MEDIUM`. It switches to voxels and far meshes
+closer to the camera, draws fewer triangles, fades out small objects sooner and simplifies
+shadows. `LOW` draws even fewer triangles and uses larger voxels, so nearby objects can look
+blocky.
 
-Before you change any of them, bake leaves, needles and grass with
-[`solid: true`](#2-write-the-settings). In a test forest, that took 32 to 54% less time per frame.
-The presets also save much less time with see-through voxels, and sometimes none.
+Before tuning individual settings, try baking leaves, needles and grass with
+[`solid: true`](#2-write-the-settings). This makes the voxels opaque and can leave gaps in thin
+foliage. In a test forest it cut frame time by 37 to 65%. With translucent voxels, switching
+presets saved much less time and sometimes none.
 
-1. `voxel_switch` up to 2 helps most where many trees are between near and far. It also takes less
-   CPU time. Higher values show blocky leaves nearby and are hardly faster.
-2. `fade_out` up to 5 removes grass, stones and other small objects that are a few pixels wide.
-3. `triangle_error` up to 3 helps most close to trees and is hard to see there.
-4. `shadow_voxel_size` up to 6 and `shadow_switch` up to 4 make shadows blockier.
-5. `voxel_size` changes the picture most for the time it saves.
+To improve speed with as little visible change as possible, try these adjustments in order.
 
-Leave `shadow_triangle_error` low. It saves little time, and leaves stop casting shadows.
+1. Raise `voxel_switch` to 2 to switch trees to voxels sooner. This saves CPU time and helps
+   most when many trees are at middle distances. Higher values make nearby leaves look blocky
+   for little extra speed.
+2. Raise `fade_out` to 5 to hide grass, stones and other small objects when they are only a few
+   pixels wide.
+3. Raise `triangle_error` to 3 to draw fewer triangles. This helps most near trees, where the
+   difference is hard to see.
+4. Raise `shadow_voxel_size` to 6 and `shadow_switch` to 4 to draw shadows with larger voxels
+   and switch to them sooner. Shadows can look blockier.
+5. Increase `voxel_size` last. Larger voxels have the most visible effect for the time saved.
+
+Keep `shadow_triangle_error` low. Raising it saves little time and can make leaves stop casting
+shadows.
 
 - **`view`** applies in the next frame. A camera with a `CameraQuality` uses that instead.
 - **`far`** sets the size of the cells in far meshes, which all cameras share. After a change,
@@ -549,9 +557,9 @@ shadows were redrawn in every frame, although models that stand still normally r
 | Linden, 2.6 million triangles | 4.6 | 6.6 | 3.8 | 2.8 |
 | The same without its shadows | 2.6 | 3.3 | 2.1 | 1.8 |
 
-Presets help most where many triangles are left to draw. These are also whole frames, but
-with shadows reused as usual. They are from the forest in the `ridge` example, started with
-`--wooded --quality medium`, for example. Each is the average of two runs.
+Lower presets save the most time in views with many triangles. The table gives whole-frame GPU
+times in milliseconds for the forest in `ridge`, averaged over two runs with shadows reused as
+usual. To try Medium, run the example with `--wooded --quality medium`.
 
 | | High | Medium | Low |
 | --- | ---: | ---: | ---: |

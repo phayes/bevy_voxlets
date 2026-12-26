@@ -125,7 +125,8 @@ struct Run {
     round: u32,
     // The number of triangles that fit in the index buffer.
     most_triangles: u32,
-    // Threads that share an item in `places`, enough for the most placements of any. A power of two.
+    // Threads per item in `places`, rounded up to a power of two to fit the largest placement
+    // count.
     lanes: u32,
     // Fills the space between two dynamic offsets.
     @size(208) pad: u32,

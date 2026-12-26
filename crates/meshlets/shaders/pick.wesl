@@ -79,8 +79,8 @@ struct Draw {
 // Farthest depth per image region. Use this frame's pyramid for NEW_DEPTH and
 // `hidden_in_view`. Other checks use the previous frame.
 @group(0) @binding(11) var pyramid: texture_2d<f32>;
-// Where each batch starts within its run: the first workgroup of `groups_in_view`, and later the
-// first meshlet of `write_indices`.
+// Offset of each batch within the run. For `groups_in_view` it counts workgroups. For
+// `write_indices` it counts meshlets.
 @group(0) @binding(12) var<storage, read_write> starts: array<u32>;
 // Rows for Bevy's materials, with the same indices as `placed`.
 @group(0) @binding(13) var<storage, read_write> table: array<Row>;
@@ -99,8 +99,8 @@ struct Draw {
 @group(1) @binding(7) var<storage, read> triangles: array<u32>;
 
 const THREADS: u32 = 64u;
-// How many groups a workgroup of `meshlets_in_view` checks, and how many meshlets one of
-// `write_indices` writes. Most are too small to keep a whole workgroup busy.
+// Each workgroup checks this many groups in `meshlets_in_view` or writes this many meshlets in
+// `write_indices`. Splitting the work keeps more threads busy on small meshes.
 const LANES: u32 = 8u;
 // Maximum workgroups per row.
 const ROW: u32 = 32768u;
@@ -225,11 +225,11 @@ fn plan_run(row: u32, thread: u32, late: bool) {
     }
 }
 
-// The number of triangles before each of this workgroup's meshlets in its draw, or `NO_ROOM`.
+// Starting triangle offset in the draw for each meshlet, or `NO_ROOM` if it has no reservation.
 var<workgroup> reserved: array<u32, LANES>;
 
-// Adds visible meshlets to the index buffer, or lists them as left out. One workgroup does LANES
-// meshlets.
+// Each workgroup handles up to `LANES` visible meshlets. Record any that cannot use the index
+// buffer in a separate list for drawing.
 @compute @workgroup_size(THREADS)
 fn write_indices(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
     const TEAM = THREADS / LANES;
@@ -238,7 +238,7 @@ fn write_indices(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_ind
     let i = (id.y * ROW + id.x) * LANES + lane;
     let row = batch_at(i);
     let slot = i - starts[row];
-    // The last workgroups can go past the end of the list.
+    // Ignore unused slots when the final workgroups extend past the list.
     let exists = slot < draws[row].listed;
     var own = vec2u(0u);
     var meshlet: Meshlet;
@@ -250,7 +250,7 @@ fn write_indices(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_ind
     if member == 0u {
         var place = NO_ROOM;
         if exists {
-            // The slot shares its bits with `INDEXED`.
+            // The slot number must fit in the bits left over after encoding `INDEXED`.
             if (triangles[meshlet.first_triangle] & FLAT) == 0u && slot < (INDEXED >> 8u) - 1u {
                 place = reserve_triangles(&draws[row].indexed, meshlet.triangle_count);
             }
@@ -278,7 +278,7 @@ fn write_indices(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_ind
     }
 }
 
-// Finds the last batch of the run that starts at or before a place in `starts`.
+// Returns the last batch in this run whose starting offset is at most `place`.
 fn batch_at(place: u32) -> u32 {
     var row = run.first_batch;
     var end = row + run.batches;
@@ -318,8 +318,8 @@ fn faded(row: u32, pair: Pair, placement: u32, stretch: f32, halfway: f32) -> u3
     return u32(round(65535. * t * t * (3. - 2. * t)));
 }
 
-// Tests whether each placement is in view. One thread per placement. Items with few placements share
-// a workgroup, because scattered stones have just one each.
+// Use one thread to check each placement for visibility. Several items can share a workgroup when
+// each has few placements, as with individual stones.
 @compute @workgroup_size(THREADS)
 fn places(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
     let i = (id.y * ROW + id.x) * (THREADS / run.lanes) + thread / run.lanes;
@@ -441,7 +441,7 @@ fn meshlet_at(mesh_groups: u32, m: u32) -> Meshlet {
     return own;
 }
 
-// Checks each surviving group's meshlets for detail and visibility.
+// Check which meshlets in each visible group are in view and have the required level of detail.
 @compute @workgroup_size(THREADS)
 fn meshlets_in_view(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
     let i = (id.y * ROW + id.x) * (THREADS / LANES) + thread / LANES;

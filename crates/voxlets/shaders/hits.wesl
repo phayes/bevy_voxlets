@@ -16,15 +16,15 @@ import package::voxels::{
 
 public struct Box {
     @builtin(position) at: vec4f,
-    // Index into `items`.
+    // Index of the voxel box in `items`.
     @location(0) @interpolate(flat) item: u32,
-    // The pixel's ray. See `Line` in `voxel_view.wesl`. The corners have the same w, so these
-    // change evenly across the image.
+    // Endpoints of the ray through this corner (see `Line` in `voxel_view.wesl`). All corners have
+    // the same position w, so the GPU interpolates both endpoints linearly across the box.
     @location(1) near: vec4f,
     @location(2) far: vec4f,
 }
 
-// Pass the vertex shader's instance and vertex indices.
+// Pass the instance and vertex indices from the vertex shader to get a corner and its ray.
 public fn box_corner(instance: u32, index: u32) -> Box {
     let corners = array<vec2f, 6>(
         vec2f(0., 0.), vec2f(1., 0.), vec2f(0., 1.), vec2f(0., 1.), vec2f(1., 0.), vec2f(1., 1.),
@@ -34,32 +34,30 @@ public fn box_corner(instance: u32, index: u32) -> Box {
     let axis = index / 6u;
     var at = face_corner(items[item], axis, corner);
     if at.w == 0. {
-        // Draw a rectangle around the box. No voxel is nearer than its depth.
+        // Cover the box with one rectangle at its nearest depth so no visible voxel is hidden.
         let rect = items[item].rect;
         let depth = clamp(items[item].nearest, 0., 1.);
         at = vec4f(mix(rect.xy, rect.zw, select(vec2f(0.), corner, axis == 0u)), depth, 1.);
     }
-    // Shadow maps include voxels between the light and its near plane.
+    // Start shadow rays early enough to include voxels between the light and the near plane.
     let casts = (items[item].flags & CASTS) != 0u;
     let ray = line(items[item], at.xy, select(1., max(1., items[item].nearest), casts));
     return Box(at, item, ray.near, ray.far);
 }
 
-// The least width or height in pixels of boxes that are drawn face by face. That lets the GPU skip
-// more hidden pixels than a flat rectangle, but takes longer in the vertex shader.
+// Draw individual faces when the larger screen dimension of the box reaches this many pixels. This
+// costs more vertex work but lets the GPU skip more hidden pixels.
 const FACES: f32 = 64.;
 
-// A corner of one of the up to three faces of a box that point to the viewer, in clip space with a
-// w of one. `axis` picks the face. All its corners are the same if neither face along that axis
-// points to the viewer. W is zero in shadow maps, and for boxes that are small or reach the near
-// plane.
+// Returns a clip-space corner with w = 1 for the face along `axis` that faces the viewer. If
+// neither face is visible, all four corners coincide. A zero w tells the caller to draw a rectangle
+// for shadow maps, small boxes and boxes that reach the near plane.
 fn face_corner(item: Instance, axis: u32, corner: vec2f) -> vec4f {
     let pixels = 0.5 * (item.rect.zw - item.rect.xy) * view.viewport.zw;
     let widest = max(pixels.x, pixels.y);
     if widest < FACES || (item.flags & CASTS) != 0u { return vec4f(0.); }
 
-    // Extend the box by a fraction of a pixel to allow for rounding. The object may be scaled more
-    // along some axes than along others.
+    // Pad each axis separately so rounding does not cut off voxels on unevenly scaled objects.
     let size = item.edge * vec3f(item.dims);
     let middle = item.lower + 0.5 * size;
     let model = item.model;
@@ -70,7 +68,8 @@ fn face_corner(item: Instance, axis: u32, corner: vec2f) -> vec4f {
     let near = rows[3] - rows[2];
     if dot(near, vec4f(middle, 1.)) <= dot(abs(near.xyz), half) { return vec4f(0.); }
 
-    // Find the side of the box that the viewer is on. W is zero if all rays are parallel.
+    // Choose the face towards the eye. For parallel rays, eye.w is zero and the direction alone
+    // determines the face.
     let eye = item.inv * view.world[2];
     var side = sign(eye[axis]);
     if eye.w != 0. {

@@ -23,7 +23,7 @@ pub(super) fn verify(check: &mut Check, baker: &ModelBaker) -> Result<()> {
     let mut own = check.app.world_mut().resource_mut::<LodDrawSettings>();
     own.sampling = LodSampling::Instance;
     own.shadow_cache = ShadowCache::Auto;
-    // Compare changes with an unchanged preset.
+    // Use the high preset as the reference image for each comparison.
     let quality = *check.app.world().resource::<LodQuality>();
     check.app.insert_resource(LodQuality::HIGH);
 
@@ -95,8 +95,8 @@ fn set(check: &mut Check, view: ViewQuality) {
     check.app.world_mut().resource_mut::<LodQuality>().view = view;
 }
 
-/// Compares the same quality change applied globally, to one camera and through
-/// `change`. All three images must match, and `undo` must restore the original.
+/// Checks that a global setting, a camera override and the equivalent `change` produce identical
+/// images. Reversing each change must restore the original image.
 fn same(
     check: &mut Check,
     shot: &Shot,

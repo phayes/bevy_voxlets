@@ -617,8 +617,8 @@ struct Run {
     most_hidden: u32,
     round: u32,
     most_triangles: u32,
-    /// Threads that share an item in `places`, enough for the most placements of any. A power of
-    /// two up to [`CHUNK`].
+    /// Threads per item in `places`. Round the largest placement count in the run up to a power of
+    /// two, at most [`CHUNK`].
     lanes: u32,
     /// Fills the space between two dynamic offsets.
     pad: [u32; 52],
@@ -1223,7 +1223,7 @@ impl Frame {
             pass.set_bind_group(0, &self.pick[k], &[offset(r)]);
             pass.set_bind_group(1, &draw.model.tables[tables][k], &[]);
             match k.checked_sub(1) {
-                // Items with few placements share a workgroup.
+                // Pack several items into one workgroup when each has only a few placements.
                 None => {
                     let groups = run.items.div_ceil(CHUNK as u32 / run.lanes);
                     pass.dispatch_workgroups(groups.min(ROW), groups.div_ceil(ROW), 1);

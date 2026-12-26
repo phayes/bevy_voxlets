@@ -434,8 +434,8 @@ fn camera_at(distance: f64, side: f64) -> Camera {
     Camera::new(look_at_mat4(eye, target, DVec3::Y), lens, SIZE)
 }
 
-/// One tree without wind. Only very coarse shadow maps use voxels while the camera draws
-/// triangles, so that most tests cover shadows that follow the camera.
+/// A single tree in still air. Only the coarsest shadow maps can switch to voxels early, so most
+/// tests see shadows switch with the camera.
 fn scene(camera: Camera, mode: HandoffMode, triangle_error: f32) -> Scene<'static> {
     Scene {
         camera,
@@ -985,7 +985,7 @@ fn owners(
     owners_in(gpu, source, voxels, "vertex")
 }
 
-/// Like [`owners`], with the vertex shader that draws the voxels' boxes.
+/// Like [`owners`], but lets the test choose the vertex shader for the voxel boxes.
 fn owners_in(
     (device, queue): (&w::Device, &w::Queue),
     source: &Source,
@@ -1081,8 +1081,8 @@ fn each_pixel_of_a_tree_is_drawn_once_while_its_voxels_are_shared() {
     assert_eq!([both, neither, twice, lost], [0; 4]);
 }
 
-/// Large boxes are drawn face by face, which must show the same voxels as one rectangle around
-/// each box.
+/// Drawing the visible faces of a large box should reveal the same voxels as tracing every pixel in
+/// its enclosing rectangle.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn the_faces_of_a_box_cover_all_its_voxels() {
@@ -1094,7 +1094,7 @@ fn the_faces_of_a_box_cover_all_its_voxels() {
     let covered = flat.iter().filter(|&&own| own).count();
     let apart = faces.iter().zip(&flat).filter(|(a, b)| a != b).count();
     eprintln!("{apart} of {covered} pixels differ");
-    // The faces' corners aren't on whole pixels, so rounding can move a few rays past an edge.
+    // Rounding face corners to the pixel grid can shift a few rays across an edge.
     assert!(covered > 3000 && apart < covered / 500);
 }
 
@@ -2031,8 +2031,8 @@ fn coarse_shadow_maps_draw_only_voxels() {
     }
 }
 
-/// When shared voxels are too wide for a shadow map, the leaves can still cast shadows with their
-/// own finer voxels while the trunk stays triangles.
+/// If the shared tree voxels are too coarse for the shadow map, the leaves can cast shadows with
+/// their finer voxels while the trunk still casts a shadow with triangles.
 #[test]
 #[ignore = "uses a native wgpu adapter"]
 fn leaves_cast_shadows_with_their_own_voxels() {
@@ -2040,7 +2040,8 @@ fn leaves_cast_shadows_with_their_own_voxels() {
     let source = tree::bake_with((&device, &queue), SHARED).unwrap();
     let shaders = programs(&device).unwrap();
     let mut app = App::new((&device, &queue), shaders, &source, SIZE).unwrap();
-    // The leaves' finest voxels are 1.4 shadow pixels wide, and the shared ones twice that.
+    // At this scale the finest leaf voxels span 1.4 shadow map pixels. Shared voxels span twice
+    // that.
     let reach = app.screen.shadow_size().x as f32 / 140.;
     let many = forest(16);
     for (trees, name) in [(&vec![Mat4::IDENTITY], "one tree"), (&many, "a forest")] {
@@ -2059,7 +2060,8 @@ fn leaves_cast_shadows_with_their_own_voxels() {
         let follows = shoot(HandoffMode::Auto, 1.);
         let own = shoot(HandoffMode::Auto, 2.);
 
-        // Only the shadows change. Their trunks are still triangles.
+        // The camera should see the same geometry. Only the leaves switch to voxels in the shadow
+        // map.
         assert!(own.0.depth == follows.0.depth, "{name}");
         assert_eq!(own.1.meshlets.drawn[0], follows.1.meshlets.drawn[0]);
         let drawn = [&triangles, &follows, &own].map(|shot| shot.1.meshlets.drawn[1]);

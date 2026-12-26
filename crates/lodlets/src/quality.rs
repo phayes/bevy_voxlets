@@ -1,8 +1,8 @@
 //! Choose how much detail to draw in combined models and their shadows.
 
-/// Use a tiny positive value for settings that would otherwise divide by zero.
+/// Smallest positive value used to avoid division by zero.
 const LEAST: f32 = 1e-6;
-/// Largest ratio between two settings. Keeps products and inverses finite.
+/// Caps the ratio of shadow to camera settings to limit overflow in scale calculations.
 #[cfg(feature = "gpu")]
 const MOST: f32 = 1e20;
 
@@ -35,12 +35,12 @@ pub struct Quality {
 /// act like zero. Zero can't cancel an infinite multiplier on a model, group or tag.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewQuality {
-    /// Width in pixels of the finest voxel halfway through the switch from meshlets
-    /// to voxels. Raise this to switch sooner. Zero keeps meshlets on parts with both.
+    /// Width in screen pixels of the finest voxel when voxels draw half of a part and triangles
+    /// draw the rest. Raise this value to switch to voxels closer to the camera. Set it to zero to
+    /// keep triangles on parts that have both.
     ///
-    /// Each tag's `switch` multiplies this width.
-    ///
-    /// Shadows switch when the camera does, or sooner if [`Self::shadow_switch`] allows.
+    /// Each tag's `switch` multiplies this width. Shadows follow the camera unless
+    /// [`Self::shadow_switch`] lets them switch earlier.
     pub voxel_switch: f32,
     /// Cell width in pixels halfway through the switch from voxels to a far mesh.
     /// Raise this to switch sooner. Zero keeps the voxels.
@@ -56,22 +56,21 @@ pub struct ViewQuality {
     ///
     /// Each tag's `fade_out` multiplies this width.
     pub fade_out: f32,
-    /// Like [`Self::triangle_error`], but for shadows and in shadow map pixels. High values can
-    /// remove the shadows of leaves and twigs. Has no effect if `triangle_error` is zero, which
-    /// keeps full detail in shadows too.
+    /// How far simplified triangles may differ from the original surface, in shadow map pixels.
+    /// Raising this can make leaves and twigs stop casting shadows. If [`Self::triangle_error`] is
+    /// zero, shadows keep full triangle detail regardless of this setting.
     pub shadow_triangle_error: f32,
-    /// Like [`Self::voxel_size`], but for shadows and in shadow map pixels. Larger voxels are much
-    /// faster to draw but make shadows look blocky. Has no effect if `voxel_size` is zero, which
-    /// keeps the finest voxels in shadows too.
+    /// Target maximum voxel width in shadow map pixels. Larger voxels draw faster but can make
+    /// shadows look blocky. If [`Self::voxel_size`] is zero, shadows use the finest available
+    /// voxels regardless of this setting.
     pub shadow_voxel_size: f32,
-    /// Width in shadow map pixels of the widest voxels that can cast an object's shadow while
-    /// the camera still sees its triangles. Voxels are faster to draw into shadow maps, but wide
-    /// ones make nearby shadows look blocky. Zero makes shadows switch with the camera.
+    /// Maximum width of the finest voxels, in shadow map pixels, for switching shadows to voxels
+    /// while the camera still shows triangles. Raise this to draw shadows faster at the risk of
+    /// blocky shadows nearby. Set it to zero to switch with the camera.
     ///
-    /// Distant objects drawn together switch together, once the smallest is small enough. The
-    /// larger ones may then use voxels up to [`Self::shadow_voxel_size`] wide.
-    ///
-    /// Only applies to still objects, lit by lights with parallel rays such as sunlight.
+    /// Only still objects under parallel light rays, such as sunlight, can switch early. Distant
+    /// objects drawn together can switch as soon as the smallest qualifies. Larger objects in the
+    /// group may then use voxels up to [`Self::shadow_voxel_size`] pixels wide.
     pub shadow_switch: f32,
 }
 
@@ -122,8 +121,8 @@ impl ViewQuality {
         shadow_voxel_size: 1.5,
         shadow_switch: 1.,
     };
-    /// Much faster than [`Self::HIGH`] with changes that are hard to see. Switches to voxels sooner,
-    /// simplifies triangles and shadows, and removes small objects in the distance.
+    /// Switches to voxels closer to the camera than [`Self::HIGH`], draws fewer triangles and uses
+    /// coarser voxels for shadows. Small objects fade out sooner.
     pub const MEDIUM: Self = Self {
         voxel_switch: 2.,
         far_switch: 3.5,
@@ -134,7 +133,8 @@ impl ViewQuality {
         shadow_voxel_size: 3.,
         shadow_switch: 2.,
     };
-    /// Favours speed. Adds larger voxels, and simplifies triangles and shadows until it shows.
+    /// Favours speed over detail. Compared with [`Self::MEDIUM`], larger voxels can make objects
+    /// and shadows look blockier, and fewer triangles can make outlines less smooth.
     pub const LOW: Self = Self {
         voxel_switch: 2.,
         far_switch: 5.,
@@ -178,7 +178,8 @@ impl ViewQuality {
         }
     }
 
-    /// How many times the camera's triangle error and voxel size to allow in shadow maps.
+    /// Multipliers that convert camera limits to shadow map limits, in order of triangle error and
+    /// voxel width.
     #[cfg(feature = "gpu")]
     pub(crate) fn shadow_scales(&self) -> [f32; 2] {
         let times = |shadow: f32, own: f32| (shadow / own.max(LEAST)).min(MOST);
